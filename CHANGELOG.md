@@ -106,6 +106,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     attention function the exact kernels replace, and the warm-up prompt
     is too short to show it. The engine falls back to the plain block
     verify at start, and `/health.speculative.exact` names the reason.
+- Two tests keep their token ids inside the vocabulary of their tiny
+  model. A lookup past the embedding table reads memory that is not the
+  table's: on the GPU the test went on with arbitrary rows, on the CPU
+  backend it could end the test process with a segmentation fault.
 
 ### Fixed
 - A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool

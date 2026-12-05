@@ -190,9 +190,8 @@ def test_prefill_takes_the_tiled_path(monkeypatch):
     model.set_dtype(mx.float16)
     gen = BatchGenerator(model, max_tokens=2, stop_tokens=[])
     caches = [[MergeableQuantizedKVCache(group_size=64, bits=4) for _ in model.layers]]
-    gen.insert(
-        [list(range(1, 80))], caches=caches
-    )  # a prefill above the tile threshold
+    # A prefill above the tile threshold, its ids inside the 64-row table.
+    gen.insert([[1 + i % 63 for i in range(79)]], caches=caches)
     while calls["tiled"] == 0:
         _, generated = gen.next()
         if any(r.finish_reason for r in generated):
