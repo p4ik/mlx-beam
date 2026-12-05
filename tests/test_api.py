@@ -802,6 +802,92 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
     assert tok.has_thinking and tok.thinking_switch is None
 
 
+def word_tokenizer(marks=(), template=None):
+    """The wrapper over a real word-level tokenizer: `marks` are tokens of
+    their own, any other text splits into words and punctuation."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
+
+    words = ("<unk>", "<eos>", "<", ">", "</", "think", "hi", *marks)
+    backend = Tokenizer(WordLevel({w: i for i, w in enumerate(words)}, "<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    backend.add_special_tokens(list(marks))
+    hf = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="<unk>", eos_token="<eos>"
+    )
+    hf.chat_template = template
+    return TokenizerWrapper(hf)
+
+
+def prompt_for(tok, **fields):
+    body = {"messages": [{"role": "user", "content": "hi"}], **fields}
+    return chat.build_prompt(tok, chat.parse_chat_request(body, "m"))
+
+
+BRACKETS = ("[THINK]", "[/THINK]")
+USER = "{{ messages[-1]['content'] }}"
+
+
+def test_the_bracket_pair_is_a_think_family_behind_the_same_gate():
+    """mlx-lm reads `[THINK]` / `[/THINK]` from a vocabulary as it reads
+    `<think>`. The pair alone is no capability; a template that takes the
+    switch makes it one."""
+    tok = word_tokenizer(BRACKETS)
+    assert (tok.think_start, tok.think_end) == BRACKETS
+    assert tok.think_family == "think" and len(tok.think_start_tokens) == 1
+    assert not tok.has_thinking and tok.thinking_switch is None
+    chat.no_switch(tok, "chat")
+
+    tok = word_tokenizer(BRACKETS, USER)
+    assert tok.think_start == "[THINK]" and not tok.has_thinking
+    assert chat.reasoning_limits(tok, prompt_for(tok), 100) is None
+    assert prompt_for(tok, enable_thinking=False) == prompt_for(tok)
+
+    tok = word_tokenizer(BRACKETS, USER + "{% if enable_thinking %} [THINK]{% endif %}")
+    assert tok.has_thinking and tok.thinking_switch == "template"
+    opener = tok.think_start_tokens[0]
+    assert prompt_for(tok)[-1] == opener
+    assert opener not in prompt_for(tok, enable_thinking=False)
+
+
+def test_a_template_that_tests_thinking_takes_the_switch_under_that_name():
+    """A template with `thinking is defined` and no `enable_thinking`: the
+    request's switch reaches it as `thinking`, on and off."""
+    tok = word_tokenizer(
+        ("<think>", "</think>"),
+        USER + "{% if thinking is defined and thinking %} <think>{% endif %}",
+    )
+    assert tok.has_thinking and tok.thinking_switch == "template"
+    opener = tok.think_start_tokens[0]
+    on = prompt_for(tok)
+    assert on[-1] == opener and initial_state(tok, on)[0] == "reasoning"
+    off = prompt_for(tok, enable_thinking=False)
+    assert opener not in off and initial_state(tok, off) == ("normal", "")
+
+
+def test_think_markers_a_template_writes_as_text_open_a_block():
+    """No `<think>` token in the vocabulary, and a template that opens the
+    block in the generation prompt: the markers are several ordinary
+    tokens, the prompt ends inside the block, and there is no switch."""
+    tok = word_tokenizer(
+        template=USER + "{% if add_generation_prompt %} <think>{% endif %}"
+    )
+    assert (tok.think_start, tok.think_end) == ("<think>", "</think>")
+    assert tok.think_family == "think" and len(tok.think_start_tokens) == 3
+    assert tok.has_thinking and tok.thinking_switch is None
+    prompt = prompt_for(tok)
+    assert initial_state(tok, prompt)[0] == "reasoning"
+    limits = chat.reasoning_limits(tok, prompt, 100)
+    assert limits.start == tok.think_start_tokens and limits.seeded
+    assert limits.end == tok.think_end_tokens and len(limits.end) == 3
+    with pytest.raises(ApiError, match="cannot switch its reasoning off"):
+        prompt_for(tok, enable_thinking=False)
+
+
 def test_reasoning_tokens_are_counted():
     tok = StubTokenizer()
     req = chat.parse_chat_request(
