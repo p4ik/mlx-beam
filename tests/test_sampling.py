@@ -161,12 +161,14 @@ def test_ruled_out_tokens_are_no_alternatives():
         (mx.float32, 1e-8),
         (mx.float16, 1e-4),
         (mx.bfloat16, 1e-3),
+        (mx.float32, 1e-40),
+        (mx.bfloat16, 1e-40),
     ],
 )
 def test_top_p_always_keeps_the_most_likely_token(dtype, top_p):
-    """A tiny top_p, or bfloat16 where `1 - top_p` rounds to 1.0, must not
-    empty the candidate set: the most likely token stays, and a seeded
-    draw picks it rather than falling back on token 0."""
+    """A tiny top_p, bfloat16 where `1 - top_p` rounds to 1.0, or a top_p
+    under float32's range must not empty the candidate set: the most likely
+    token stays, and a seeded draw picks it rather than token 0."""
     logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=dtype)
     logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     filtered = apply_top_p(logprobs, top_p)
