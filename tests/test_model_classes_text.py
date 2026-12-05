@@ -11,6 +11,7 @@ from mlx_beam._vendor.mlx_lm.models import (
     bailing_hybrid,
     deepseek_v41,
     flint,
+    llama4,
     minimax_m3_vl,
     mistral4,
     muse_spark,
@@ -84,6 +85,30 @@ DEEPSEEK_V41 = dict(
     candidate_source_layer_id=4,
     candidate_topk_blocks=2,
     candidate_block_size=2,
+)
+LLAMA4 = dict(
+    model_type="llama4",
+    text_config=dict(
+        model_type="llama4",
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        intermediate_size=64,
+        intermediate_size_mlp=64,
+        attention_chunk_size=4,
+        interleave_moe_layer_step=2,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        max_position_embeddings=1000,
+        rope_theta=1000,
+        rms_norm_eps=1e-4,
+        use_qk_norm=True,
+        attention_bias=False,
+        rope_scaling=None,
+    ),
 )
 OLMO_HYBRID = dict(
     model_type="olmo_hybrid",
@@ -211,7 +236,7 @@ TEXT = {
     "qwen4_exp": (qwen4_exp, QWEN4_EXP),
     "spark2_5": (spark2_5, SPARK2_5),
 }
-REFUSED = {"deepseek_v41": (deepseek_v41, DEEPSEEK_V41)}
+REFUSED = {"deepseek_v41": (deepseek_v41, DEEPSEEK_V41), "llama4": (llama4, LLAMA4)}
 # minimax_m3_vl cuts its key blocks over cache slots: a row whose padding is
 # not a whole number of blocks picks other blocks than alone, in the model's
 # own batched forward too.
@@ -256,8 +281,9 @@ def test_a_padded_row_decodes_as_the_model_s_own_forward(name):
         assert collect(sa) == want_a and collect(sb) == want_b
 
 
-def test_a_cache_with_no_batch_form_is_refused_at_start():
-    engine = Engine(tiny("deepseek_v41"))
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_cache_with_no_batch_form_is_refused_at_start(name):
+    engine = Engine(tiny(name))
     with pytest.raises(EngineDead, match="does not yet support batching"):
         engine.start()
 
