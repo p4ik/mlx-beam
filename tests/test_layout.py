@@ -135,6 +135,12 @@ WRAPPERS = {
 }
 NESTED = ("granite4_vision",)
 DIRECT = ("qwen4_exp",)
+# mlx-lm runs muse_spark's attention through Metal kernels, no other path.
+METAL = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels only")
+
+
+def cases(names):
+    return [pytest.param(n, marks=METAL) if n == "muse_spark" else n for n in names]
 
 
 def wrapped(name, **text):
@@ -153,7 +159,7 @@ def test_a_text_model_is_its_own_owner():
     assert text_model(model) == (model, model.model, model.args)
 
 
-@pytest.mark.parametrize("name", WRAPPERS)
+@pytest.mark.parametrize("name", cases(WRAPPERS))
 def test_a_wrapper_s_parts_are_found_and_its_trunk_gives_its_logits(name):
     model = wrapped(name)
     owner, inner, args = text_model(model)
@@ -247,7 +253,7 @@ def test_the_group_size_check_reads_a_wrapper_s_head_dim():
     assert "head_dim 96" in str(exc.value)
 
 
-@pytest.mark.parametrize("name", ["muse_spark", "gemma3"])
+@pytest.mark.parametrize("name", cases(["muse_spark", "gemma3"]))
 def test_a_wrapper_prefilled_through_its_trunk_decodes_as_its_own_forward(name):
     model = wrapped(name)
     prompt = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43]
