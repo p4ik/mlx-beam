@@ -40,8 +40,8 @@ Everything the engine does, with where each piece stands.
 | **Prefix cache** | The KV of a shared prefix is reused, for recurrent and window layers too. | built |
 | **Prefix cache SSD tier** | A second tier on SSD lets entries outlive eviction from RAM and restarts. | planned |
 | **Mixed-precision KV cache** | Bits per layer come from the conversion; quantized after or during prefill. | built |
-| **Multi-token prediction** | An own draft head predicts ahead, verified exactly, one request at a time. | built |
-| **Batched MTP** | Several requests speculate at once. | planned |
+| **Multi-token prediction** | An own draft head predicts ahead, verified exactly, per row of the batch. | built |
+| **Batched MTP** | Several requests speculate at once. | built |
 | **Expert streaming** | Models larger than memory run with experts streamed from SSD. | planned |
 | **Reasoning control** | Thinking on or off, a budget per request, effort levels, marker families. | built |
 | **Tool calling** | Parsers per model family and a repair ladder that reports every step. | built |

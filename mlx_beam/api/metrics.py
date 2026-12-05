@@ -180,13 +180,13 @@ def render(health: dict, model: str) -> str:
         metric(
             "mlx_beam_speculative_depth",
             "gauge",
-            "Draft depth the regulator chose for the next cycle (0 while parked).",
+            "Draft depth the regulator chose last, at any batch width (0: a plain step).",
             spec.get("depth"),
         )
         metric(
             "mlx_beam_speculative_parked",
             "gauge",
-            "1 while the proposer is parked.",
+            "1 while the proposer is parked at any batch width.",
             spec.get("parked"),
         )
         for i, p in enumerate(

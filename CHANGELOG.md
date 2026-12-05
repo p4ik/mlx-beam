@@ -26,6 +26,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the loaded tower runs (`{"mlx_vlm": "<commit>"}`), and `{}` for a tower
   built only of the vision package's own code (Gemma 4's encoder-free
   models, 12B and up).
+- Speculative decoding runs for every row of a batch: one verify forward
+  over all rows, acceptance, limits and rollback per row; the regulator
+  measures the plain step and the cycle cost per batch width and parks a
+  width that loses; the warm-up runs a two-row cycle so the first measured
+  cycle of a batch does not pay for the block's first shapes.
+  `/health.speculative.by_width` reports cycles, acceptance and the park
+  state per width, `regulator` its costs, rates, depth and park state per
+  width, `exact.rows` the width check at one and two rows. A proposer may
+  hand out more drafts than the cap; the block takes them all.
+  `--exact-verify positions` still verifies one row at a time (a batch
+  decodes plainly under it), and `--exact-verify kernels` runs in a batch
+  only where its width check holds at two rows.
 
 ### Changed
 - The repository carries Claude Code project settings

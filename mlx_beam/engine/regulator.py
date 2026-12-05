@@ -3,18 +3,26 @@ from what was measured on this machine - the acceptance at each chain
 position and the wall time of a cycle at each depth, against the wall time
 of a plain step (depth 0, measured, not assumed).
 
-rate(k) = expected committed tokens at depth k / cost(k), with
-E[committed] = 1 + p1 + p1 p2 + ... (the chain holds while every earlier
-position held). The depth with the best rate runs. A cycle that commits
-fewer tokens than its depth's smoothed cost in plain steps is a loss; after
-`PARK_AFTER` losses in a row the regulator parks for a cooldown of plain
-steps that doubles each time it parks again without a winning cycle in
-between (MTPLX's rule: 128 to 4096), then cycles again. A depth never
-measured is priced from the plain step and the head's share of it, until
-its first cycle replaces the guess.
+Costs are per batch width: a step over B rows and a cycle over B rows are
+measured for that B, and a width parks by itself. The acceptance per
+position is one table for all widths (it is the proposer's, not the
+batch's).
+
+rate(B, k) = B * expected committed tokens per row at depth k / cost(B, k),
+with E[committed] = 1 + p1 + p1 p2 + ... (the chain holds while every
+earlier position held). The depth with the best rate runs. A cycle that
+commits fewer tokens than its depth's smoothed cost in plain steps of the
+same width is a loss; after `PARK_AFTER` losses in a row the width parks
+for a cooldown of plain steps that doubles each time it parks again without
+a winning cycle in between (MTPLX's rule: 128 to 4096), then cycles again.
+A depth never measured is priced from the plain step and the head's share
+of it. The first cycle of a (width, depth) runs shapes no cycle ran before:
+its time is held apart, the second replaces it, and it is not a loss.
 """
 
 from __future__ import annotations
+
+from collections import defaultdict
 
 # Acceptance and cost smoothing: 1/16 keeps ~16 cycles of memory.
 EMA = 1 / 16
@@ -34,6 +42,10 @@ PROBE_EVERY = 32
 # Cycles between one measured plain step, so the cost the cycles are held
 # against is the plain step at the current context, not the warm-up's.
 PLAIN_EVERY = 64
+PARKED = (
+    f"{PARK_AFTER} cycles in a row committed fewer tokens than their cost in "
+    "plain steps"
+)
 
 
 class Regulator:
@@ -53,16 +65,21 @@ class Regulator:
         # Positions reached so far, per position: an unreached position keeps
         # its prior, a reached one its EMA.
         self._seen = [0] * cap
-        self.plain_cost: float | None = None
-        self.cycle_cost: dict[int, float] = {}
-        self.depth = cap
-        self.losses = 0
-        self.parked = False
-        self.cooldown = 0
-        self._next_cooldown = COOLDOWN_MIN
-        self.parks = 0
+        # Per batch width: the plain step, the cycle at each depth, the park
+        # state. A width appears at its first step.
+        self.plain_cost: dict[int, float] = {}
+        self.cycle_cost: dict[tuple[int, int], float] = {}
+        # (width, depth) whose only sample is its first cycle.
+        self._cold: set[tuple[int, int]] = set()
+        self.depth: dict[int, int] = {}
+        self.depth_last = cap
+        self.losses: dict[int, int] = defaultdict(int)
+        self.parked: dict[int, bool] = defaultdict(bool)
+        self.cooldown: dict[int, int] = defaultdict(int)
+        self._next_cooldown: dict[int, int] = defaultdict(lambda: COOLDOWN_MIN)
+        self.parks: dict[int, int] = defaultdict(int)
         self.tokens_saved = 0
-        self._cycles = 0
+        self._cycles: dict[int, int] = defaultdict(int)
 
     # -- the model --------------------------------------------------------------
 
@@ -73,160 +90,209 @@ class Regulator:
             total += chain
         return total
 
-    def cost(self, k: int) -> float | None:
-        """Wall time of a cycle at depth k; None until a plain step was
-        measured. Unmeasured depths: the plain step plus k head calls."""
+    def cost(self, width: int, k: int) -> float | None:
+        """Wall time of a cycle of `width` rows at depth k; None until a
+        plain step of that width was measured. Unmeasured depths: the plain
+        step plus one head call per row and draft."""
+        plain = self.plain_cost.get(width)
         if k == 0:
-            return self.plain_cost
-        if k in self.cycle_cost:
-            return self.cycle_cost[k]
-        if self.plain_cost is None:
+            return plain
+        key = (width, k)
+        if key in self.cycle_cost and key not in self._cold:
+            return self.cycle_cost[key]
+        if plain is None:
             return None
-        return self.plain_cost * (1 + k * HEAD_SHARE)
+        # HEAD_SHARE is a share of one row's step: too high from two rows
+        # on, until the depth's second cycle replaces the guess.
+        return plain * (1 + width * k * HEAD_SHARE)
 
-    def rate(self, k: int) -> float | None:
-        c = self.cost(k)
-        return None if not c else self.expected_committed(k) / c
+    def rate(self, width: int, k: int) -> float | None:
+        c = self.cost(width, k)
+        return None if not c else width * self.expected_committed(k) / c
 
-    def choose(self) -> int:
-        """The depth for the next cycle: 0 while parked, else the depth with
-        the best expected rate - with a probe of a neighbour now and then so
-        its cost does not go stale, and a measured plain step now and then
-        so the plain cost follows the context the cycles run in."""
+    def _chosen(self, width: int, k: int) -> int:
+        self.depth[width] = self.depth_last = k
+        return k
+
+    def choose(self, width: int) -> int:
+        """The depth for the next cycle of `width` rows: 0 while the width
+        is parked, else the depth with the best expected rate - with a probe
+        of a neighbour now and then so its cost does not go stale, and a
+        measured plain step now and then so the plain cost follows the
+        context the cycles run in."""
         if self.fixed is not None:
-            self.depth = self.fixed
-            return self.fixed
-        if self.parked:
+            return self._chosen(width, self.fixed)
+        if self.parked[width]:
             return 0
-        if self.plain_cost is None:
-            # Nothing measured yet: one plain step first, the price every
-            # cycle is held against; the cap follows and measures itself.
-            self.depth = 0
-            return 0
-        self._cycles += 1
-        if self._cycles % PLAIN_EVERY == 0:
-            self.depth = 0
-            return 0
-        rates = {k: self.rate(k) for k in range(1, self.cap + 1)}
+        if width not in self.plain_cost:
+            # Nothing measured at this width: one plain step first, the
+            # price every cycle is held against; the cap follows.
+            return self._chosen(width, 0)
+        self._cycles[width] += 1
+        cycles = self._cycles[width]
+        if cycles % PLAIN_EVERY == 0:
+            return self._chosen(width, 0)
+        rates = {k: self.rate(width, k) for k in range(1, self.cap + 1)}
         best = max(rates, key=lambda k: rates[k])
-        if self._cycles % PROBE_EVERY == 0:
+        if cycles % PROBE_EVERY == 0:
             neighbours = [k for k in (best - 1, best + 1) if 1 <= k <= self.cap]
             if neighbours:
-                best = neighbours[(self._cycles // PROBE_EVERY) % len(neighbours)]
-        self.depth = best
-        return best
+                best = neighbours[(cycles // PROBE_EVERY) % len(neighbours)]
+        return self._chosen(width, best)
 
-    def skipped(self) -> None:
-        """The chosen cycle did not run (the row was not eligible): the
-        choice does not count as a cycle for the probe and plain cadence."""
-        if self._cycles > 0:
-            self._cycles -= 1
+    def skipped(self, width: int) -> None:
+        """The chosen cycle did not run (no row was eligible, or nobody
+        drafted): the choice does not count as a cycle for the probe and
+        plain cadence."""
+        if self._cycles[width] > 0:
+            self._cycles[width] -= 1
 
     def reset(self) -> None:
-        """Forget what the warm-up measured: its cycles ran cold (first
-        shapes, kernels compiled on the way) over a prompt of a few tokens,
-        and its acceptance is one greedy row's - none of it is this
+        """Forget what the warm-up measured, at every width: its cycles ran
+        cold (first shapes, kernels compiled on the way) over a prompt of a
+        few tokens, and its acceptance is greedy rows' - none of it is this
         machine's steady state. The priors come back; the first real cycles
         measure."""
         self.acceptance = [
             PRIOR_ACCEPTANCE[min(i, len(PRIOR_ACCEPTANCE) - 1)] for i in range(self.cap)
         ]
         self._seen = [0] * self.cap
-        self.plain_cost = None
+        self.plain_cost = {}
         self.cycle_cost = {}
-        self.depth = self.cap
-        self.losses = 0
-        self.parked = False
-        self.cooldown = 0
-        self._next_cooldown = COOLDOWN_MIN
-        self.parks = 0
+        self._cold = set()
+        self.depth = {}
+        self.depth_last = self.cap
+        for per_width in (
+            self.losses,
+            self.parked,
+            self.cooldown,
+            self._next_cooldown,
+            self.parks,
+            self._cycles,
+        ):
+            per_width.clear()
         self.tokens_saved = 0
-        self._cycles = 0
 
     # -- observations -----------------------------------------------------------
 
     def observe_cycle(
-        self, k: int, accepted: int, seconds: float, rejected: bool = True
+        self,
+        width: int,
+        k: int,
+        accepted: list[int],
+        seconds: float,
+        rejected: list[bool],
     ) -> None:
-        """A cycle over k drafts committed `accepted` of them in `seconds`;
-        `rejected` says the position after the accepted ones was compared
-        and refused (false when the row's limit ended the cycle first)."""
-        for i in range(k):
-            if i >= accepted and not rejected:
-                break  # never compared: no verdict for this position
-            held = 1.0 if i < accepted else 0.0
-            if self._seen[i] == 0:
-                self.acceptance[i] = held
-            else:
-                self.acceptance[i] += EMA * (held - self.acceptance[i])
-            self._seen[i] += 1
-            if i >= accepted:
-                break  # the chain ended here: deeper positions were not tried
-        self.tokens_saved += accepted
+        """A cycle of `width` rows over a block of k drafts took `seconds`;
+        row i committed `accepted[i]` drafts, and `rejected[i]` says the
+        position after them was compared and refused (false when the row's
+        limit ended the cycle first, or the row had no draft there)."""
+        for m, refused in zip(accepted, rejected, strict=True):
+            # A block may be wider than the cap; the table ends at the cap.
+            for i in range(min(k, self.cap)):
+                if i >= m and not refused:
+                    break  # never compared: no verdict for this position
+                held = 1.0 if i < m else 0.0
+                if self._seen[i] == 0:
+                    self.acceptance[i] = held
+                else:
+                    self.acceptance[i] += EMA * (held - self.acceptance[i])
+                self._seen[i] += 1
+                if i >= m:
+                    break  # the chain ended here: deeper positions were not tried
+        self.tokens_saved += sum(accepted)
+        key = (width, k)
+        cold = False
         if self.measure and k > 0:
-            old = self.cycle_cost.get(k)
-            self.cycle_cost[k] = seconds if old is None else old + EMA * (seconds - old)
-        plain, cost = self.plain_cost, self.cost(k)
-        if plain is None or not cost or self.fixed is not None:
+            old = self.cycle_cost.get(key)
+            if old is None:
+                self.cycle_cost[key] = seconds
+                self._cold.add(key)
+                cold = True
+            elif key in self._cold:
+                self.cycle_cost[key] = seconds
+                self._cold.discard(key)
+            else:
+                self.cycle_cost[key] = old + EMA * (seconds - old)
+        plain, cost = self.plain_cost.get(width), self.cost(width, k)
+        if plain is None or not cost or cold or self.fixed is not None:
             return
         # Against the depth's smoothed cost, not this one sample: a loss is
-        # a cycle that committed fewer tokens than its price in plain steps.
-        if (1 + accepted) / cost < 1 / plain:
-            self.losses += 1
-            if self.losses >= PARK_AFTER:
-                self._park()
+        # a cycle that committed fewer tokens than its price in plain steps
+        # of the same width, each of which commits one token per row.
+        if sum(1 + m for m in accepted) / cost < width / plain:
+            self.losses[width] += 1
+            if self.losses[width] >= PARK_AFTER:
+                self._park(width)
         else:
-            self.losses = 0
-            self._next_cooldown = COOLDOWN_MIN
+            self.losses[width] = 0
+            self._next_cooldown[width] = COOLDOWN_MIN
 
-    def observe_plain(self, seconds: float) -> None:
-        """A plain step of one row took `seconds`; while parked it also
-        counts the cooldown down."""
+    def observe_plain(self, width: int, seconds: float) -> None:
+        """A plain step of `width` rows took `seconds`; while the width is
+        parked it also counts the cooldown down."""
         if self.measure:
-            old = self.plain_cost
-            self.plain_cost = seconds if old is None else old + EMA * (seconds - old)
-        if self.parked:
-            self.cooldown -= 1
-            if self.cooldown <= 0:
-                self.parked = False
-                self.losses = 0
+            old = self.plain_cost.get(width)
+            self.plain_cost[width] = (
+                seconds if old is None else old + EMA * (seconds - old)
+            )
+        if self.parked[width]:
+            self.cooldown[width] -= 1
+            if self.cooldown[width] <= 0:
+                self.parked[width] = False
+                self.losses[width] = 0
 
-    def _park(self) -> None:
-        self.parked = True
-        self.parks += 1
-        self.cooldown = self._next_cooldown
-        self._next_cooldown = min(self._next_cooldown * 2, COOLDOWN_MAX)
-        self.losses = 0
-        self.depth = 0
+    def _park(self, width: int) -> None:
+        self.parked[width] = True
+        self.parks[width] += 1
+        self.cooldown[width] = self._next_cooldown[width]
+        self._next_cooldown[width] = min(self._next_cooldown[width] * 2, COOLDOWN_MAX)
+        self.losses[width] = 0
+        self.depth[width] = 0
 
     def describe(self) -> dict:
+        """Costs, rates and the park state per batch width (the widths that
+        took a step); the acceptance table is one for all."""
+        # Copies first: /health reads from another thread than the worker.
+        plain, cycle, depth = (
+            dict(self.plain_cost),
+            dict(self.cycle_cost),
+            dict(self.depth),
+        )
+        parked, cooldown = dict(self.parked), dict(self.cooldown)
+        parks, losses = dict(self.parks), dict(self.losses)
+        widths = sorted(set(plain) | set(depth))
         return {
             "cap": self.cap,
-            "depth": self.depth,
+            "depth_last": self.depth_last,
+            "depth": {w: depth.get(w, self.cap) for w in widths},
             "acceptance_by_position": [round(p, 3) for p in self.acceptance],
             "positions_seen": list(self._seen),
             "cost_ms": {
-                "plain": (
-                    None if self.plain_cost is None else round(self.plain_cost * 1e3, 3)
-                ),
+                "plain": {w: round(c * 1e3, 3) for w, c in sorted(plain.items())},
                 "cycle": {
-                    k: round(c * 1e3, 3) for k, c in sorted(self.cycle_cost.items())
+                    w: {
+                        k: round(c * 1e3, 3)
+                        for (cw, k), c in sorted(cycle.items())
+                        if cw == w
+                    }
+                    for w in sorted({cw for cw, _ in cycle})
                 },
             },
             "rate": {
-                k: (None if r is None else round(r, 3))
-                for k in range(self.cap + 1)
-                for r in (self.rate(k),)
+                w: {
+                    k: (None if r is None else round(r, 3))
+                    for k in range(self.cap + 1)
+                    for r in (self.rate(w, k),)
+                }
+                for w in widths
             },
             "tokens_saved": self.tokens_saved,
-            "parked": self.parked,
-            "cooldown_left": self.cooldown if self.parked else 0,
-            "parks": self.parks,
-            "losses": self.losses,
-            "reason": (
-                f"{PARK_AFTER} cycles in a row committed fewer tokens than their "
-                "cost in plain steps"
-                if self.parked
-                else None
-            ),
+            "parked": {w: parked.get(w, False) for w in widths},
+            "cooldown_left": {
+                w: cooldown.get(w, 0) if parked.get(w) else 0 for w in widths
+            },
+            "parks": {w: parks.get(w, 0) for w in widths},
+            "losses": {w: losses.get(w, 0) for w in widths},
+            "reason": {w: PARKED if parked.get(w) else None for w in widths},
         }

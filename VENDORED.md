@@ -485,7 +485,15 @@ only where the layer's four-token call equals four single steps, and at one
 kept token in float32 it differs by 1.8e-7, measured 2026-12-05, M4 Pro),
 `test_the_stash_holds_every_argument_the_forward_gave_the_recurrence` (all
 three layers), `test_mamba2_rollback_refuses_a_forward_that_ran_with_lengths`
-and the Granite class in `tests/test_model_classes.py`.
+and the Granite class in `tests/test_model_classes.py`. In a batch the rows
+keep different counts: the gated-delta replay is one call over the stashed
+block with the positions past each row's count masked out (bit for bit the
+state of a call per group of equal counts), the Mamba-2 replay one call per
+group of rows with the same count, as for a row alone; a row that keeps the
+whole block keeps the forward's state. Tests:
+`test_recurrent_rollback_rows_with_different_keeps`,
+`test_mamba2_rollback_rows_with_different_keeps`,
+`test_rollback_on_metal_rows_with_different_keeps`.
 
 `rotating merge` - `models/cache.py`, `BatchRotatingKVCache.merge`: a cache
 trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`

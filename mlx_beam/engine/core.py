@@ -195,8 +195,8 @@ class Engine:
         # SpeculativeGenerationBatch checks.
         # uid -> None for a greedy row, its SeededSampler for a sampled one:
         # the verify draws through it and the proposer drafts through it. A
-        # row present here may speculate; its thinking budget, if any, is
-        # checked per cycle.
+        # row present here may draft in a cycle; its thinking budget, if
+        # any, is checked per cycle.
         self._spec_coupling: dict[int, SeededSampler | None] = {}
         # uid -> the request's image spans, read by the prefill.
         self._spans: dict[int, tuple] = {}
@@ -566,11 +566,11 @@ class Engine:
         )
 
     def _may_speculate(self, uid: int, tokens: int) -> bool:
-        """Whether a cycle of `tokens` may run for the row now: the row was
+        """Whether the row may draft in a cycle of `tokens` now: the row was
         admitted with a proposer, and its thinking budget, if any, cannot
         change state within the cycle - the verify runs the processors per
         position, but a force that would arm inside the block must not be
-        skipped over."""
+        skipped over. A row that may not commits one token of the block."""
         if uid not in self._spec_coupling:
             return False
         thinking = self._budgets.get(uid)
@@ -1245,6 +1245,7 @@ class Engine:
             spec = self.speculator
             probe = (list(self.warmup_tokens), spec.depth + 1)
             spec.exact = width_check(self.model, self.kv_policy, *probe)
+            one_row = dict(spec.exact)
             outside = spec.mode == "kernels" and exact.outside_the_switch(self.model)
             if outside:
                 # The probe below is too short to take a sparse path.
@@ -1278,10 +1279,67 @@ class Engine:
                     spec.exact = kernels
                     spec.mode = "block"
                     exact.uninstall(self.model)
+            if spec.mode == "kernels":
+                one_row = {k: v for k, v in spec.exact.items() if k != "installed"}
+            spec.exact["rows"] = {1: one_row}
+            if gen.completion_batch_size >= 2:
+                self._warmup_two_rows(gen, probe)
+            else:
+                self._exact_reason(
+                    "the batch holds one row (decode and prompt concurrency are 1)"
+                )
             # The warm-up's measurements are cold (first shapes, a prompt of
             # a few tokens): the regulator starts over from its priors.
             spec.regulator.reset()
         self._last_step = time.monotonic()
+
+    def _exact_reason(self, reason: str) -> None:
+        report = self.speculator.exact
+        report["reason"] = "; ".join(filter(None, [report.get("reason"), reason]))
+
+    def _warmup_two_rows(self, gen: BatchGenerator, probe: tuple) -> None:
+        """The width check and one verify cycle at two rows: /health carries
+        the evidence for a batch, the `kernels` mode learns whether it may
+        run in one, and the first measured cycle of a batch does not pay
+        for the block's first shapes."""
+        spec = self.speculator
+        kernels = spec.mode == "kernels"
+        two = width_check(self.model, self.kv_policy, *probe, exact=kernels, rows=2)
+        if kernels:
+            widths = {
+                width: width_check(
+                    self.model, self.kv_policy, probe[0], width, exact=True, rows=2
+                )["block_equals_positions"]
+                for width in range(2, spec.depth + 2)
+            }
+            two["widths"] = widths
+            two["block_equals_positions"] = all(widths.values())
+        spec.exact["rows"][2] = two
+        held_back = spec.held_back(2)
+        if held_back is not None:
+            self._exact_reason(f"{held_back}; a batch decodes plainly")
+            return
+        # Both rows in one insert: with a prompt concurrency of 1 they still
+        # prefill one after the other, so the first row gets room to wait.
+        uids = gen.insert(
+            [list(self.warmup_tokens)] * 2,
+            max_tokens=[16 * (spec.depth + 2)] * 2,
+            caches=[make_request_cache(self.model, self.kv_policy) for _ in range(2)],
+        )
+        for uid in uids:
+            self._spec_coupling[uid] = None
+        live = set(uids)
+        while live and not spec.by_width.get(2, {}).get("cycles"):
+            _, generated = gen.next()
+            live -= {r.uid for r in generated if r.finish_reason}
+        gen.remove(list(live))
+        for uid in uids:
+            self._forget_row(uid)
+        if not spec.by_width.get(2, {}).get("cycles"):
+            raise RuntimeError(
+                "the speculative warm-up ran no verify cycle at two rows; the "
+                "proposer drafted nothing"
+            )
 
     def _loop(self) -> None:
         batch_class = (
