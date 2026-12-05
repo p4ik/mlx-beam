@@ -3,7 +3,7 @@
 
 [parts.mlx-lm]
 repo = "https://github.com/ml-explore/mlx-lm"
-commit = "c4c9c762cc797fd979fc98645f5db5112753bbe9"
+commit = "2d4df8d94a80c0f9f8794e54fafee08728b04fc6"
 upstream_subdir = "mlx_lm"
 dest = "mlx_beam/_vendor/mlx_lm"
 # Files and directories taken from upstream_subdir; everything else stays out.
@@ -17,8 +17,16 @@ include = [
   "models",
   "tool_parsers",
   "chat_templates",
+  "layers",
   "kernels",
   "processors",
+]
+# Upstream imports itself by its top-level name; the vendored copy must not,
+# an installed mlx-lm would load beside it. vendor_diff.py applies the same
+# rules to upstream's text before it compares.
+rewrite = [
+  { pattern = '^([ \t]*from )mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
+  { pattern = '(import_module\(f?")mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
 ]
 # Files under dest that are ours, not upstream's (never diffed).
 local = [
@@ -33,24 +41,29 @@ local = [
 # Upstream files we changed on purpose; a diff anywhere else is an error.
 modified = [
   "generate.py",
-  "models/base.py",
-  "models/cache.py",
-  "models/qwen3_5.py",
-  "models/qwen3_next.py",
-  "models/granitemoehybrid.py",
   "utils.py",
   "tokenizer_utils.py",
-  "models/plamo2.py",
+  "layers/attention.py",
+  "models/cache.py",
+  "models/gemma4/model.py",
+  "models/gemma4_text/config.py",
+  "models/gemma4_text/model.py",
+  "models/granite/model.py",
+  "models/granitemoehybrid/checkpoint.py",
+  "models/granitemoehybrid/layers.py",
+  "models/granitemoehybrid/model.py",
+  "models/muse_glimmer/model.py",
+  "models/plamo2/layers.py",
+  "models/qwen3/layers.py",
+  "models/qwen3/model.py",
+  "models/qwen3_5/layers.py",
+  "models/qwen3_5/model.py",
+  "models/qwen3_moe/layers.py",
+  "models/qwen3_moe/model.py",
+  "models/qwen3_next/layers.py",
+  "models/qwen3_vl/model.py",
   "tool_parsers/qwen3_coder.py",
   "tool_parsers/mistral.py",
-  "models/muse_glimmer.py",
-  "models/granite.py",
-  "models/qwen3.py",
-  "models/qwen3_moe.py",
-  "models/qwen3_vl.py",
-  "models/qwen3_vl_moe.py",
-  "models/gemma4_text.py",
-  "models/gemma4.py",
 ]
 
 [parts.optiq]

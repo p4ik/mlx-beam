@@ -12,8 +12,9 @@ around it, both switched on per forward with `exact_forward()`:
   mlx-vlm kernel that keeps single-row arithmetic for a block, and where
   that kernel does not apply (shape, dtype, no Metal) through one native
   call per position, which is exact by construction;
-* the vendored attention takes one query at a time (`base.py` hook), the
-  quantized KV path being width-dependent too.
+* the vendored attention takes one query at a time (the hook in
+  `layers/attention.py`), the quantized KV path being width-dependent
+  too.
 
 Whether the result is bit-equal to single forwards on this machine is not
 assumed: the engine measures it at warm-up (`speculative.width_check`) and
@@ -28,8 +29,8 @@ from contextlib import contextmanager
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_beam._vendor.mlx_lm.models import base
-from mlx_beam._vendor.mlx_lm.models.switch_layers import QuantizedSwitchLinear
+from mlx_beam._vendor.mlx_lm.layers import attention
+from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
 from mlx_beam._vendor.mlx_vlm.quantized_verifier import (
     _exact_time_batch,
     optimized_affine_linear,
@@ -47,13 +48,13 @@ def exact_forward():
     module flag the vendored attention reads is restored to what it was,
     so a nested or a concurrent use does not switch it off underneath."""
     token = _ACTIVE.set(True)
-    before = base.EXACT_PER_QUERY
-    base.EXACT_PER_QUERY = True
+    before = attention.EXACT_PER_QUERY
+    attention.EXACT_PER_QUERY = True
     try:
         yield
     finally:
         _ACTIVE.reset(token)
-        base.EXACT_PER_QUERY = before
+        attention.EXACT_PER_QUERY = before
 
 
 class ExactQuantizedLinear(nn.QuantizedLinear):

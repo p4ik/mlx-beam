@@ -11,10 +11,10 @@ difference must be listed here). Updating a part is its own commit
 | | |
 |---|---|
 | Upstream | https://github.com/ml-explore/mlx-lm |
-| Commit | `c4c9c762cc797fd979fc98645f5db5112753bbe9` (2026-11-17, "Add Qwen3.8-Flash-Next (qwen4_exp) model support (#1788)"; 19 commits after v0.32.2) |
+| Commit | `2d4df8d94a80c0f9f8794e54fafee08728b04fc6` (2026-11-19, "New models layout (#2082)"; 20 commits after v0.32.2) |
 | Upstream version string | none in the tree (setuptools-scm since mlx-lm #1916); `__init__.py` carries the last tag before the commit, 0.32.2 |
 | License | MIT, `mlx_beam/_vendor/mlx_lm/LICENSE` |
-| Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `tool_parsers/`, `chat_templates/`, `kernels/`, `processors/` |
+| Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `layers/`, `kernels/`, `processors/`, `tool_parsers/`, `chat_templates/` |
 | Left out | the CLIs (`chat`, `generate`, `server`, `convert`, `manage`, ...), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
 | Next check | monthly against `main`; earlier when one of mlx-lm #990, #1872, #1821 merges |
 
@@ -22,18 +22,41 @@ Why a commit from `main` and not the 0.32.2 release: the release
 (2026-10-16) predates the Qwen3.8-Flash-Next model code (mlx-lm #1788),
 which the engine needs next.
 
-`kernels/` and `processors/` are taken because the vendored files import
-them: the model files their Metal kernels, `generate.py` the image
-processors (its CLI reads images since mlx-lm #1976). The engine itself
-calls neither, and pillow is imported only inside the two calls that read
-an image (`Processor.preprocess_image`, the CLI's `main`).
+Since mlx-lm #2082 every model is a package (`models/<name>/` with
+`config.py`, `layers.py`, `model.py`, `checkpoint.py`), the code the models
+share is in `layers/`, and the multimodal wrappers keep the text model under
+`model.language_model` with the head and the args on the wrapper. The paths
+below are the paths of that layout. The engine reads the text model of
+either wrapper layout through `mlx_beam/engine/layout.py`.
+
+`layers/`, `kernels/` and `processors/` are taken because the vendored
+files import them: the model files the shared layers and their Metal
+kernels, `generate.py` the image processors (its CLI reads images since
+mlx-lm #1976). Of `processors/` the engine calls nothing, and pillow is
+imported only inside the two calls that read an image
+(`Processor.preprocess_image` in `models/muse_spark/processor.py`, the
+CLI's `main`).
 
 ### Local changes
 
-`import paths` - `utils.py`, `tokenizer_utils.py`, `models/plamo2.py`: three
-dynamic imports and one absolute import used the top-level name `mlx_lm`;
-they now use the vendored package path. Nothing else about them changed
-except the next entry.
+`import paths` - every Python file, by rule: upstream imports itself by
+its top-level name (`from mlx_lm.… import …`,
+`importlib.import_module(f"mlx_lm.…")`; since mlx-lm #2082 in nearly
+every file). The vendored copy must not: an installed mlx-lm would load
+beside it, with two copies of every class and no error. The tree carries
+those lines with `mlx_lm.` replaced by `mlx_beam._vendor.mlx_lm.`. The rule is
+the `rewrite` list of the part in `tools/vendor.toml`;
+`tools/vendor_diff.py` applies it to upstream's text before it compares,
+so a line the rule alone changed is no difference and its file is not
+listed as modified, and `--export` writes upstream at the pin with the
+rule applied. Nothing is aliased in `sys.modules`. The rule asks for the
+dot after the name, so the sample code of a model card (`utils.py`,
+`from mlx_lm import load, generate`) stays upstream's text; an import
+without the dot would stay too, and
+`test_no_vendored_file_imports_the_top_level_name` fails on it. Tests:
+`tests/test_vendor_mlx_lm.py` (that one,
+`test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep`,
+`test_import_is_self_contained`).
 
 `sidecar download` - `utils.py`, `_download` and `package_files`: after the
 default snapshot (`*.json`, `model*.safetensors`, ...) a second
@@ -86,19 +109,19 @@ upstream's chunking at slice width; greedy output is byte-identical
 worker on the 27B). Tests: `test_batch_matches_solo_on_hybrid`,
 `test_scheduler_alternates_under_sharing`.
 
-`tiled SDPA` - `models/base.py`, `scaled_dot_product_attention`: with a
+`tiled SDPA` - `layers/attention.py`, `scaled_dot_product_attention`: with a
 quantized cache, the tiled attention from the optiq part below runs whenever
 it supports the shape (4/8 bit, group 32/64/128, fp16/bf16 queries, causal or
 no mask, a prefill's worth of query tokens - the threshold is that part's);
 the stock path stays for everything else.
 
-`packed K/V without a cache` - `models/base.py`, `scaled_dot_product_attention`
-and `_packed_layout`: a layer that shares another layer's cache (Gemma 4's
+`packed K/V without a cache` - `layers/attention.py`,
+`scaled_dot_product_attention` and `_packed_layout`: a layer that shares another layer's cache (Gemma 4's
 KV-shared layers) receives that cache's packed `(packed, scales, biases)`
 triple with no cache of its own, and the dispatch keyed on `cache.bits` sent
 it down the stock path, which cannot take a triple. Bits and group size are
 now read off the packed shapes when the cache does not carry them. And
-`models/plamo2.py` calls `base.scaled_dot_product_attention` instead of
+`models/plamo2/layers.py` (`Attention`) calls that function instead of
 `mx.fast.scaled_dot_product_attention` directly, so its attention layers
 take a quantized cache like every other model's. Tests:
 `test_quantized_kv_on_kv_sharing_and_direct_sdpa_models` (Gemma 4 with and
@@ -161,11 +184,13 @@ its own for the `<atem:invoke>` block since mlx-lm #1976
 (`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
 says); `_infer_tool_parser` asks for `atem` first, so a template never
 selects upstream's. Only a checkpoint of upstream's `muse_spark` model type
-gets it, through that module's `TOKENIZER_DEFAULTS`. Upstream's `[THINK]`
+gets it, through that package's `TOKENIZER_DEFAULTS`
+(`models/muse_spark/config.py`). Upstream's `[THINK]`
 pair (mlx-lm #1974) is in `THINK_FAMILIES` as a `think` family like the
 other pairs.
-`layer hook` - `models/qwen3_5.py`, `Qwen3_5TextModel.__call__`;
-`models/qwen3.py`, `Qwen3Model.__call__`; `models/qwen3_moe.py`,
+
+`layer hook` - `models/qwen3_5/model.py`, `Qwen3_5TextModel.__call__`;
+`models/qwen3/model.py`, `Qwen3Model.__call__`; `models/qwen3_moe/model.py`,
 `Qwen3MoeModel.__call__`: one keyword argument, `layer_hook`, a callable
 applied to the hidden states before every decoder layer, index first -
 the layer's index in the whole model, `start_idx` added where the model
@@ -179,26 +204,27 @@ took `input_embeddings` upstream; that is how the image features enter
 at the placeholder positions. Tests: `tests/test_vision_core.py` (Qwen3.5
 and Qwen3-VL's wrapper over `qwen3`).
 
-`input embeddings` - `models/muse_glimmer.py`, `MuseGlimmerModel`: one
-keyword argument, `input_embeddings`, standing in for `embed_inputs(ids)`
-(the token embeddings after the model's scaleless RMSNorm; that method is
-new too, so the engine's prefill can build the text positions the same
-way); `models/granite.py`, `GraniteModel` and `Model`: `input_embeddings`
-(standing in for `embed_tokens(ids)`, the multiplier still applies) and
-`layer_hook` as on Qwen3.5, for Granite Vision; `models/granitemoehybrid.py`,
-`GraniteMoeHybridModel` and `Model`: the same two, the Mamba-2 hybrid
-being the text model Granite Vision 4.1 ships with. Upstream's Qwen3.5,
-Mistral 3 and Gemma 4 text models took `input_embeddings` already, so
-those files carry no change for it. `muse_glimmer.py`'s `sanitize` also
-drops the tower under either layout (`vision_tower.*` and
-`model.vision_tower.*`). Tests: `tests/test_vision_core.py` (the engine
-path against a direct forward per text model); the towers themselves in
+`input embeddings` - `models/muse_glimmer/model.py`,
+`MuseGlimmerTextModel` and `Model.__call__`: one keyword argument,
+`input_embeddings`, standing in for `embed_inputs(ids)` (the token
+embeddings after the model's scaleless RMSNorm; that method of
+`MuseGlimmerTextModel` is new too, so the engine's prefill can build the
+text positions the same way); `models/granite/model.py`, `GraniteModel`
+and `Model`: `input_embeddings` (standing in for `embed_tokens(ids)`, the
+multiplier still applies) and `layer_hook` as on Qwen3.5, for Granite
+Vision; `models/granitemoehybrid/model.py`, `GraniteMoeHybridModel` and
+`Model`: the same two, the Mamba-2 hybrid being the text model Granite
+Vision 4.1 ships with. Upstream's Qwen3.5, Mistral 3 and Gemma 4 text
+models took `input_embeddings` already, so those files carry no change
+for it. Tests: `tests/test_vision_core.py` (the engine path against a
+direct forward per text model); the towers themselves in
 `packages/mlx-beam-vision/tests`.
 
-`image blocks` - `models/base.py`, `with_image_blocks`; `models/gemma4_text.py`,
-`ModelArgs.use_bidirectional_attention`, `Gemma4TextModel._make_masks` and
-`__call__`, `Model.__call__`; `models/gemma4.py`, `Model.__call__`: one
-keyword argument, `block_ids` (B, N), the block of every query position
+`image blocks` - `layers/attention.py`, `with_image_blocks`;
+`models/gemma4_text/config.py`, `ModelArgs.use_bidirectional_attention`;
+`models/gemma4_text/model.py`, `Gemma4TextModel._make_masks` and
+`__call__`, `Model.__call__`; `models/gemma4/model.py`, `Model.__call__`:
+one keyword argument, `block_ids` (B, N), the block of every query position
 and -1 for text. On a model whose text config says
 `use_bidirectional_attention: "vision"` (Gemma 4 12B and up, the
 encoder-free ones) a sliding layer's mask becomes transformers'
@@ -302,7 +328,7 @@ as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api
 `test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
 `test_the_raw_endpoint_keeps_structural_markers`).
 
-`quantized HF names` - `models/granitemoehybrid.py`, `sanitize`: a dense
+`quantized HF names` - `models/granitemoehybrid/checkpoint.py`, `sanitize`: a dense
 checkpoint quantized under the HF names (mlx-vlm's conversions, the
 Granite Vision 8-bit packs) carries `shared_mlp.input_linear.{scales,biases}`
 and a quantized `lm_head` beside the weights; upstream renames the weight
@@ -320,11 +346,14 @@ label, not of the label alone; where the vocabulary merges the two
 pair and no label follows. Tests: `tests/test_families.py`
 (`test_muse_opener_tokens_follow_the_vocabulary`).
 
-`multimodal positions` - `models/mrope.py` (ours, no upstream file),
-`models/qwen3_next.py`, `models/qwen3.py`, `models/qwen3_moe.py`
-(`Attention`, the decoder layers and the models), `models/qwen3_5.py`,
-`models/qwen3_vl.py`, `models/qwen3_vl_moe.py` (the wrappers): the text
-models of Qwen's vision families rotate every token with three positions
+`multimodal positions` - `models/mrope.py` (ours, no upstream file);
+`models/qwen3_next/layers.py`, `models/qwen3/layers.py`,
+`models/qwen3_moe/layers.py` (the attention and the decoder layers);
+`models/qwen3/model.py`, `models/qwen3_moe/model.py` (the models);
+`models/qwen3_5/layers.py` (`DecoderLayer`), `models/qwen3_5/model.py`
+(`Qwen3_5TextModel`, `Model`) and `models/qwen3_vl/model.py` (`Model`;
+upstream's one wrapper for the dense and the MoE text model since mlx-lm
+#2082): the text models of Qwen's vision families rotate every token with three positions
 (time, height, width; `mrope_section` in the config, interleaved layout),
 which upstream reads for text only through the cache offset. The
 attention takes `position_ids` (3, B, L) and rotates by them
@@ -342,11 +371,13 @@ transformers' `Qwen3VLTextRotaryEmbedding` when torch is installed),
 `packages/mlx-beam-vision/tests/test_qwen3_vl.py`.
 
 `granite4_vision` - `models/granite4_vision.py`, ours (no upstream file):
-the text-only view of a Granite Vision 4.1 checkpoint, after upstream's
-`qwen3_vl.py` - `language_model` is `granite` or `granitemoehybrid` by the
-text config, `sanitize` drops the tower and the projectors (the vision
-package loads them itself) and moves the nested `model.language_model`
-up, `make_cache` is the hybrid's. Without it the loader has no class for
+the text-only view of a Granite Vision 4.1 checkpoint - `language_model`
+is the whole text model, `granite` or `granitemoehybrid` by the text
+config (the layout upstream's wrappers had until mlx-lm #2082; the file
+keeps it, `mlx_beam/engine/layout.py` reads both), `sanitize` drops the
+tower and the projectors (the vision package loads them itself) and moves
+the nested `model.language_model` up, `make_cache` is the hybrid's.
+Without it the loader has no class for
 `model_type: granite4_vision` and the CLI cannot load the checkpoint at
 all. Tests: `tests/test_vision_core.py`.
 
@@ -369,14 +400,16 @@ the hidden states to the draft head. Nothing about the plain path changed:
 with the arguments left out the defaults are upstream's classes. Tests:
 `tests/test_speculative.py`.
 
-`exact verify` - `models/base.py`, `scaled_dot_product_attention`: with
+`exact verify` - `layers/attention.py`, `scaled_dot_product_attention`: with
 `EXACT_PER_QUERY` set (by `mlx_beam.engine.exact.exact_forward`) a block of
 L queries is attended one query at a time with its own mask row, so the
 quantized KV path sums the way plain decoding does; off, the function is
-upstream's.
+upstream's. The switch is a global of the module the function is defined
+in, and every model imports the function from there. Test:
+`test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from`.
 
-`recurrent stash` - `models/qwen3_5.py`, `models/qwen3_next.py`,
-`GatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
+`recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
+`models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
 that is not None, the layer stores what a partial rollback needs - the conv
 input, the state before the call, the projected and normalised `q`, `k`,
 `v`, `a`, `b`, the mask and the kernel flag. The speculative verify arms
@@ -391,7 +424,7 @@ in `speculative.py`. Without the attribute the layer runs as upstream.
 Tests: `tests/test_speculative.py` (`test_committed_tokens_equal_plain_greedy`
 with nothing, everything and a ragged mix accepted;
 `test_rollback_on_metal_matches_a_shorter_forward` on the Metal kernels).
-The stash names its `kind` (`gated_delta`); `models/granitemoehybrid.py`,
+The stash names its `kind` (`gated_delta`); `models/granitemoehybrid/layers.py`,
 `GraniteMoeHybridMamba2Mixer`, keeps the same kind of stash for Mamba-2
 (`kind` `mamba2`: the padded conv input, the SSM inputs and the state
 before the call), and `_conv` keeps the padded input on the module for it.
@@ -520,6 +553,11 @@ the two tool-parser fixes picked ahead of the old pin (`e99e3df`, #1881;
 `5681834`, #1394) are inside the pin
 (`test_qwen_parameter_without_closing_bracket`,
 `test_mistral_json_list_and_cut_call` stay).
+Carried until the pin moved to `2d4df8d`, now upstream's code: Muse
+Glimmer's `sanitize` drops the tower, the adapter and the projection under
+either layout (`vision_tower.*` and `model.vision_tower.*`; mlx-lm #2082,
+`models/muse_glimmer/checkpoint.py`;
+`test_muse_glimmer_loads_with_its_tower_under_either_layout` guards it).
 
 ## optiq
 
@@ -533,8 +571,8 @@ the two tool-parser fixes picked ahead of the old pin (`e99e3df`, #1881;
 
 Both files are ports, not copies: they were written against mlx-lm 0.31.3
 and installed themselves by monkeypatching at run time. Here they target the
-vendored mlx-lm commit and are wired in explicitly - `models/base.py` calls
-the tiled attention, and the engine builds the quantized per-request caches
+vendored mlx-lm commit and are wired in explicitly - mlx-lm's
+`layers/attention.py` calls the tiled attention, and the engine builds the quantized per-request caches
 itself and hands them to `BatchGenerator.insert`.
 
 For these two files the upstream is, in effect, cut off: optiq publishes no
@@ -596,8 +634,8 @@ upstream moved on exactly these files. Two files only,
 ### Local changes
 
 `switch import` - `quantized_verifier.py` imports `QuantizedSwitchLinear`
-from the vendored mlx-lm instead of mlx-vlm's own module; the class is the
-same one mlx-lm serves. Nothing else changed.
+from the vendored mlx-lm (`layers/moe.py`) instead of mlx-vlm's own module;
+the class is the same one mlx-lm serves. Nothing else changed.
 
 ### Where it is used
 
@@ -605,8 +643,9 @@ same one mlx-lm serves. Nothing else changed.
 `nn.QuantizedLinear` of the model (its class swapped to a subclass of ours at
 start, the instance and its weights untouched) projects through
 `optimized_affine_linear`, falling back to `_exact_time_batch`; the vendored
-`base.scaled_dot_product_attention` attends one query at a time under the
-same switch (`EXACT_PER_QUERY`, the `exact verify` change to `base.py`).
+`scaled_dot_product_attention` attends one query at a time under the same
+switch (`EXACT_PER_QUERY`, the `exact verify` change to mlx-lm's
+`layers/attention.py`).
 The engine measures at warm-up whether that is bit-equal to single forwards
 (`speculative.width_check`) and keeps the block verify otherwise, saying so
 in `/health.speculative.exact`. Tests: `tests/test_speculative.py`

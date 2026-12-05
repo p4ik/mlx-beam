@@ -1379,8 +1379,8 @@ def test_muse_glimmer_family_shuffles_adapts_and_projects():
     # itself does (embed_inputs), and the model takes the whole thing.
     import importlib
 
-    muse = importlib.import_module("mlx_beam._vendor.mlx_lm.models.muse_glimmer")
-    assert hasattr(muse.MuseGlimmerModel, "embed_inputs")
+    muse = importlib.import_module("mlx_beam._vendor.mlx_lm.models.muse_glimmer.model")
+    assert hasattr(muse.MuseGlimmerTextModel, "embed_inputs")
 
 
 GRANITE_CONFIG = {

@@ -107,6 +107,67 @@ def test_no_vendored_file_imports_the_top_level_name():
     assert top_level_imports(Path(vendored.__file__).parent) == []
 
 
+def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
+    import importlib.util
+    import tomllib
+
+    tools = Path(__file__).resolve().parent.parent / "tools"
+    spec = importlib.util.spec_from_file_location(
+        "vendor_diff", tools / "vendor_diff.py"
+    )
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    part = tomllib.loads((tools / "vendor.toml").read_text())["parts"]["mlx-lm"]
+    upstream = (
+        "from mlx_lm.models.cache import KVCache\n"
+        "def load(name):\n"
+        "    from mlx_lm.layers import attention\n"
+        '    a = importlib.import_module(f"mlx_lm.models.{name}")\n'
+        '    b = importlib.import_module("mlx_lm.tuner")\n'
+        '    return "from mlx_lm import load, generate"\n'
+    )
+    carried = tool.rewritten(part, "models/x.py", upstream.encode()).decode()
+    (tmp_path / "x.py").write_text(carried)
+    assert top_level_imports(tmp_path) == []
+    assert carried.count("mlx_beam._vendor.mlx_lm.") == 4
+    # A model card's sample code names the package its reader installs.
+    assert '"from mlx_lm import load, generate"' in carried
+    template = tool.rewritten(part, "chat_templates/x.jinja", upstream.encode())
+    assert template == upstream.encode()
+    # What the rules do not reach, the guard above reports.
+    (tmp_path / "x.py").write_text("import mlx_lm\nfrom mlx_lm import utils\n")
+    assert top_level_imports(tmp_path) == ["x.py:1", "x.py:2"]
+
+
+def test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from():
+    # The switch is a module global: set beside another copy of the function
+    # it would switch nothing, and nothing would say so.
+    from mlx_beam._vendor.mlx_lm.layers import attention
+    from mlx_beam.engine.exact import exact_forward
+
+    name = "scaled_dot_product_attention"
+    root = Path(vendored.__file__).parent
+    strays = []
+    for file in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(file.read_text())):
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                stray = file != Path(attention.__file__)
+            elif isinstance(node, ast.ImportFrom):
+                stray = any(a.name == name for a in node.names) and (
+                    node.level > 0 or node.module != attention.__name__
+                )
+            else:
+                continue
+            if stray:
+                strays.append(f"{file.relative_to(root)}:{node.lineno}")
+    assert strays == []
+    switch = getattr(attention, name).__globals__
+    assert switch["EXACT_PER_QUERY"] is False
+    with exact_forward():
+        assert switch["EXACT_PER_QUERY"] is True
+    assert switch["EXACT_PER_QUERY"] is False
+
+
 def test_arrays_cache_mask_prefers_lengths():
     # merge() of fresh caches leaves left_padding = [0, 0]; a right-padded
     # prefill then sets lengths, and lengths must decide the mask.

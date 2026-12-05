@@ -225,7 +225,8 @@ def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
     assert built.spans[0].block and built.spans[0].start > 4
     want = reference(model, built.tokens, built.spans, 6)
     calls = []
-    original = gemma4_text.Gemma4TextModel.__call__
+    text_class = gemma4_text.model.Gemma4TextModel
+    original = text_class.__call__
 
     def counting(self, inputs, *args, **kwargs):
         calls.append((inputs.shape[1], kwargs.get("block_ids") is not None))
@@ -233,11 +234,11 @@ def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
 
     with Engine(model, prefill_step_size=4, prefill_slice=4) as engine:
         assert engine.image_capabilities["block_mask"]
-        gemma4_text.Gemma4TextModel.__call__ = counting
+        text_class.__call__ = counting
         try:
             assert [e.token for e in engine.submit(req)] == want
         finally:
-            gemma4_text.Gemma4TextModel.__call__ = original
+            text_class.__call__ = original
     # Chunks of four, but the one that would reach into the span at 7..10
     # stops at its start: 4, 3, then the span whole (with block ids).
     prefill = [c for c in calls if c[0] > 1]

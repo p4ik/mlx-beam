@@ -719,8 +719,8 @@ def synthetic_head_checkpoint(
     into a shard listed in the index, 'none' ships no head."""
     from mlx_beam.package import sha256_of
 
-    args = model.language_model.args
-    head = MTPHead(args, type(model.language_model.model.layers[1]))
+    args = model.args.text
+    head = MTPHead(args, type(model.layers[1]))
     mx.eval(head.parameters())
     flat = dict(nn.utils.tree_flatten(head.parameters()))
     cfg = dict(TINY_QWEN35_WRAPPED)
@@ -1099,7 +1099,7 @@ def test_a_restored_history_past_the_window_keeps_its_relative_positions(
         head = mod.NextNHead(args, type(model.model.layers[-1]), False, False)
     else:
         model = tiny_qwen35()
-        args = model.language_model.args
+        args = model.args.text
         if kind == "qwen_yarn":
             args.rope_scaling = {
                 "type": "yarn",
@@ -1108,7 +1108,7 @@ def test_a_restored_history_past_the_window_keeps_its_relative_positions(
                 "mscale": 1.0,
                 "mscale_all_dim": 0.0,
             }
-        head = mod.MTPHead(args, type(model.language_model.model.layers[1]))
+        head = mod.MTPHead(args, type(model.layers[1]))
     mx.eval(head.parameters())
     rope = head.layers[0].self_attn.rope
     if kind == "qwen_yarn":
@@ -1138,8 +1138,8 @@ def test_a_history_no_rotation_can_rewind_is_kept_whole(monkeypatch, caplog):
 
     monkeypatch.setattr(mod, "HEAD_HISTORY", 4)
     model = tiny_qwen35()
-    args = model.language_model.args
-    head = mod.MTPHead(args, type(model.language_model.model.layers[1]))
+    args = model.args.text
+    head = mod.MTPHead(args, type(model.layers[1]))
     mx.eval(head.parameters())
     head.layers[0].self_attn.rope = object()  # a module shift_positions does not know
     prop = mod.BundledHeadProposer(model, head, 3, {})
@@ -1274,11 +1274,11 @@ def gdn_layer(family: str, head_dim: int, dtype):
     if family == "qwen3_5":
         cfg = dict(TINY_QWEN35_WRAPPED["text_config"])
         cfg.update(linear_key_head_dim=head_dim, linear_value_head_dim=32)
-        layer = qwen3_5.GatedDeltaNet(qwen3_5.TextModelArgs(**cfg))
+        layer = qwen3_5.layers.GatedDeltaNet(qwen3_5.config.TextModelArgs(**cfg))
     else:
         cfg = dict(TINY_HYBRID)
         cfg.update(linear_key_head_dim=head_dim, linear_value_head_dim=32)
-        layer = qwen3_next.Qwen3NextGatedDeltaNet(qwen3_next.ModelArgs(**cfg))
+        layer = qwen3_next.layers.Qwen3NextGatedDeltaNet(qwen3_next.ModelArgs(**cfg))
     layer.set_dtype(dtype)
     layer.eval()
     mx.eval(layer.parameters())
@@ -1372,7 +1372,7 @@ def mamba2_layer(dtype=mx.float32):
 
     mx.random.seed(93)
     args = granitemoehybrid.ModelArgs.from_dict(CLASSES["granitemoehybrid"]["cfg"])
-    layer = granitemoehybrid.GraniteMoeHybridMamba2Mixer(args)
+    layer = granitemoehybrid.layers.GraniteMoeHybridMamba2Mixer(args)
     layer.set_dtype(dtype)
     layer.eval()
     mx.eval(layer.parameters())

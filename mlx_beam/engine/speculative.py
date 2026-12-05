@@ -40,9 +40,8 @@ from typing import Any
 import mlx.core as mx
 
 from mlx_beam._vendor.mlx_lm.generate import GenerationBatch, _cache_arrays
+from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
-from mlx_beam._vendor.mlx_lm.models.gated_delta import gated_delta_update
-from mlx_beam._vendor.mlx_lm.models.ssm import ssm_update
 from mlx_beam.engine.exact import exact_forward
 from mlx_beam.engine.proposer import Proposer, trunk
 from mlx_beam.engine.regulator import Regulator

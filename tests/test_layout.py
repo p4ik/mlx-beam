@@ -1,0 +1,231 @@
+"""Where the engine finds a checkpoint's text model (`layout.text_model`):
+every layout the vendored model classes have gives the same three parts, and
+what the engine builds from them - the trunk, the sizes, the KV check - holds
+on a tiny random-weight model of each."""
+
+import json
+
+import mlx.core as mx
+import pytest
+from mlx.utils import tree_flatten
+
+from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.models import (
+    gemma3,
+    gemma4,
+    granite4_vision,
+    mistral3,
+    muse_glimmer,
+    muse_spark,
+    qwen3_5,
+    qwen3_vl,
+)
+from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
+from mlx_beam.engine.core import model_context_length, model_vocab_size
+from mlx_beam.engine.layout import text_model
+from mlx_beam.engine.priming import image_capabilities
+from mlx_beam.engine.proposer import check_head, trunk
+from tests.test_engine import GEMMA4_SHARED, TINY_QWEN35_WRAPPED, collect
+from tests.test_model_classes import CLASSES
+from tests.test_mrope import VL_CONFIG
+from tests.test_vendor_optiq_kv import tiny_llama
+
+GEMMA3 = dict(
+    model_type="gemma3",
+    vocab_size=64,
+    text_config=dict(
+        model_type="gemma3_text",
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        sliding_window=8,
+        sliding_window_pattern=2,
+    ),
+)
+MUSE_SPARK = dict(
+    model_type="muse_spark",
+    text_config=dict(
+        hidden_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        num_hidden_layers=4,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        post_norm_eps=1e-6,
+        rope_parameters={"rope_theta": 10000.0},
+        layer_rope_theta=[10000.0, 0, 10000.0, 10000.0],
+        layer_types=[
+            "full_attention",
+            "full_attention",
+            "sliding_attention",
+            "sliding_attention",
+        ],
+        sliding_window=8,
+        final_logit_softcapping=30.0,
+        output_multiplier=1.0,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        moe_hidden_size=32,
+        moe_intermediate_size=32,
+    ),
+)
+# mlx-lm's multimodal wrappers keep the text model under `model.model`, the
+# head and the args on the wrapper; the vendored tree's own Granite Vision
+# view keeps the whole text model under `language_model`.
+WRAPPERS = {
+    "qwen3_5": (qwen3_5, TINY_QWEN35_WRAPPED),
+    "qwen3_vl": (qwen3_vl, dict(model_type="qwen3_vl", text_config=VL_CONFIG)),
+    "gemma3": (gemma3, GEMMA3),
+    "gemma4": (
+        gemma4,
+        dict(model_type="gemma4", vocab_size=64, text_config=GEMMA4_SHARED),
+    ),
+    "mistral3": (mistral3, CLASSES["mistral3"]["cfg"]),
+    "muse_glimmer": (muse_glimmer, CLASSES["muse_glimmer"]["cfg"]),
+    "muse_spark": (muse_spark, MUSE_SPARK),
+    "granite4_vision": (
+        granite4_vision,
+        dict(
+            model_type="granite4_vision",
+            text_config=CLASSES["granitemoehybrid"]["cfg"],
+        ),
+    ),
+}
+NESTED = ("granite4_vision",)
+
+
+def wrapped(name, **text):
+    module, cfg = WRAPPERS[name]
+    cfg = dict(cfg)
+    if text:
+        cfg["text_config"] = {**cfg["text_config"], **text}
+    mx.random.seed(0)
+    model = module.Model(module.ModelArgs.from_dict(cfg))
+    mx.eval(model.parameters())
+    return model
+
+
+def test_a_text_model_is_its_own_owner():
+    model = tiny_llama()
+    assert text_model(model) == (model, model.model, model.args)
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_a_wrapper_s_parts_are_found_and_its_trunk_gives_its_logits(name):
+    model = wrapped(name)
+    owner, inner, args = text_model(model)
+    if name in NESTED:
+        assert owner is model.language_model and inner is owner.model
+        assert args is owner.args
+    else:
+        assert owner is model and inner is model.model.language_model
+        # Muse Glimmer's wrapper has one args object for both.
+        assert args is getattr(model.args, "text", model.args)
+    # The parts are the text model's, not the wrapper's: the head would
+    # read a hidden state of another width, the sizes would come back None.
+    assert args.hidden_size == inner.embed_tokens.weight.shape[1]
+    assert model_vocab_size(model) == inner.embed_tokens.weight.shape[0] == 64
+    check_head(model, [3, 7, 11, 13])
+    assert image_capabilities(model)["input_embeddings"]
+
+
+def test_a_class_without_a_text_model_has_no_trunk():
+    class Bare:
+        pass
+
+    bare = Bare()
+    assert text_model(bare) == (bare, None, None)
+    with pytest.raises(ValueError, match="does not expose a text model"):
+        trunk(bare)
+
+
+def test_the_context_length_comes_from_the_text_args_of_a_wrapper():
+    # Neither the wrapper's args nor its text_config dict carry the default.
+    text = {
+        k: v
+        for k, v in TINY_QWEN35_WRAPPED["text_config"].items()
+        if k != "max_position_embeddings"
+    }
+    model = qwen3_5.Model(
+        qwen3_5.ModelArgs.from_dict({"model_type": "qwen3_5", "text_config": text})
+    )
+    length = model.args.text.max_position_embeddings
+    assert length and model_context_length(model) == length
+
+
+def test_the_group_size_check_reads_a_wrapper_s_head_dim():
+    model = wrapped("gemma4", head_dim=96, global_head_dim=96)
+    engine = Engine(model, kv_policy=KVPolicy(bits=4, group_size=64))
+    with pytest.raises(EngineDead, match="group size 64 does not divide") as exc:
+        engine.start()
+    assert "head_dim 96" in str(exc.value)
+
+
+@pytest.mark.parametrize("name", ["muse_spark", "gemma3"])
+def test_a_wrapper_prefilled_through_its_trunk_decodes_as_its_own_forward(name):
+    model = wrapped(name)
+    prompt = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43]
+    cache = make_prompt_cache(model)
+    logits = model(mx.array([prompt]), cache=cache)[0, -1]
+    want = []
+    for _ in range(6):
+        want.append(mx.argmax(logits).item())
+        logits = model(mx.array([[want[-1]]]), cache=cache)[0, -1]
+    with Engine(model, prefill_step_size=4, prefill_slice=4) as engine:
+        assert collect(engine.submit(GenerationRequest(prompt, max_tokens=6))) == want
+
+
+def test_a_checkpoint_under_the_wrapper_s_former_names_loads_as_it_was(tmp_path):
+    # What every conversion made before mlx-lm's models became packages
+    # carries: `language_model.*` names, and a mixed-precision one a
+    # per-path quantization map under those names.
+    def predicate(path, module):
+        if not hasattr(module, "to_quantized") or "embed_tokens" in path:
+            return False
+        return {"bits": 8, "group_size": 32} if "layers.0." in path else True
+
+    def former(name):
+        inner = "model.language_model."
+        if name.startswith(inner):
+            return "language_model.model." + name.removeprefix(inner)
+        return "language_model." + name
+
+    model, config = utils.quantize_model(
+        wrapped("qwen3_5"), dict(TINY_QWEN35_WRAPPED), 32, 4, quant_predicate=predicate
+    )
+    for key in ("quantization", "quantization_config"):
+        config[key] = {
+            former(k) if isinstance(v, dict) else k: v for k, v in config[key].items()
+        }
+    assert any(k.startswith("language_model.model.") for k in config["quantization"])
+    weights = {former(k): v for k, v in tree_flatten(model.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    loaded, _ = utils.load_model(tmp_path)
+    x = mx.array([[3, 7, 11, 13]])
+    assert mx.array_equal(loaded(x), model(x)).item()
+    # The map's names match no module of the class now; the loader reads
+    # each projection's width off its tensors.
+    assert loaded.layers[0].linear_attn.in_proj_qkv.bits == 8
+    assert loaded.layers[1].self_attn.q_proj.bits == 4
+
+
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_muse_glimmer_loads_with_its_tower_under_either_layout(tmp_path, prefix):
+    # The text model's sanitize drops what the vision package loads itself;
+    # a strict load fails on any of it that stays.
+    model = wrapped("muse_glimmer")
+    weights = dict(tree_flatten(model.parameters()))
+    for part in ("vision_tower.blocks.0", "vision_adapter.fc", "vision_projection"):
+        weights[f"{prefix}{part}.weight"] = mx.zeros((4, 8))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = CLASSES["muse_glimmer"]["cfg"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    loaded, _ = utils.load_model(tmp_path)
+    x = mx.array([[3, 7, 11, 13]])
+    assert mx.array_equal(loaded(x), model(x)).item()

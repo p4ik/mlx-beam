@@ -6,7 +6,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_beam._vendor.mlx_lm.models.switch_layers import QuantizedSwitchLinear
+from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
 
 AFFINE_BITS = frozenset((2, 3, 4, 5, 6, 8))
 FIXED_FORMATS = {

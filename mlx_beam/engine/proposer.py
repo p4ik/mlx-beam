@@ -22,14 +22,14 @@ from typing import Any, Protocol
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_beam._vendor.mlx_lm.models.base import create_attention_mask
-from mlx_beam._vendor.mlx_lm.models.cache import KVCache
-from mlx_beam._vendor.mlx_lm.models.rope_utils import (
+from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
+from mlx_beam._vendor.mlx_lm.layers.rope import (
     Llama3RoPE,
     ProportionalRoPE,
     SuScaledRoPE,
     YarnRoPE,
 )
+from mlx_beam._vendor.mlx_lm.models.cache import KVCache
 from mlx_beam.engine.layout import text_model
 from mlx_beam.package import part, read_manifest, verify_part_file
 

@@ -5,10 +5,10 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
-from mlx_beam._vendor.mlx_lm.models import llama
-from mlx_beam._vendor.mlx_lm.models.base import (
+from mlx_beam._vendor.mlx_lm.layers.attention import (
     quantized_scaled_dot_product_attention,
 )
+from mlx_beam._vendor.mlx_lm.models import llama
 from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchRotatingKVCache,
     RotatingKVCache,
@@ -143,7 +143,7 @@ def test_rotating_merge_survives_a_zero_length_cache():
 def test_tiled_sdpa_matches_stock_with_a_batch_mask():
     # The batch caches hand attention a bool mask per row (left padding);
     # that is the mask the tiled path sees in the engine.
-    from mlx_beam._vendor.mlx_lm.models.base import create_causal_mask
+    from mlx_beam._vendor.mlx_lm.layers.attention import create_causal_mask
     from mlx_beam._vendor.optiq import fused_quant_sdpa
 
     mx.random.seed(4)
