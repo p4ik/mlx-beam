@@ -234,6 +234,10 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             )
             if thinking:
                 transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
+            if thinking and label_end:
+                # The budget reads no label of such a family (Gemma 4's
+                # channel): a call ends the block from the label too.
+                transitions["label"].append((tokenizer.tool_call_start, "tool"))
         transitions["tool"] = (
             [(tokenizer.tool_call_end, "normal")] if tokenizer.tool_call_end else []
         )
@@ -710,8 +714,8 @@ class TextAssembler:
                 # block's when a think block ended in the call.
                 if self._prev == "reasoning" and self._route:
                     delta.reasoning = before
-                else:
-                    delta.content = before
+                elif not (self._prev == "label" and self._route):
+                    delta.content = before  # a routed label is no text
                 self._tool_text += after
             else:
                 self._tool_text += clean
