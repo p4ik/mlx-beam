@@ -41,12 +41,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     `muse_spark`, `olmo_hybrid`, `qwen4_exp` (Qwen3.8-Flash-Next) and
     `spark2_5` decode as text with the tokens of the model's own forward,
     alone and beside a shorter row in a batch. `minimax_m3_vl` does so
-    alone; in a batch, a row padded by less than one of its key blocks
-    picks other blocks than alone (mlx-lm's own batched forward does the
-    same), so its answer can depend on what shares the batch.
+    alone; in a batch, a row whose padding is not a whole number of the
+    model's key blocks picks other blocks than alone (mlx-lm's own batched
+    forward does the same), so its answer can depend on what shares the
+    batch.
     `deepseek_v41` is refused when the engine starts: its cache has no
     batched form. `prism_hadamard_qwen35` is in the tree and was not run.
-    The engine adds nothing to these types yet; on `olmo_hybrid` and
+    Beyond text decode these types are not checked. On `olmo_hybrid` and
     `qwen4_exp` the block verify of speculative decoding is refused at
     start, because their gated delta layers do not record what a rollback
     reads.

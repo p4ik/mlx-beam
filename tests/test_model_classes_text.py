@@ -1,7 +1,8 @@
-"""Model classes the engine adds nothing to, as text: a tiny random-weight
-model of each decodes through the engine as through its own forward, alone
-and, where the class is the same in a batch, beside a second row. What the
-engine cannot carry is refused when it starts, never at the first request."""
+"""Text decode of model classes outside the engine's family table: a tiny
+random-weight model of each decodes through the engine as through its own
+forward, alone and, where the class is the same in a batch, beside a second
+row. What the engine cannot carry is refused when it starts, never at the
+first request."""
 
 import mlx.core as mx
 import pytest
@@ -211,9 +212,9 @@ TEXT = {
     "spark2_5": (spark2_5, SPARK2_5),
 }
 REFUSED = {"deepseek_v41": (deepseek_v41, DEEPSEEK_V41)}
-# minimax_m3_vl cuts its key blocks over cache slots: a row padded by less
-# than a block picks other blocks than alone, in the model's own batched
-# forward too.
+# minimax_m3_vl cuts its key blocks over cache slots: a row whose padding is
+# not a whole number of blocks picks other blocks than alone, in the model's
+# own batched forward too.
 PADDED = [name for name in TEXT if name != "minimax_m3_vl"]
 
 
