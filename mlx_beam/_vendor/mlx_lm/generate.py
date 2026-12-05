@@ -1719,7 +1719,7 @@ class BatchGenerator:
         # not when this call returns after several (VENDORED.md, scheduler).
         self.on_step = on_step
         # Asked before every prefill call for the width it may have (None:
-        # not this round), told the width afterwards; VENDORED.md, scheduler.
+        # not this round), told the width afterwards; VENDORED.md, prefill valve.
         self.prefill_valve = prefill_valve
         self.sampler = sampler or greedy_sampler
         self.logits_processors = logits_processors or []

@@ -129,15 +129,19 @@ def test_batch_generation_with_quantized_caches():
 
 
 def test_rotating_merge_survives_a_zero_length_cache():
+    # A window that wrapped keeps its whole buffer when it is trimmed to 0.
     trimmed = RotatingKVCache(max_size=8)
-    k = mx.zeros((1, 2, 4, 16), mx.float16)
-    trimmed.update_and_fetch(k, k)
-    trimmed.trim(4)
-    assert trimmed.size() == 0 and trimmed.keys is not None
+    k = mx.ones((1, 2, 1, 16), mx.float16)
+    for _ in range(12):
+        trimmed.update_and_fetch(k, k)
+    trimmed.trim(trimmed.offset)
+    assert trimmed.size() == 0 and trimmed.keys.shape[2] == 8
     other = RotatingKVCache(max_size=8)
-    other.update_and_fetch(k[..., :3, :], k[..., :3, :])
+    k = mx.ones((1, 2, 3, 16), mx.float16)
+    other.update_and_fetch(k, k)
     merged = BatchRotatingKVCache.merge([trimmed, other])
     assert merged.size() == 3
+    assert not merged.keys[0].any().item() and merged.keys[1].all().item()
 
 
 def test_tiled_sdpa_matches_stock_with_a_batch_mask():

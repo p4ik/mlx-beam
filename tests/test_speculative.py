@@ -1383,8 +1383,7 @@ def mamba2_layer(dtype=mx.float32):
 def test_mamba2_rollback_matches_a_shorter_forward(keep):
     """The Mamba-2 replay from the stash: a four-token verify rolled back to
     `keep` tokens equals a forward of just those tokens from the same state
-    - conv window and SSM state alike. The selective-scan update runs the
-    same ops on both sides, so the states match to the last bit here."""
+    - conv window and SSM state alike, within 1e-5."""
     layer = mamba2_layer()
     x = mx.random.normal((1, 9, 64))
     spec, plain = ArraysCache(2), ArraysCache(2)
@@ -1398,9 +1397,8 @@ def test_mamba2_rollback_matches_a_shorter_forward(keep):
     spec.stash = None
     mx.eval(layer(x[:, 5 : 5 + keep], mask=None, cache=plain))
     mx.eval(*spec.cache, *plain.cache)
-    # Bit-equal where the layer's own four-token forward is bit-equal to four
-    # single steps from the same state (the CPU); on Metal the chunked scan
-    # and the step differ in the last bits, and the replay follows the step.
+    # Bit-equal only where the layer's four-token forward equals four single
+    # steps from the same state: the replay follows the step.
     probe_block, probe_steps = ArraysCache(2), ArraysCache(2)
     mx.eval(
         layer(x[:, :5], mask=None, cache=probe_block),

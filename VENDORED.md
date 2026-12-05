@@ -87,10 +87,12 @@ not bytes: a 48-layer recurrent model died after ~10k generated tokens
 (mlx-lm #1332, #1845, #1871). Synchronous on purpose - measured equal to the
 async variant at 125 ms/step (2026-09-02, M4 Pro, 6.23 vs 6.03 tok/s per
 request); on a machine with much shorter steps the sync may cost 15-25 % and
-the async variant should be measured again.
+the async variant should be measured again. Test:
+`test_a_step_evaluates_the_arrays_of_the_cache`.
 
-`scheduler` - `generate.py`, `BatchGenerator._next` and two constructor
-arguments (`prefill_slice=512`, `decode_share=0.5`). Upstream right-pads every
+`scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
+three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
+`on_step`). Upstream right-pads every
 prompt of a prefill batch to the longest slice, runs one uninterruptible call
 of `prefill_step_size` width, and gives decoding sequences one token per such
 call. Measured on a 27B GDN hybrid (2026-09-13, M4 Pro 64 GB): a 281-token
@@ -117,8 +119,13 @@ admitted: a newcomer would push the waiting rows behind itself again, for
 as long as newcomers arrive. Alone, a prompt sees
 upstream's chunking at slice width; greedy output is byte-identical
 (`test_prefill_slice_keeps_output`, and the greedy replay against an unpatched
-worker on the 27B). Tests: `test_batch_matches_solo_on_hybrid`,
-`test_scheduler_alternates_under_sharing`.
+worker on the 27B). (6) `on_step` is called with the responses of each
+decode step before the next step runs: a burst returns several steps at
+once, and the engine's reasoning budget must see a token before the step
+after it. Tests: `test_batch_matches_solo_on_hybrid`,
+`test_scheduler_alternates_under_sharing`; for `on_step`
+`tests/test_thinking.py`
+(`test_engine_forces_the_close_and_reports_the_flags`).
 
 `tiled SDPA` - `layers/attention.py`, `scaled_dot_product_attention`: with a
 quantized cache, the tiled attention from the optiq part below runs whenever
@@ -254,7 +261,8 @@ no block: the engine prefills a block whole (`PrimingPromptBatch`,
 `block_widths`). Tests: `tests/test_vision_core.py`
 (`test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids`).
 
-`block width` - `generate.py`, `BatchGenerator._next`: the valve decides
+`block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
+decides
 the width of a prefill call first (shortest segment, step, slice, then
 `width()`); only then do the block rules apply, through the prompt
 batch's `block_widths`: the call is cut back to the first block start a
@@ -272,8 +280,8 @@ right-padded for it, as upstream pads every call. Tests:
 `test_a_row_at_a_block_start_is_not_cut_by_the_valve`,
 `test_unequal_prefill_rows_with_spans_are_right_padded`).
 
-`prefill progress` - `generate.py`, `BatchGenerator._next`: a row's
-progress advances by the tokens it handed to the call, not by the call's
+`prefill progress` - `generate.py`, `BatchGenerator._prefill_round`: a
+row's progress advances by the tokens it handed to the call, not by the call's
 width. A row right-padded for a call over another row's block reported
 the call's width and the engine filed its checkpoint under a position the
 row had never reached; a later prefix hit then assembled states of
@@ -480,7 +488,8 @@ trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`
 is the whole buffer, so the assignment into a zero-width destination raised a
 broadcast error and took the generation thread down. Reached by any
 sliding-window model reusing a cached prefix across turns. Guarded with
-`or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache`.
+`or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache` (a
+window that wrapped, then trimmed to 0).
 
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in
@@ -622,7 +631,7 @@ sums in float32 and keeps the most likely token for a top_p float32 can hold
 (mlx-lm #1912, `87b7b58`; the entry `top-p floor` carries what remains);
 `ArraysCache.make_mask` combines `left_padding` and `lengths`, so a
 right-padded prefill after `merge()` of fresh caches masks by its lengths
-(mlx-lm #1227, `8eb6c70`; `test_arrays_cache_mask_prefers_lengths` stays);
+(mlx-lm #1227, `8eb6c70`; `test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths` stays);
 the two tool-parser fixes picked ahead of the old pin (`e99e3df`, #1881;
 `5681834`, #1394) are inside the pin
 (`test_qwen_parameter_without_closing_bracket`,

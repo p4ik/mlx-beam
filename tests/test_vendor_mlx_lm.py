@@ -10,7 +10,7 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor import mlx_lm as vendored
-from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
+from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, _cache_arrays
 from mlx_beam._vendor.mlx_lm.models import qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 
@@ -227,9 +227,9 @@ def test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from():
     assert switch["EXACT_PER_QUERY"] is False
 
 
-def test_arrays_cache_mask_prefers_lengths():
-    # merge() of fresh caches leaves left_padding = [0, 0]; a right-padded
-    # prefill then sets lengths, and lengths must decide the mask.
+def test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths():
+    # merge() of fresh caches leaves left_padding = [0, 0], which hides
+    # nothing; a right-padded prefill then sets lengths.
     merged = ArraysCache.merge([ArraysCache(1), ArraysCache(1)])
     assert merged.left_padding.tolist() == [0, 0]
     merged.prepare(lengths=[3, 5])
@@ -390,6 +390,26 @@ def test_an_emptied_batch_keeps_no_current_tokens():
 
 
 WINDOW = 8
+
+
+def test_a_step_evaluates_the_arrays_of_the_cache(monkeypatch):
+    # Left lazy, the cache array of a step holds the one of the step before it.
+    gen = BatchGenerator(tiny_hybrid(), max_tokens=8, stop_tokens=[])
+    gen.insert([[1, 2, 3]])
+    while not gen.next()[1]:
+        pass
+    calls, real = [], mx.eval
+
+    def spy(*args):
+        calls.append({id(a) for a in args})
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", spy)
+    gen.next()
+    monkeypatch.undo()
+    arrays = _cache_arrays(gen._generation_batch.prompt_cache)
+    gen.close()
+    assert arrays and any({id(a) for a in arrays} <= call for call in calls)
 
 
 def _window_keys(rows, positions):
