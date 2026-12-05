@@ -130,7 +130,8 @@ families.sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base"
           <h1>Models</h1>
           <p class="lead">The model classes the engine handles and the families it was checked with.</p>
           <p>
-            Any architecture mlx-lm loads runs as text; the table lists what the engine adds per family,
+            An architecture mlx-lm loads runs as text, unless its cache has no batched form
+            (<code>deepseek_v41</code>): that one is refused when the engine starts. The table lists what the engine adds per family,
             with one model standing for each. A mark is built, a ring is planned, a dash means the family
             has no such thing. Hover a mark for what it stands for. Every class has a tiny model in
             the test suite; measured numbers are published as they are measured, with machine, model and date.

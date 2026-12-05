@@ -32,6 +32,41 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ignored by git.
 - `tools/check_content.py` loads under Python 3.9, so the `content` hooks
   run with a system `python3` of that version.
+- The vendored mlx-lm moves from `dcbcf78` (2026-09-12) to `3c5fda5`
+  (2026-12-01, 26 commits after mlx-lm 0.32.2), and the floor of mlx from
+  0.32 to 0.32.3: quantized expert layers pass a `global_scale` to
+  `mx.gather_qmm`. What changes with it, each point checked on tiny
+  random-weight models or a fake tokenizer, none on a real checkpoint:
+  - Model types that load now. `bailing_hybrid`, `flint`, `mistral4`,
+    `muse_spark`, `olmo_hybrid`, `qwen4_exp` (Qwen3.8-Flash-Next) and
+    `spark2_5` decode as text with the tokens of the model's own forward,
+    alone and beside a shorter row in a batch. `minimax_m3_vl` does so
+    alone; in a batch, a row padded by less than one of its key blocks
+    picks other blocks than alone (mlx-lm's own batched forward does the
+    same), so its answer can depend on what shares the batch.
+    `deepseek_v41` is refused when the engine starts: its cache has no
+    batched form. `prism_hadamard_qwen35` is in the tree and was not run.
+    The engine adds nothing to these types yet; on `olmo_hybrid` and
+    `qwen4_exp` the block verify of speculative decoding is refused at
+    start, because their gated delta layers do not record what a rollback
+    reads.
+  - Gated delta models (`qwen3_5`, `qwen3_5_moe`, `qwen3_next`): the
+    logits are not bit-identical to those under the old pin. mlx-lm #1896
+    scales the epsilon of the query and key normalisation; the largest
+    difference was 1.7e-4 in float32 and 6.3e-3 in float16, with the same
+    most likely token at every position.
+  - `mistral3` with a Mistral text model: the context length is 131072
+    when the checkpoint's text config names none, where it was unknown.
+    `/health` reports it, a request that does not fit is refused and a
+    larger `--max-context` is lowered to it.
+  - `[THINK]` and `[/THINK]` in a vocabulary are reasoning markers.
+  - A template that tests `thinking is defined` and has no
+    `enable_thinking` gets the request's reasoning switch as `thinking`,
+    and `/health` reports the switch as `template`.
+  - Qwen's XML tool calls: a parameter whose schema names no type is read
+    as JSON when its text is a list or an object; it stayed a string.
+  - XTC without a seed draws once per row, where one draw decided for
+    every row of a batch step.
 
 ## [0.1.0a12] - 2026-11-05
 
