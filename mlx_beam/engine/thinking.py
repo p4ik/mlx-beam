@@ -118,6 +118,13 @@ def close_tail(limits: ReasoningLimits) -> int:
     return len(limits.close) - close_counted(limits)
 
 
+def close_cost(limits: ReasoningLimits) -> int:
+    """Tokens that close a block the prompt opened, at the least: the
+    close, and before it the label's end when the prompt stops in the head."""
+    head_end = len(limits.label_end) if limits.head is not None else 0
+    return head_end + len(limits.close)
+
+
 def _means_reasoning(limits: ReasoningLimits, label: tuple[int, ...]) -> bool:
     verdict = limits.label_means_reasoning
     if verdict is not None:

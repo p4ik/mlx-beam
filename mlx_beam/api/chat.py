@@ -50,6 +50,7 @@ from mlx_beam.engine.request import GenerationRequest, SamplingParams
 from mlx_beam.engine.thinking import (
     ReasoningLimits,
     budget,
+    close_cost,
     close_tail,
     opens_block,
 )
@@ -762,11 +763,11 @@ def to_generation_request(
         if (
             limits is not None
             and opens_block(limits)
-            and len(limits.close) >= completion_cap
+            and close_cost(limits) >= completion_cap
         ):
             raise ApiError(
                 "the prompt opens a think block the template cannot switch off; "
-                f"closing it takes {len(limits.close)} tokens, the request leaves "
+                f"closing it takes {close_cost(limits)} tokens, the request leaves "
                 f"{completion_cap} for the answer",
                 code="context_length_exceeded",
             )
