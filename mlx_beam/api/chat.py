@@ -47,7 +47,12 @@ from mlx_beam.api.text import (
     xtc_special_ids,
 )
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
-from mlx_beam.engine.thinking import ReasoningLimits, budget, close_tail
+from mlx_beam.engine.thinking import (
+    ReasoningLimits,
+    budget,
+    close_tail,
+    opens_block,
+)
 from mlx_beam.modalities import Image
 from mlx_beam.renderer import is_mistral_common, mistral_tool_call_ids
 
@@ -754,7 +759,11 @@ def to_generation_request(
             tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
         )
         limits = markers
-        if limits is not None and limits.seeded and len(limits.close) >= completion_cap:
+        if (
+            limits is not None
+            and opens_block(limits)
+            and len(limits.close) >= completion_cap
+        ):
             raise ApiError(
                 "the prompt opens a think block the template cannot switch off; "
                 f"closing it takes {len(limits.close)} tokens, the request leaves "
@@ -865,6 +874,13 @@ def reasoning_limits(
 
     else:
         label_end = ()
+    state, _ = initial_state(tokenizer, prompt)
+    prompt_head: tuple[int, ...] | None = None
+    if state == "label" and label_end:
+        # The prompt ends inside a head the budget reads: what it holds of
+        # the head after the opener, for the budget to start there.
+        opened = tokenizer.rfind_think_start(prompt)
+        prompt_head = tuple(prompt[opened + len(start) :])
     tool_start: tuple[int, ...] = ()
     if (
         tools
@@ -879,7 +895,7 @@ def reasoning_limits(
         start=start,
         end=end,
         close=close,
-        seeded=initial_state(tokenizer, prompt)[0] in ("reasoning", "label"),
+        seeded=state in ("reasoning", "label"),
         max_tokens=max_tokens,
         labels=labels,
         label_end=label_end,
@@ -893,6 +909,7 @@ def reasoning_limits(
         opener_counted=opener_counted,
         head_may_open=head_may_open,
         tool_start=tool_start,
+        head=prompt_head,
     )
 
 

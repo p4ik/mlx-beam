@@ -59,6 +59,7 @@ from mlx_beam.engine.thinking import (
     budget,
     close_counted,
     close_tail,
+    opens_block,
 )
 from mlx_beam.engine.valve import PrefillValve
 
@@ -469,7 +470,7 @@ class Engine:
             )
         if (
             limits is not None
-            and limits.seeded
+            and opens_block(limits)
             and reasoning_cap is not None
             and reasoning_cap <= close_counted(limits)
             and completion_cap - len(limits.close) < request.min_response_tokens
