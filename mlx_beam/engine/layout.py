@@ -19,9 +19,11 @@ def text_model(model: Any) -> TextModel:
     classes have: a text model (`model.model`, `model.lm_head`,
     `model.args`); mlx-lm's multimodal wrappers (`model.model.language_model`,
     `model.lm_head`, `model.args.text`, or `model.args` where the wrapper has
-    no args of its own); a wrapper with the whole text model one level down
-    (`model.language_model`, the vendored tree's own Granite Vision view).
-    A part the class does not have is None."""
+    no args of its own); a wrapper that holds the text model with no level
+    between (`model.model`, `model.lm_head`, `model.args.text`: qwen4_exp); a
+    wrapper with the whole text model one level down (`model.language_model`,
+    the vendored tree's own Granite Vision view). A part the class does not
+    have is None."""
     nested = getattr(model, "language_model", None)
     if nested is not None:
         return TextModel(
@@ -29,7 +31,5 @@ def text_model(model: Any) -> TextModel:
         )
     inner = getattr(model, "model", None)
     args = getattr(model, "args", None)
-    unified = getattr(inner, "language_model", None)
-    if unified is not None:
-        return TextModel(model, unified, getattr(args, "text", args))
-    return TextModel(model, inner, args)
+    args = getattr(args, "text", args)
+    return TextModel(model, getattr(inner, "language_model", inner), args)
