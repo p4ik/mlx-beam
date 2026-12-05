@@ -14,6 +14,8 @@ stage), or `--range base..head` (CI: every commit's identities, message and
 added lines, plus the whole tree at head).
 """
 
+from __future__ import annotations
+
 import os
 import re
 import subprocess

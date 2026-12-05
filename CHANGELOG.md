@@ -23,6 +23,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
 
+### Changed
+- The repository carries Claude Code project settings
+  (`.claude/settings.json`) that switch off the attribution lines and
+  session links an agent session would add to commits and pull requests;
+  `.claude/settings.local.json` and `.claude/worktrees/` are ignored.
+  `tools/check_content.py` loads under Python 3.9, so the `content`
+  hooks run with a system `python3` of that version.
+
 ## [0.1.0a12] - 2026-11-05
 
 ### Changed
