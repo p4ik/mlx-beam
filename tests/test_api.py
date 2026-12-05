@@ -888,6 +888,41 @@ def test_think_markers_a_template_writes_as_text_open_a_block():
         prompt_for(tok, enable_thinking=False)
 
 
+def test_a_template_that_only_names_a_marker_opens_no_block():
+    """`<think>` read from the template's text, and the bracket pair: a
+    template names them where it handles the thinking of a past message or
+    tells the model how to write it, and that opens nothing. Such a model
+    reports no thinking and a request with thinking off is answered; the
+    block is the model's when the generation prompt ends inside it."""
+    past = (
+        "{% for m in messages %}{% if m['thinking'] %}[THINK] {{ m['thinking'] }}"
+        " [/THINK] {% endif %}{{ m['content'] }} {% endfor %}"
+    )
+    named = (
+        word_tokenizer(
+            template="{% for m in messages %}"
+            "{{ m['content'].split('<think>')[0] }} {% endfor %}"
+        ),
+        word_tokenizer(template="Reason after <think> . " + USER),
+        word_tokenizer(BRACKETS, past),
+        word_tokenizer(BRACKETS, "Reason between [THINK] and [/THINK] . " + USER),
+    )
+    for tok in named:
+        assert tok.think_start in ("<think>", "[THINK]")
+        assert not tok.has_thinking and tok.thinking_switch is None
+        prompt = prompt_for(tok, enable_thinking=False)
+        assert prompt == prompt_for(tok)
+        assert chat.reasoning_limits(tok, prompt, 100) is None
+
+    opened = word_tokenizer(
+        BRACKETS, USER + "{% if add_generation_prompt %} [THINK]{% endif %}"
+    )
+    assert opened.has_thinking and opened.thinking_switch is None
+    assert initial_state(opened, prompt_for(opened))[0] == "reasoning"
+    with pytest.raises(ApiError, match="cannot switch its reasoning off"):
+        prompt_for(opened, enable_thinking=False)
+
+
 def test_reasoning_tokens_are_counted():
     tok = StubTokenizer()
     req = chat.parse_chat_request(
