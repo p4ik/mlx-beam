@@ -194,6 +194,20 @@ def test_the_commit_clock_counts_under_the_included_directories(tmp_path):
     assert tool.clock_paths({}, files, tmp_path) == ["mlx_vlm/models/a.py"]
 
 
+def test_export_writes_upstream_as_the_tree_carries_it(tmp_path, monkeypatch):
+    tool, part = vendor_tool()
+    src = tmp_path / "upstream"
+    (src / "models").mkdir(parents=True)
+    (src / "models" / "x.py").write_text("from mlx_lm.models import cache\n")
+    (src / "x.jinja").write_text("from mlx_lm.models import cache\n")
+    files = {Path(rel): src / rel for rel in ("models/x.py", "x.jinja")}
+    monkeypatch.setattr(tool, "fetch_upstream", lambda part, tmp: files)
+    tool.export_part(part, tmp_path / "out")
+    carried = (tmp_path / "out" / "models" / "x.py").read_text()
+    assert carried == "from mlx_beam._vendor.mlx_lm.models import cache\n"
+    assert (tmp_path / "out" / "x.jinja").read_text() == (src / "x.jinja").read_text()
+
+
 def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
     tool, part = vendor_tool()
     upstream = (

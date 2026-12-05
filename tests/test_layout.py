@@ -111,10 +111,8 @@ QWEN4_EXP = dict(
         ple_layer_ids=[2],
     ),
 )
-# mlx-lm's multimodal wrappers keep the text model under `model.model`, the
-# head and the args on the wrapper; the vendored tree's own Granite Vision
-# view keeps the whole text model under `language_model`; qwen4_exp's wrapper
-# holds its text model with no level between.
+# Three layouts: mlx-lm's wrappers (text model under `model.model`), the
+# tree's Granite Vision view (`language_model`), qwen4_exp (no level between).
 WRAPPERS = {
     "qwen3_5": (qwen3_5, TINY_QWEN35_WRAPPED),
     "qwen3_vl": (qwen3_vl, dict(model_type="qwen3_vl", text_config=VL_CONFIG)),
@@ -264,9 +262,8 @@ def test_a_wrapper_prefilled_through_its_trunk_decodes_as_its_own_forward(name):
 
 
 def test_a_checkpoint_under_the_wrapper_s_former_names_loads_as_it_was(tmp_path):
-    # What every conversion made before mlx-lm's models became packages
-    # carries: `language_model.*` names, and a mixed-precision one a
-    # per-path quantization map under those names.
+    # A conversion made before mlx-lm's models became packages carries
+    # `language_model.*` names, in its per-path quantization map too.
     def predicate(path, module):
         if not hasattr(module, "to_quantized") or "embed_tokens" in path:
             return False

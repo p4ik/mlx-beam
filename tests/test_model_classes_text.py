@@ -237,9 +237,8 @@ TEXT = {
     "spark2_5": (spark2_5, SPARK2_5),
 }
 REFUSED = {"deepseek_v41": (deepseek_v41, DEEPSEEK_V41), "llama4": (llama4, LLAMA4)}
-# minimax_m3_vl cuts its key blocks over cache slots: a row whose padding is
-# not a whole number of blocks picks other blocks than alone, in the model's
-# own batched forward too.
+# minimax_m3_vl cuts its key blocks over cache slots: a row padded by a part
+# of a block picks other blocks than alone, in the model's own forward too.
 PADDED = [name for name in TEXT if name != "minimax_m3_vl"]
 
 

@@ -21,9 +21,8 @@ include = [
   "kernels",
   "processors",
 ]
-# Upstream imports itself by its top-level name; the vendored copy must not,
-# an installed mlx-lm would load beside it. vendor_diff.py applies the same
-# rules to upstream's text before it compares.
+# Upstream imports itself by its top-level name; an installed mlx-lm would
+# load beside the copy. vendor_diff.py applies the rules before it compares.
 rewrite = [
   { pattern = '^([ \t]*from )mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
   { pattern = '(import_module\(\s*f?")mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
