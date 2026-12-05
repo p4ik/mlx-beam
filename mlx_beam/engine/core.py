@@ -293,7 +293,8 @@ class Engine:
         if prompt_cache_dir is not None:
             if cache_identity is None:
                 raise ValueError("prompt_cache_dir needs a cache_identity")
-            missing = [k for k in ("model", "mlx", "engine") if k not in cache_identity]
+            need = ("model", "mlx", "engine", "mlx_lm")
+            missing = [k for k in need if k not in cache_identity]
             if missing:
                 raise ValueError(f"cache_identity lacks {', '.join(missing)}")
         self._persist: dict | None = (

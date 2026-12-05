@@ -621,12 +621,13 @@ def _settings_digest(frontend) -> str:
 def cache_identity(model_path: Path, frontend, proposer) -> dict:
     """What a stored entry must match beyond its tokens: the model's files
     (hashed config and index, every weight file by path, size and mtime -
-    no reading), the mlx and mlx-beam versions, the vision frontend's
-    preprocessing and the draft head's digest."""
+    no reading), the mlx and mlx-beam versions, the vendored mlx-lm commit,
+    the vision frontend's preprocessing and the draft head's digest."""
     import importlib
 
     import mlx.core as mx
 
+    from mlx_beam._vendor import mlx_lm as vendored
     from mlx_beam.package import sha256_of
 
     def digest(name: str) -> str | None:
@@ -652,6 +653,8 @@ def cache_identity(model_path: Path, frontend, proposer) -> dict:
         },
         "mlx": mx.__version__,
         "engine": _named_version("mlx-beam", __version__),
+        # An editable checkout keeps its version over a moved pin.
+        "mlx_lm": vendored.UPSTREAM_COMMIT,
         "vision": None,
         "head_digest": None,
     }

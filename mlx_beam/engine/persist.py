@@ -1,7 +1,7 @@
 """The prefix store on disk: written on a clean stop, read back after start.
 
-One folder per namespace - the model's files, the KV layout, the format
-and the mlx and mlx-beam versions, hashed - holds a manifest and one
+One folder per namespace - the model's files, the KV layout, the format,
+the mlx and mlx-beam versions and the vendored mlx-lm commit, hashed - holds a manifest and one
 safetensors file per entry. A published file is never changed: a key that
 comes back with other content gets a new generation in its name, the
 manifest turns last, only then do the old files go. Anything the manifest
@@ -80,6 +80,7 @@ def namespace_parts(identity: dict, policy: KVPolicy, applied: list | None) -> d
         "model": identity["model"],
         "mlx": identity["mlx"],
         "engine": identity["engine"],
+        "mlx_lm": identity["mlx_lm"],
         "kv": {"policy": kv, "applied": applied},
     }
 

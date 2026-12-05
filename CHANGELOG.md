@@ -11,11 +11,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   engine writes its store on a clean stop (within
   `--prompt-cache-save-seconds`, system entries first, then conversations
   newest first) and reads it back once it is ready. An entry is taken only
-  for the same model files, KV layout, format, MLX version and mlx-beam
-  version (an image entry also needs the same vision packages and
-  processor settings); anything partial, damaged or from another
-  configuration is a miss and is removed. A second process on the same
-  configuration is refused at start. The directory is capped by
+  for the same model files, KV layout, format, MLX version, mlx-beam
+  version and vendored mlx-lm commit (an image entry also needs the same
+  vision packages and processor settings); anything partial, damaged or
+  from another configuration is a miss and is removed. A second process
+  on the same configuration is refused at start. The directory is capped by
   `--prompt-cache-disk-bytes` (default 100 GB): when a save would exceed
   it, whole caches of other configurations go, the least recently saved
   first, never one another process holds.
