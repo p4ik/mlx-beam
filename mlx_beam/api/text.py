@@ -480,10 +480,8 @@ class TextAssembler:
         # sees its opener once, up front - not for a raw prompt the client
         # wrote itself (completions), where the opener is already theirs.
         self._lead = seeded if lead and not route_thinking else ""
-        # Routing off: the content holds the opener of a block that no end
-        # marker closed yet (the block may end in a tool call); the end
-        # marker that follows outside the block is shown too, unless it is
-        # a structural one (it ends every message, and is cut there).
+        # Routing off: the content holds an opener that no end marker closed
+        # yet. A structural end marker ends the message and is never shown.
         self._opener_shown = False
         self._stray_end = self._think_end not in (
             getattr(tokenizer, "structural_markers", None) or ()
@@ -636,10 +634,8 @@ class TextAssembler:
                 delta.finish_reason = "tool_calls"
             return self._hide(event, delta, booked)
         if current == "label":
-            # The label is the opener's, not text; with routing off the
-            # client gets the block as the model wrote it, label included.
-            # What the automaton held back before the opener was written
-            # before it: the old state's text, the label begins after it.
+            # The label is the opener's, not text (routing off shows it);
+            # text held back before the opener is the old state's.
             entered = self._prev != "label" and bool(markers)
             held = before if entered else ""
             text = after if entered else clean

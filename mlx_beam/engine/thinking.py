@@ -244,9 +244,8 @@ class ThinkingBudget:
         self._free = 0
         # Lazy scalar: the model began the close itself on the free token.
         self._closed = None
-        # The token the free token would have to be to complete the tool
-        # opener (-1: none can), and the lazy scalar that it was: the block
-        # ended in a call, the queue stands down.
+        # The tool opener's last token when the free token may complete it
+        # (-1: it cannot), and the lazy scalar that it did, set at arming.
         self._tool_guard = -1
         self._called = None
         self._close_counted = close_counted(limits)
@@ -495,12 +494,12 @@ class ThinkingBudget:
 
     def _leave_block(self) -> None:
         """The tool opener ends the block, as the automaton routes it:
-        nothing is forced inside a call, the count stops before the opener."""
+        nothing is forced inside a call, the opener's last token and the
+        call count for nothing."""
         self._state = "normal"
         self._end = _Matcher(self.limits.end)
         if self._armed_at is not None:
             self._disarm()
-        self._gate_opener()
 
     def _head_aborts(self) -> bool:
         verdict = self.limits.head_may_open
@@ -635,8 +634,6 @@ class ThinkingBudget:
         self._pos = 0
         self._armed_at = None
         self._closed = None
-        self._tool_guard = -1
-        self._called = None
         self._closing = 0
         self._suppressed = False
         self._window = False
