@@ -1058,6 +1058,10 @@ def load(
     )
     if tool_parser_type is None:
         tool_parser_type = _infer_tool_parser(tokenizer)
+    # A checkpoint or a model package can name upstream's ATEM parser, which
+    # reads a string argument as JSON (VENDORED.md, marker families).
+    if tool_parser_type == "muse_spark" and _is_muse_vocab(tokenizer.get_vocab()):
+        tool_parser_type = "atem"
 
     if tool_parser_type is not None:
         tool_module = importlib.import_module(f"mlx_beam._vendor.mlx_lm.tool_parsers.{tool_parser_type}")

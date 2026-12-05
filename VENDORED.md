@@ -163,7 +163,8 @@ a prefill call that ran, not by the valve's answer. With the argument
 left out nothing changes. Tests: `tests/test_valve.py`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
-`_infer_structural_markers`, `_infer_tool_parser`, `TokenizerWrapper`: two
+`_infer_structural_markers`, `_infer_tool_parser`, `load`,
+`TokenizerWrapper`: two
 families next to upstream's think pairs, Gemma's channels and xtml.
 Harmony (gpt-oss: `<|channel|>` opens a label up to `<|message|>`, `analysis`
 is the reasoning, `final` the answer, a `commentary` with a `to=functions.*`
@@ -183,12 +184,19 @@ values typed by the tool's schema). Routing by label is in
 own chat templates (`tests/fixtures/templates`). Upstream has a parser of
 its own for the `<atem:invoke>` block since mlx-lm #1976
 (`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
-says); `_infer_tool_parser` asks for `atem` first, so a template never
-selects upstream's. Only a checkpoint of upstream's `muse_spark` model type
-gets it, through that package's `TOKENIZER_DEFAULTS`
-(`models/muse_spark/config.py`). Upstream's `[THINK]`
-pair (mlx-lm #1974) is in `THINK_FAMILIES` as a `think` family like the
-other pairs.
+says: a string argument that holds JSON text fails its schema, `1e3`
+comes back as `1000.0`, line breaks around a value are cut).
+`_infer_tool_parser` asks for `atem` first, so a template never selects
+upstream's. The inference comes last, though: a checkpoint's
+`tokenizer_config.json` can name `muse_spark` (upstream's loader writes
+the name it inferred into a conversion, mlx-lm 0.32.2 and later), and so
+does the `muse_spark` model package in its `TOKENIZER_DEFAULTS`
+(`models/muse_spark/config.py`). `load` therefore gives `atem` to a
+tokenizer with the Muse vocabulary whichever way that name came;
+upstream's parser is left to a tokenizer of another vocabulary that names
+it. Test: `test_a_muse_vocabulary_parses_its_calls_with_atem`. Upstream's
+`[THINK]` pair (mlx-lm #1974) is in `THINK_FAMILIES` as a `think` family
+like the other pairs.
 
 `layer hook` - `models/qwen3_5/model.py`, `Qwen3_5TextModel.__call__`;
 `models/qwen3/model.py`, `Qwen3Model.__call__`; `models/qwen3_moe/model.py`,
