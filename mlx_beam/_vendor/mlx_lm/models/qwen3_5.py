@@ -12,9 +12,10 @@ from .base import (
     BaseModelArgs,
     create_attention_mask,
     create_ssm_mask,
+    gather_last_axis,
 )
 from .cache import ArraysCache, KVCache
-from .gated_delta import gated_delta_update
+from .gated_delta import gated_delta_update, normalize_qk
 from .pipeline import PipelineMixin
 from .qwen3_next import Qwen3NextAttention as Attention
 from .qwen3_next import Qwen3NextMLP as MLP
@@ -177,9 +178,7 @@ class GatedDeltaNet(nn.Module):
         ]
 
         state = cache[1] if cache else None
-        inv_scale = k.shape[-1] ** -0.5
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
-        k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+        q, k = normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
 
         out, new_state = gated_delta_update(
             q,
@@ -367,6 +366,7 @@ class TextModel(nn.Module):
         self.model = Qwen3_5TextModel(args)
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+        self.sharding_group = None
 
     def __call__(
         self,
@@ -387,6 +387,8 @@ class TextModel(nn.Module):
             out = self.model.embed_tokens.as_linear(out)
         else:
             out = self.lm_head(out)
+            if self.sharding_group is not None:
+                out = gather_last_axis(out, self.sharding_group)
         return out
 
     @property
@@ -501,6 +503,14 @@ class Model(nn.Module):
         group = group or mx.distributed.init()
         N = group.size()
         rank = group.rank()
+
+        # Each rank computes a slice of the vocabulary
+        lm = self.language_model
+        if not lm.args.tie_word_embeddings:
+            vocab = lm.args.vocab_size
+            assert vocab % N == 0, f"group size {N} must divide vocab_size {vocab}"
+            lm.lm_head = shard_linear(lm.lm_head, "all-to-sharded", group=group)
+            lm.sharding_group = group
 
         # A sharding factory for the convolution in gated delta net
         def conv_sharding(key_dim):

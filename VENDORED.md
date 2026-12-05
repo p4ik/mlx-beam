@@ -11,18 +11,22 @@ difference must be listed here). Updating a part is its own commit
 | | |
 |---|---|
 | Upstream | https://github.com/ml-explore/mlx-lm |
-| Commit | `dcbcf786c0cf56f9a12fabe9468c887781431ae2` (2026-09-12, "Refactor/detokenizers (#1879)"; 108 commits after v0.31.3) |
-| Upstream version string | 0.32.0 (unreleased at the time) |
+| Commit | `c4c9c762cc797fd979fc98645f5db5112753bbe9` (2026-11-17, "Add Qwen3.8-Flash-Next (qwen4_exp) model support (#1788)"; 19 commits after v0.32.2) |
+| Upstream version string | none in the tree (setuptools-scm since mlx-lm #1916); `__init__.py` carries the last tag before the commit, 0.32.2 |
 | License | MIT, `mlx_beam/_vendor/mlx_lm/LICENSE` |
-| Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `tool_parsers/`, `chat_templates/` |
+| Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `tool_parsers/`, `chat_templates/`, `kernels/`, `processors/` |
 | Left out | the CLIs (`chat`, `generate`, `server`, `convert`, `manage`, ...), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
-| Next check | monthly against `main`; earlier when one of mlx-lm #1788, #990, #1872, #1821 merges |
+| Next check | monthly against `main`; earlier when one of mlx-lm #990, #1872, #1821 merges |
 
-Why a commit from `main` and not the 0.31.3 release: the release is five
-months old and structurally behind (stop-sequence matcher, counters object,
-cache state with offsets, `make_prompt_cache` as the one constructor,
-CVE-2026-5843 fix). The engine starts from the state the next release will
-have.
+Why a commit from `main` and not the 0.32.2 release: the release
+(2026-10-16) predates the Qwen3.8-Flash-Next model code (mlx-lm #1788),
+which the engine needs next.
+
+`kernels/` and `processors/` are taken because the vendored files import
+them: the model files their Metal kernels, `generate.py` the image
+processors (its CLI reads images since mlx-lm #1976). The engine itself
+calls neither, and pillow is imported only inside the two calls that read
+an image (`Processor.preprocess_image`, the CLI's `main`).
 
 ### Local changes
 
@@ -40,20 +44,6 @@ a package manifest, and the weight index's shards outside
 but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
 (`optiq/…`), and `--draft-model bundled` fails on a fresh machine. Tests:
 `tests/test_cli.py`.
-
-`top-p floor` - `sample_utils.py`, `apply_top_p`: the probabilities are
-summed in float32 and the most likely token is always kept. Upstream sums in
-the logits' width and keeps what passes `cumulative > 1 - top_p`: in
-bfloat16 `1 - 0.001` is already 1.0, the sum reaches 1.0, nothing passes
-and the draw falls on token 0 (in float32 the same from top_p 1e-8 on).
-Test: `test_top_p_always_keeps_the_most_likely_token`.
-
-`mask` - `models/cache.py`, `ArraysCache.make_mask`: `lengths` decides before
-`left_padding`. A right-padded prefill sets `lengths`, but `merge()` of fresh
-caches leaves `left_padding = [0] * B` behind, and upstream checks that first:
-the recurrent layers of a hybrid then get an all-true mask and run the padding
-through the delta rule, so the shorter prompt of a batch decodes from a
-corrupted state. Test: `test_arrays_cache_mask_prefers_lengths`.
 
 `cache eval` - `generate.py`, `GenerationBatch._step`: the cache state is
 evaluated after every step (`_cache_arrays`). The per-step cache assignments
@@ -166,7 +156,14 @@ call comes through the label (`tool_call_via_label`) and the parser's name
 (JSON body after the header) and `atem.py` (the `<atem:invoke>` block,
 values typed by the tool's schema). Routing by label is in
 `mlx_beam/api/text.py`. Tests: `tests/test_families.py` against the models'
-own chat templates (`tests/fixtures/templates`).
+own chat templates (`tests/fixtures/templates`). Upstream has a parser of
+its own for the `<atem:invoke>` block since mlx-lm #1976
+(`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
+says); `_infer_tool_parser` asks for `atem` first, so a template never
+selects upstream's. Only a checkpoint of upstream's `muse_spark` model type
+gets it, through that module's `TOKENIZER_DEFAULTS`. Upstream's `[THINK]`
+pair (mlx-lm #1974) is in `THINK_FAMILIES` as a `think` family like the
+other pairs.
 `layer hook` - `models/qwen3_5.py`, `Qwen3_5TextModel.__call__`;
 `models/qwen3.py`, `Qwen3Model.__call__`; `models/qwen3_moe.py`,
 `Qwen3MoeModel.__call__`: one keyword argument, `layer_hook`, a callable
@@ -286,14 +283,21 @@ the next tokens and never replaces the current ones), which held the
 arrays of every emptied batch alive. Tests: `tests/test_vendor_mlx_lm.py`
 (`test_an_emptied_batch_keeps_no_current_tokens`).
 
-`text pieces` - `generate.py`, `TextStateMachine.step_pieces`: `step` released
+`text state machine` - `text_state_machine.py`, ours (no upstream file):
+`_build_trie` and `TextStateMachine` as upstream's `generate.py` had them
+at `dcbcf78`, plus `step_pieces`. Upstream replaced the class with a reader
+over five fixed states that returns content, reasoning and tool calls
+(mlx-lm #1973, `ab7f704`). `mlx_beam/api/text.py` drives states of its own
+(`frame`, `label`), ends the text on the state `None` and routes by piece;
+the reader offers none of that. So the old class stays as a local file,
+`generate.py` carries upstream's new class unchanged, and the engine does
+not use the new one. `step_pieces`: `step` released
 the text before a marker and the text after it as one string with only the
 end state, so a `<` held back inside a think block came out with the block's
 close and was read as the answer's, and the raw endpoint had no way to give
 a structural marker back. `step_pieces` returns the released text as
 (text, kind, state) pieces - text by the state it was released in, markers
-as their own pieces - and `step` is `step_pieces` joined, unchanged for
-upstream's callers. Tests: `tests/test_api.py`
+as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api.py`
 (`test_a_marker_prefix_held_back_before_the_close_stays_in_the_block`,
 `test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
 `test_the_raw_endpoint_keeps_structural_markers`).
@@ -432,16 +436,6 @@ single-token opener. Tests: `test_a_channel_is_thinking_whatever_token_
 its_label_comes_as`, `test_the_channel_family_is_inferred_on_the_marker_
 alone`.
 
-`tool parsers, picked from upstream` - `tool_parsers/qwen3_coder.py` at
-mlx-lm `e99e3df` (2026-09-14, #1881): the parameter name survives a missing
-`>` (`_name_regex`) instead of raising `ValueError: substring not found`.
-`tool_parsers/mistral.py` at mlx-lm `5681834` (2026-09-14, #1394): the JSON
-list form `[{"name": ..., "arguments": ...}]` is parsed, and a header-form
-call cut short raises instead of being skipped in silence. Both files are
-the upstream files at those commits, nothing else; they postdate the pin and
-go away with the next pin bump. Tests: `test_qwen_parameter_without_closing_bracket`,
-`test_mistral_json_list_and_cut_call`.
-
 `anchored headers` - `tool_parsers/mistral.py`, `_parse_header_calls`:
 upstream searches the text for the next `name[ARGS]` header, so a cut-off
 JSON list (`[{"name": …, "arguments": {"content": "see other[ARGS]{}"}}, {`)
@@ -514,8 +508,18 @@ that carry ids; the id is taken over as written, an empty one is none.
 Upstream's header regex knows no `[CALL_ID]`, so such a call failed to parse
 as a whole and came back as text. Test: `test_the_mistral_parser_reads_a_call_id`.
 
-Fixed upstream since 0.31.3 and therefore not carried: the float32 promotion
-in `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
+Fixed upstream and therefore not carried: the float32 promotion in
+`BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
+Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`
+sums in float32 and never drops the most likely token (mlx-lm #1912,
+`87b7b58`; `test_top_p_always_keeps_the_most_likely_token` stays);
+`ArraysCache.make_mask` combines `left_padding` and `lengths`, so a
+right-padded prefill after `merge()` of fresh caches masks by its lengths
+(mlx-lm #1227, `8eb6c70`; `test_arrays_cache_mask_prefers_lengths` stays);
+the two tool-parser fixes picked ahead of the old pin (`e99e3df`, #1881;
+`5681834`, #1394) are inside the pin
+(`test_qwen_parameter_without_closing_bracket`,
+`test_mistral_json_list_and_cut_call` stay).
 
 ## optiq
 

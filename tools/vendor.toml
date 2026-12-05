@@ -3,7 +3,7 @@
 
 [parts.mlx-lm]
 repo = "https://github.com/ml-explore/mlx-lm"
-commit = "dcbcf786c0cf56f9a12fabe9468c887781431ae2"
+commit = "c4c9c762cc797fd979fc98645f5db5112753bbe9"
 upstream_subdir = "mlx_lm"
 dest = "mlx_beam/_vendor/mlx_lm"
 # Files and directories taken from upstream_subdir; everything else stays out.
@@ -17,11 +17,14 @@ include = [
   "models",
   "tool_parsers",
   "chat_templates",
+  "kernels",
+  "processors",
 ]
 # Files under dest that are ours, not upstream's (never diffed).
 local = [
   "__init__.py",
   "LICENSE",
+  "text_state_machine.py",
   "tool_parsers/harmony.py",
   "tool_parsers/atem.py",
   "models/granite4_vision.py",
@@ -30,7 +33,6 @@ local = [
 # Upstream files we changed on purpose; a diff anywhere else is an error.
 modified = [
   "generate.py",
-  "sample_utils.py",
   "models/base.py",
   "models/cache.py",
   "models/qwen3_5.py",
