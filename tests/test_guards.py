@@ -1,5 +1,6 @@
 """The two repository guards: commit identities and the private denylist."""
 
+import ast
 import importlib.util
 import subprocess
 import sys
@@ -172,6 +173,37 @@ def test_the_tools_run_as_scripts(repo, monkeypatch):
     )
     assert r.returncode == 1
     assert "forbidden" not in r.stderr and "a.txt" in r.stderr
+
+
+def _annotations(node):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        a = node.args
+        every = a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]
+        return [x.annotation for x in every if x and x.annotation] + (
+            [node.returns] if node.returns else []
+        )
+    return [node.annotation] if isinstance(node, ast.AnnAssign) else []
+
+
+@pytest.mark.parametrize("name", ["check_identity", "check_content"])
+def test_the_tools_load_under_python_3_9(name):
+    # The hooks call a system python3, which is 3.9 on some machines; there
+    # a `X | Y` annotation is evaluated at definition time and fails.
+    tree = ast.parse((TOOLS / f"{name}.py").read_text("utf-8"), feature_version=(3, 9))
+    postponed = any(
+        isinstance(n, ast.ImportFrom)
+        and n.module == "__future__"
+        and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
+    unions = [
+        b
+        for node in ast.walk(tree)
+        for a in _annotations(node)
+        for b in ast.walk(a)
+        if isinstance(b, ast.BinOp) and isinstance(b.op, ast.BitOr)
+    ]
+    assert postponed or not unions
 
 
 def test_identity_range_with_a_zero_base_checks_the_whole_history(repo, monkeypatch):

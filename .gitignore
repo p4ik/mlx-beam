@@ -15,3 +15,7 @@ docs/site/.astro/
 
 # uv sync writes it in every clone; the project pins through pyproject, not a lock
 uv.lock
+
+# Claude Code: per-user settings and session worktrees stay local
+.claude/settings.local.json
+.claude/worktrees/
