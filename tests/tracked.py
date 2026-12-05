@@ -9,9 +9,10 @@ from mlx_beam.engine.thinking import ThinkingBudget
 from tests.stub_tokenizer import EOS
 
 
-def limits_for(tok, prompt_tokens, max_tokens=None):
-    """The limits the server derives for this tokenizer and prompt."""
-    return reasoning_limits(tok, prompt_tokens, max_tokens)
+def limits_for(tok, prompt_tokens, max_tokens=None, tools=False):
+    """The limits the server derives for this tokenizer and prompt; `tools`
+    as the assembler under test is told (`tools_enabled`)."""
+    return reasoning_limits(tok, prompt_tokens, max_tokens, tools=tools)
 
 
 def tracked_events(limits, ids, finish="stop", eos=EOS, tracker=None):

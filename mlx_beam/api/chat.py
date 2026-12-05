@@ -719,7 +719,9 @@ def to_generation_request(
     completion_cap, reasoning_cap = budget(
         max_context, len(prompt), req.max_tokens, min_response
     )
-    markers = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
+    markers = reasoning_limits(
+        tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
+    )
     if reasoning_cap is not None and markers is not None:
         reasoning_cap = max(0, reasoning_cap - close_tail(markers))
     bounded = [v for v in (max_reasoning, reasoning_cap) if v is not None]
@@ -748,7 +750,9 @@ def to_generation_request(
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
             )
-        markers = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
+        markers = reasoning_limits(
+            tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
+        )
         limits = markers
         if limits is not None and limits.seeded and len(limits.close) >= completion_cap:
             raise ApiError(
@@ -786,9 +790,10 @@ def to_generation_request(
 
 
 def reasoning_limits(
-    tokenizer, prompt: list[int], max_tokens: int | None
+    tokenizer, prompt: list[int], max_tokens: int | None, tools: bool = False
 ) -> ReasoningLimits | None:
-    """The think markers as ids and the budget; None for a model without."""
+    """The think markers as ids and the budget; None for a model without.
+    `tools`: the request offers tools, as the text assembler is told."""
     if not getattr(tokenizer, "has_thinking", False):
         return None
     start = tuple(getattr(tokenizer, "think_start_tokens", None) or ())

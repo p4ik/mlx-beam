@@ -58,6 +58,13 @@ class ReasoningLimits:
     # Frame family: whether the head written so far can still be an opener
     # (` to` followed by `=`); None never aborts a head.
     head_may_open: Callable[[tuple[int, ...]], bool] | None = None
+    # The tool-call opener as ids, when the automaton leaves a block at it
+    # (tools on offer, a family with a marker of its own); the block ends
+    # there for the budget too.
+    tool_start: tuple[int, ...] = ()
+    # The label the prompt holds after the opener, when it ends inside one
+    # the budget reads; the budget starts in that head and pays nothing for it.
+    head: tuple[int, ...] | None = None
 
 
 def budget(

@@ -652,19 +652,105 @@ def test_a_harmony_head_cut_before_its_end_counts_nothing():
         assert not asm.thinking_truncated and asm.response_truncated is cut, finish
 
 
-def test_a_tool_call_inside_a_think_block_counts_to_the_end_marker():
+def _block_with_a_call(tools_enabled, **kw):
+    """A think block the model leaves through a tool call, the end marker
+    written after the call: (events, deltas, assembler)."""
     tok = StubTokenizer()
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], tools=[{"type": "function"}])
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=[6, 1, 7],
+        tools=[{"type": "function"}],
+        tools_enabled=tools_enabled,
+        **kw,
+    )
     ids = [THINK_START, 10, TOOL_START, 20, TOOL_END, 11, THINK_END, 12]
-    evs = tracked_events(limits_for(tok, [6, 1, 7]), ids)
-    deltas = [asm.feed(e) for e in evs]
+    evs = tracked_events(limits_for(tok, [6, 1, 7], tools=tools_enabled), ids)
+    return evs, [asm.feed(e) for e in evs], asm
+
+
+def test_a_tool_call_inside_a_think_block_ends_the_block():
+    evs, deltas, asm = _block_with_a_call(tools_enabled=True)
     assert "".join(d.reasoning for d in deltas) == "w10 "
     calls = [c for d in deltas for c in d.tool_calls]
     assert [c["function"]["name"] for c in calls] == ["w20"]
-    assert "".join(d.content for d in deltas).endswith("w12 ")
-    # The budget knows no tool transition: the opener, `10`, the call's
-    # four tokens and `11` count up to the end marker; usage reports that.
+    # The end marker after the call stands outside a block: cut.
+    assert "".join(d.content for d in deltas) == "w11 w12 "
+    # The opener and `10`: the count stops before the call's opener.
+    assert asm.reasoning_tokens == 2 == sum(e.reasoning_counted for e in evs)
+
+
+def test_tool_markers_inside_a_block_are_text_without_tools():
+    evs, deltas, asm = _block_with_a_call(tools_enabled=False)
+    reasoning = "".join(d.reasoning for d in deltas)
+    assert reasoning == "w10 <tool_call>w20 </tool_call>w11 "
+    assert "".join(d.content for d in deltas) == "w12 "
+    assert not [c for d in deltas for c in d.tool_calls]
     assert asm.reasoning_tokens == 6 == sum(e.reasoning_counted for e in evs)
+
+
+def test_a_stray_end_marker_after_a_call_is_shown_when_the_opener_was():
+    """Reasoning not routed apart: the client got the block's opener in the
+    text, so the end marker the model writes after the call goes there
+    too - the text stays balanced."""
+    _, deltas, _ = _block_with_a_call(tools_enabled=True, route_thinking=False)
+    assert "".join(d.content for d in deltas) == "<think>w10 w11 </think>w12 "
+    calls = [c for d in deltas for c in d.tool_calls]
+    assert [c["function"]["name"] for c in calls] == ["w20"]
+    assert not any(d.reasoning for d in deltas)
+
+
+@pytest.mark.parametrize("route", [True, False])
+def test_an_end_marker_without_a_block_is_cut(route):
+    """No opener was shown, so the marker closes nothing the client saw:
+    cut in both modes. The raw endpoint keeps what the model wrote."""
+    tok = StubTokenizer()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], route_thinking=route)
+    evs = tracked_events(limits_for(tok, [6, 1, 7]), [10, THINK_END, 11])
+    assert texts(asm, evs) == ("", "w10 w11 ")
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=[6, 1, 7],
+        route_thinking=False,
+        tools_enabled=False,
+        lead=False,
+        raw=True,
+    )
+    assert assembled(asm, [10, THINK_END, 11]) == ("", "w10 </think>w11 ")
+
+
+def test_a_closed_block_does_not_show_a_later_stray_end_marker():
+    tok = StubTokenizer()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], route_thinking=False)
+    ids = [THINK_START, 10, THINK_END, 11, THINK_END, 12]
+    assert assembled(asm, ids) == ("", "<think>w10 </think>w11 w12 ")
+
+
+def _held_bracket_channel():
+    tok = ChannelStubTokenizer()
+    tok._words[30] = "<"
+    return tok
+
+
+def test_text_held_before_a_channel_opener_stays_the_answers():
+    """A `<` the automaton held back as the possible start of the opener is
+    the answer's text; the label begins after the opener."""
+    tok = _held_bracket_channel()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    ids = [30, CHANNEL_OPEN, LABEL, NEWLINE, 10, CHANNEL_CLOSE, 11]
+    evs = tracked_events(limits_for(tok, [6, 1, 7], 10), ids)
+    assert texts(asm, evs) == ("w10 ", "<w11 ")
+    assert asm.reasoning_tokens == 4
+    # Logprobs: the held token is content, the opener's is not.
+    assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
+
+
+def test_text_held_before_a_suppressed_opener_stays():
+    tok = _held_bracket_channel()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = tracked_events(replace(CHANNEL, max_tokens=0), [30] + GHOST + [11])
+    assert texts(asm, evs) == ("", "<w11 ")
+    assert asm.reasoning_tokens == 0
+    assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
 
 
 def test_a_suppressed_channel_is_no_reasoning_on_chat():

@@ -41,6 +41,8 @@ class StubTokenizer:
     think_end_tokens = (THINK_END,)
     tool_call_start = "<tool_call>"
     tool_call_end = "</tool_call>"
+    tool_call_start_tokens = (TOOL_START,)
+    tool_call_end_tokens = (TOOL_END,)
     structural_markers = ()
     # What the key detection reads: this "template" takes reasoning_content.
     chat_template = (

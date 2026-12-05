@@ -31,6 +31,8 @@ from tests.stub_tokenizer import (
     SP,
     THINK_START,
     TO,
+    TOOL_END,
+    TOOL_START,
     USER,
     ChannelStubTokenizer,
     MuseStubTokenizer,
@@ -468,6 +470,119 @@ def test_multi_token_opener_is_cut_at_its_last_token():
     assert tracker.reasoning_tokens == 4
     later = out[6:]
     assert all(later[i + 1] != S2 for i in range(len(later) - 1) if later[i] == S1)
+
+
+def test_a_tool_call_opener_ends_the_block_for_the_budget():
+    """With tools on offer the text automaton leaves a think block at the
+    tool-call opener; the budget leaves it there too: the count stops
+    before the opener and nothing is forced inside the call."""
+    wishes = [START, 10, 11, TOOL_START, 20, 21, 22, 23, 24, TOOL_END, END, 12]
+    tracker = ThinkingBudget(replace(LIMITS, max_tokens=6, tool_start=(TOOL_START,)))
+    steps = Steps(tracker, wishes)
+    assert steps.run(12) == wishes
+    assert tracker.reasoning_tokens == 3 and not tracker.thinking_truncated
+    assert not any(steps.forced) and not tracker.in_reasoning
+    # Tools off: the marker is the block's text, counted and closed over.
+    tracker = ThinkingBudget(replace(LIMITS, max_tokens=6))
+    out = Steps(tracker, wishes).run(12)
+    assert out[:8] == [START, 10, 11, TOOL_START, 20, NL, END, NL2]
+    assert tracker.reasoning_tokens == 6 and tracker.thinking_truncated
+
+
+def test_the_free_token_may_open_a_tool_call():
+    """The close is armed after the opener; the one token the model still
+    writes freely is the tool-call opener: the queue stands down."""
+    wishes = [START, TOOL_START, 20, 21, TOOL_END, END, 12]
+    tracker = ThinkingBudget(replace(LIMITS, max_tokens=3, tool_start=(TOOL_START,)))
+    steps = Steps(tracker, wishes)
+    assert steps.run(7) == wishes
+    assert tracker.reasoning_tokens == 1 and not tracker.thinking_truncated
+    assert not any(steps.forced)
+
+
+def test_the_opener_as_the_last_prompt_token_does_not_stand_the_close_down():
+    """Armed without a free token (a seeded block below its close), no
+    token can be the opener: the prompt's last token is none of the
+    model's, the close is forced from the first step."""
+    limits = replace(LIMITS, seeded=True, max_tokens=1, tool_start=(TOOL_START,))
+    tracker = ThinkingBudget(limits)
+    steps = Steps(tracker, [20, 21, 22, 23, 24], prompt=(0, TOOL_START))
+    assert steps.run(5) == [NL, END, NL2, 23, 24]
+    assert tracker.thinking_truncated and steps.forced[:3] == [True] * 3
+
+
+def test_a_partial_tool_opener_is_cut_by_the_close():
+    """A tool opener of two tokens. The free token is its first: the close
+    follows, the fragment stays the block's text. The free token is its
+    last: the opener is complete, the block ends there."""
+    O1, O2 = 56, 57
+    limits = replace(LIMITS, max_tokens=3, tool_start=(O1, O2))
+    tracker = ThinkingBudget(limits)
+    out = Steps(tracker, [START, O1, O2, 20, 21, 22]).run(6)
+    assert out[:5] == [START, O1, NL, END, NL2]
+    # The opener, the fragment and the close's counted line break.
+    assert tracker.reasoning_tokens == 3 and tracker.thinking_truncated
+    wishes = [START, O1, O2, 20, 21, TOOL_END, 12]
+    tracker = ThinkingBudget(replace(limits, max_tokens=4))
+    steps = Steps(tracker, wishes)
+    assert steps.run(7) == wishes
+    assert tracker.reasoning_tokens == 2 and not any(steps.forced)
+
+
+def test_a_tool_opener_begun_in_one_block_is_not_finished_in_the_next():
+    O1, O2 = 56, 57
+    limits = replace(LIMITS, tool_start=(O1, O2))
+    tracker = ThinkingBudget(limits)
+    for t in (START, 10, O1, END, START, O2, 11, END):
+        tracker.observe(t, None)
+    # Both blocks whole: opener and two tokens each, the end markers not.
+    assert tracker.reasoning_tokens == 6 and not tracker.in_reasoning
+
+
+def test_the_limits_carry_the_tool_opener_only_with_tools_on():
+    """The condition under which the automaton has the transition from a
+    block into a call: tools on offer, a tool marker of the family's own."""
+    tok = StubTokenizer()
+    assert limits_for(tok, [6, 1, 7], tools=True).tool_start == (TOOL_START,)
+    assert limits_for(tok, [6, 1, 7]).tool_start == ()
+    # A family whose call is opened by the label has no such transition.
+    muse = limits_for(MuseStubTokenizer(), MUSE_PROMPT, tools=True)
+    assert muse.tool_start == ()
+
+
+def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
+    """The engine keeps the answer's reserve after the close of a block the
+    prompt opened. A prompt that ends in a head which is no reasoning has
+    no block to close: admitted, nothing forced."""
+    model = tiny_hybrid()
+    with Engine(model) as engine:
+        free = collect(engine.submit(GenerationRequest([3, 7, 11], max_tokens=8)))
+        unused = [t for t in range(63, 0, -1) if t not in free]
+        start, end, nl, nl2, label_end, answer, thought = unused[:7]
+        limits = ReasoningLimits(
+            (start,),
+            (end,),
+            (nl, end, nl2),
+            seeded=True,
+            labels=((thought,),),
+            label_end=(label_end,),
+        )
+
+        def served(head):
+            request = GenerationRequest(
+                [3, 7, 11],
+                max_tokens=8,
+                reasoning=replace(limits, head=head),
+                min_response_tokens=6,
+            )
+            try:
+                return collect(engine.submit(request))
+            except ContextTooLong:
+                return None
+
+        assert served((answer,)) == free
+        # A head that means reasoning is a block to close, as before.
+        assert served((thought,)) is None
 
 
 def test_flags_are_right_without_a_budget():
