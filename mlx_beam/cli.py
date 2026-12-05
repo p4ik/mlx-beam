@@ -279,7 +279,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "gives the same logits as one-token forwards on this machine); "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
-        "keeps them only if the warm-up finds them bit-equal, else falls back "
+        "keeps them only if the warm-up finds them bit-equal and the model has "
+        "no sparse attention path they do not reach, else falls back "
         "to 'off' and says so; 'positions' feeds one token per forward and "
         "stops at the first rejected draft - exact by construction at plain "
         "decoding's cost, the reference for the other two",

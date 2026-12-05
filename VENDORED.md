@@ -419,11 +419,21 @@ in, and every model imports the function from there. Test:
 Attention a model computes without that function is outside the switch, for
 example the sparse paths of `models/qwen4_exp/layers.py` (mlx-lm #2112: the
 picked keys go through `mx.fast.scaled_dot_product_attention` or the index
-kernel of `kernels/sparse_attention.py`), the sparse prefill of the DSA
-models (`sparse_attention` in `layers/attention.py`),
-`models/deepseek_v41/layers.py` and Muse Spark's vision tower. The engine's
-warm-up check (`speculative.width_check`) decides per model whether the
-exact mode holds.
+kernel of `kernels/sparse_attention.py`), the sparse path of the DSA models
+(`sparse_attention` in `layers/attention.py`; any call of one row and more
+than one token takes it past the threshold, a prefill chunk and a verify
+block alike), `models/deepseek_v41/layers.py` and Muse Spark's vision tower.
+The engine's warm-up check (`speculative.width_check`) decides per model
+whether the exact mode holds, but only for what its probe runs: the few
+tokens of the warm-up prompt, never the context length a sparse path starts
+at. For a model
+whose attention carries a sparse flag (`sparse_prefill`, `sparse_attention`)
+the engine therefore does not grant the mode at all
+(`mlx_beam.engine.exact.outside_the_switch`); it runs the block verify and
+`/health.speculative.exact` names the reason. No local change in the
+attention classes. Tests:
+`test_kernels_are_not_granted_where_a_block_can_leave_the_switch`,
+`test_the_sparse_flags_of_both_attention_kinds_are_read`.
 
 `recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
 `models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute

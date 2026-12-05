@@ -1653,6 +1653,18 @@ def test_kernels_are_not_granted_where_a_block_can_leave_the_switch(monkeypatch)
     assert "sparse" in spec["exact"]["reason"]
 
 
+def test_the_sparse_flags_of_both_attention_kinds_are_read():
+    from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+    from mlx_beam.engine import exact
+    from tests.test_layout import QWEN4_EXP
+
+    assert "sparse_prefill" in exact.outside_the_switch(tiny_dsa())
+    assert exact.outside_the_switch(tiny_dsa(sparse_prefill=False)) is None
+    assert exact.outside_the_switch(tiny_qwen35()) is None
+    qsa = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(QWEN4_EXP))
+    assert "sparse_attention" in exact.outside_the_switch(qsa)
+
+
 def test_kernels_are_granted_where_the_sparse_path_is_off(monkeypatch):
     spec = kernels_mode_after_a_passing_probe(
         tiny_dsa(sparse_prefill=False), monkeypatch

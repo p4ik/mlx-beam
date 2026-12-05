@@ -1243,7 +1243,15 @@ class Engine:
             spec = self.speculator
             probe = (list(self.warmup_tokens), spec.depth + 1)
             spec.exact = width_check(self.model, self.kv_policy, *probe)
-            if spec.mode == "kernels":
+            outside = spec.mode == "kernels" and exact.outside_the_switch(self.model)
+            if outside:
+                # The probe below is too short to take a sparse path.
+                spec.exact.update(
+                    installed=self._exact_installed, fallback="block", reason=outside
+                )
+                spec.mode = "block"
+                exact.uninstall(self.model)
+            elif spec.mode == "kernels":
                 # Every width a cycle can run (2 .. cap + 1): the kernels are
                 # chosen by width, one that is exact at the cap may not be
                 # at a shallower depth the regulator picks.

@@ -18,7 +18,9 @@ around it, both switched on per forward with `exact_forward()`:
 
 Whether the result is bit-equal to single forwards on this machine is not
 assumed: the engine measures it at warm-up (`speculative.width_check`) and
-falls back to the block verify when it is not, saying so in /health.
+falls back to the block verify when it is not, saying so in /health. It
+falls back too for a model whose attention has a sparse path the switch
+does not reach (`outside_the_switch`): the probe is too short to take it.
 """
 
 from __future__ import annotations
@@ -106,6 +108,26 @@ def install(model) -> dict:
             module.__class__ = ExactQuantizedSwitchLinear
             counts["switch"] += 1
     return counts
+
+
+# The flags by which mlx-lm's attention classes turn on a sparse path that
+# does not call `scaled_dot_product_attention` (DSA, QSA).
+SPARSE_FLAGS = ("sparse_prefill", "sparse_attention")
+
+
+def outside_the_switch(model) -> str | None:
+    """Why a block of this model can attend outside the exact switch, or
+    None. A sparse path starts at a context length the warm-up probe never
+    has, so the probe cannot stand for it."""
+    for _, module in model.named_modules():
+        for flag in SPARSE_FLAGS:
+            if getattr(module, flag, None) is True:
+                return (
+                    f"{type(module).__name__} takes a sparse attention path "
+                    f"({flag}) from a context length on, which the exact "
+                    "kernels do not reach"
+                )
+    return None
 
 
 def uninstall(model) -> None:
