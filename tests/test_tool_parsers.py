@@ -142,3 +142,60 @@ def test_qwen_text_between_parameters_is_an_error_not_dropped():
         "path": "a",
         "content": "x",
     }
+
+
+def one_parameter(schema):
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {"type": "object", "properties": {"content": schema}},
+            },
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        {"oneOf": [{"type": "null"}, {"type": "string"}]},
+        {"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]},
+        {"enum": ["[1]", "b"]},
+    ],
+)
+@pytest.mark.parametrize("content", ['{"a": 1}', "[1, 2]"])
+def test_qwen_text_stays_a_string_where_the_schema_admits_one(schema, content):
+    """An `Optional[str]` argument that holds a JSON document is a string:
+    the schema names its types inside `anyOf`, not in a `type` of its own."""
+    import json
+
+    from mlx_beam.api.text import ToolCallParser
+
+    ladder = ToolCallParser(
+        qwen3_coder.parse_tool_call,
+        one_parameter(schema),
+        streaming=False,
+        start="<tool_call>",
+        end="</tool_call>",
+        dialect="qwen3_coder",
+    )
+    text = (
+        f"<function=write>\n<parameter=content>\n{content}\n</parameter>\n</function>"
+    )
+    calls, rest = ladder([(text, True)])
+    assert rest == []
+    assert json.loads(calls[0]["function"]["arguments"]) == {"content": content}
+
+
+def test_qwen_parameter_without_any_type_is_read_as_json():
+    # mlx-lm #1910: a schema that names no type at all gets a list or an object.
+    tools = one_parameter({"description": "anything"})
+    text = "<function=write><parameter=content>[1, 2]</parameter></function>"
+    assert qwen3_coder.parse_tool_call(text, tools)["arguments"] == {"content": [1, 2]}
+    text = "<function=write><parameter=content>12</parameter></function>"
+    assert qwen3_coder.parse_tool_call(text, tools)["arguments"] == {"content": "12"}
+    tools = one_parameter({"anyOf": [{"type": "array"}, {"type": "null"}]})
+    text = "<function=write><parameter=content>[1, 2]</parameter></function>"
+    assert qwen3_coder.parse_tool_call(text, tools)["arguments"] == {"content": [1, 2]}
