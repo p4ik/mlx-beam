@@ -108,27 +108,47 @@ def test_image_positions_match_the_transformers_reference():
     np.testing.assert_allclose(np.array(ours), expected.numpy(), atol=2e-6, rtol=2e-6)
 
 
-def test_the_vision_text_models_carry_the_layout():
-    cfg = dict(
-        model_type="qwen3",
-        hidden_size=32,
-        num_hidden_layers=1,
-        intermediate_size=64,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=16,
-        rms_norm_eps=1e-6,
-        vocab_size=64,
-        max_position_embeddings=128,
-        rope_theta=500000.0,
-        rope_scaling={
-            "rope_type": "default",
-            "mrope_section": [3, 3, 2],
-            "mrope_interleaved": True,
-        },
-        tie_word_embeddings=True,
+# The MoE text model of a Qwen3-VL: its own attention and layer loop.
+MOE = dict(
+    model_type="qwen3_moe",
+    num_experts=4,
+    num_experts_per_tok=2,
+    decoder_sparse_step=1,
+    mlp_only_layers=[],
+    moe_intermediate_size=32,
+    norm_topk_prob=True,
+)
+KINDS = pytest.mark.parametrize("kind", [{}, MOE], ids=["dense", "moe"])
+
+
+@KINDS
+def test_the_vision_text_models_carry_the_layout(kind):
+    cfg = (
+        dict(
+            model_type="qwen3",
+            hidden_size=32,
+            num_hidden_layers=1,
+            intermediate_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            max_position_embeddings=128,
+            rope_theta=500000.0,
+            rope_scaling={
+                "rope_type": "default",
+                "mrope_section": [3, 3, 2],
+                "mrope_interleaved": True,
+            },
+            tie_word_embeddings=True,
+        )
+        | kind
     )
     model = qwen3_vl.Model(qwen3_vl.ModelArgs("qwen3_vl", cfg))
+    assert type(model.model.language_model).__name__ == (
+        "Qwen3MoeModel" if kind else "Qwen3Model"
+    )
     hybrid = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(TINY_QWEN35_WRAPPED))
     # The layout is the model's, not a weight: a checkpoint carries none,
     # and a strict load must not miss it (mlx keeps `_`-prefixed arrays
@@ -201,10 +221,11 @@ def _reference_greedy(model, tokens, positions, n):
     return out, logprobs
 
 
-def test_the_engine_rotates_by_the_positions_and_decodes_from_the_delta():
-    # Seed 5: a tiny model whose greedy answer depends on the positions.
-    mx.random.seed(5)
-    model = qwen3_vl.Model(qwen3_vl.ModelArgs("qwen3_vl", VL_CONFIG))
+@pytest.mark.parametrize("kind,seed", [({}, 5), (MOE, 16)], ids=["dense", "moe"])
+def test_the_engine_rotates_by_the_positions_and_decodes_from_the_delta(kind, seed):
+    # The seeds: tiny models whose greedy answer depends on the positions.
+    mx.random.seed(seed)
+    model = qwen3_vl.Model(qwen3_vl.ModelArgs("qwen3_vl", VL_CONFIG | kind))
     mx.eval(model.parameters())
     expected, expected_lp = _reference_greedy(model, TOKENS, POSITIONS, 6)
     plain_expected, _ = _reference_greedy(model, TOKENS, None, 6)

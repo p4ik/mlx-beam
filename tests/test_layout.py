@@ -211,6 +211,18 @@ def test_the_context_length_comes_from_the_text_args_of_a_wrapper():
     assert length and model_context_length(model) == length
 
 
+def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
+    """Who calls the wrapper gets the image-block mask as who calls the text
+    model: the trunk's logits with the ids, and others than without them."""
+    model = wrapped("gemma4", use_bidirectional_attention="vision")
+    inner, head, _ = trunk(model)
+    ids = mx.array([[3, 7, 11, 13, 17, 19, 5, 9]])
+    blocks = mx.array([[-1, -1, 2, 2, 2, 2, -1, -1]], dtype=mx.int32)
+    with_blocks = model(ids, block_ids=blocks)
+    assert mx.array_equal(with_blocks, head(inner(ids, block_ids=blocks)))
+    assert not mx.allclose(with_blocks, model(ids), atol=1e-5)
+
+
 def test_the_group_size_check_reads_a_wrapper_s_head_dim():
     model = wrapped("gemma4", head_dim=96, global_head_dim=96)
     engine = Engine(model, kv_policy=KVPolicy(bits=4, group_size=64))
