@@ -491,12 +491,43 @@ def _infer_thinking_switch(tokenizer, chat_template, kwarg, family):
     return None
 
 
-def _template_opens_thinking(tokenizer, think_start):
+def _template_opens_thinking(tokenizer, chat_template, think_start, think_end):
     """A template that writes the marker itself (the distilled reasoning
     models open `<think>` in the generation prompt) makes the model think
     without any switch."""
     text = getattr(tokenizer, "chat_template", None)
-    return bool(think_start) and isinstance(text, str) and think_start in text
+    if not (think_start and isinstance(text, str) and think_start in text):
+        return False
+    vocab = tokenizer.get_vocab()
+    from_text = think_start == "<think>" and not (
+        think_start in vocab and think_end in vocab
+    )
+    if think_start != "[THINK]" and not from_text:
+        return True
+    # The name proves nothing here: the template's text selected `<think>`
+    # itself, and a template writes `[THINK]` around a past message's thinking.
+    return _prompt_opens_thinking(tokenizer, chat_template, think_start, think_end)
+
+
+def _prompt_opens_thinking(tokenizer, chat_template, think_start, think_end):
+    """Whether the generation prompt after one user message ends inside the
+    block."""
+    probe = "mlx-beam-probe"
+    messages = [{"role": "user", "content": probe}]
+    try:
+        if callable(chat_template):
+            prompt = chat_template(messages, add_generation_prompt=True)
+        else:
+            prompt = tokenizer.apply_chat_template(
+                messages, add_generation_prompt=True, tokenize=False
+            )
+    except Exception:
+        # A template that renders no lone user message shows no opened block.
+        return False
+    if not isinstance(prompt, str):
+        return False
+    tail = prompt.rsplit(probe, 1)[-1]
+    return think_start in tail and think_end not in tail.rsplit(think_start, 1)[-1]
 
 
 def _infer_thinking_kwarg(tokenizer):
@@ -600,7 +631,9 @@ class TokenizerWrapper:
         self._has_thinking = self._think_start is not None and (
             self._thinking_switch is not None
             or self._think_family in FAMILY_MARKERS
-            or _template_opens_thinking(tokenizer, self._think_start)
+            or _template_opens_thinking(
+                tokenizer, chat_template, self._think_start, self._think_end
+            )
         )
         self.has_chat_template = (
             tokenizer.chat_template is not None

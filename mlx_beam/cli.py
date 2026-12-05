@@ -821,10 +821,10 @@ def serve(args) -> int:
     rendering = renderer.choose(_download(args.model), template)
     if rendering.note:
         log.info("template: %s", rendering.note)
-    # Handed to the tokenizer at load: the tool markers are inferred from
-    # the template that will actually render (the think markers come from
-    # the vocabulary). Custom tokenizer code needs the same consent the
-    # model's does.
+    # Handed to the tokenizer at load: the tool markers, the reasoning
+    # switch and a `<think>` the vocabulary lacks are read from the template
+    # that will actually render. Custom tokenizer code needs the same
+    # consent the model's does.
     tokenizer_config = {"chat_template": template} if template else {}
     tokenizer_config.update(rendering.tokenizer_kwargs)
     if args.trust_remote_code:

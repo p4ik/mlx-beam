@@ -498,11 +498,12 @@ returns the block as text. Test:
 `test_mistral_headers_are_anchored_never_read_out_of_a_json_string`.
 
 `thinking switch` - `tokenizer_utils.py`, `_infer_thinking_switch`,
-`_template_opens_thinking`, `TokenizerWrapper.has_thinking`,
-`thinking_switch`: upstream reports `has_thinking` whenever the vocabulary
-holds a marker pair, and a reserved pair is no capability (Granite 4.0
-carries `<think>` tokens, its template never writes them, the model never
-thinks). The wrapper now reads the template: `thinking_switch` is
+`_template_opens_thinking`, `_prompt_opens_thinking`,
+`TokenizerWrapper.has_thinking`, `thinking_switch`: upstream reports
+`has_thinking` whenever it finds a marker pair, in the vocabulary or as
+`<think>` in the template text, and a reserved pair is no capability
+(Granite 4.0 carries `<think>` tokens, its template never writes them, the
+model never thinks). The wrapper now reads the template: `thinking_switch` is
 `"template"` when it takes the kwarg (`enable_thinking` or `thinking`,
 as text or as a renderer's parameter), `"opener"` when the family's
 answer can be opened in the prompt instead (Harmony), `None` otherwise;
@@ -511,8 +512,27 @@ reasoning in its frame (Harmony, Muse), or the template opens the marker
 itself (distilled reasoning models). Muse lost its `answer_opener`: primed
 with `<|message|>` the model keeps reasoning inside the answer, so the
 API refuses `enable_thinking: false` for a model without a switch
-(`mlx_beam/api/chat.py`, `no_switch`). Tests: `tests/test_api.py`
-(`test_the_channel_family_is_inferred_on_the_marker_alone`),
+(`mlx_beam/api/chat.py`, `no_switch`). For two of upstream's inferences
+(mlx-lm #1974) the marker's name in the template is no evidence that the
+template opens it: `<think>` read from the template text when the
+vocabulary has no such token, which that same text selected, and the pair
+`[THINK]` / `[/THINK]`, which a template writes around the thinking of a
+past message. For these `_prompt_opens_thinking` renders one user message
+with the generation prompt and asks whether the text after that message
+ends inside the block. A template that only names the marker gives no
+thinking: the block stays answer text and a request with thinking off is
+answered, not refused. A template that cannot render a lone user message
+counts as one that opens nothing. Neither local function reads a template
+given as a dict of named templates (upstream's `_chat_template_text`
+reads its `default` entry): for such a checkpoint the template is no
+evidence of a switch or of an opened block. Tests: `tests/test_api.py`
+(`test_the_channel_family_is_inferred_on_the_marker_alone`,
+`test_the_bracket_pair_is_a_think_family_behind_the_same_gate`,
+`test_a_template_that_tests_thinking_takes_the_switch_under_that_name`,
+`test_think_markers_a_template_writes_as_text_open_a_block`,
+`test_a_template_that_only_names_a_marker_opens_no_block`),
+`tests/test_renderer.py`
+(`test_a_think_pair_in_the_vocabulary_is_no_capability_on_ids_alone`),
 `tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`).
 
 `parameter end` - `tool_parsers/qwen3_coder.py`, `_parameter_bodies` and
