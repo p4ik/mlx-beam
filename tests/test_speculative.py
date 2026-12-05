@@ -11,8 +11,14 @@ import mlx.nn as nn
 import pytest
 
 from mlx_beam._vendor.mlx_lm.models import qwen3_5, qwen3_next
-from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, KVCache
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest
+from mlx_beam._vendor.mlx_lm.models.cache import (
+    ArraysCache,
+    BatchKVCache,
+    BatchRotatingKVCache,
+    KVCache,
+)
+from mlx_beam._vendor.optiq.kv_batch import BatchQuantizedKVCache
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.proposer import (
     BundledHeadProposer,
@@ -23,7 +29,13 @@ from mlx_beam.engine.proposer import (
     trunk,
 )
 from mlx_beam.engine.request import SamplingParams
-from mlx_beam.engine.speculative import RollbackUnsupported, rollback_recurrent
+from mlx_beam.engine.speculative import (
+    RollbackUnsupported,
+    SpeculativeGenerationBatch,
+    rollback_recurrent,
+    rollback_window,
+    width_check,
+)
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.lazy_arrays import Table, computed_in_another_thread, lazy
 from tests.test_engine import TINY_QWEN35_WRAPPED
@@ -46,13 +58,47 @@ def plain_transcript(model, prompt, n):
         return collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
 
 
+def submit_together(engine, requests):
+    """Every request in the inbox before the worker takes the first. Prompts
+    of one length prefill in the same rounds (the prompt concurrency
+    allowing) and their rows share every step from the first; a shorter
+    prompt starts to decode while a longer one still prefills."""
+    inbox, held = engine._inbox, []
+    inbox.put = held.append
+    try:
+        streams = [engine.submit(r) for r in requests]
+    finally:
+        del inbox.put
+    with inbox.mutex:
+        inbox.queue.extend(held)
+        inbox.unfinished_tasks += len(held)
+        inbox.not_empty.notify()
+    return streams
+
+
+def plain_rows(model, requests, **kw):
+    """The events of requests that decode together without a proposer: the
+    reference for rows that speculate together. A row alone is not - on
+    Metal a step over two rows rounds differently from a step over one."""
+    with Engine(model, **kw) as engine:
+        return [list(s) for s in submit_together(engine, requests)]
+
+
+def tokens_of(events):
+    return [e.token for e in events]
+
+
 class OracleProposer:
     """Drafts from a script: `start(transcript)` hands it the plain
     continuation, `plan(call)` says how many of a call's drafts are right
     before a wrong one follows. It follows each row's position through the
     script: a plain step feeds one token of the script (`follow`), a cycle
     `1 + accepted` (`commit`); the prompt's last token, fed by the generation
-    batch's first step, is followed with no hidden state before it."""
+    batch's first step, is followed with no hidden state before it. Rows
+    that decode together get a script each: `start` takes a dict from a
+    prompt's last token to the scripts of the rows that end on it, in the
+    order those rows start, and `row_plans` a plan per such token, called
+    with the row's own call count."""
 
     kind = "oracle"
 
@@ -63,16 +109,26 @@ class OracleProposer:
         self.commits = []
         self.dropped = []
         self.followed = []
+        # Every `propose`, scripted or not, by uid.
+        self.asked = []
+        # uid -> the last token of the row's prompt.
+        self.born = {}
+        self.row_plans = {}
         # (position, scripted, committed): where the engine left the script.
         self.diverged = []
         self._current = []
+        self._waiting = {}
+        self._script = {}
+        self._calls = {}
         self._pos = {}
 
     def propose(self, uid, hidden, token, choose=None, depth=None):
-        seq, pos = self._current, self._pos.get(uid, 0)
-        if not seq:
+        self.asked.append(uid)
+        seq, pos = self._script.get(uid, self._current), self._pos.get(uid, 0)
+        if not seq or pos >= len(seq):
             return mx.array([], dtype=mx.uint32)  # unscripted: decode plainly
         self.calls += 1
+        self._calls[uid] = self._calls.get(uid, 0) + 1
         t = int(token.item())
         if seq[pos] != t:
             # The engine committed a token the script does not have. Where
@@ -82,9 +138,13 @@ class OracleProposer:
             # script to hold asserts `not diverged` - a raise here would end
             # the worker instead of the test.
             self.diverged.append((pos, seq[pos], t))
-            self._current = []
+            if uid in self._script:
+                self._script[uid] = []
+            else:
+                self._current = []
             return mx.array([], dtype=mx.uint32)
-        right = self.plan(self.calls)
+        plan = self.row_plans.get(self.born.get(uid))
+        right = self.plan(self.calls) if plan is None else plan(self._calls[uid])
         drafts = []
         for i in range(self.depth if depth is None else depth):
             if pos + 1 + i >= len(seq):
@@ -99,7 +159,12 @@ class OracleProposer:
 
     def follow(self, uid, hidden, token):
         self.followed.append(uid)
-        if hidden is not None:  # None: the prompt's last token, not the script's
+        if hidden is None:  # the prompt's last token, not the script's
+            last = int(token.item())
+            self.born[uid] = last
+            if self._waiting.get(last):
+                self._script[uid] = self._waiting[last].pop(0)
+        else:
             self._pos[uid] = self._pos.get(uid, 0) + 1
 
     def begin(self, uid, prompt_len, snapshot):
@@ -118,35 +183,68 @@ class OracleProposer:
         return {"kind": self.kind}
 
     def start(self, seq):
-        self._current, self._pos = seq, {}
+        self._pos, self._script, self._calls = {}, {}, {}
+        if isinstance(seq, dict):
+            self._current = []
+            self._waiting = {last: list(rows) for last, rows in seq.items()}
+        else:
+            self._current, self._waiting = seq, {}
+
+    def uid_of(self, last):
+        """The newest row whose prompt ended on `last`."""
+        return [uid for uid, token in self.born.items() if token == last][-1]
+
+    def pairs(self, uid):
+        """Pairs (hidden, token) the row's history got: one per token fed."""
+        return self._pos.get(uid, 0)
 
 
 def warm_script(model):
-    """What the warm-up row generates: the oracle must script it too."""
-    return plain_transcript(model, [1], 8)
+    """What the warm-up rows generate, in the order they start: the row
+    that only prefills, the row of the one-row cycle, and the two rows of
+    the two-row cycle - those from a plain run of two rows, which is what
+    they are."""
+    with Engine(model) as engine:
+        solo = collect(engine.submit(GenerationRequest([1], max_tokens=8)))
+        duo = [
+            collect(s)
+            for s in submit_together(
+                engine, [GenerationRequest([1], max_tokens=8) for _ in range(2)]
+            )
+        ]
+    return {1: [solo, solo, *duo]}
 
 
-def bit_exact(spec: dict) -> bool:
+def bit_exact(spec: dict, rows: int = 1, probes: dict | None = None) -> bool:
     """Whether this verify commits exactly the plain tokens on this
     machine. Per position it does by construction; the block path only
     where the width probe found the same bytes - on the CPU always, on
     Metal not (the quantized matmul from two rows on, the multi-query
     attention); the kernel path where its self-check held and the mode
     stayed. Bit-equality is evidence only where it can fail: the CPU
-    cannot refute it, the Mac can."""
+    cannot refute it, the Mac can. Rows that decode together pass through
+    every width from `rows` down to one: each needs its probe - the warm-up
+    brings one and two rows, `probes` the test's own beyond - and a width
+    without a probe is not exact."""
     if spec["mode"] == "positions":
         return True
     if spec["mode"] == "kernels":
         return True
-    return bool(spec["exact"]["block_equals_positions"])
+    if rows == 1:
+        return bool(spec["exact"]["block_equals_positions"])
+    checks = {**spec["exact"]["rows"], **(probes or {})}
+    return all(
+        width in checks and checks[width]["block_equals_positions"]
+        for width in range(1, rows + 1)
+    )
 
 
-def assert_plain(engine, out, truth):
+def assert_plain(engine, out, truth, rows=1, probes=None):
     """`out` is the plain transcript wherever the verify is bit-exact on
     this machine (`bit_exact`); elsewhere the row still has to run through
     to its length - the tokens are the kernel's, not the bookkeeping's."""
     assert len(out) == len(truth), (len(out), len(truth))
-    if bit_exact(engine.speculator.describe()):
+    if bit_exact(engine.speculator.describe(), rows, probes):
         assert out == truth
 
 
@@ -188,25 +286,45 @@ def test_committed_tokens_equal_plain_greedy(name, plan):
         assert spec["accepted"] == 0
 
 
-def test_health_reports_the_cycle_counters():
+def test_health_reports_cycles_by_width():
     model = tiny_qwen35()
     oracle = OracleProposer(lambda call: 3)
     engine = run_speculative(model, oracle)
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
     with engine:
         h = engine.health()["speculative"]
         assert h["proposer"]["kind"] == "oracle" and h["max_depth"] == 3
         assert h["cycles"] >= 1 and h["parked"] is False
+        # The warm-up ran a cycle alone and one at two rows.
+        widths = h.get("by_width") or {}
+        assert widths.get(2, {}).get("cycles", 0) >= 1 and widths[1]["cycles"] >= 1
+        assert "batched" not in h
         reg = h["regulator"]
-        # After the warm-up the regulator starts over: nothing measured,
-        # the priors in place, the cap as the depth to come.
-        assert reg["cost_ms"]["plain"] is None and not reg["cost_ms"]["cycle"]
-        assert len(reg["acceptance_by_position"]) == 3 and reg["reason"] is None
+        # After the warm-up the regulator starts over: nothing measured at
+        # any width, the priors in place, the cap as the depth to come.
+        assert reg["cost_ms"] == {"plain": {}, "cycle": {}}
+        assert len(reg["acceptance_by_position"]) == 3
+        assert reg["reason"] == {} and reg["parked"] == {} and h["reason"] is None
         oracle.start(plain_transcript(model, [3, 7, 11], 12))
         collect(engine.submit(GenerationRequest([3, 7, 11], max_tokens=12)))
         reg = engine.health()["speculative"]["regulator"]
         # One plain step measured first, then cycles at the cap.
-        assert reg["cost_ms"]["plain"] is not None and reg["cost_ms"]["cycle"]
-        assert 1 <= reg["depth"] <= 3
+        assert set(reg["cost_ms"]["plain"]) == {1} and reg["cost_ms"]["cycle"][1]
+        assert 1 <= reg["depth"][1] <= 3
+        requests = [GenerationRequest(p, max_tokens=12) for p in (a, b)]
+        ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
+        oracle.start({a[-1]: [ta], b[-1]: [tb]})
+        for stream in submit_together(engine, requests):
+            collect(stream)
+        h = engine.health()["speculative"]
+        reg = h["regulator"]
+        # Two rows: their own plain step and their own cycles.
+        assert set(reg["cost_ms"]["plain"]) == {1, 2}
+        assert reg["cost_ms"]["cycle"][2] and reg["rate"][2][0] is not None
+        assert reg["parked"] == {1: False, 2: False}
+        assert h["by_width"][2]["cycles"] > widths[2]["cycles"]
+        assert h["by_width"][2]["parked"] is False
+        assert h["by_width"][2]["reason"] is None
 
 
 def test_finish_inside_a_block_trims_the_block():
@@ -247,22 +365,147 @@ def test_length_limit_inside_a_block():
     assert [e.token for e in events] == truth and events[-1].finish_reason == "length"
 
 
-def test_two_rows_decode_plainly_and_alone_speculates_again():
+def two_rows(n=16, **kw):
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
+    return a, b, [GenerationRequest(p, max_tokens=n, **kw) for p in (a, b)]
+
+
+def test_two_rows_speculate_together_and_match_plain():
     model = tiny_qwen35()
-    a, b = [3, 7, 11, 13], [5, 9, 13, 17, 21]
-    ta, tb = plain_transcript(model, a, 10), plain_transcript(model, b, 10)
+    a, b, requests = two_rows()
+    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
     oracle = OracleProposer(lambda call: 3)
     engine = run_speculative(model, oracle)
     with engine:
-        # Nothing scripted: two rows never ask the proposer, and the one that
-        # ends alone gets no drafts either - both decode plainly, together.
-        oracle.start([])
+        oracle.start({a[-1]: [ta], b[-1]: [tb]})
+        asked, cycles = oracle.calls, engine.speculator.cycles
+        sa, sb = submit_together(engine, requests)
+        oa, ob = collect(sa), collect(sb)
+        spec = engine.speculator.describe()
+    assert oracle.calls > asked
+    assert spec["cycles"] > cycles
+    assert_plain(engine, oa, ta, rows=2)
+    assert_plain(engine, ob, tb, rows=2)
+    assert spec["by_width"][2]["cycles"] > 1  # more than the warm-up's
+    if bit_exact(spec, rows=2):
+        assert not oracle.diverged
+
+
+def entry_of(engine, prompt, out):
+    entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
+    assert entry is not None and entry.length == len(prompt) + len(out)
+    return entry
+
+
+def assert_entry_holds_exactly(model, engine, prompt, out):
+    """The stored caches of a finished row cover prompt + emitted tokens and
+    nothing else: attention at that length, the recurrent state the one a
+    fresh prefill of the same tokens builds."""
+    entry = entry_of(engine, prompt, out)
+    attention = [c for c in entry.cache if hasattr(c, "offset")]
+    assert attention and all(c.offset == entry.length for c in attention)
+    fresh = model.make_cache()
+    mx.eval(model(mx.array([prompt + out]), cache=fresh))
+    recurrent = [
+        (got, want)
+        for got, want in zip(entry.cache, fresh, strict=True)
+        if isinstance(want, ArraysCache)
+    ]
+    assert recurrent
+    for got, want in recurrent:
+        for g, w in zip(got.cache, want.cache, strict=True):
+            assert mx.allclose(g, w, atol=1e-4, rtol=1e-3)
+
+
+def test_ragged_acceptance_across_rows_keeps_every_cache_exact():
+    """Three rows, one never drafted right, one always, one in a ragged
+    mix: the rows keep different counts of the same block, and each row's
+    caches end up with exactly its own tokens."""
+    model = tiny_qwen35()
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    n = 20
+    requests = [GenerationRequest(p, max_tokens=n) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    oracle.row_plans = {
+        13: lambda call: 0,
+        17: lambda call: 3,
+        8: lambda call: [0, 3, 1, 2, 0, 1][call % 6],
+    }
+    engine = run_speculative(model, oracle, prompt_concurrency=3)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
         asked = oracle.calls
-        sa = engine.submit(GenerationRequest(a, max_tokens=10))
-        sb = engine.submit(GenerationRequest(b, max_tokens=10))
-        assert collect(sa) == ta and collect(sb) == tb
-        assert oracle.calls == asked
-    assert engine.speculator.describe()["plain_steps"] > 0
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        spec = engine.speculator.describe()
+    assert oracle.calls > asked
+    assert spec["by_width"][3]["cycles"] > 0
+    # The warm-up probes one and two rows; three is this test's own.
+    probes = {3: width_check(model, KVPolicy(), [1], 4, rows=3)}
+    for prompt, out, want in zip(prompts, outs, truth, strict=True):
+        assert_plain(engine, out, want, rows=3, probes=probes)
+        assert_entry_holds_exactly(model, engine, prompt, out)
+    # The rows did keep different counts: one accepted nothing, one a lot.
+    assert 0 < spec["accepted"] < spec["drafted"]
+
+
+def test_a_row_finishing_inside_a_batched_block_leaves_the_others_running():
+    """A stop token accepted mid-block ends its row there; the row beside
+    it goes on, with the caches of both exactly at their own tokens."""
+    model = tiny_qwen35()
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
+    ta = plain_transcript(model, a, 12)
+    stop = ta[5]
+    requests = [
+        GenerationRequest(a, max_tokens=12, stop_sequences=[[stop]]),
+        GenerationRequest(b, max_tokens=24),
+    ]
+    ea, eb = plain_rows(model, requests)
+    assert ea[-1].finish_reason == "stop" and len(ea) < len(eb)
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        oracle.start({a[-1]: [tokens_of(ea)], b[-1]: [tokens_of(eb)]})
+        sa, sb = submit_together(engine, requests)
+        ga, gb = list(sa), list(sb)
+        spec = engine.speculator.describe()
+    # The row that stops was asked for drafts beside the other.
+    assert oracle.asked.count(oracle.uid_of(a[-1])) > 0
+    assert spec["cycles"] > before["cycles"] + 2
+    assert ga[-1].finish_reason == "stop" and gb[-1].finish_reason == "length"
+    assert_plain(engine, tokens_of(ga), tokens_of(ea), rows=2)
+    assert_plain(engine, tokens_of(gb), tokens_of(eb), rows=2)
+    for width in (1, 2):
+        assert spec["by_width"][width]["cycles"] > before["by_width"][width]["cycles"]
+    assert_entry_holds_exactly(model, engine, a, tokens_of(ga))
+    assert_entry_holds_exactly(model, engine, b, tokens_of(gb))
+
+
+def test_a_row_joining_a_speculating_batch_gets_its_own_cycles():
+    model = tiny_qwen35()
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17, 21]
+    ta, tb = plain_transcript(model, a, 48), plain_transcript(model, b, 12)
+    oracle = OracleProposer(lambda call: [3, 1, 0, 2][call % 4])
+    engine = run_speculative(model, oracle)
+    with engine:
+        oracle.start({a[-1]: [ta], b[-1]: [tb]})
+        before = engine.speculator.describe()
+        sa = engine.submit(GenerationRequest(a, max_tokens=48))
+        first = [sa.next_event().token for _ in range(3)]
+        sb = engine.submit(GenerationRequest(b, max_tokens=12))
+        ob = collect(sb)
+        oa = first + collect(sa)
+        spec = engine.speculator.describe()
+        assert engine.alive
+    # The newcomer was asked for drafts while the first row was running.
+    assert oracle.asked.count(oracle.uid_of(b[-1])) > 0
+    assert spec["by_width"][2]["cycles"] > before["by_width"][2]["cycles"]
+    assert_plain(engine, oa, ta, rows=2)
+    assert_plain(engine, ob, tb, rows=2)
+    assert_entry_holds_exactly(model, engine, b, ob)
 
 
 class FixedDraftProposer:
@@ -301,6 +544,283 @@ class FixedDraftProposer:
 
     def start(self, seq):
         pass
+
+
+class UncappedDraftProposer(FixedDraftProposer):
+    """Hands out all its drafts, whatever depth the cycle asks for."""
+
+    def propose(self, uid, hidden, token, choose=None, depth=None):
+        return mx.array(self.drafts, dtype=mx.uint32)
+
+
+class AloneOnlyProposer(FixedDraftProposer):
+    """Drafts for a row alone and nothing while two rows are alive."""
+
+    def __init__(self, drafts):
+        super().__init__(drafts)
+        self.live = set()
+
+    def propose(self, uid, hidden, token, choose=None, depth=None):
+        if len(self.live) > 1:
+            return mx.array([], dtype=mx.uint32)
+        return super().propose(uid, hidden, token, choose, depth)
+
+    def follow(self, uid, hidden, token):
+        if hidden is None:
+            self.live.add(uid)
+
+    def drop(self, uid):
+        self.live.discard(uid)
+
+
+def cycles_at(spec: dict, width: int) -> int:
+    return (spec.get("by_width") or {}).get(width, {}).get("cycles", 0)
+
+
+def test_a_draft_longer_than_k_widens_the_block():
+    """A proposer may hand out more drafts than the regulator asked for:
+    the block takes them all, and the acceptance table keeps its cap."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    truth = plain_transcript(model, prompt, n)
+    proposer = UncappedDraftProposer(truth[1:9])
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
+        spec = engine.speculator.describe()
+    assert_plain(engine, out, truth)
+    cycles = spec["cycles"] - before["cycles"]
+    assert cycles > 0 and spec["drafted"] - before["drafted"] == 8 * cycles
+    if bit_exact(spec):
+        # The first cycle starts on the transcript's first token: all eight hold.
+        assert spec["accepted"] - before["accepted"] >= 8
+    assert 8 in spec["regulator"]["cost_ms"]["cycle"][1]
+    assert len(spec["regulator"]["acceptance_by_position"]) == 3
+
+
+@pytest.mark.parametrize("settings", [{}, {"prompt_concurrency": 1}])
+def test_warm_up_runs_a_two_row_cycle_then_resets(settings):
+    """A batch can form (also where prompts prefill one at a time): the
+    warm-up runs a cycle over two rows, and the regulator starts over."""
+    engine = run_speculative(tiny_qwen35(), OracleProposer(lambda call: 3), **settings)
+    with engine:
+        spec = engine.speculator.describe()
+    assert cycles_at(spec, 2) >= 1
+    assert spec["regulator"]["cost_ms"] == {"plain": {}, "cycle": {}}
+    assert set(spec["exact"]["rows"]) == {1, 2}
+    assert set(spec["exact"]["rows"][2]) >= {"packed", "masked"}
+    assert "reason" not in spec["exact"]
+
+
+def test_a_proposer_silent_at_two_rows_fails_the_warm_up():
+    engine = Engine(
+        tiny_qwen35(), proposer=AloneOnlyProposer([1, 2, 3]), max_draft_tokens=3
+    )
+    engine.warmup_tokens = [1]
+    with pytest.raises(EngineDead, match="at two rows"):
+        engine.start()
+
+
+@pytest.mark.parametrize(
+    "settings,probed,why",
+    [
+        (dict(decode_concurrency=1, prompt_concurrency=1), {1}, "holds one row"),
+        (dict(exact_verify="positions"), {1, 2}, "one row at a time"),
+    ],
+)
+def test_a_start_that_never_cycles_at_two_rows_says_why(settings, probed, why):
+    """One row at a time by configuration is a valid start: no two-row
+    cycle is asked of the warm-up, and health names the reason."""
+    engine = run_speculative(tiny_qwen35(), OracleProposer(lambda call: 3), **settings)
+    with engine:
+        spec = engine.speculator.describe()
+    assert spec["cycles"] >= 1 and cycles_at(spec, 2) == 0
+    assert why in (spec["exact"].get("reason") or "")
+    assert set(spec["exact"]["rows"]) == probed
+
+
+def test_positions_mode_decodes_plainly_beside_another_row():
+    model = tiny_qwen35()
+    a, b, requests = two_rows(12)
+    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
+    solo = plain_transcript(model, a, 12)
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle, exact_verify="positions")
+    with engine:
+        oracle.start({a[-1]: [ta], b[-1]: [tb]})
+        sa, sb = submit_together(engine, requests)
+        oa, ob = collect(sa), collect(sb)
+        spec = engine.speculator.describe()
+        widths = spec.get("by_width") or {}
+        assert widths.get(2, {}).get("plain_steps", 0) > 0
+        assert widths[2]["cycles"] == 0
+        assert "one row at a time" in widths[2]["reason"]
+        assert oa == ta and ob == tb
+        # Alone, the row cycles.
+        oracle.start(solo)
+        out = collect(engine.submit(GenerationRequest(a, max_tokens=12)))
+        after = engine.speculator.describe()
+    assert out == solo
+    assert cycles_at(after, 1) > cycles_at(spec, 1)
+
+
+@pytest.mark.parametrize("equal", [False, True])
+def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatch):
+    """`kernels` promises the plain tokens: it cycles in a batch only where
+    its width check held at two rows too, and decodes a batch plainly
+    where it did not - with the reason in health."""
+    from mlx_beam.engine import core
+
+    real = core.width_check
+
+    def probe(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs.get("exact"):
+            held = equal or kwargs.get("rows", 1) == 1
+            result.update(
+                block_equals_positions=held, max_abs_logit_diff=0.0 if held else 1.0
+            )
+        return result
+
+    monkeypatch.setattr(core, "width_check", probe)
+    model = tiny_qwen35()
+    a, b, requests = two_rows()
+    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle, exact_verify="kernels")
+    with engine:
+        start = engine.speculator.describe()
+        oracle.start({a[-1]: [ta], b[-1]: [tb]})
+        sa, sb = submit_together(engine, requests)
+        oa, ob = collect(sa), collect(sb)
+        spec = engine.speculator.describe()
+    assert start["mode"] == "kernels"
+    two = (start["exact"].get("rows") or {}).get(2)
+    assert two is not None and two["block_equals_positions"] is equal
+    assert len(oa) == len(ta) and len(ob) == len(tb)
+    if equal:
+        assert cycles_at(spec, 2) > cycles_at(start, 2) >= 1
+        assert "reason" not in spec["exact"]
+    else:
+        assert cycles_at(spec, 2) == 0 and spec["by_width"][2]["plain_steps"] > 0
+        assert "two rows" in spec["exact"]["reason"]
+        assert "two rows" in spec["by_width"][2]["reason"]
+        assert oa == ta and ob == tb
+
+
+def budget_that_arms(model, prompt, n):
+    """A request whose seeded reasoning block is cut at its budget: for a
+    stretch before the forced close the row may not draft."""
+    free = plain_transcript(model, prompt, n)
+    start, end = [t for t in range(63, 0, -1) if t not in free][:2]
+    limits = ReasoningLimits((start,), (end,), (end,), seeded=True, max_tokens=9)
+    return GenerationRequest(prompt, max_tokens=n, reasoning=limits)
+
+
+def test_a_budget_that_could_arm_decodes_plainly_inside_the_block():
+    """Two rows, one with a budget about to arm: that row is not asked for
+    drafts and commits one token per block, the other speculates on; tokens
+    and flags of both are the plain run's."""
+    model = tiny_qwen35()
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
+    inert = ReasoningLimits(start=(40,), end=(41,), close=(41,), max_tokens=64)
+    requests = [
+        GenerationRequest(a, max_tokens=24, reasoning=inert),
+        budget_that_arms(model, b, 24),
+    ]
+    ea, eb = plain_rows(model, requests)
+    assert eb[-1].thinking_truncated
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        oracle.start({a[-1]: [tokens_of(ea)], b[-1]: [tokens_of(eb)]})
+        sa, sb = submit_together(engine, requests)
+        ga, gb = list(sa), list(sb)
+        spec = engine.speculator.describe()
+    ua, ub = oracle.uid_of(a[-1]), oracle.uid_of(b[-1])
+    assert oracle.asked.count(ua) > 0
+    together = cycles_at(spec, 2) - cycles_at(before, 2)
+    # The budget row sat out cycles the other row ran, and its pairs came
+    # through `follow` there.
+    assert 0 < oracle.asked.count(ub) and together > 0
+    assert oracle.followed.count(ub) - 1 >= 3
+    assert oracle.pairs(ua) == len(ga) and oracle.pairs(ub) == len(gb)
+    assert len(ga) == len(ea) and len(gb) == len(eb)
+    if bit_exact(spec, rows=2):
+        assert _flags(ga) == _flags(ea) and _flags(gb) == _flags(eb)
+
+
+def test_an_empty_draft_and_an_ineligible_row_feed_the_history_once():
+    """A row that was not asked and a row that drafted nothing both get
+    their pair through `follow`: in the block when another row drafted,
+    through the plain step when nobody did - never twice, never not."""
+    model = tiny_qwen35()
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
+    requests = [budget_that_arms(model, a, 24), GenerationRequest(b, max_tokens=24)]
+    ea, eb = plain_rows(model, requests)
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        # No script for the second row: asked, it drafts nothing.
+        oracle.start({a[-1]: [tokens_of(ea)]})
+        sa, sb = submit_together(engine, requests)
+        ga, gb = list(sa), list(sb)
+        spec = engine.speculator.describe()
+    ua, ub = oracle.uid_of(a[-1]), oracle.uid_of(b[-1])
+    assert cycles_at(spec, 2) > cycles_at(before, 2)
+    assert oracle.asked.count(ub) > 0
+    # Nobody drafted while the budget row was held back: plain steps, beyond
+    # the one that starts the rows.
+    plain = spec["by_width"][2]["plain_steps"] - before["by_width"][2]["plain_steps"]
+    assert plain > 1
+    assert oracle.pairs(ua) == len(ga) and oracle.pairs(ub) == len(gb)
+    assert len(ga) == len(ea) and len(gb) == len(eb)
+    if bit_exact(spec, rows=2):
+        assert _flags(ga) == _flags(ea) and _flags(gb) == _flags(eb)
+
+
+def test_sampled_rows_in_a_batch_match_their_seeded_plain_transcripts():
+    """Each row draws under its own keys per position: two sampled rows in
+    one block commit what a plain run of the two commits, and each row's
+    position moves by its own accepted count."""
+    model = tiny_qwen35()
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
+    n = 24
+    requests = [
+        GenerationRequest(
+            p, max_tokens=n, sampling=SamplingParams(temperature=0.9, top_k=16, seed=s)
+        )
+        for p, s in ((a, 17), (b, 23))
+    ]
+    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
+    oracle = OracleProposer(lambda call: [0, 3, 1, 2][call % 4])
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        samplers, coupling = {}, engine.speculator.coupling
+        engine.speculator.coupling = lambda uid: samplers.setdefault(uid, coupling(uid))
+        oracle.start({a[-1]: [ta], b[-1]: [tb]})
+        asked, accepted = oracle.calls, engine.speculator.accepted
+        sa, sb = submit_together(engine, requests)
+        oa, ob = collect(sa), collect(sb)
+        spec = engine.speculator.describe()
+    assert oracle.calls > asked
+    assert_plain(engine, oa, ta, rows=2)
+    assert_plain(engine, ob, tb, rows=2)
+    assert spec["accepted"] > accepted
+    for prompt, out in ((a, oa), (b, ob)):
+        # One draw per token and the one after; a cut inside a block leaves
+        # the draws of the dropped drafts counted.
+        position = samplers[oracle.uid_of(prompt[-1])].position
+        assert len(out) + 1 <= position <= len(out) + 1 + 3
 
 
 SAMPLED = SamplingParams(temperature=0.9, top_k=16, seed=17)
@@ -1028,26 +1548,63 @@ def test_boundary_checkpoint_carries_the_head_and_a_prefix_hit_resumes_it(tmp_pa
         assert proposer.describe()["histories_restored"] == 1
 
 
-def test_head_history_survives_plain_steps_beside_another_row(tmp_path):
-    """Two rows decode plainly (no verify beside another row); the pairs
-    they go through are queued and the histories are whole at the end."""
+def assert_head_histories_whole(engine, rows):
+    for prompt, out in rows:
+        entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
+        keys, _, tail = entry.checkpoints[len(prompt) + len(out)][HEAD]
+        assert keys.shape[2] == len(prompt) + len(out) - 1 and tail is not None
+
+
+def test_head_histories_stay_whole_across_batched_cycles(tmp_path):
+    """Two rows speculate together: every cycle hands each row's head the
+    pairs that row confirmed, and both histories are whole at the end."""
     model = tiny_qwen35()
-    a, b = [3, 7, 11, 13], [5, 9, 13, 17, 21]
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
     engine, proposer = head_engine(tmp_path, model)
     with engine:
-        sa = engine.submit(GenerationRequest(a, max_tokens=8))
-        sb = engine.submit(GenerationRequest(b, max_tokens=8))
+        before = engine.speculator.describe()
+        primed = proposer.describe()["primed_pairs"]
+        requests = [GenerationRequest(p, max_tokens=8) for p in (a, b)]
+        sa, sb = submit_together(engine, requests)
         oa, ob = collect(sa), collect(sb)
-        for prompt, out in ((a, oa), (b, ob)):
-            entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
-            keys, _, tail = entry.checkpoints[len(prompt) + len(out)][HEAD]
-            assert keys.shape[2] == len(prompt) + len(out) - 1 and tail is not None
+        spec = engine.speculator.describe()
+        assert cycles_at(spec, 2) > cycles_at(before, 2)
+        # The prefill primes what it primes for a row alone.
+        assert proposer.describe()["primed_pairs"] - primed == len(a) + len(b) - 4
+        assert_head_histories_whole(engine, ((a, oa), (b, ob)))
+
+
+def test_head_histories_stay_whole_beside_a_row_that_may_not_draft(tmp_path):
+    """A row that is not asked gets its pair through `follow` inside the
+    block: its head history has no gap and no pair twice."""
+    model = tiny_qwen35()
+    a, b = [3, 7, 11, 13], [5, 9, 13, 17]
+    requests = [GenerationRequest(a, max_tokens=24), budget_that_arms(model, b, 24)]
+    engine, proposer = head_engine(tmp_path, model)
+    with engine:
+        before = engine.speculator.describe()
+        asked, propose = [], proposer.propose
+        proposer.propose = lambda uid, *a, **k: asked.append(uid) or propose(
+            uid, *a, **k
+        )
+        sa, sb = submit_together(engine, requests)
+        oa, ob = collect(sa), collect(sb)
+        spec = engine.speculator.describe()
+        assert cycles_at(spec, 2) > cycles_at(before, 2)
+        # More rows went through blocks than were asked for drafts.
+        blocks = sum(
+            width * (spec["by_width"][width]["cycles"] - cycles_at(before, width))
+            for width in spec["by_width"]
+        )
+        assert len(asked) < blocks
+        assert_head_histories_whole(engine, ((a, oa), (b, ob)))
 
 
 def test_history_window_and_queue_cap(tmp_path, monkeypatch):
     """A prompt longer than the window is primed from its last positions
-    on, as a fresh head that saw only those; a queue past its cap restarts
-    the history from the queue alone."""
+    on, as a fresh head that saw only those; a queue past its cap goes into
+    the head as it fills. The queue only grows over plain steps: the second
+    part holds the regulator at depth 0."""
     from mlx_beam.engine import proposer as proposer_mod
 
     monkeypatch.setattr(proposer_mod, "HEAD_HISTORY", 4)
@@ -1066,12 +1623,13 @@ def test_history_window_and_queue_cap(tmp_path, monkeypatch):
     (tmp_path / "second").mkdir()
     engine, proposer = head_engine(tmp_path / "second", model)
     with engine:
+        engine.speculator.regulator.fixed = 0
         sa = engine.submit(GenerationRequest([3, 7, 11], max_tokens=8))
         sb = engine.submit(GenerationRequest([5, 9, 13], max_tokens=8))
         oa, _ = collect(sa), collect(sb)
         entry = engine.prefix_store._trie.get(engine.model_key, [3, 7, 11] + oa)
         keys, _, _ = entry.checkpoints[3 + len(oa)][HEAD]
-        # Two rows decode plainly, the queue fills past the cap and goes
+        # The rows decode plainly, the queue fills past the cap and goes
         # into the head as it fills: the history stays whole (the prompt's
         # pairs and every plain step's), nothing pending, nothing dropped.
         assert keys.shape[2] == 3 + len(oa) - 1
@@ -1316,6 +1874,108 @@ def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, ke
             assert mx.array_equal(got, want)
 
 
+ROW_WISE = (
+    "conv_input",
+    "state",
+    "q",
+    "k",
+    "v",
+    "a",
+    "b",
+    "mask",
+    "hidden",
+    "B",
+    "C",
+    "dt",
+)
+
+
+def stash_of_rows(stash: dict, rows: list[int]) -> dict:
+    """The stash a forward over just `rows` of the batch would have left."""
+    index = mx.array(rows)
+    return {
+        name: value[index] if name in ROW_WISE and value is not None else value
+        for name, value in stash.items()
+    }
+
+
+def verify_rows(layer, x, keep: list[int], masked: bool):
+    """Five tokens of prefill, a four-token verify over one row per entry
+    of `keep`, rolled back to that row's count: the cache, the stash it
+    rolled back from and the state the verify's forward left. `masked`
+    runs the layer the way a batch prefilled together does - with a mask
+    array, all true in the decode."""
+    rows = len(keep)
+    cache = ArraysCache(2, left_padding=[0] * rows) if masked else ArraysCache(2)
+    mx.eval(layer(x[:, :5], mask=cache.make_mask(5), cache=cache))
+    cache.stash = {}
+    mx.eval(layer(x[:, 5:], mask=cache.make_mask(4), cache=cache))
+    stash, forward = cache.stash, cache[1][:]
+    assert (stash["mask"] is not None) == masked
+    rollback_recurrent(cache, keep, 4)
+    cache.stash = None
+    mx.eval(*cache.cache)
+    return cache, stash, forward
+
+
+def assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward):
+    """Every row holds the state after its own count: the padding moved back
+    by the tokens taken away, the state bit-equal to the replay a batch of
+    only the rows with that count runs from the same stash, a row that kept
+    the block with the forward's own state, and each row close to a forward
+    of only its kept tokens (which rounds its projections at another width)."""
+    if masked:
+        assert cache.left_padding.tolist() == [-5 - e for e in keep]
+    else:
+        assert cache.left_padding is None
+    assert cache.lengths is None
+    for e in sorted(set(keep)):
+        rows = [i for i, n in enumerate(keep) if n == e]
+        group = ArraysCache(2)
+        group.stash = stash_of_rows(stash, rows)
+        rollback_recurrent(group, e, 4)
+        for got, want in zip(cache.cache, group.cache, strict=True):
+            assert mx.array_equal(got[mx.array(rows)], want), (e, rows)
+    for i, e in enumerate(keep):
+        if e == 4:
+            assert mx.array_equal(cache[1][i], forward[i])
+        plain = ArraysCache(2)
+        mx.eval(layer(x[i : i + 1, :5], mask=None, cache=plain))
+        mx.eval(layer(x[i : i + 1, 5 : 5 + e], mask=None, cache=plain))
+        for got, want in zip(cache.cache, plain.cache, strict=True):
+            g, w = got[i : i + 1].astype(mx.float32), want.astype(mx.float32)
+            assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), (i, e)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("keep", [[1, 3, 2], [4, 2, 2]])
+def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
+    """Rows of one verify that keep different counts: one call of the
+    recurrence over the block, each row masked past its count, leaves what
+    a call per group of equal counts leaves."""
+    layer = gdn_layer("qwen3_5", 32, mx.float32)
+    x = mx.random.normal((len(keep), 9, 32))
+    rolled = verify_rows(layer, x, keep, masked)
+    assert_rows_rolled_back(layer, x, keep, masked, *rolled)
+
+
+@pytest.mark.exactness
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
+@pytest.mark.parametrize("head_dim", [32, 128])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("masked", [False, True])
+def test_rollback_on_metal_rows_with_different_keeps(family, head_dim, dtype, masked):
+    """The per-row rollback through the Metal kernel: single rows, a group
+    of two and a row that kept the whole block, in both families."""
+    layer = gdn_layer(family, head_dim, dtype)
+    keep = [1, 3, 4, 3]
+    x = mx.random.normal((len(keep), 9, 32)).astype(dtype)
+    cache, stash, forward = verify_rows(layer, x, keep, masked)
+    assert stash["use_kernel"] and stash["k"].shape[-1] == head_dim
+    assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward)
+
+
 def test_the_trunk_head_reproduces_the_model_logits_or_is_refused():
     """The speculative batch decodes every row through the trunk's halves;
     a family that scales or softcaps its logits after the projection must
@@ -1417,6 +2077,28 @@ def test_mamba2_rollback_matches_a_shorter_forward(keep):
             assert mx.array_equal(got, want)
 
 
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("keep", [[1, 2], [4, 2, 2]])
+def test_mamba2_rollback_rows_with_different_keeps(keep, masked, monkeypatch):
+    """The Mamba-2 replay per row: one scan per group of rows with the same
+    count, none for a row that kept the whole block."""
+    from mlx_beam.engine import speculative
+
+    real, scans = speculative.ssm_update, []
+
+    def counted(*args, **kwargs):
+        scans.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(speculative, "ssm_update", counted)
+    layer = mamba2_layer()
+    x = mx.random.normal((len(keep), 9, 64))
+    rolled = verify_rows(layer, x, keep, masked)
+    assert rolled[1]["kind"] == "mamba2"
+    assert len(scans) == len(set(keep) - {4})
+    assert_rows_rolled_back(layer, x, keep, masked, *rolled)
+
+
 STASH_NAMES = {"hidden_states": "hidden"}
 
 
@@ -1512,6 +2194,116 @@ def test_window_rollback_matches_a_shorter_feed(keep, fill):
     )
 
 
+@pytest.mark.parametrize("fill", [3, 8, 13])
+def test_window_rollback_rows_with_different_keeps(fill):
+    """Two rows of one verify keep one and three tokens: each row's window
+    then holds what feeding only its kept tokens would have left - before
+    the ring is full, at the fill line, and rotated - and decodes on."""
+    mx.random.seed(7)
+    keep, window = [1, 3], 8
+    keys = mx.random.normal((2, 1, fill + 6, 4))
+    values = mx.random.normal((2, 1, fill + 6, 4))
+
+    def feed(cache, rows, lo, hi):
+        index = mx.array(rows)
+        cache.update_and_fetch(keys[index, :, lo:hi], values[index, :, lo:hi])
+
+    def step(cache, rows, starts):
+        """One token per row, each from its own position."""
+        cache.update_and_fetch(
+            *(
+                mx.concatenate(
+                    [
+                        t[r : r + 1, :, at : at + 1]
+                        for r, at in zip(rows, starts, strict=True)
+                    ]
+                )
+                for t in (keys, values)
+            )
+        )
+
+    spec = BatchRotatingKVCache(window, [0, 0])
+    plain = [BatchRotatingKVCache(window, [0]) for _ in range(2)]
+    for i in range(fill):  # one token at a time, the decode path
+        feed(spec, [0, 1], i, i + 1)
+        for r, c in enumerate(plain):
+            feed(c, [r], i, i + 1)
+    before = tuple(v[:] if isinstance(v, mx.array) else v for v in spec.state)
+    feed(spec, [0, 1], fill, fill + 4)  # the verify
+    rollback_window(spec, before, keep, 4)
+    for r, c in enumerate(plain):
+        feed(c, [r], fill, fill + keep[r])
+
+    def assert_windows(fed):
+        for r, c in enumerate(plain):
+            got, want = spec.extract(r), c.extract(0)
+            n = min(window, fill + keep[r] + fed)
+            assert got.offset == want.offset == fill + keep[r] + fed
+            assert mx.array_equal(got.keys[..., -n:, :], want.keys[..., -n:, :])
+            assert mx.array_equal(got.values[..., -n:, :], want.values[..., -n:, :])
+
+    assert_windows(0)
+    for fed in (1, 2):
+        step(spec, [0, 1], [fill + e + fed - 1 for e in keep])
+        for r, c in enumerate(plain):
+            step(c, [r], [fill + keep[r] + fed - 1])
+        assert_windows(fed)
+
+
+def same_entries(a, b) -> bool:
+    from mlx.utils import tree_flatten
+
+    fa, fb = tree_flatten(a.state), tree_flatten(b.state)
+    return (
+        a.offset == b.offset
+        and len(fa) == len(fb)
+        and all(
+            mx.array_equal(x, y).item() for (_, x), (_, y) in zip(fa, fb, strict=True)
+        )
+    )
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_attention_roll_rows_matches_a_trim_per_row(quantized, monkeypatch):
+    """An attention cache after a block that two rows keep one and three
+    tokens of: trimmed to the longer row, the shorter row moved right, so
+    each row holds exactly its kept tokens and the cache grew by the longer
+    count, not by the block. Equal counts trim and move nothing."""
+
+    def make(rows):
+        if quantized:
+            return BatchQuantizedKVCache([0] * rows, group_size=64, bits=8)
+        return BatchKVCache([0] * rows)
+
+    def rolled_back(keep):
+        cache = make(2)
+        cache.update_and_fetch(keys[..., :5, :], values[..., :5, :])
+        batch = object.__new__(SpeculativeGenerationBatch)
+        batch.prompt_cache, batch._window_states = [cache], {}
+        cache.update_and_fetch(keys[..., 5:, :], values[..., 5:, :])
+        batch._rollback(keep, 4)
+        return cache
+
+    mx.random.seed(11)
+    keys = mx.random.normal((2, 2, 9, 64))
+    values = mx.random.normal((2, 2, 9, 64))
+    keep = [1, 3]
+    cache = rolled_back(keep)
+    assert cache._idx == 5 + 3
+    assert cache.offset.tolist() == [6, 8] and cache.left_padding.tolist() == [2, 0]
+    for i, e in enumerate(keep):
+        alone = make(1)
+        alone.update_and_fetch(
+            keys[i : i + 1, :, : 5 + e], values[i : i + 1, :, : 5 + e]
+        )
+        assert same_entries(cache.extract(i), alone.extract(0))
+    moved = []
+    monkeypatch.setattr(type(cache), "finalize", lambda self: moved.append(1))
+    cache = rolled_back([2, 2])
+    assert moved == [] and cache._idx == 5 + 2
+    assert cache.offset.tolist() == [7, 7] and cache.left_padding.tolist() == [0, 0]
+
+
 # -- the exact verify: class swap, context, width check -----------------------
 
 
@@ -1562,6 +2354,41 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
     # that the two readings agree.
     assert isinstance(kernels["block_equals_positions"], bool)
     assert kernels["block_equals_positions"] == (kernels["max_abs_logit_diff"] == 0.0)
+
+
+def test_width_check_at_two_rows():
+    """At two rows the check holds the block to steps of two rows, on both
+    ways a batch comes to its caches: rows that were filled alone (the
+    recurrent layers run without a mask) and rows prefilled together (with
+    one)."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13, 17, 19, 23, 29]
+    one = width_check(model, KVPolicy(), prompt, 4)
+    two = width_check(model, KVPolicy(), prompt, 4, rows=2)
+    from mlx_beam.engine.speculative import probe_caches
+
+    fields = {"block_equals_positions", "max_abs_logit_diff", "argmax_equal"}
+    assert "rows" not in one
+    assert two["rows"] == 2 and two["width"] == 4 and two["path"] == "block"
+    ways = [two["packed"], two["masked"]]
+    for way in ways:
+        assert set(way) == fields
+        assert way["block_equals_positions"] == (way["max_abs_logit_diff"] == 0.0)
+    assert two["block_equals_positions"] == all(
+        w["block_equals_positions"] for w in ways
+    )
+    assert two["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
+    assert two["argmax_equal"]
+    if mx.default_device() == mx.cpu:
+        assert two["block_equals_positions"]
+
+    def recurrent(way):
+        caches = probe_caches(model, KVPolicy(), prompt, 2, way)
+        return [c for c in caches if isinstance(c, ArraysCache)]
+
+    assert recurrent("packed") and recurrent("masked")
+    assert all(c.make_mask(1) is None for c in recurrent("packed"))
+    assert all(c.make_mask(1) is not None for c in recurrent("masked"))
 
 
 TINY_DSA = dict(
