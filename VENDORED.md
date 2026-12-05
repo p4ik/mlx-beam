@@ -578,6 +578,18 @@ Tests: `test_qwen_literal_end_tag_in_a_value`,
 `test_qwen_parameter_tag_inside_a_value_is_refused_not_silently_split`,
 `test_qwen_text_between_parameters_is_an_error_not_dropped`.
 
+`string parameter` - `tool_parsers/qwen3_coder.py`, `_admits_string` and its
+call in `_convert_param_value`: since mlx-lm #1910 a parameter whose schema
+has no `type` key is read as JSON when its text is a list or an object. A
+schema that names its types inside `anyOf` or `oneOf` (what an optional
+string gives: string or null) or by an `enum` has no such key either, so a
+string argument that holds a JSON document arrived as an object, which the
+schema rules out. The text now stays a string when a branch of `anyOf` /
+`oneOf` is a string or the `enum` holds one; a schema that names no type at
+all keeps upstream's rule. Tests:
+`test_qwen_text_stays_a_string_where_the_schema_admits_one`,
+`test_qwen_parameter_without_any_type_is_read_as_json`.
+
 `byte pieces` - `tokenizer_utils.py`, `BytePieceStreamingDetokenizer` and
 `load`: a streaming detokenizer over the tokenizer's own byte pieces, chosen
 when the loaded tokenizer is transformers' `MistralCommonBackend` over a
