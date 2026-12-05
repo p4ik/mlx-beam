@@ -19,6 +19,7 @@ from mlx_beam._vendor.mlx_lm.models import (
     muse_spark,
     qwen3_5,
     qwen3_vl,
+    qwen4_exp,
 )
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
@@ -74,9 +75,46 @@ MUSE_SPARK = dict(
         moe_intermediate_size=32,
     ),
 )
+QWEN4_EXP = dict(
+    model_type="qwen4_exp",
+    text_config=dict(
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        rope_parameters={"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+        eos_token_id=1,
+        full_attention_interval=4,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        hc_count=4,
+        hc_lowrank=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=101,
+        ple_embed_dim=128,
+        ple_layer_ids=[2],
+    ),
+)
 # mlx-lm's multimodal wrappers keep the text model under `model.model`, the
 # head and the args on the wrapper; the vendored tree's own Granite Vision
-# view keeps the whole text model under `language_model`.
+# view keeps the whole text model under `language_model`; qwen4_exp's wrapper
+# holds its text model with no level between.
 WRAPPERS = {
     "qwen3_5": (qwen3_5, TINY_QWEN35_WRAPPED),
     "qwen3_vl": (qwen3_vl, dict(model_type="qwen3_vl", text_config=VL_CONFIG)),
@@ -88,6 +126,7 @@ WRAPPERS = {
     "mistral3": (mistral3, CLASSES["mistral3"]["cfg"]),
     "muse_glimmer": (muse_glimmer, CLASSES["muse_glimmer"]["cfg"]),
     "muse_spark": (muse_spark, MUSE_SPARK),
+    "qwen4_exp": (qwen4_exp, QWEN4_EXP),
     "granite4_vision": (
         granite4_vision,
         dict(
@@ -97,6 +136,7 @@ WRAPPERS = {
     ),
 }
 NESTED = ("granite4_vision",)
+DIRECT = ("qwen4_exp",)
 
 
 def wrapped(name, **text):
@@ -122,6 +162,9 @@ def test_a_wrapper_s_parts_are_found_and_its_trunk_gives_its_logits(name):
     if name in NESTED:
         assert owner is model.language_model and inner is owner.model
         assert args is owner.args
+    elif name in DIRECT:
+        assert owner is model and inner is model.model
+        assert args is model.args.text
     else:
         assert owner is model and inner is model.model.language_model
         # Muse Glimmer's wrapper has one args object for both.
@@ -130,6 +173,16 @@ def test_a_wrapper_s_parts_are_found_and_its_trunk_gives_its_logits(name):
     # read a hidden state of another width, the sizes would come back None.
     assert args.hidden_size == inner.embed_tokens.weight.shape[1]
     assert model_vocab_size(model) == inner.embed_tokens.weight.shape[0] == 64
+    check_head(model, [3, 7, 11, 13])
+    assert image_capabilities(model)["input_embeddings"]
+
+
+def test_a_wrapper_with_tied_embeddings_has_a_trunk():
+    # The flag sits on the text args; read off the wrapper's, the trunk
+    # looks for an lm_head the class does not build.
+    model = wrapped("qwen4_exp", tie_word_embeddings=True)
+    assert not hasattr(model, "lm_head")
+    assert text_model(model).args is model.args.text
     check_head(model, [3, 7, 11, 13])
     assert image_capabilities(model)["input_embeddings"]
 
