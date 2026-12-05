@@ -4,6 +4,7 @@ The reasoning, the answer and a tool call all sit behind a label - the
 channel or the recipient - and the text assembler routes by what the label
 says. The chat templates are the models' own (tests/fixtures/templates)."""
 
+import json
 import re
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
 from mlx_beam._vendor.mlx_lm.tool_parsers import atem, harmony
 from mlx_beam.api import chat
 from mlx_beam.api.reasoning import effort_capability
-from mlx_beam.api.text import TextAssembler, initial_state
+from mlx_beam.api.text import TextAssembler, ToolCallParser, initial_state
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.stub_tokenizer import StubDetokenizer
 from tests.test_thinking import Steps
@@ -480,6 +481,82 @@ def test_parsers_refuse_what_is_not_a_call():
         '<atem:parameter name="t">true</atem:parameter>\n</atem:invoke>'
     )
     assert out == {"name": "f", "arguments": {"v": {"a": 1}, "t": True}}
+
+
+def muse_checkpoint(root, **config):
+    """A tokenizer directory as a conversion writes it: a Muse vocabulary,
+    Muse Glimmer's own template, `config` added to tokenizer_config.json."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    words = ("<unk>", *MUSE_SPECIALS, "assistant", "to", "=", "self")
+    backend = Tokenizer(WordLevel({w: i for i, w in enumerate(words)}, "<unk>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    hf = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="<unk>", eos_token="<|eot|>"
+    )
+    hf.chat_template = (TEMPLATES / "muse-glimmer-30b.jinja").read_text()
+    hf.save_pretrained(root)
+    path = root / "tokenizer_config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **config}))
+    return root
+
+
+@pytest.mark.parametrize("named_by", ["the template", "the checkpoint", "the model"])
+def test_a_muse_vocabulary_parses_its_calls_with_atem(tmp_path, named_by):
+    """mlx-lm has a parser of its own for the ATEM block (`muse_spark`),
+    which reads every value as JSON. Its loader writes that name into a
+    conversion's tokenizer_config.json, and its Muse Spark model names it
+    as a default; either way a string argument that holds JSON text or a
+    number must come back as the model wrote it."""
+    if named_by == "the checkpoint":
+        tok = tu.load(muse_checkpoint(tmp_path, tool_parser_type="muse_spark"))
+    elif named_by == "the model":
+        from mlx_beam._vendor.mlx_lm.models.muse_spark import TOKENIZER_DEFAULTS
+
+        tok = tu.load(muse_checkpoint(tmp_path), defaults=TOKENIZER_DEFAULTS)
+    else:
+        tok = tu.load(muse_checkpoint(tmp_path))
+    assert tok.think_family == "muse" and tok.tool_call_via_label
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    ladder = ToolCallParser(
+        tok.tool_parser,
+        tools,
+        streaming=False,
+        start=tok.tool_call_start,
+        end=tok.tool_call_end,
+        dialect=tok.tool_parser_type,
+    )
+    contents = ('{"a": 1}', "[1, 2]", "1e3", "12345", "true", "\nline one\n")
+    read, repaired = {}, []
+    for content in contents:
+        block = (
+            '<atem:function_calls>\n<atem:invoke name="write_file">\n'
+            f'<atem:parameter name="content">{content}</atem:parameter>\n'
+            "</atem:invoke>\n</atem:function_calls>"
+        )
+        calls, _ = ladder([(block, True)])
+        # None: the block was no call for the ladder and went out as text.
+        read[content] = (
+            json.loads(calls[0]["function"]["arguments"])["content"] if calls else None
+        )
+        repaired += [content for call in calls if call.get("repair_actions")]
+    assert read == {content: content for content in contents}
+    assert not repaired
+    assert tok.tool_parser_type == "atem"
 
 
 def test_the_budget_asks_the_router_which_labels_are_reasoning():
