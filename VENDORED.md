@@ -227,8 +227,9 @@ Qwen3-VL's own text models `qwen3`/`qwen3_moe` as much as on Qwen3.5's -
 and Granite Vision's projected features ahead of its target layers); with
 the argument left out the loop is upstream's. The text models already
 took `input_embeddings` upstream; that is how the image features enter
-at the placeholder positions. Tests: `tests/test_vision_core.py` (Qwen3.5
-and Qwen3-VL's wrapper over `qwen3`).
+at the placeholder positions. Tests: `tests/test_vision_core.py` (Qwen3.5,
+and Qwen3-VL's wrapper over `qwen3` and over `qwen3_moe`:
+`test_qwen3_vl_wrapper_takes_deepstack_extras`).
 
 `input embeddings` - `models/muse_glimmer/model.py`,
 `MuseGlimmerTextModel` and `Model.__call__`: one keyword argument,
@@ -259,7 +260,9 @@ other both ways; the full layers stay causal, as upstream's
 `create_masks_for_vision_model` has it. A key before the chunk belongs to
 no block: the engine prefills a block whole (`PrimingPromptBatch`,
 `block_widths`). Tests: `tests/test_vision_core.py`
-(`test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids`).
+(`test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids`), and
+for the wrapper `tests/test_layout.py`
+(`test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model`).
 
 `block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
 decides
@@ -393,8 +396,9 @@ fills (`families/qwen3_vl.py`, `positions`, the reference's
 `get_rope_index` for images). The layout selector is an array on the
 attention module under a `_`-prefixed name: mlx keeps such attributes
 out of `parameters()`, so a strict `load_weights` does not miss it as a
-weight the checkpoint never had. Tests: `tests/test_mrope.py` (against
-transformers' `Qwen3VLTextRotaryEmbedding` when torch is installed),
+weight the checkpoint never had. Tests: `tests/test_mrope.py` (the dense
+and the MoE text model; against transformers'
+`Qwen3VLTextRotaryEmbedding` when torch is installed),
 `packages/mlx-beam-vision/tests/test_qwen3_vl.py`.
 
 `granite4_vision` - `models/granite4_vision.py`, ours (no upstream file):
