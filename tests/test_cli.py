@@ -492,6 +492,24 @@ def test_serve_flags_prompt_cache_dir(tmp_path):
     assert check.returncode == 0, check.stdout + check.stderr
 
 
+def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
+    # A checkout that moves over a new pin keeps its engine version until it
+    # is installed again; the model code that wrote the states is another.
+    from mlx_beam._vendor import mlx_lm as vendored
+    from mlx_beam.cli import cache_identity
+    from mlx_beam.engine import KVPolicy, persist
+
+    (tmp_path / "config.json").write_text('{"model_type": "x"}')
+
+    def ns():
+        identity = cache_identity(tmp_path, None, None)
+        return persist.namespace(persist.namespace_parts(identity, KVPolicy(), []))
+
+    first = ns()
+    monkeypatch.setattr(vendored, "UPSTREAM_COMMIT", "0" * 40)
+    assert ns() != first
+
+
 def test_the_model_identity_covers_shards_in_subfolders(tmp_path):
     """A tower shard in a subfolder, named by the index: rewriting it alone
     changes the model part of the identity, and with it the namespace."""
