@@ -1566,6 +1566,100 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
     assert kernels["block_equals_positions"] == (kernels["max_abs_logit_diff"] == 0.0)
 
 
+TINY_DSA = dict(
+    model_type="deepseek_v32",
+    vocab_size=128,
+    hidden_size=128,
+    intermediate_size=256,
+    moe_intermediate_size=256,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    n_routed_experts=4,
+    n_group=2,
+    topk_group=1,
+    num_experts_per_tok=2,
+    n_shared_experts=1,
+    kv_lora_rank=4,
+    q_lora_rank=4,
+    qk_rope_head_dim=32,
+    v_head_dim=16,
+    qk_nope_head_dim=32,
+    index_topk=8,
+    index_n_heads=4,
+    index_head_dim=32,
+    max_position_embeddings=4096,
+    sparse_prefill_min_context=0,
+)
+
+
+def tiny_dsa(**changed):
+    from mlx_beam._vendor.mlx_lm.models import deepseek_v32
+
+    mx.random.seed(5)
+    model = deepseek_v32.Model(deepseek_v32.ModelArgs.from_dict(TINY_DSA | changed))
+    mx.eval(model.parameters())
+    return model
+
+
+def kernels_mode_after_a_passing_probe(model, monkeypatch) -> dict:
+    """The speculative health of an engine asked for `kernels` whose warm-up
+    probe finds the kernels bit-equal, as a real checkpoint can."""
+    from mlx_beam.engine import core
+
+    real = core.width_check
+
+    def passing(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs.get("exact"):
+            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
+        return result
+
+    monkeypatch.setattr(core, "width_check", passing)
+    with run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    ) as engine:
+        return engine.health()["speculative"]
+
+
+def test_kernels_are_not_granted_where_a_block_can_leave_the_switch(monkeypatch):
+    """Past `index_topk` cached keys a block of a DSA model attends through
+    the sparse path, which never calls the function the exact switch sits
+    in. The warm-up probe has four cached tokens and cannot see that, so the
+    mode is refused by what the attention says of itself."""
+    from mlx_beam._vendor.mlx_lm.models import deepseek_v32
+    from mlx_beam.engine.exact import exact_forward
+
+    model = tiny_dsa()
+    real, calls = deepseek_v32.layers.scaled_dot_product_attention, []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(deepseek_v32.layers, "scaled_dot_product_attention", counted)
+    cache = model.make_cache()
+    mx.eval(model(mx.array([list(range(3, 27))]), cache=cache))
+    calls.clear()
+    with exact_forward():
+        mx.eval(model(mx.array([[5, 6, 7, 8]]), cache=cache))
+    assert calls == []
+    mx.eval(model(mx.array([[9]]), cache=cache))
+    assert len(calls) == TINY_DSA["num_hidden_layers"]
+
+    spec = kernels_mode_after_a_passing_probe(model, monkeypatch)
+    assert spec["mode"] == "block"
+    assert spec["exact"]["fallback"] == "block"
+    assert "sparse" in spec["exact"]["reason"]
+
+
+def test_kernels_are_granted_where_the_sparse_path_is_off(monkeypatch):
+    spec = kernels_mode_after_a_passing_probe(
+        tiny_dsa(sparse_prefill=False), monkeypatch
+    )
+    assert spec["mode"] == "kernels" and "fallback" not in spec["exact"]
+
+
 def test_positions_verify_stops_feeding_at_the_length_limit():
     """The per-position verify checks the row's limits on each token before
     it feeds the next: what the store gets is exactly what was emitted, no
