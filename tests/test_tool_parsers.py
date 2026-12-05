@@ -1,10 +1,16 @@
 """The vendored tool-call parsers on the shapes the models actually emit."""
 
 import copy
+import json
 
 import pytest
 
-from mlx_beam._vendor.mlx_lm.tool_parsers import mistral, qwen3_coder
+from mlx_beam._vendor.mlx_lm.tool_parsers import (
+    minimax_m2,
+    mistral,
+    pythonic,
+    qwen3_coder,
+)
 
 WRITE = [
     {
@@ -199,3 +205,59 @@ def test_qwen_parameter_without_any_type_is_read_as_json():
     tools = one_parameter({"anyOf": [{"type": "array"}, {"type": "null"}]})
     text = "<function=write><parameter=content>[1, 2]</parameter></function>"
     assert qwen3_coder.parse_tool_call(text, tools)["arguments"] == {"content": [1, 2]}
+
+
+def function(name, **properties):
+    parameters = {"type": "object", "properties": properties}
+    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+
+def through_the_ladder(module, tools, text, dialect):
+    from mlx_beam.api.text import ToolCallParser
+
+    ladder = ToolCallParser(
+        module.parse_tool_call,
+        tools,
+        streaming=False,
+        start=module.tool_call_start,
+        end=module.tool_call_end,
+        dialect=dialect,
+    )
+    calls, rest = ladder([(text, True)])
+    assert rest == []
+    return [
+        (c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls
+    ]
+
+
+def test_minimax_reads_the_value_of_a_parameter_that_may_be_null():
+    tools = [
+        function(
+            "note",
+            text={"type": ["string", "null"]},
+            n={"type": ["integer", "null"]},
+            who={"type": "string"},
+        )
+    ]
+
+    def read(name, value):
+        body = f'<invoke name="note">\n<parameter name="{name}">{value}</parameter>\n</invoke>'
+        return through_the_ladder(minimax_m2, tools, body, "minimax_m2")
+
+    assert read("text", "hello") == [("note", {"text": "hello"})]
+    assert read("n", "7") == [("note", {"n": 7})]
+    assert read("text", "none") == [("note", {"text": None})]
+    # Where the schema has no null, the word is the value.
+    assert read("who", "none") == [("note", {"who": "none"})]
+
+
+def test_pythonic_reads_every_call_of_a_list():
+    tools = [
+        function("weather", city={"type": "string"}),
+        function("clock", zone={"type": "string"}),
+    ]
+    text = '[weather(city="Paris, France"), clock(zone="CET")]'
+    assert through_the_ladder(pythonic, tools, text, "pythonic") == [
+        ("weather", {"city": "Paris, France"}),
+        ("clock", {"zone": "CET"}),
+    ]

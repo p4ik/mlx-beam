@@ -823,6 +823,46 @@ def word_tokenizer(marks=(), template=None):
     return TokenizerWrapper(hf)
 
 
+def test_a_past_tool_call_renders_through_the_deepseek_renderer():
+    # The API hands the arguments of a past call to a renderer as a mapping,
+    # and this renderer is Python: it takes no variable it does not know.
+    from mlx_beam._vendor.mlx_lm.chat_templates import deepseek_v32
+
+    class Rendered:
+        has_chat_template = has_tool_calling = True
+        has_thinking = False
+        chat_template = think_start = think_end = None
+        tool_call_start = tool_call_end = None
+        structural_markers = ()
+
+        def apply_chat_template(self, messages, tokenize=True, **kwargs):
+            self.text = deepseek_v32.apply_chat_template(messages, **kwargs)
+            return list(range(len(self.text)))
+
+    call = {"name": "weather", "arguments": '{"city": "Paris"}'}
+    body = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": call}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "sun"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "weather", "parameters": {"type": "object"}},
+            }
+        ],
+        "chat_template_kwargs": {"not_a_variable": 1},
+    }
+    tok = Rendered()
+    assert chat.build_prompt(tok, chat.parse_chat_request(body, "m"))
+    assert "weather" in tok.text and "Paris" in tok.text and "sun" in tok.text
+
+
 def prompt_for(tok, **fields):
     body = {"messages": [{"role": "user", "content": "hi"}], **fields}
     return chat.build_prompt(tok, chat.parse_chat_request(body, "m"))
