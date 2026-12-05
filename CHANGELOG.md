@@ -53,9 +53,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     reads.
   - Gated delta models (`qwen3_5`, `qwen3_5_moe`, `qwen3_next`): the
     logits are not bit-identical to those under the old pin. mlx-lm #1896
-    scales the epsilon of the query and key normalisation; the largest
-    difference was 1.7e-4 in float32 and 6.3e-3 in float16, with the same
-    most likely token at every position.
+    scales the epsilon of the query and key normalisation; on tiny
+    random-weight models of `qwen3_next` and `qwen3_5` the difference was
+    of the order of 1e-4 in float32 and 1e-2 in float16, with the same most
+    likely token at every position.
   - `mistral3` with a Mistral text model: the context length is 131072
     when the checkpoint's text config names none, where it was unknown.
     `/health` reports it, a request that does not fit is refused and a
@@ -80,10 +81,30 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     and `/health` reports the switch as `template`. With `<think>` in the
     vocabulary such a template had no switch, and a request with thinking
     off was refused; it is answered now.
-  - Qwen's XML tool calls: a parameter whose schema names no type is read
-    as JSON when its text is a list or an object; it stayed a string.
+  - Qwen's XML tool calls: a parameter whose schema names no type at all
+    is read as JSON when its text is a list or an object; it stayed a
+    string. A parameter whose schema admits a string - `type` string, a
+    string branch in `anyOf` or `oneOf`, or an `enum` with a string value -
+    stays a string, as before.
+  - A checkpoint that names no tool parser gets `pythonic` when its
+    vocabulary holds `<|tool_call_start|>` and `<|tool_call_end|>` and its
+    chat template names neither, and `minicpm5` when its template writes
+    `<function name="` and `<param name="`. Such a checkpoint had no
+    parser, and its calls were answer text.
   - XTC without a seed draws once per row, where one draw decided for
     every row of a batch step.
+  - Top-p sums the probabilities in float32 for every logit type. For a
+    model whose logits are bfloat16 or float16 the kept set can differ by
+    a few tokens at the cut, so a seeded answer can differ from the one
+    the old pin gave: at top_p 0.95 the set differed in 71 of 200 random
+    rows of 257 bfloat16 logits and in 9 of 200 float16 rows, in no
+    float32 row (2026-12-05, M4 Pro).
+  - `--exact-verify kernels` is not kept for a model whose attention has a
+    sparse path switched on (`deepseek_v32`, `glm_moe_dsa`): from a context
+    length on, mlx-lm now runs a block of such a model outside the
+    attention function the exact kernels replace, and the warm-up prompt
+    is too short to show it. The engine falls back to the plain block
+    verify at start, and `/health.speculative.exact` names the reason.
 
 ### Fixed
 - A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
@@ -93,6 +114,20 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   tool's schema, as for a checkpoint without the name. mlx-lm's own parser
   reads every value as JSON, which changes a string argument that holds a
   number and fails one that holds JSON text.
+- MiniMax XML tool calls: a parameter whose schema allows null came out
+  as null whatever its text was, and the words `none` and `nil` became
+  null for a parameter that does not allow it, which failed the schema
+  and left the call in the answer text. `none` and `nil` are null only
+  where the schema allows null, and every other text keeps its value.
+- Pythonic tool calls (`[f(a=1), g(b=2)]`): a list of several calls was
+  read as one call that carried the arguments of all of them. Every call
+  is read.
+- A conversation with a past tool call was refused with "the chat
+  template rejected the messages" for a checkpoint rendered by mlx-lm's
+  DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
+  renderer read the arguments as JSON text, and the API hands them over
+  as an object. It takes both, and it ignores a `chat_template_kwargs`
+  name it does not know, where it refused the request.
 
 ## [0.1.0a12] - 2026-11-05
 
