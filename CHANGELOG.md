@@ -146,22 +146,26 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   could land inside the call (since 0.1.0a1; the count in
   `usage.reasoning_tokens` since 0.1.0a12). The opener now ends the block
   for the budget as it does for the text: nothing is forced inside a call,
-  the free token may open one, the count stops before the opener, and an
-  end marker outside a block (after such a call, or without an opener) is
-  cut like a stray marker - shown only when the reasoning is not routed
-  apart and the block's opener was shown; the raw completions endpoint
-  keeps it.
+  the free token may open one, the count stops at the opener (its last
+  token and the call are not counted), and an end marker outside a block
+  (after such a call, or without an opener) is cut like a stray marker -
+  shown only when the reasoning is not routed apart and the block's opener
+  was shown; the raw completions endpoint keeps it. A tool opener written
+  in place of a channel's label (Gemma 4) is a call too; before, the call
+  was not read, and without a budget the rest of the response was dropped.
 - A prompt that ends inside the head of a label (Harmony's
   `<|channel|>final` before `<|message|>`) was an open think block to the
   budget: the answer was counted as reasoning, closed by force under a
-  small budget, and refused at a budget of 0 or when the close did not
-  fit the answer's room (since 0.1.0a3 for the budget, 0.1.0a12 for the
-  count). The budget now starts in the head, pays nothing for the
-  prompt's part and judges it at its end as the API routes it: an
-  answer's or a tool's head opens no block and needs no room for a close;
+  small budget, and the request refused when the close did not fit what
+  it left (at a budget of 0) or the answer's reserve (since 0.1.0a3 for
+  the budget, 0.1.0a12 for the count). The budget now starts in the head,
+  pays nothing for the prompt's part and judges it at its end as the API
+  routes it: an answer's or a tool's head opens no block and needs no
+  room for a close;
   a head that means reasoning and leaves no room is closed at its end and
   counts what it holds - nothing when even that does not fit - like a
-  channel or recipient the budget could not mask.
+  channel or recipient the budget could not mask; the room such a request
+  must leave is the label's end and the close.
 - Text the automaton held back before a label's opener (a `<` before
   `<|channel|>` or ` to=`) was folded into the label: `analysis` read
   `<analysis`, the think block came out as the answer, Muse's `self` as a
