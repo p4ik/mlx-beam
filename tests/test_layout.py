@@ -211,6 +211,24 @@ def test_the_context_length_comes_from_the_text_args_of_a_wrapper():
     assert length and model_context_length(model) == length
 
 
+def test_a_mistral_text_model_that_names_no_length_has_the_family_s(caplog):
+    from mlx_beam.engine import ContextTooLong
+
+    cfg = CLASSES["mistral3"]["cfg"]
+    assert "max_position_embeddings" not in cfg["text_config"]
+    model = mistral3.Model(mistral3.ModelArgs.from_dict(cfg))
+    mx.eval(model.parameters())
+    assert model_context_length(model) == 131072
+    with caplog.at_level("WARNING", logger="mlx_beam"):
+        engine = Engine(model, max_context=200000)
+    assert engine.max_context == 131072
+    assert "max_context 200000 is above the model's 131072" in caplog.text
+    with engine:
+        assert engine.health()["max_context"] == 131072
+        with pytest.raises(ContextTooLong):
+            engine.submit(GenerationRequest([3] * 131072, max_tokens=1))
+
+
 def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
     """Who calls the wrapper gets the image-block mask as who calls the text
     model: the trunk's logits with the ids, and others than without them."""
