@@ -166,7 +166,8 @@ def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
     }
 
 
-def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
+def vendor_tool():
+    """`tools/vendor_diff.py` as a module, and the mlx-lm part of its config."""
     import importlib.util
     import tomllib
 
@@ -177,18 +178,37 @@ def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
     part = tomllib.loads((tools / "vendor.toml").read_text())["parts"]["mlx-lm"]
+    return tool, part
+
+
+def test_the_package_names_the_commit_the_vendor_tool_compares_with():
+    assert vendored.UPSTREAM_COMMIT == vendor_tool()[1]["commit"]
+
+
+def test_the_commit_clock_counts_under_the_included_directories(tmp_path):
+    # A new model is a new directory: no file of the pin is touched.
+    tool, part = vendor_tool()
+    paths = tool.clock_paths(part, {}, tmp_path)
+    assert "mlx_lm/models" in paths and "mlx_lm/generate.py" in paths
+    files = {Path("a.py"): tmp_path / "mlx_vlm" / "models" / "a.py"}
+    assert tool.clock_paths({}, files, tmp_path) == ["mlx_vlm/models/a.py"]
+
+
+def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
+    tool, part = vendor_tool()
     upstream = (
         "from mlx_lm.models.cache import KVCache\n"
         "def load(name):\n"
         "    from mlx_lm.layers import attention\n"
         '    a = importlib.import_module(f"mlx_lm.models.{name}")\n'
         '    b = importlib.import_module("mlx_lm.tuner")\n'
+        '    c = importlib.import_module(\n        f"mlx_lm.models.{name}"\n    )\n'
         '    return "from mlx_lm import load, generate"\n'
     )
     carried = tool.rewritten(part, "models/x.py", upstream.encode()).decode()
     (tmp_path / "x.py").write_text(carried)
     assert top_level_imports(tmp_path) == []
-    assert carried.count("mlx_beam._vendor.mlx_lm.") == 4
+    assert carried.count("mlx_beam._vendor.mlx_lm.") == 5
     # A model card's sample code names the package its reader installs.
     assert '"from mlx_lm import load, generate"' in carried
     template = tool.rewritten(part, "chat_templates/x.jinja", upstream.encode())

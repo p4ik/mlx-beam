@@ -15,7 +15,7 @@ difference must be listed here). Updating a part is its own commit
 | Upstream version string | none in the tree (setuptools-scm since mlx-lm #1916); `__init__.py` carries the last tag before the commit, 0.32.2 |
 | License | MIT, `mlx_beam/_vendor/mlx_lm/LICENSE` |
 | Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `layers/`, `kernels/`, `processors/`, `tool_parsers/`, `chat_templates/` |
-| Left out | the CLIs (`chat`, `generate`, `server`, `convert`, `manage`, ...), the second server (`server_v2/`), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
+| Left out | the other CLIs (`chat`, `server`, `convert`, `manage`, ...; `generate.py` is taken with its `main`), the second server (`server_v2/`), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
 | Next check | monthly against `main`; earlier when one of mlx-lm #990 (native MTP speculative decoding), #1821 (a trimmable `ArraysCache`), #2135 (new cache API), #2140 or #2141 (Qwen4 MoE, then its image input) merges - all five open on 2026-12-05. #1872 left the list: closed without a merge |
 
 Why a commit from `main` and not the 0.32.2 release: the release

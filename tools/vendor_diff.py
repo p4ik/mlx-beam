@@ -119,6 +119,14 @@ def pin_label(part):
     return part["commit"][:12] if "repo" in part else f"wheel {part['version']}"
 
 
+def clock_paths(part, upstream, tmp):
+    """The paths a re-vendoring takes from: the include entries, so that a
+    commit which only adds a file under one of them counts."""
+    if "include" in part:
+        return [f"{part['upstream_subdir']}/{entry}" for entry in part["include"]]
+    return [str(f.relative_to(tmp)) for f in upstream.values()]
+
+
 def clock(name, part, upstream, tmp):
     """How far a git upstream moved since the pin: days since the pinned
     commit, and commits since it that touched the vendored files (the
@@ -127,7 +135,7 @@ def clock(name, part, upstream, tmp):
     git("fetch", "-q", "--depth", "200", "origin", head, cwd=tmp)
     pinned_at = int(git("log", "-1", "--format=%ct", part["commit"], cwd=tmp).strip())
     days = (time.time() - pinned_at) / 86400
-    paths = [str(f.relative_to(tmp)) for f in upstream.values()]
+    paths = clock_paths(part, upstream, tmp)
     touched = git(
         "rev-list", "--count", f"{part['commit']}..{head}", "--", *paths, cwd=tmp
     ).strip()

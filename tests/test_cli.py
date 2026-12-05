@@ -382,6 +382,27 @@ def test_package_files_names_what_the_default_download_misses(tmp_path):
     assert package_files(tmp_path / "nowhere") == []
 
 
+def test_a_download_makes_a_second_pass_for_the_package_files(tmp_path, monkeypatch):
+    import json
+
+    from mlx_beam._vendor.mlx_lm import utils
+
+    calls = []
+
+    def fake(repo, revision=None, allow_patterns=None):
+        calls.append((repo, revision, list(allow_patterns)))
+        config = {"mtp_file": "mtp/weights.safetensors"}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        return str(tmp_path)
+
+    monkeypatch.setattr(utils, "snapshot_download", fake)
+    assert utils._download("org/model", revision="r1") == tmp_path
+    assert calls == [
+        ("org/model", "r1", utils.DEFAULT_ALLOW_PATTERNS),
+        ("org/model", "r1", ["mtp/weights.safetensors"]),
+    ]
+
+
 def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
     """A typo in the template path, a draft flag that is not 'bundled', a
     default out of range, an occupied port: every one of them is exit 3

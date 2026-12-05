@@ -26,7 +26,7 @@ include = [
 # rules to upstream's text before it compares.
 rewrite = [
   { pattern = '^([ \t]*from )mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
-  { pattern = '(import_module\(f?")mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
+  { pattern = '(import_module\(\s*f?")mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
 ]
 # Files under dest that are ours, not upstream's (never diffed).
 local = [
