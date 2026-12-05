@@ -1,8 +1,10 @@
 """The vendored mlx-lm: self-contained import, and the local changes listed in
 VENDORED.md hold on tiny random-weight models and on the caches alone."""
 
+import ast
 import subprocess
 import sys
+from pathlib import Path
 
 import mlx.core as mx
 import pytest
@@ -69,6 +71,40 @@ def test_import_is_self_contained():
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == vendored.UPSTREAM_COMMIT
+
+
+def top_level_imports(root: Path) -> list[str]:
+    """Places under `root` that import the package by the name `mlx_lm`,
+    statically or through `import_module` / `__import__`."""
+    found = []
+    for file in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(file.read_text())):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            elif (
+                isinstance(node, ast.Call)
+                and node.args
+                and getattr(node.func, "attr", getattr(node.func, "id", None))
+                in ("import_module", "__import__")
+            ):
+                arg = node.args[0]
+                if isinstance(arg, ast.JoinedStr) and arg.values:
+                    arg = arg.values[0]
+                value = getattr(arg, "value", None)
+                names = [value] if isinstance(value, str) else []
+            else:
+                continue
+            if any(n.split(".")[0] == "mlx_lm" for n in names):
+                found.append(f"{file.relative_to(root)}:{node.lineno}")
+    return found
+
+
+def test_no_vendored_file_imports_the_top_level_name():
+    # Such an import loads an installed mlx-lm beside the vendored one, with
+    # no error: two copies of every class, and module flags set on the wrong one.
+    assert top_level_imports(Path(vendored.__file__).parent) == []
 
 
 def test_arrays_cache_mask_prefers_lengths():
