@@ -363,7 +363,8 @@ def test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill():
     gen = BatchGenerator(
         model, max_tokens=2, stop_tokens=[], prefill_slice=64, prefill_batch_size=2
     )
-    (long_,) = gen.insert([list(range(1, 601))])
+    # Ids stay inside the 64-row table: a lookup past it reads foreign memory.
+    (long_,) = gen.insert([[1 + i % 63 for i in range(600)]])
     waited = {}
     calls = 0
     while True:
