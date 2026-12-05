@@ -516,6 +516,50 @@ def test_a_prompt_in_a_reasoning_head_counts_as_before():
     assert tracker.reasoning_tokens == 4 and tracker.thinking_truncated
 
 
+def test_a_prompt_in_an_answer_head_keeps_the_opener_gate():
+    """The gate that keeps a block out stands from the first token on, also
+    for a prompt that ends inside the answer's head: a reasoning channel
+    the model opens later has no room and is masked."""
+    script = [
+        "<|message|>", "Hi", "<|end|>", "<|start|>", "assistant", "<|channel|>",
+        "analysis", "<|message|>", "thought", "thought", "thought", "Bye",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(HARMONY, ["final", *script])
+    prompt = tok.ids(["<|channel|>", "final"])
+    for budget in (0, 2):
+        limits = replace(limits_for(tok, prompt), max_tokens=budget)
+        tracker, steps = steps_over(tok, limits, script, prompt)
+        assert tok.ids(["analysis"])[0] not in steps.out
+        assert tracker.reasoning_tokens == 0 and not any(steps.forced)
+
+
+def test_a_block_after_a_prompt_in_a_reasoning_head_pays_its_own_head():
+    """What the prompt wrote of a head is paid for once: the head of the
+    next block counts whole."""
+    tok = ScriptTokenizer(HARMONY, REASONING_HEAD)
+    prompt = tok.ids(["<|channel|>", "analysis"])
+    block = ["<|message|>", "thought", "<|end|>"]
+    pieces = [*block, "<|start|>", "assistant", "<|channel|>", "analysis", *block]
+    content, reasoning, _, asm = run(tok, pieces, prompt=prompt)
+    assert reasoning == "thoughtthought" and content == ""
+    # The head's end and the thought; then opener, label, its end, the thought.
+    assert asm.reasoning_tokens == 6
+
+
+def test_a_label_end_the_prompt_began_is_finished_by_the_model():
+    """A label end of several tokens whose first the prompt holds: the
+    head ends with the token that completes it."""
+    tok = ScriptTokenizer(HARMONY, [*REASONING_HEAD, "~"])
+    limits = limits_for(tok, tok.ids(["<|channel|>", "analysis"]))
+    message, rest = tok.ids(["<|message|>", "~"])
+    limits = replace(limits, label_end=(message, rest), head=(*limits.head, message))
+    tracker = ThinkingBudget(limits)
+    for t in tok.ids(["~", "thought"]):
+        tracker.observe(t, None)
+    # The label end's own token and the thought.
+    assert tracker.in_reasoning and tracker.reasoning_tokens == 2
+
+
 HEAD_TEMPLATE = (
     "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>"
     "{% endfor %}{% if add_generation_prompt %}<|start|>assistant<|channel|>HEAD"
@@ -529,7 +573,7 @@ def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
     close does not fit. With tools on offer, so that the answer's opener
     stays out of the prompt and the head is the prompt's end."""
 
-    def served(head):
+    def served(head, max_tokens=4):
         hf = FakeHF(HARMONY_SPECIALS, HEAD_TEMPLATE.replace("HEAD", head))
         tok = tu.TokenizerWrapper(
             hf,
@@ -540,7 +584,7 @@ def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
         body = {
             "messages": [{"role": "user", "content": "hi"}],
             "tools": TOOLS,
-            "max_tokens": 4,
+            "max_tokens": max_tokens,
             "max_reasoning_tokens": 0,
         }
         req = chat.parse_chat_request(body, "m")
@@ -556,6 +600,12 @@ def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
     _, refused = served("analysis")
     assert isinstance(refused, ApiError)
     assert "opens a think block" in str(refused)
+    # Closing a head costs its end and the close, seven tokens: a request
+    # that leaves the answer none is refused, one more is served.
+    _, refused = served("analysis", max_tokens=7)
+    assert isinstance(refused, ApiError) and "takes 7 tokens" in str(refused)
+    _, gen = served("analysis", max_tokens=8)
+    assert not isinstance(gen, ApiError), gen
 
 
 def test_a_prompt_in_a_muse_answer_recipient_opens_no_block():
@@ -645,6 +695,9 @@ def test_text_at_the_frame_makes_the_recipient_the_answers(text):
     assert content == text + " to=selfplanDone."
     assert reasoning == "" and not calls
     assert asm.reasoning_tokens == 0
+    # The text, the opener and the recipient are in the content, and so
+    # are the log probabilities of their tokens.
+    assert [shown for _, shown in asm.pending_events[:3]] == [True] * 3
 
 
 def test_muse_limits_carry_the_frame_and_the_head():

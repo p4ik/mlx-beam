@@ -539,6 +539,41 @@ def test_a_tool_opener_begun_in_one_block_is_not_finished_in_the_next():
     assert tracker.reasoning_tokens == 6 and not tracker.in_reasoning
 
 
+def test_a_tool_opener_that_ends_where_the_end_marker_begins():
+    """The tool opener's last token is the end marker's first: the call
+    ends the block, and the next block does not close on the marker's rest."""
+    O1, E2 = 56, 54
+    limits = replace(
+        LIMITS, end=(END, E2), close=(NL, END, E2, NL2), tool_start=(O1, END)
+    )
+    tracker = ThinkingBudget(limits)
+    for t in (START, 10, O1, END, 20, START, E2, 11):
+        tracker.observe(t, None)
+    # Opener, `10` and the tool opener's first token; then a block of three.
+    assert tracker.reasoning_tokens == 6 and tracker.in_reasoning
+
+
+@pytest.mark.parametrize("budget", [None, 0, 3])
+def test_a_tool_call_in_place_of_a_channels_label_is_a_call(budget):
+    """The channel family: the budget reads no label, so a tool opener
+    right after the channel's opener ends the block for it. The assembler
+    leaves the label there too: the call is parsed, the text after it is
+    the answer's."""
+    tok = ChannelStubTokenizer()
+    limits = limits_for(tok, [6, 1, 7], budget, tools=True)
+    wishes = [CHANNEL_OPEN, TOOL_START, 20, TOOL_END, 11, 12]
+    out = wishes
+    if budget is not None:
+        out = Steps(ThinkingBudget(limits), wishes).run(len(wishes))
+    assert out == wishes
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], tools=[{"type": "function"}])
+    deltas = [asm.feed(e) for e in tracked_events(limits, out)]
+    calls = [c["function"]["name"] for d in deltas for c in d.tool_calls]
+    assert calls == ["w20"]
+    assert "".join(d.content for d in deltas) == "w11 w12 "
+    assert not any(d.reasoning for d in deltas)
+
+
 def test_the_limits_carry_the_tool_opener_only_with_tools_on():
     """The condition under which the automaton has the transition from a
     block into a call: tools on offer, a tool marker of the family's own."""
@@ -568,12 +603,12 @@ def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
             label_end=(label_end,),
         )
 
-        def served(head):
+        def served(head, reserve=6):
             request = GenerationRequest(
                 [3, 7, 11],
                 max_tokens=8,
                 reasoning=replace(limits, head=head),
-                min_response_tokens=6,
+                min_response_tokens=reserve,
             )
             try:
                 return collect(engine.submit(request))
@@ -583,6 +618,10 @@ def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
         assert served((answer,)) == free
         # A head that means reasoning is a block to close, as before.
         assert served((thought,)) is None
+        # Closed at its end, such a head spends the label's end before the
+        # close (four tokens of eight): the reserve is kept after both.
+        assert served((thought,), reserve=4) is not None
+        assert served((thought,), reserve=5) is None
 
 
 def test_flags_are_right_without_a_budget():

@@ -692,11 +692,35 @@ def test_a_stray_end_marker_after_a_call_is_shown_when_the_opener_was():
     """Reasoning not routed apart: the client got the block's opener in the
     text, so the end marker the model writes after the call goes there
     too - the text stays balanced."""
-    _, deltas, _ = _block_with_a_call(tools_enabled=True, route_thinking=False)
+    evs, deltas, asm = _block_with_a_call(tools_enabled=True, route_thinking=False)
     assert "".join(d.content for d in deltas) == "<think>w10 w11 </think>w12 "
     calls = [c for d in deltas for c in d.tool_calls]
     assert [c["function"]["name"] for c in calls] == ["w20"]
     assert not any(d.reasoning for d in deltas)
+    # The marker is in the content, so its token's log probability is too.
+    assert asm.pending_events[6] == (evs[6], True)
+
+
+class _BracketThinkTokenizer(StubTokenizer):
+    """A marker pair that does not begin with `<`."""
+
+    think_start = "[THINK]"
+    think_end = "[/THINK]"
+
+    def __init__(self):
+        super().__init__()
+        self._words[THINK_START] = "[THINK]"
+        self._words[THINK_END] = "[/THINK]"
+        self._ids = {w.strip(): t for t, w in enumerate(self._words)}
+
+
+def test_a_stray_end_marker_is_cut_whatever_the_pair_looks_like():
+    tok = _BracketThinkTokenizer()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], tools=[{"type": "function"}])
+    ids = [THINK_START, 10, TOOL_START, 20, TOOL_END, 11, THINK_END, 12]
+    evs = tracked_events(limits_for(tok, [6, 1, 7], tools=True), ids)
+    assert texts(asm, evs) == ("w10 ", "w11 w12 ")
+    assert asm.reasoning_tokens == 2
 
 
 @pytest.mark.parametrize("route", [True, False])
@@ -2309,6 +2333,21 @@ class _SharedEndTokenizer(ChannelStubTokenizer):
     def __init__(self):
         super().__init__()
         self._words[18] = "analysis"
+
+
+def test_a_message_end_after_a_call_is_cut_though_the_opener_was_shown():
+    """The end marker also ends every message: after a block the prompt
+    opened and a call ended, with the opener in the content, the marker
+    at the message's end is still the message's - cut."""
+    tok = _SharedEndTokenizer()
+    prompt = [6, 1, 7, CHANNEL_OPEN, 18, NEWLINE]
+    asm = TextAssembler(
+        tok, prompt_tokens=prompt, tools=[{"type": "function"}], route_thinking=False
+    )
+    ids = [10, TOOL_START, 20, TOOL_END, 12, CHANNEL_CLOSE]
+    deltas = [asm.feed(e) for e in events(ids)]
+    assert [c["function"]["name"] for d in deltas for c in d.tool_calls] == ["w20"]
+    assert "".join(d.content for d in deltas) == "<|channel>analysis\nw10 w12 "
 
 
 def test_logprobs_tell_a_block_end_from_a_message_end():
