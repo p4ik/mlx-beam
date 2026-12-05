@@ -6,7 +6,7 @@ import os
 # Upstream's last release tag before the vendored commit: the version comes
 # from setuptools-scm there, so the tree carries no string of its own.
 __version__ = "0.32.2"
-UPSTREAM_COMMIT = "2d4df8d94a80c0f9f8794e54fafee08728b04fc6"
+UPSTREAM_COMMIT = "3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca"
 
 os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
 

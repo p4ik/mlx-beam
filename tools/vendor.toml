@@ -3,7 +3,7 @@
 
 [parts.mlx-lm]
 repo = "https://github.com/ml-explore/mlx-lm"
-commit = "2d4df8d94a80c0f9f8794e54fafee08728b04fc6"
+commit = "3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca"
 upstream_subdir = "mlx_lm"
 dest = "mlx_beam/_vendor/mlx_lm"
 # Files and directories taken from upstream_subdir; everything else stays out.

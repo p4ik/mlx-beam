@@ -11,15 +11,16 @@ difference must be listed here). Updating a part is its own commit
 | | |
 |---|---|
 | Upstream | https://github.com/ml-explore/mlx-lm |
-| Commit | `2d4df8d94a80c0f9f8794e54fafee08728b04fc6` (2026-11-19, "New models layout (#2082)"; 20 commits after v0.32.2) |
+| Commit | `3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca` (2026-12-01, "Skip blocking logprob reads when logprobs are not requested (#1950)"; `git describe`: `v0.32.2-26-g3c5fda5`) |
 | Upstream version string | none in the tree (setuptools-scm since mlx-lm #1916); `__init__.py` carries the last tag before the commit, 0.32.2 |
 | License | MIT, `mlx_beam/_vendor/mlx_lm/LICENSE` |
 | Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `layers/`, `kernels/`, `processors/`, `tool_parsers/`, `chat_templates/` |
-| Left out | the CLIs (`chat`, `generate`, `server`, `convert`, `manage`, ...), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
-| Next check | monthly against `main`; earlier when one of mlx-lm #990, #1872, #1821 merges |
+| Left out | the CLIs (`chat`, `generate`, `server`, `convert`, `manage`, ...), the second server (`server_v2/`), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
+| Next check | monthly against `main`; earlier when one of mlx-lm #990 (native MTP speculative decoding), #1821 (a trimmable `ArraysCache`), #2135 (new cache API), #2140 or #2141 (Qwen4 MoE, then its image input) merges - all five open on 2026-12-05. #1872 left the list: closed without a merge |
 
 Why a commit from `main` and not the 0.32.2 release: the release
-(2026-10-16) predates the Qwen3.8-Flash-Next model code (mlx-lm #1788),
+(2026-10-16) predates the Qwen3.8-Flash-Next model code (`qwen4_exp`,
+mlx-lm #1788, its sparse attention #2112) and the package layout (#2082),
 which the engine needs next.
 
 Since mlx-lm #2082 every model is a package (`models/<name>/` with
@@ -407,6 +408,14 @@ quantized KV path sums the way plain decoding does; off, the function is
 upstream's. The switch is a global of the module the function is defined
 in, and every model imports the function from there. Test:
 `test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from`.
+Attention a model computes without that function is outside the switch, for
+example the sparse paths of `models/qwen4_exp/layers.py` (mlx-lm #2112: the
+picked keys go through `mx.fast.scaled_dot_product_attention` or the index
+kernel of `kernels/sparse_attention.py`), the sparse prefill of the DSA
+models (`sparse_attention` in `layers/attention.py`),
+`models/deepseek_v41/layers.py` and Muse Spark's vision tower. The engine's
+warm-up check (`speculative.width_check`) decides per model whether the
+exact mode holds.
 
 `recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
 `models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
