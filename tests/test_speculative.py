@@ -23,7 +23,7 @@ from mlx_beam.engine.proposer import (
     trunk,
 )
 from mlx_beam.engine.request import SamplingParams
-from mlx_beam.engine.speculative import rollback_recurrent
+from mlx_beam.engine.speculative import RollbackUnsupported, rollback_recurrent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.lazy_arrays import Table, computed_in_another_thread, lazy
 from tests.test_engine import TINY_QWEN35_WRAPPED
@@ -1417,6 +1417,62 @@ def test_mamba2_rollback_matches_a_shorter_forward(keep):
         assert mx.allclose(got, want, atol=1e-5, rtol=1e-4)
         if exact:
             assert mx.array_equal(got, want)
+
+
+STASH_NAMES = {"hidden_states": "hidden"}
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next", "granitemoehybrid"])
+def test_the_stash_holds_every_argument_the_forward_gave_the_recurrence(
+    family, monkeypatch
+):
+    """The replay repeats the forward's call from the stash, so the stash
+    must hold each argument of that call, under the name the replay reads."""
+    import inspect
+
+    from mlx_beam._vendor.mlx_lm.models import granitemoehybrid
+
+    if family == "granitemoehybrid":
+        layer, width = mamba2_layer(), 64
+        module, name = granitemoehybrid.layers, "ssm_update"
+    else:
+        layer, width = gdn_layer(family, 32, mx.float32), 32
+        module = (qwen3_5 if family == "qwen3_5" else qwen3_next).layers
+        name = "gated_delta_update"
+    real, calls = getattr(module, name), []
+
+    def spy(*args, **kwargs):
+        calls.append(inspect.signature(real).bind(*args, **kwargs).arguments)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, spy)
+    x = mx.random.normal((1, 9, width))
+    cache = ArraysCache(2)
+    mx.eval(layer(x[:, :5], mask=None, cache=cache))
+    cache.stash = {}
+    mx.eval(layer(x[:, 5:], mask=None, cache=cache))
+    passed = {STASH_NAMES.get(n, n): v for n, v in calls[-1].items()}
+    assert sorted(set(passed) - set(cache.stash)) == []
+    for n, value in passed.items():
+        held = cache.stash[n]
+        if isinstance(value, mx.array):
+            assert mx.array_equal(held, value), n
+        else:
+            assert held == value, n
+
+
+def test_mamba2_rollback_refuses_a_forward_that_ran_with_lengths():
+    """`lengths` picks the decay position of each row in the scan, and a kept
+    prefix has no value for it: the replay refuses instead of guessing."""
+    layer = mamba2_layer()
+    x = mx.random.normal((1, 9, 64))
+    cache = ArraysCache(2)
+    mx.eval(layer(x[:, :5], mask=None, cache=cache))
+    cache.prepare(lengths=[4])
+    cache.stash = {}
+    mx.eval(layer(x[:, 5:], mask=None, cache=cache))
+    with pytest.raises(RollbackUnsupported, match="lengths"):
+        rollback_recurrent(cache, 2, 4)
 
 
 # -- the sliding-window rollback -----------------------------------------------
