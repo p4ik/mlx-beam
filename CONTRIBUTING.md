@@ -36,9 +36,10 @@ CPU build so the tests run there too; `beam doctor` reports the device.
 `mlx_beam/_vendor/` holds copies of upstream code (see `VENDORED.md`). Do not
 monkeypatch it from elsewhere; change the file and record the change. Updating
 a vendored part is its own pull request: move the pin in `tools/vendor.toml`,
-replace the files, re-apply the local changes, describe them in `VENDORED.md`,
-and run `tools/vendor_diff.py` - it fails on any difference the file does not
-list. CI runs the same check.
+replace the files (`tools/vendor_diff.py --part <part> --export <dir>` writes
+upstream at the pin, with the part's import rewrite applied), re-apply the
+local changes, describe them in `VENDORED.md`, and run `tools/vendor_diff.py` -
+it fails on any difference the file does not list. CI runs the same check.
 
 ## Issues
 
