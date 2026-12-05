@@ -163,6 +163,11 @@ def rollback_recurrent(cache: ArraysCache, keep: int, total: int) -> None:
     elif kind == "mamba2":
         # Mamba-2 (Granite 4, Nemotron-H): the same replay over the
         # selective-scan update the layer ran, on the kept prefix.
+        if stash["lengths"] is not None:
+            raise RollbackUnsupported(
+                "the forward ran with per-row lengths; the Mamba-2 replay "
+                "over a kept prefix has no value for them"
+            )
         _, state = ssm_update(
             stash["hidden"][:, :keep],
             stash["A_log"],
@@ -174,6 +179,7 @@ def rollback_recurrent(cache: ArraysCache, keep: int, total: int) -> None:
             stash["state"],
             stash["time_step_limit"],
             None if mask is None else mask[:, :keep],
+            stash["lengths"],
         )
     else:
         raise RollbackUnsupported(f"recurrent stash of kind {kind!r} has no replay")

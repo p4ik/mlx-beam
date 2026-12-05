@@ -443,12 +443,17 @@ with nothing, everything and a ragged mix accepted;
 `test_rollback_on_metal_matches_a_shorter_forward` on the Metal kernels).
 The stash names its `kind` (`gated_delta`); `models/granitemoehybrid/layers.py`,
 `GraniteMoeHybridMamba2Mixer`, keeps the same kind of stash for Mamba-2
-(`kind` `mamba2`: the padded conv input, the SSM inputs and the state
-before the call), and `_conv` keeps the padded input on the module for it.
-`speculative.rollback_recurrent` replays either kind. Tests:
-`test_mamba2_rollback_matches_a_shorter_forward` (bit for bit, the scan
-runs the same ops on both sides) and the Granite class in
-`tests/test_model_classes.py`.
+(`kind` `mamba2`: the padded conv input, the SSM inputs, the cache's
+`lengths` and the state before the call), and `_conv` keeps the padded input
+on the module for it. `speculative.rollback_recurrent` replays either kind;
+it refuses a Mamba-2 stash whose `lengths` is set, because a kept prefix has
+no value for it (a verify runs without `lengths`). Tests:
+`test_mamba2_rollback_matches_a_shorter_forward` (within 1e-5; bit for bit
+only where the layer's four-token call equals four single steps, and at one
+kept token in float32 it differs by 1.8e-7, measured 2026-12-05, M4 Pro),
+`test_the_stash_holds_every_argument_the_forward_gave_the_recurrence` (all
+three layers), `test_mamba2_rollback_refuses_a_forward_that_ran_with_lengths`
+and the Granite class in `tests/test_model_classes.py`.
 
 `rotating merge` - `models/cache.py`, `BatchRotatingKVCache.merge`: a cache
 trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`

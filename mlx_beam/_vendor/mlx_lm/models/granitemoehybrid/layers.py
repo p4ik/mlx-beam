@@ -196,6 +196,7 @@ class GraniteMoeHybridMamba2Mixer(nn.Module):
                     dt_bias=self.dt_bias,
                     time_step_limit=self.time_step_limit,
                     mask=mask,
+                    lengths=lengths,
                 )
             cache[1] = new_state
 
