@@ -6,7 +6,7 @@ projection to the text width. Every image is one contiguous run of
 embeddings by sqrt(hidden) itself, so the projected features are handed
 in divided by that scale and come out as the tower produced them.
 Tower vendored from mlx-vlm, the embedder after its `gemma4.py`. The 12B
-(`gemma4_unified`, encoder-free) is not served here: `families.UNSERVED`.
+(`gemma4_unified`, encoder-free) is its own family: `gemma4_unified.py`.
 """
 
 from __future__ import annotations

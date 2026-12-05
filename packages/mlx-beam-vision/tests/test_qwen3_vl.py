@@ -1132,9 +1132,9 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
     """The encoder-free family on a tiny config: the embedder against a
     numpy reading of transformers' Gemma4UnifiedVisionEmbedder (patch
     norms, the factorized position embedding summed per axis, the
-    scaleless RMSNorm before the projection, the result handed in divided
-    by sqrt(hidden) as the text model multiplies it back), padded patches
-    dropped per image; both checkpoint layouts load, mlx-vlm's with the
+    scaleless RMSNorm before the projection), the features being that
+    result divided by sqrt(hidden), which the text model multiplies back,
+    padded patches dropped per image; both checkpoint layouts load, mlx-vlm's with the
     projection quantized as the 8-bit conversions ship it; the frontend's
     spans are blocks and the family asks the trunk for the block mask."""
     import mlx.nn as nn
@@ -1232,7 +1232,8 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
         )
         assert loaded.quantized == (name == "mlx-vlm")
         got = loaded.encode(mx.array(pv), mx.array(pos))
-        tol = 1e-5 if name == "hf" else 0.3  # the 8-bit projection
+        # The 8-bit projection is 0.011 off, a 4-bit one 0.11 (2026-12-06, M4 Pro).
+        tol = 1e-5 if name == "hf" else 0.3 / np.sqrt(text_hidden)
         for a, b in zip(got, want, strict=True):
             assert np.allclose(np.asarray(a.features), b, atol=tol)
 
@@ -1272,10 +1273,10 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
 
 
 def test_gemma4_unified_features_enter_the_trunk_at_the_reference_scale():
-    """What the text model sees at an image position, after it has
-    multiplied its input embeddings by sqrt(hidden), is the projection as
-    transformers scatters it: the embeddings built as the prefill builds
-    them, on a tiny Gemma 4 text model without per-layer inputs."""
+    """What the first layer of the text model gets at an image position
+    is the projection as transformers scatters it: the embeddings built as
+    the prefill builds them, on a tiny Gemma 4 text model without
+    per-layer inputs."""
     from mlx.utils import tree_flatten
     from mlx_beam_vision.families import gemma4_unified
 
@@ -1322,9 +1323,17 @@ def test_gemma4_unified_features_enter_the_trunk_at_the_reference_scale():
     ids = [2, 6, 3, 61, 62, 62, 62, 62, 62, 62, 60, 7]
     h = embed(mx.array([ids]))
     h[0, 4:10, :] = t.encode(pv, pos)[0].features.astype(h.dtype)
-    seen = h * inner.embed_scale
+    first, seen = inner.layers[0], []
+
+    def recording(x, *args, **kwargs):
+        seen.append(x)
+        return first(x, *args, **kwargs)
+
+    recording.layer_type = first.layer_type
+    inner.layers[0] = recording
+    inner(mx.array([ids]), input_embeddings=h)
     want = t.projection(t.embedder(pv, pos))[0, :6]
-    assert mx.allclose(seen[0, 4:10], want, atol=1e-3)
+    assert mx.allclose(seen[0][0, 4:10], want, atol=1e-3)
     # Family and text model form the scale from the same config value.
     assert t.embed_scale == inner.embed_scale
 

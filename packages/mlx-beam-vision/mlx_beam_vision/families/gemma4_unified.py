@@ -128,8 +128,7 @@ class Tower:
         features = self.projection(
             self.embedder(pixel_values.astype(self.dtype), positions)
         )
-        # Divided in float32, as the E-series tower does: the text model
-        # multiplies back in its own dtype, so the round trip rounds once.
+        # Divided in float32 and cast back, as the E-series tower does.
         features = (features.astype(mx.float32) / self.embed_scale).astype(self.dtype)
         out = []
         for i in range(features.shape[0]):
