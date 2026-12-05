@@ -221,6 +221,12 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             (tokenizer.think_start, "reasoning")
         )
         transitions["reasoning"] = [(tokenizer.think_end, "normal")]
+        if tokenizer.think_end not in (
+            getattr(tokenizer, "structural_markers", None) or ()
+        ):
+            # An end marker outside a block (after a tool call that ended
+            # the block, or without an opener) is cut like a stray marker.
+            transitions["normal"].append((tokenizer.think_end, "normal"))
     if tools and getattr(tokenizer, "has_tool_calling", False):
         if not via_label:
             transitions.setdefault("normal", []).append(
@@ -463,6 +469,14 @@ class TextAssembler:
         # sees its opener once, up front - not for a raw prompt the client
         # wrote itself (completions), where the opener is already theirs.
         self._lead = seeded if lead and not route_thinking else ""
+        # Routing off: the content holds the opener of a block that no end
+        # marker closed yet (the block may end in a tool call); the end
+        # marker that follows outside the block is shown too, unless it is
+        # a structural one (it ends every message, and is cut there).
+        self._opener_shown = False
+        self._stray_end = self._think_end not in (
+            getattr(tokenizer, "structural_markers", None) or ()
+        )
         self._tool_text = ""
         # (text, closed): a block still open when the stream ended was cut.
         self._pending_tools: list[tuple[str, bool, str | None]] = []
@@ -560,6 +574,8 @@ class TextAssembler:
         # marker of the automaton's, it is read from the text).
         automaton = current
         parts: list[tuple[str | None, str]] | None = None
+        # A marker this branch put back into the content by its own rule.
+        put_back = False
         if current is None:
             # A stop word matched in the text: what came before it is the
             # last of the output, whatever state we were in - except a
@@ -657,7 +673,9 @@ class TextAssembler:
                 delta.reasoning = body
             else:
                 opened = self._think_start if self._prev != "reasoning" else ""
-                delta.content = head + (self._take_lead() or opened) + body
+                opened = self._take_lead() or opened
+                delta.content = head + opened + body
+                self._opener_shown |= bool(opened)
         elif current == "tool":
             if self._prev != "tool" and markers:
                 # What the opener released was written before it: the
@@ -692,11 +710,17 @@ class TextAssembler:
                 else:
                     # A block the prompt opened may close on the first token.
                     head = head + self._take_lead() + self._think_end
+                self._opener_shown = False
             elif self._raw and markers:
                 # The raw endpoint: a structural marker (the frame's, a
                 # message's) is what the model wrote and goes back where it
                 # was cut - the automaton only tracked it.
                 head, body = "", self._verbatim()
+            elif self._think_end in markers and self._prev == "normal":
+                if self._opener_shown and self._stray_end:
+                    head += self._think_end
+                    put_back = True
+                self._opener_shown = False
             self._label = ""
             delta.content = head + body
         # A marker token releases no text; the stop token none either -
@@ -708,7 +732,7 @@ class TextAssembler:
         # the marker went back into the content - then the held tokens
         # that spelled it (a textual marker) are too.
         if markers:
-            shown = self._markers_shown(markers, automaton)
+            shown = self._markers_shown(markers, automaton) or put_back
             held = self._shown(self._prev, before) or (shown and not before)
             own = parts if parts is not None else [(current, after)]
             own_text = shown or any(self._shown(st, tx) for st, tx in own)

@@ -171,6 +171,7 @@ class ThinkingBudget:
         self._state = "reasoning" if limits.seeded else "normal"
         self._start = _Matcher(limits.start)
         self._end = _Matcher(limits.end)
+        self._tool = _Matcher(limits.tool_start)
         self._label_end = _Matcher(limits.label_end)
         self._label: list[int] = []
         # A frame family: the window in which the opener is the frame's -
@@ -214,6 +215,11 @@ class ThinkingBudget:
         self._free = 0
         # Lazy scalar: the model began the close itself on the free token.
         self._closed = None
+        # The token the free token would have to be to complete the tool
+        # opener (-1: none can), and the lazy scalar that it was: the block
+        # ended in a call, the queue stands down.
+        self._tool_guard = -1
+        self._called = None
         self._close_counted = close_counted(limits)
         # What a block costs before its first free token: the opener when
         # it counts, and for a labelled family the shortest head with its
@@ -268,6 +274,7 @@ class ThinkingBudget:
         if self._pos < len(self._queue):
             k = self._pos
             self._pos += 1
+            unforced = logits
             forced = self._forced(self._queue[k], vocab, logits.dtype)
             if self._closed is None:
                 self._closed = context[-1] == self._guard
@@ -277,6 +284,12 @@ class ThinkingBudget:
                 logits = mx.where(self._closed, other, forced)
             else:
                 logits = mx.where(self._closed, logits, forced)
+            if self._tool_guard >= 0:
+                # The free token opened a tool call: observe leaves the
+                # block one step later, until then nothing is forced.
+                if self._called is None:
+                    self._called = context[-1] == self._tool_guard
+                logits = mx.where(self._called, unforced, logits)
             logits = mx.broadcast_to(logits, shape)
         return logits
 
@@ -337,6 +350,7 @@ class ThinkingBudget:
         elif self._state == "reasoning":
             if self._end.feed(token):
                 self._state = "normal"
+                self._tool = _Matcher(self.limits.tool_start)
                 if self._armed_at is not None:
                     # Before this count the close came from the model itself
                     # (finished by the force, at most); from it on it was forced.
@@ -352,6 +366,8 @@ class ThinkingBudget:
                         self._closing = tail
                     else:
                         self._disarm()
+            elif self._tool.feed(token):
+                self._leave_block()
             else:
                 self._count(1)
                 self._gate_opener()
@@ -431,6 +447,15 @@ class ThinkingBudget:
             self._state = "normal"
         self._label = []
         self._window = False
+
+    def _leave_block(self) -> None:
+        """The tool opener ends the block, as the automaton routes it:
+        nothing is forced inside a call, the count stops before the opener."""
+        self._state = "normal"
+        self._end = _Matcher(self.limits.end)
+        if self._armed_at is not None:
+            self._disarm()
+        self._gate_opener()
 
     def _head_aborts(self) -> bool:
         verdict = self.limits.head_may_open
@@ -554,12 +579,19 @@ class ThinkingBudget:
         done = self._end.matched if free else 0
         self._guard = end[done] if done < len(end) else -1
         self._cont = tuple(end[done + 1 :])
+        # The same for the tool opener, whose last token the free one may be.
+        tool = self.limits.tool_start
+        last = bool(free and tool) and self._tool.matched == len(tool) - 1
+        self._tool_guard = tool[-1] if last else -1
+        self._called = None
 
     def _disarm(self) -> None:
         self._queue = ()
         self._pos = 0
         self._armed_at = None
         self._closed = None
+        self._tool_guard = -1
+        self._called = None
         self._closing = 0
         self._suppressed = False
         self._window = False

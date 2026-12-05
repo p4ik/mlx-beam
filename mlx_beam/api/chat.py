@@ -865,6 +865,15 @@ def reasoning_limits(
 
     else:
         label_end = ()
+    tool_start: tuple[int, ...] = ()
+    if (
+        tools
+        and getattr(tokenizer, "has_tool_calling", False)
+        and not getattr(tokenizer, "tool_call_via_label", False)
+    ):
+        # The condition under which the text automaton leaves a block at
+        # the tool opener (make_state_machine).
+        tool_start = tuple(getattr(tokenizer, "tool_call_start_tokens", None) or ())
 
     return ReasoningLimits(
         start=start,
@@ -883,6 +892,7 @@ def reasoning_limits(
         at_frame=at_frame,
         opener_counted=opener_counted,
         head_may_open=head_may_open,
+        tool_start=tool_start,
     )
 
 
