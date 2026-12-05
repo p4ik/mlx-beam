@@ -107,6 +107,65 @@ def test_no_vendored_file_imports_the_top_level_name():
     assert top_level_imports(Path(vendored.__file__).parent) == []
 
 
+def load_time_imports(root: Path) -> dict[str, str]:
+    """Top-level package names the files under `root` import when they load,
+    each with one place. An import in a function, under `try` or under
+    `TYPE_CHECKING` is not one: the file loads without it."""
+    found = {}
+
+    def walk(file, body):
+        for node in body:
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module] if node.level == 0 else []
+            elif isinstance(node, ast.If):
+                if "TYPE_CHECKING" not in ast.unparse(node.test):
+                    walk(file, node.body + node.orelse)
+                continue
+            elif isinstance(node, (ast.ClassDef, ast.With)):
+                walk(file, node.body)
+                continue
+            else:
+                continue
+            for name in names:
+                place = f"{file.relative_to(root)}:{node.lineno}"
+                found.setdefault(name.split(".")[0], place)
+
+    for file in sorted(root.rglob("*.py")):
+        walk(file, ast.parse(file.read_text()).body)
+    return found
+
+
+def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
+    # An import the core does not declare fails on a clean install and passes
+    # in a development environment, which has the package for another reason.
+    import re
+    import tomllib
+
+    project = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    declared = {
+        re.match(r"[\w.-]+", line).group().replace("-", "_")
+        for line in tomllib.loads(project.read_text())["project"]["dependencies"]
+    }
+    own = declared | sys.stdlib_module_names | {"mlx_beam"}
+    imports = load_time_imports(Path(vendored.__file__).parent)
+    assert {"mlx", "transformers", "huggingface_hub"} <= set(imports)
+    assert {n: place for n, place in imports.items() if n not in own} == {}
+    (tmp_path / "x.py").write_text(
+        "import os\n"
+        "import PIL.Image\n"
+        "try:\n    import modelscope\nexcept ImportError:\n    pass\n"
+        "def late():\n    import torch\n"
+        "class Holder:\n    from scipy import special\n"
+    )
+    late = load_time_imports(tmp_path)
+    assert {n: place for n, place in late.items() if n not in own} == {
+        "PIL": "x.py:2",
+        "scipy": "x.py:10",
+    }
+
+
 def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
     import importlib.util
     import tomllib
