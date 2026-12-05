@@ -30,6 +30,7 @@ from mlx_beam.engine.kv import (
     kv_exceptions,
     make_request_cache,
 )
+from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.prefix import (
     HEAD,
     PrefixStore,
@@ -93,8 +94,8 @@ class QueueFull(RuntimeError):
 
 def _model_args(model: Any) -> list:
     """Where a model keeps its sizes: its own args, the `text_config` dict a
-    multimodal wrapper stores instead (qwen3_5, gemma), and the nested
-    language model's args."""
+    multimodal wrapper stores beside them (qwen3_5, gemma), and the text
+    model's args."""
     found = []
     args = getattr(model, "args", None)
     if args is not None:
@@ -102,8 +103,8 @@ def _model_args(model: Any) -> list:
         text = getattr(args, "text_config", None)
         if isinstance(text, dict):
             found.append(text)
-    inner = getattr(getattr(model, "language_model", None), "args", None)
-    if inner is not None:
+    inner = text_model(model).args
+    if inner is not None and inner is not args:
         found.append(inner)
     return found
 
