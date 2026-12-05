@@ -279,7 +279,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "gives the same logits as one-token forwards on this machine); "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
-        "keeps them only if the warm-up finds them bit-equal, else falls back "
+        "keeps them only if the warm-up finds them bit-equal and the model has "
+        "no sparse attention path they do not reach, else falls back "
         "to 'off' and says so; 'positions' feeds one token per forward and "
         "stops at the first rejected draft - exact by construction at plain "
         "decoding's cost, the reference for the other two",
@@ -620,12 +621,13 @@ def _settings_digest(frontend) -> str:
 def cache_identity(model_path: Path, frontend, proposer) -> dict:
     """What a stored entry must match beyond its tokens: the model's files
     (hashed config and index, every weight file by path, size and mtime -
-    no reading), the mlx and mlx-beam versions, the vision frontend's
-    preprocessing and the draft head's digest."""
+    no reading), the mlx and mlx-beam versions, the vendored mlx-lm commit,
+    the vision frontend's preprocessing and the draft head's digest."""
     import importlib
 
     import mlx.core as mx
 
+    from mlx_beam._vendor import mlx_lm as vendored
     from mlx_beam.package import sha256_of
 
     def digest(name: str) -> str | None:
@@ -651,6 +653,8 @@ def cache_identity(model_path: Path, frontend, proposer) -> dict:
         },
         "mlx": mx.__version__,
         "engine": _named_version("mlx-beam", __version__),
+        # An editable checkout keeps its version over a moved pin.
+        "mlx_lm": vendored.UPSTREAM_COMMIT,
         "vision": None,
         "head_digest": None,
     }
@@ -821,10 +825,10 @@ def serve(args) -> int:
     rendering = renderer.choose(_download(args.model), template)
     if rendering.note:
         log.info("template: %s", rendering.note)
-    # Handed to the tokenizer at load: the tool markers are inferred from
-    # the template that will actually render (the think markers come from
-    # the vocabulary). Custom tokenizer code needs the same consent the
-    # model's does.
+    # Handed to the tokenizer at load: the tool markers, the reasoning
+    # switch and a `<think>` the vocabulary lacks are read from the template
+    # that will actually render. Custom tokenizer code needs the same
+    # consent the model's does.
     tokenizer_config = {"chat_template": template} if template else {}
     tokenizer_config.update(rendering.tokenizer_kwargs)
     if args.trust_remote_code:

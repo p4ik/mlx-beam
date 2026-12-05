@@ -30,6 +30,7 @@ from mlx_beam.engine.kv import (
     kv_exceptions,
     make_request_cache,
 )
+from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.prefix import (
     HEAD,
     PrefixStore,
@@ -93,8 +94,8 @@ class QueueFull(RuntimeError):
 
 def _model_args(model: Any) -> list:
     """Where a model keeps its sizes: its own args, the `text_config` dict a
-    multimodal wrapper stores instead (qwen3_5, gemma), and the nested
-    language model's args."""
+    multimodal wrapper stores beside them (qwen3_5, gemma), and the text
+    model's args."""
     found = []
     args = getattr(model, "args", None)
     if args is not None:
@@ -102,8 +103,8 @@ def _model_args(model: Any) -> list:
         text = getattr(args, "text_config", None)
         if isinstance(text, dict):
             found.append(text)
-    inner = getattr(getattr(model, "language_model", None), "args", None)
-    if inner is not None:
+    inner = text_model(model).args
+    if inner is not None and inner is not args:
         found.append(inner)
     return found
 
@@ -292,7 +293,8 @@ class Engine:
         if prompt_cache_dir is not None:
             if cache_identity is None:
                 raise ValueError("prompt_cache_dir needs a cache_identity")
-            missing = [k for k in ("model", "mlx", "engine") if k not in cache_identity]
+            need = ("model", "mlx", "engine", "mlx_lm")
+            missing = [k for k in need if k not in cache_identity]
             if missing:
                 raise ValueError(f"cache_identity lacks {', '.join(missing)}")
         self._persist: dict | None = (
@@ -1242,7 +1244,15 @@ class Engine:
             spec = self.speculator
             probe = (list(self.warmup_tokens), spec.depth + 1)
             spec.exact = width_check(self.model, self.kv_policy, *probe)
-            if spec.mode == "kernels":
+            outside = spec.mode == "kernels" and exact.outside_the_switch(self.model)
+            if outside:
+                # The probe below is too short to take a sparse path.
+                spec.exact.update(
+                    installed=self._exact_installed, fallback="block", reason=outside
+                )
+                spec.mode = "block"
+                exact.uninstall(self.model)
+            elif spec.mode == "kernels":
                 # Every width a cycle can run (2 .. cap + 1): the kernels are
                 # chosen by width, one that is exact at the cap may not be
                 # at a shallower depth the regulator picks.

@@ -40,9 +40,8 @@ from typing import Any
 import mlx.core as mx
 
 from mlx_beam._vendor.mlx_lm.generate import GenerationBatch, _cache_arrays
+from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
-from mlx_beam._vendor.mlx_lm.models.gated_delta import gated_delta_update
-from mlx_beam._vendor.mlx_lm.models.ssm import ssm_update
 from mlx_beam.engine.exact import exact_forward
 from mlx_beam.engine.proposer import Proposer, trunk
 from mlx_beam.engine.regulator import Regulator
@@ -164,6 +163,11 @@ def rollback_recurrent(cache: ArraysCache, keep: int, total: int) -> None:
     elif kind == "mamba2":
         # Mamba-2 (Granite 4, Nemotron-H): the same replay over the
         # selective-scan update the layer ran, on the kept prefix.
+        if stash["lengths"] is not None:
+            raise RollbackUnsupported(
+                "the forward ran with per-row lengths; the Mamba-2 replay "
+                "over a kept prefix has no value for them"
+            )
         _, state = ssm_update(
             stash["hidden"][:, :keep],
             stash["A_log"],
@@ -175,6 +179,7 @@ def rollback_recurrent(cache: ArraysCache, keep: int, total: int) -> None:
             stash["state"],
             stash["time_step_limit"],
             None if mask is None else mask[:, :keep],
+            stash["lengths"],
         )
     else:
         raise RollbackUnsupported(f"recurrent stash of kind {kind!r} has no replay")

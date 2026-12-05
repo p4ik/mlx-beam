@@ -16,6 +16,7 @@ from mlx_beam._vendor.optiq.kv_batch import (
     BatchQuantizedKVCache,
     MergeableQuantizedKVCache,
 )
+from mlx_beam.engine.layout import text_model
 
 VALID_BITS = (4, 8)
 VALID_GROUP_SIZES = (32, 64, 128)
@@ -237,11 +238,11 @@ def _attention_modules(layer: Any) -> list[Any]:
 def kv_exceptions(model: Any, caches: list[Any] | None = None) -> list[dict]:
     """The cache layers the KV policy must leave alone, each with the reason:
     a sliding-window or recurrent cache has no quantized batch form; an
-    attention with sinks has no quantized SDPA (``base.py`` raises on it);
-    an MLA attention keeps the latent projection in its cache and reads it
-    back as an array, which a quantized cache does not return. Decided by
-    what the module holds, not by the cache type - both of the last two use
-    a plain ``KVCache``."""
+    attention with sinks has no quantized SDPA (``layers/attention.py``
+    raises on it); an MLA attention keeps the latent projection in its cache
+    and reads it back as an array, which a quantized cache does not return.
+    Decided by what the module holds, not by the cache type - both of the
+    last two use a plain ``KVCache``."""
     caches = make_prompt_cache(model) if caches is None else caches
     layers = list(getattr(model, "layers", []))
     out = []
@@ -293,9 +294,8 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
         )
     if quantized:
         # mx.quantize wants the head dim divisible by the group; say so in
-        # terms of the policy instead of a kernel error at warm-up. A
-        # multimodal wrapper keeps the sizes one level down.
-        args = getattr(getattr(model, "language_model", model), "args", None)
+        # terms of the policy instead of a kernel error at warm-up.
+        args = text_model(model).args
         for name in ("head_dim", "global_head_dim"):
             dim = getattr(args, name, None)
             if isinstance(dim, int) and dim % policy.group_size:

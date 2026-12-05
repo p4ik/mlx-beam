@@ -22,14 +22,15 @@ from typing import Any, Protocol
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_beam._vendor.mlx_lm.models.base import create_attention_mask
-from mlx_beam._vendor.mlx_lm.models.cache import KVCache
-from mlx_beam._vendor.mlx_lm.models.rope_utils import (
+from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
+from mlx_beam._vendor.mlx_lm.layers.rope import (
     Llama3RoPE,
     ProportionalRoPE,
     SuScaledRoPE,
     YarnRoPE,
 )
+from mlx_beam._vendor.mlx_lm.models.cache import KVCache
+from mlx_beam.engine.layout import text_model
 from mlx_beam.package import part, read_manifest, verify_part_file
 
 logger = logging.getLogger("beam.proposer")
@@ -100,11 +101,9 @@ NORM_KEYS = (
 
 def trunk(model: Any) -> tuple[Any, Any, Any]:
     """(inner model returning the post-norm hidden state, lm_head callable,
-    embedding) of a checkpoint: the multimodal wrapper of Qwen3.5/3.8 keeps
-    them one level down under `language_model`."""
-    text = getattr(model, "language_model", model)
-    inner = getattr(text, "model", None)
-    args = getattr(text, "args", None)
+    embedding) of a checkpoint, wherever its class keeps the text model
+    (`layout.text_model`)."""
+    text, inner, args = text_model(model)
     if inner is None or args is None or not hasattr(inner, "embed_tokens"):
         raise ValueError(
             f"{type(model).__name__} does not expose a text model with "
@@ -357,8 +356,7 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
     or `mtplx_mtp_quantization`), else int4/64; a Qwen head's norms
     shifted unless the manifest says they already are (`norm_convention`
     `mlx`), a NextN head's never (its RMSNorm is the plain kind)."""
-    text = getattr(model, "language_model", model)
-    args = text.args
+    text, inner, args = text_model(model)
     files, config = bundled_head_files(model_path)
     manifest = part(read_manifest(model_path), "mtp") or {}
     weights: dict = {}
@@ -382,12 +380,12 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
             f"a {form} head"
         )
     if form == "qwen_mtp":
-        layer_class = type(text.model.layers[args.full_attention_interval - 1])
+        layer_class = type(inner.layers[args.full_attention_interval - 1])
         head = MTPHead(args, layer_class)
         probe = "layers.0.self_attn.k_proj"
     else:
         weights = _to_head_form(weights)
-        layer_class = type(text.model.layers[-1])
+        layer_class = type(inner.layers[-1])
         head = NextNHead(
             args,
             layer_class,

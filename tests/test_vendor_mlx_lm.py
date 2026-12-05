@@ -1,14 +1,16 @@
 """The vendored mlx-lm: self-contained import, and the local changes listed in
 VENDORED.md hold on tiny random-weight models and on the caches alone."""
 
+import ast
 import subprocess
 import sys
+from pathlib import Path
 
 import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor import mlx_lm as vendored
-from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
+from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, _cache_arrays
 from mlx_beam._vendor.mlx_lm.models import qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 
@@ -71,9 +73,197 @@ def test_import_is_self_contained():
     assert res.stdout.strip() == vendored.UPSTREAM_COMMIT
 
 
-def test_arrays_cache_mask_prefers_lengths():
-    # merge() of fresh caches leaves left_padding = [0, 0]; a right-padded
-    # prefill then sets lengths, and lengths must decide the mask.
+def top_level_imports(root: Path) -> list[str]:
+    """Places under `root` that import the package by the name `mlx_lm`,
+    statically or through `import_module` / `__import__`."""
+    found = []
+    for file in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(file.read_text())):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            elif (
+                isinstance(node, ast.Call)
+                and node.args
+                and getattr(node.func, "attr", getattr(node.func, "id", None))
+                in ("import_module", "__import__")
+            ):
+                arg = node.args[0]
+                if isinstance(arg, ast.JoinedStr) and arg.values:
+                    arg = arg.values[0]
+                value = getattr(arg, "value", None)
+                names = [value] if isinstance(value, str) else []
+            else:
+                continue
+            if any(n.split(".")[0] == "mlx_lm" for n in names):
+                found.append(f"{file.relative_to(root)}:{node.lineno}")
+    return found
+
+
+def test_no_vendored_file_imports_the_top_level_name():
+    # Such an import loads an installed mlx-lm beside the vendored one, with
+    # no error: two copies of every class, and module flags set on the wrong one.
+    assert top_level_imports(Path(vendored.__file__).parent) == []
+
+
+def load_time_imports(root: Path) -> dict[str, str]:
+    """Top-level package names the files under `root` import when they load,
+    each with one place. An import in a function, under `try` or under
+    `TYPE_CHECKING` is not one: the file loads without it."""
+    found = {}
+
+    def walk(file, body):
+        for node in body:
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module] if node.level == 0 else []
+            elif isinstance(node, ast.If):
+                if "TYPE_CHECKING" not in ast.unparse(node.test):
+                    walk(file, node.body + node.orelse)
+                continue
+            elif isinstance(node, (ast.ClassDef, ast.With)):
+                walk(file, node.body)
+                continue
+            else:
+                continue
+            for name in names:
+                place = f"{file.relative_to(root)}:{node.lineno}"
+                found.setdefault(name.split(".")[0], place)
+
+    for file in sorted(root.rglob("*.py")):
+        walk(file, ast.parse(file.read_text()).body)
+    return found
+
+
+def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
+    # An import the core does not declare fails on a clean install and passes
+    # in a development environment, which has the package for another reason.
+    import re
+    import tomllib
+
+    project = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    declared = {
+        re.match(r"[\w.-]+", line).group().replace("-", "_")
+        for line in tomllib.loads(project.read_text())["project"]["dependencies"]
+    }
+    own = declared | sys.stdlib_module_names | {"mlx_beam"}
+    imports = load_time_imports(Path(vendored.__file__).parent)
+    assert {"mlx", "transformers", "huggingface_hub"} <= set(imports)
+    assert {n: place for n, place in imports.items() if n not in own} == {}
+    (tmp_path / "x.py").write_text(
+        "import os\n"
+        "import PIL.Image\n"
+        "try:\n    import modelscope\nexcept ImportError:\n    pass\n"
+        "def late():\n    import torch\n"
+        "class Holder:\n    from scipy import special\n"
+    )
+    late = load_time_imports(tmp_path)
+    assert {n: place for n, place in late.items() if n not in own} == {
+        "PIL": "x.py:2",
+        "scipy": "x.py:10",
+    }
+
+
+def vendor_tool():
+    """`tools/vendor_diff.py` as a module, and the mlx-lm part of its config."""
+    import importlib.util
+    import tomllib
+
+    tools = Path(__file__).resolve().parent.parent / "tools"
+    spec = importlib.util.spec_from_file_location(
+        "vendor_diff", tools / "vendor_diff.py"
+    )
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    part = tomllib.loads((tools / "vendor.toml").read_text())["parts"]["mlx-lm"]
+    return tool, part
+
+
+def test_the_package_names_the_commit_the_vendor_tool_compares_with():
+    assert vendored.UPSTREAM_COMMIT == vendor_tool()[1]["commit"]
+
+
+def test_the_commit_clock_counts_under_the_included_directories(tmp_path):
+    # A new model is a new directory: no file of the pin is touched.
+    tool, part = vendor_tool()
+    paths = tool.clock_paths(part, {}, tmp_path)
+    assert "mlx_lm/models" in paths and "mlx_lm/generate.py" in paths
+    files = {Path("a.py"): tmp_path / "mlx_vlm" / "models" / "a.py"}
+    assert tool.clock_paths({}, files, tmp_path) == ["mlx_vlm/models/a.py"]
+
+
+def test_export_writes_upstream_as_the_tree_carries_it(tmp_path, monkeypatch):
+    tool, part = vendor_tool()
+    src = tmp_path / "upstream"
+    (src / "models").mkdir(parents=True)
+    (src / "models" / "x.py").write_text("from mlx_lm.models import cache\n")
+    (src / "x.jinja").write_text("from mlx_lm.models import cache\n")
+    files = {Path(rel): src / rel for rel in ("models/x.py", "x.jinja")}
+    monkeypatch.setattr(tool, "fetch_upstream", lambda part, tmp: files)
+    tool.export_part(part, tmp_path / "out")
+    carried = (tmp_path / "out" / "models" / "x.py").read_text()
+    assert carried == "from mlx_beam._vendor.mlx_lm.models import cache\n"
+    assert (tmp_path / "out" / "x.jinja").read_text() == (src / "x.jinja").read_text()
+
+
+def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
+    tool, part = vendor_tool()
+    upstream = (
+        "from mlx_lm.models.cache import KVCache\n"
+        "def load(name):\n"
+        "    from mlx_lm.layers import attention\n"
+        '    a = importlib.import_module(f"mlx_lm.models.{name}")\n'
+        '    b = importlib.import_module("mlx_lm.tuner")\n'
+        '    c = importlib.import_module(\n        f"mlx_lm.models.{name}"\n    )\n'
+        '    return "from mlx_lm import load, generate"\n'
+    )
+    carried = tool.rewritten(part, "models/x.py", upstream.encode()).decode()
+    (tmp_path / "x.py").write_text(carried)
+    assert top_level_imports(tmp_path) == []
+    assert carried.count("mlx_beam._vendor.mlx_lm.") == 5
+    # A model card's sample code names the package its reader installs.
+    assert '"from mlx_lm import load, generate"' in carried
+    template = tool.rewritten(part, "chat_templates/x.jinja", upstream.encode())
+    assert template == upstream.encode()
+    # What the rules do not reach, the guard above reports.
+    (tmp_path / "x.py").write_text("import mlx_lm\nfrom mlx_lm import utils\n")
+    assert top_level_imports(tmp_path) == ["x.py:1", "x.py:2"]
+
+
+def test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from():
+    # The switch is a module global: set beside another copy of the function
+    # it would switch nothing, and nothing would say so.
+    from mlx_beam._vendor.mlx_lm.layers import attention
+    from mlx_beam.engine.exact import exact_forward
+
+    name = "scaled_dot_product_attention"
+    root = Path(vendored.__file__).parent
+    strays = []
+    for file in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(file.read_text())):
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                stray = file != Path(attention.__file__)
+            elif isinstance(node, ast.ImportFrom):
+                stray = any(a.name == name for a in node.names) and (
+                    node.level > 0 or node.module != attention.__name__
+                )
+            else:
+                continue
+            if stray:
+                strays.append(f"{file.relative_to(root)}:{node.lineno}")
+    assert strays == []
+    switch = getattr(attention, name).__globals__
+    assert switch["EXACT_PER_QUERY"] is False
+    with exact_forward():
+        assert switch["EXACT_PER_QUERY"] is True
+    assert switch["EXACT_PER_QUERY"] is False
+
+
+def test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths():
+    # merge() of fresh caches leaves left_padding = [0, 0], which hides
+    # nothing; a right-padded prefill then sets lengths.
     merged = ArraysCache.merge([ArraysCache(1), ArraysCache(1)])
     assert merged.left_padding.tolist() == [0, 0]
     merged.prepare(lengths=[3, 5])
@@ -234,6 +424,26 @@ def test_an_emptied_batch_keeps_no_current_tokens():
 
 
 WINDOW = 8
+
+
+def test_a_step_evaluates_the_arrays_of_the_cache(monkeypatch):
+    # Left lazy, the cache array of a step holds the one of the step before it.
+    gen = BatchGenerator(tiny_hybrid(), max_tokens=8, stop_tokens=[])
+    gen.insert([[1, 2, 3]])
+    while not gen.next()[1]:
+        pass
+    calls, real = [], mx.eval
+
+    def spy(*args):
+        calls.append({id(a) for a in args})
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", spy)
+    gen.next()
+    monkeypatch.undo()
+    arrays = _cache_arrays(gen._generation_batch.prompt_cache)
+    gen.close()
+    assert arrays and any({id(a) for a in arrays} <= call for call in calls)
 
 
 def _window_keys(rows, positions):

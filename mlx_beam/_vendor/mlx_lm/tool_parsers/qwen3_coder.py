@@ -49,6 +49,21 @@ def _closed_parameters(func_name: str, tools: Optional[Any]) -> Optional[set]:
     return None
 
 
+def _admits_string(param: dict) -> bool:
+    """Whether a schema without a ``type`` of its own allows a string: a
+    string branch in ``anyOf`` / ``oneOf``, or a string among its ``enum``."""
+    for branch in (param.get("anyOf") or []) + (param.get("oneOf") or []):
+        if not isinstance(branch, dict):
+            continue
+        types = branch.get("type")
+        types = types if isinstance(types, list) else [types]
+        if any(str(t).strip().lower() in _string_types for t in types):
+            return True
+        if "type" not in branch and _admits_string(branch):
+            return True
+    return any(isinstance(v, str) for v in param.get("enum") or [])
+
+
 def _convert_param_value(param_value: str, param_name: str, param_config: dict) -> Any:
     """Convert parameter value based on its type in the schema."""
     if param_value.lower() == "null":
@@ -60,7 +75,14 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
     if "type" in param:
         param_type = str(param["type"]).strip().lower()
     else:
-        param_type = "string"
+        # The types can sit in `anyOf` (VENDORED.md, string parameter).
+        if _admits_string(param):
+            return param_value
+        try:
+            value = json.loads(param_value)
+        except json.JSONDecodeError:
+            return param_value
+        return value if isinstance(value, (dict, list)) else param_value
     if param_type in _string_types:
         return param_value
     elif (

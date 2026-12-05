@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from mlx_beam import renderer
-from mlx_beam._vendor.mlx_lm.generate import TextStateMachine
+from mlx_beam._vendor.mlx_lm.text_state_machine import TextStateMachine
 from mlx_beam.api import repair
 from mlx_beam.engine.request import TokenEvent
 

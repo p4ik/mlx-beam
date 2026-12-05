@@ -23,7 +23,7 @@ from mlx_beam.engine.proposer import (
     trunk,
 )
 from mlx_beam.engine.request import SamplingParams
-from mlx_beam.engine.speculative import rollback_recurrent
+from mlx_beam.engine.speculative import RollbackUnsupported, rollback_recurrent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.lazy_arrays import Table, computed_in_another_thread, lazy
 from tests.test_engine import TINY_QWEN35_WRAPPED
@@ -719,8 +719,8 @@ def synthetic_head_checkpoint(
     into a shard listed in the index, 'none' ships no head."""
     from mlx_beam.package import sha256_of
 
-    args = model.language_model.args
-    head = MTPHead(args, type(model.language_model.model.layers[1]))
+    args = model.args.text
+    head = MTPHead(args, type(model.layers[1]))
     mx.eval(head.parameters())
     flat = dict(nn.utils.tree_flatten(head.parameters()))
     cfg = dict(TINY_QWEN35_WRAPPED)
@@ -1099,7 +1099,7 @@ def test_a_restored_history_past_the_window_keeps_its_relative_positions(
         head = mod.NextNHead(args, type(model.model.layers[-1]), False, False)
     else:
         model = tiny_qwen35()
-        args = model.language_model.args
+        args = model.args.text
         if kind == "qwen_yarn":
             args.rope_scaling = {
                 "type": "yarn",
@@ -1108,7 +1108,7 @@ def test_a_restored_history_past_the_window_keeps_its_relative_positions(
                 "mscale": 1.0,
                 "mscale_all_dim": 0.0,
             }
-        head = mod.MTPHead(args, type(model.language_model.model.layers[1]))
+        head = mod.MTPHead(args, type(model.layers[1]))
     mx.eval(head.parameters())
     rope = head.layers[0].self_attn.rope
     if kind == "qwen_yarn":
@@ -1138,8 +1138,8 @@ def test_a_history_no_rotation_can_rewind_is_kept_whole(monkeypatch, caplog):
 
     monkeypatch.setattr(mod, "HEAD_HISTORY", 4)
     model = tiny_qwen35()
-    args = model.language_model.args
-    head = mod.MTPHead(args, type(model.language_model.model.layers[1]))
+    args = model.args.text
+    head = mod.MTPHead(args, type(model.layers[1]))
     mx.eval(head.parameters())
     head.layers[0].self_attn.rope = object()  # a module shift_positions does not know
     prop = mod.BundledHeadProposer(model, head, 3, {})
@@ -1274,11 +1274,11 @@ def gdn_layer(family: str, head_dim: int, dtype):
     if family == "qwen3_5":
         cfg = dict(TINY_QWEN35_WRAPPED["text_config"])
         cfg.update(linear_key_head_dim=head_dim, linear_value_head_dim=32)
-        layer = qwen3_5.GatedDeltaNet(qwen3_5.TextModelArgs(**cfg))
+        layer = qwen3_5.layers.GatedDeltaNet(qwen3_5.config.TextModelArgs(**cfg))
     else:
         cfg = dict(TINY_HYBRID)
         cfg.update(linear_key_head_dim=head_dim, linear_value_head_dim=32)
-        layer = qwen3_next.Qwen3NextGatedDeltaNet(qwen3_next.ModelArgs(**cfg))
+        layer = qwen3_next.layers.Qwen3NextGatedDeltaNet(qwen3_next.ModelArgs(**cfg))
     layer.set_dtype(dtype)
     layer.eval()
     mx.eval(layer.parameters())
@@ -1372,7 +1372,7 @@ def mamba2_layer(dtype=mx.float32):
 
     mx.random.seed(93)
     args = granitemoehybrid.ModelArgs.from_dict(CLASSES["granitemoehybrid"]["cfg"])
-    layer = granitemoehybrid.GraniteMoeHybridMamba2Mixer(args)
+    layer = granitemoehybrid.layers.GraniteMoeHybridMamba2Mixer(args)
     layer.set_dtype(dtype)
     layer.eval()
     mx.eval(layer.parameters())
@@ -1383,8 +1383,7 @@ def mamba2_layer(dtype=mx.float32):
 def test_mamba2_rollback_matches_a_shorter_forward(keep):
     """The Mamba-2 replay from the stash: a four-token verify rolled back to
     `keep` tokens equals a forward of just those tokens from the same state
-    - conv window and SSM state alike. The selective-scan update runs the
-    same ops on both sides, so the states match to the last bit here."""
+    - conv window and SSM state alike, within 1e-5."""
     layer = mamba2_layer()
     x = mx.random.normal((1, 9, 64))
     spec, plain = ArraysCache(2), ArraysCache(2)
@@ -1398,9 +1397,8 @@ def test_mamba2_rollback_matches_a_shorter_forward(keep):
     spec.stash = None
     mx.eval(layer(x[:, 5 : 5 + keep], mask=None, cache=plain))
     mx.eval(*spec.cache, *plain.cache)
-    # Bit-equal where the layer's own four-token forward is bit-equal to four
-    # single steps from the same state (the CPU); on Metal the chunked scan
-    # and the step differ in the last bits, and the replay follows the step.
+    # Bit-equal only where the layer's four-token forward equals four single
+    # steps from the same state: the replay follows the step.
     probe_block, probe_steps = ArraysCache(2), ArraysCache(2)
     mx.eval(
         layer(x[:, :5], mask=None, cache=probe_block),
@@ -1417,6 +1415,62 @@ def test_mamba2_rollback_matches_a_shorter_forward(keep):
         assert mx.allclose(got, want, atol=1e-5, rtol=1e-4)
         if exact:
             assert mx.array_equal(got, want)
+
+
+STASH_NAMES = {"hidden_states": "hidden"}
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next", "granitemoehybrid"])
+def test_the_stash_holds_every_argument_the_forward_gave_the_recurrence(
+    family, monkeypatch
+):
+    """The replay repeats the forward's call from the stash, so the stash
+    must hold each argument of that call, under the name the replay reads."""
+    import inspect
+
+    from mlx_beam._vendor.mlx_lm.models import granitemoehybrid
+
+    if family == "granitemoehybrid":
+        layer, width = mamba2_layer(), 64
+        module, name = granitemoehybrid.layers, "ssm_update"
+    else:
+        layer, width = gdn_layer(family, 32, mx.float32), 32
+        module = (qwen3_5 if family == "qwen3_5" else qwen3_next).layers
+        name = "gated_delta_update"
+    real, calls = getattr(module, name), []
+
+    def spy(*args, **kwargs):
+        calls.append(inspect.signature(real).bind(*args, **kwargs).arguments)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, spy)
+    x = mx.random.normal((1, 9, width))
+    cache = ArraysCache(2)
+    mx.eval(layer(x[:, :5], mask=None, cache=cache))
+    cache.stash = {}
+    mx.eval(layer(x[:, 5:], mask=None, cache=cache))
+    passed = {STASH_NAMES.get(n, n): v for n, v in calls[-1].items()}
+    assert sorted(set(passed) - set(cache.stash)) == []
+    for n, value in passed.items():
+        held = cache.stash[n]
+        if isinstance(value, mx.array):
+            assert mx.array_equal(held, value), n
+        else:
+            assert held == value, n
+
+
+def test_mamba2_rollback_refuses_a_forward_that_ran_with_lengths():
+    """`lengths` picks the decay position of each row in the scan, and a kept
+    prefix has no value for it: the replay refuses instead of guessing."""
+    layer = mamba2_layer()
+    x = mx.random.normal((1, 9, 64))
+    cache = ArraysCache(2)
+    mx.eval(layer(x[:, :5], mask=None, cache=cache))
+    cache.prepare(lengths=[4])
+    cache.stash = {}
+    mx.eval(layer(x[:, 5:], mask=None, cache=cache))
+    with pytest.raises(RollbackUnsupported, match="lengths"):
+        rollback_recurrent(cache, 2, 4)
 
 
 # -- the sliding-window rollback -----------------------------------------------
@@ -1508,6 +1562,112 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
     # that the two readings agree.
     assert isinstance(kernels["block_equals_positions"], bool)
     assert kernels["block_equals_positions"] == (kernels["max_abs_logit_diff"] == 0.0)
+
+
+TINY_DSA = dict(
+    model_type="deepseek_v32",
+    vocab_size=128,
+    hidden_size=128,
+    intermediate_size=256,
+    moe_intermediate_size=256,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    n_routed_experts=4,
+    n_group=2,
+    topk_group=1,
+    num_experts_per_tok=2,
+    n_shared_experts=1,
+    kv_lora_rank=4,
+    q_lora_rank=4,
+    qk_rope_head_dim=32,
+    v_head_dim=16,
+    qk_nope_head_dim=32,
+    index_topk=8,
+    index_n_heads=4,
+    index_head_dim=32,
+    max_position_embeddings=4096,
+    sparse_prefill_min_context=0,
+)
+
+
+def tiny_dsa(**changed):
+    from mlx_beam._vendor.mlx_lm.models import deepseek_v32
+
+    mx.random.seed(5)
+    model = deepseek_v32.Model(deepseek_v32.ModelArgs.from_dict(TINY_DSA | changed))
+    mx.eval(model.parameters())
+    return model
+
+
+def kernels_mode_after_a_passing_probe(model, monkeypatch) -> dict:
+    """The speculative health of an engine asked for `kernels` whose warm-up
+    probe finds the kernels bit-equal, as a real checkpoint can."""
+    from mlx_beam.engine import core
+
+    real = core.width_check
+
+    def passing(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs.get("exact"):
+            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
+        return result
+
+    monkeypatch.setattr(core, "width_check", passing)
+    with run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    ) as engine:
+        return engine.health()["speculative"]
+
+
+def test_kernels_are_not_granted_where_a_block_can_leave_the_switch(monkeypatch):
+    """Past `index_topk` cached keys a block of a DSA model attends through
+    the sparse path, which never calls the function the exact switch sits
+    in. The warm-up probe has four cached tokens and cannot see that, so the
+    mode is refused by what the attention says of itself."""
+    from mlx_beam._vendor.mlx_lm.models import deepseek_v32
+    from mlx_beam.engine.exact import exact_forward
+
+    model = tiny_dsa()
+    real, calls = deepseek_v32.layers.scaled_dot_product_attention, []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(deepseek_v32.layers, "scaled_dot_product_attention", counted)
+    cache = model.make_cache()
+    mx.eval(model(mx.array([list(range(3, 27))]), cache=cache))
+    calls.clear()
+    with exact_forward():
+        mx.eval(model(mx.array([[5, 6, 7, 8]]), cache=cache))
+    assert calls == []
+    mx.eval(model(mx.array([[9]]), cache=cache))
+    assert len(calls) == TINY_DSA["num_hidden_layers"]
+
+    spec = kernels_mode_after_a_passing_probe(model, monkeypatch)
+    assert spec["mode"] == "block"
+    assert spec["exact"]["fallback"] == "block"
+    assert "sparse" in spec["exact"]["reason"]
+
+
+def test_the_sparse_flags_of_both_attention_kinds_are_read():
+    from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+    from mlx_beam.engine import exact
+    from tests.test_layout import QWEN4_EXP
+
+    assert "sparse_prefill" in exact.outside_the_switch(tiny_dsa())
+    assert exact.outside_the_switch(tiny_dsa(sparse_prefill=False)) is None
+    assert exact.outside_the_switch(tiny_qwen35()) is None
+    qsa = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(QWEN4_EXP))
+    assert "sparse_attention" in exact.outside_the_switch(qsa)
+
+
+def test_kernels_are_granted_where_the_sparse_path_is_off(monkeypatch):
+    spec = kernels_mode_after_a_passing_probe(
+        tiny_dsa(sparse_prefill=False), monkeypatch
+    )
+    assert spec["mode"] == "kernels" and "fallback" not in spec["exact"]
 
 
 def test_positions_verify_stops_feeding_at_the_length_limit():

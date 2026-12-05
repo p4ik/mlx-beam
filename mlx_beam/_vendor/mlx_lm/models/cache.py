@@ -9,7 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
-from .base import create_causal_mask
+from mlx_beam._vendor.mlx_lm.layers.attention import create_causal_mask
 
 
 def make_prompt_cache(
@@ -685,17 +685,14 @@ class ArraysCache(_BaseCache):
             self.left_padding -= N
 
     def make_mask(self, N: int):
-        # Right-padded prefill sets lengths, but merge() of fresh caches leaves
-        # left_padding = [0] * B behind; lengths must win or the recurrent
-        # layers run the padding through the delta rule (VENDORED.md, mask).
+        pos = mx.arange(N)
+        mask = None
+        if self.left_padding is not None:
+            mask = pos >= self.left_padding[:, None]
         if self.lengths is not None:
-            pos = mx.arange(N)
-            return pos < self.lengths[:, None]
-        elif self.left_padding is not None:
-            pos = mx.arange(N)
-            return pos >= self.left_padding[:, None]
-        else:
-            return None
+            in_length = pos < self.lengths[:, None]
+            mask = in_length if mask is None else (mask & in_length)
+        return mask
 
     @classmethod
     def merge(cls, caches):
@@ -1689,11 +1686,14 @@ class LRUPromptCache:
         prompt_cache: List[Any],
         *,
         cache_type: str = "assistant",
+        nbytes: Optional[int] = None,
     ):
+        # The caller can give the size, e.g. the same one on all ranks.
+        if nbytes is None:
+            nbytes = sum(c.nbytes for c in prompt_cache)
+
         # Make the cache entry
-        entry = LRUPromptCache.CacheEntry(
-            prompt_cache, sum(c.nbytes for c in prompt_cache), cache_type
-        )
+        entry = LRUPromptCache.CacheEntry(prompt_cache, nbytes, cache_type)
 
         # Insert into the trie and update the byte counter and lru position
         self._n_bytes += entry.nbytes

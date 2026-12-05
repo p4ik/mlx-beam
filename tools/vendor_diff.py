@@ -8,12 +8,20 @@
                                          exit 2 when a pin is older than that, or
                                          upstream changed the vendored files that
                                          often since (the weekly clock job)
+    tools/vendor_diff.py --part mlx-lm --export DIR
+                                         write upstream at the pin to DIR as the
+                                         vendored tree carries it, no diff
 
 A part is pinned to a git commit (repo + commit, with an include list or a
 dest-to-upstream file map) or to a PyPI wheel (wheel + sha256 + a file map).
 Exit status 1 when a file differs that tools/vendor.toml does not list as
 modified, when a listed file is missing or identical, or when the vendored
 tree carries files that are neither upstream's nor listed as local.
+
+A part may declare `rewrite` rules (regular expressions, matched per line in
+every Python file). The vendored tree carries upstream's text with the rules
+applied, and the comparison applies them to upstream's text first: a line
+that differs only by a rule is no difference.
 
 Before any diff, the inventory is checked without network: every directory
 under a _vendor/ tree is a part, every part carries a LICENSE, and the
@@ -25,6 +33,7 @@ file one mention of each vendored directory). Exit status 1 on a gap.
 import argparse
 import difflib
 import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -87,8 +96,35 @@ def fetch_upstream(part, tmp):
     return {Path(d): src / u for d, u in part["files"].items()}
 
 
+def rewritten(part, rel, data):
+    """Upstream's bytes of one file as the vendored tree carries them."""
+    rules = part.get("rewrite")
+    if not rules or Path(rel).suffix != ".py":
+        return data
+    text = data.decode()
+    for rule in rules:
+        text = re.sub(rule["pattern"], rule["replacement"], text, flags=re.M)
+    return text.encode()
+
+
+def export_part(part, into):
+    with tempfile.TemporaryDirectory() as tmp:
+        for rel, src in sorted(fetch_upstream(part, tmp).items()):
+            out = Path(into) / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(rewritten(part, rel, src.read_bytes()))
+
+
 def pin_label(part):
     return part["commit"][:12] if "repo" in part else f"wheel {part['version']}"
+
+
+def clock_paths(part, upstream, tmp):
+    """The paths a re-vendoring takes from: the include entries, so that a
+    commit which only adds a file under one of them counts."""
+    if "include" in part:
+        return [f"{part['upstream_subdir']}/{entry}" for entry in part["include"]]
+    return [str(f.relative_to(tmp)) for f in upstream.values()]
 
 
 def clock(name, part, upstream, tmp):
@@ -99,7 +135,7 @@ def clock(name, part, upstream, tmp):
     git("fetch", "-q", "--depth", "200", "origin", head, cwd=tmp)
     pinned_at = int(git("log", "-1", "--format=%ct", part["commit"], cwd=tmp).strip())
     days = (time.time() - pinned_at) / 86400
-    paths = [str(f.relative_to(tmp)) for f in upstream.values()]
+    paths = clock_paths(part, upstream, tmp)
     touched = git(
         "rev-list", "--count", f"{part['commit']}..{head}", "--", *paths, cwd=tmp
     ).strip()
@@ -125,12 +161,14 @@ def diff_part(name, part, tick, limits):
         }
         errors = []
         changed = []
+        theirs = {}
         for rel in sorted(expected):
             here = dest / rel
             if not here.exists():
                 errors.append(f"missing: {rel}")
                 continue
-            if upstream[rel].read_bytes() != here.read_bytes():
+            theirs[rel] = rewritten(part, rel, upstream[rel].read_bytes())
+            if theirs[rel] != here.read_bytes():
                 changed.append(rel)
                 if rel not in listed:
                     errors.append(f"changed but not listed as modified: {rel}")
@@ -143,7 +181,7 @@ def diff_part(name, part, tick, limits):
             f"{len(changed)} modified, {len(ours)} local"
         )
         for rel in changed:
-            a = upstream[rel].read_text().splitlines(keepends=True)
+            a = theirs[rel].decode().splitlines(keepends=True)
             b = (dest / rel).read_text().splitlines(keepends=True)
             sys.stdout.writelines(
                 difflib.unified_diff(a, b, f"upstream/{rel}", f"vendored/{rel}", n=2)
@@ -218,6 +256,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--part")
     ap.add_argument("--inventory", action="store_true", help="only the inventory check")
+    ap.add_argument("--export", metavar="DIR", help="with --part: write, do not diff")
     ap.add_argument("--clock", action="store_true")
     ap.add_argument("--max-days", type=float, help="with --clock: exit 2 past this age")
     ap.add_argument(
@@ -228,6 +267,11 @@ def main():
     if not inventory(parts):
         sys.exit(1)
     if args.inventory:
+        return
+    if args.export:
+        if not args.part:
+            ap.error("--export needs --part")
+        export_part(parts[args.part], args.export)
         return
     if args.part:
         parts = {args.part: parts[args.part]}

@@ -225,7 +225,8 @@ def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
     assert built.spans[0].block and built.spans[0].start > 4
     want = reference(model, built.tokens, built.spans, 6)
     calls = []
-    original = gemma4_text.Gemma4TextModel.__call__
+    text_class = gemma4_text.model.Gemma4TextModel
+    original = text_class.__call__
 
     def counting(self, inputs, *args, **kwargs):
         calls.append((inputs.shape[1], kwargs.get("block_ids") is not None))
@@ -233,11 +234,11 @@ def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
 
     with Engine(model, prefill_step_size=4, prefill_slice=4) as engine:
         assert engine.image_capabilities["block_mask"]
-        gemma4_text.Gemma4TextModel.__call__ = counting
+        text_class.__call__ = counting
         try:
             assert [e.token for e in engine.submit(req)] == want
         finally:
-            gemma4_text.Gemma4TextModel.__call__ = original
+            text_class.__call__ = original
     # Chunks of four, but the one that would reach into the span at 7..10
     # stops at its start: 4, 3, then the span whole (with block ids).
     prefill = [c for c in calls if c[0] > 1]
@@ -450,10 +451,13 @@ def test_a_frontend_the_text_model_cannot_serve_is_refused_at_load():
         assert len(out) == 2 and engine.health()["alive"]
 
 
-def test_qwen3_vl_wrapper_takes_deepstack_extras():
-    """Qwen3-VL's text model is `qwen3`, not Qwen3.5's: the hook is vendored
-    there too, and a span with per-layer extras runs through generation."""
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+def test_qwen3_vl_wrapper_takes_deepstack_extras(moe):
+    """Qwen3-VL's text model is `qwen3` or `qwen3_moe`, not Qwen3.5's: the
+    hook is vendored in both, called before each layer with its index, and
+    a span with per-layer extras runs through generation."""
     from mlx_beam._vendor.mlx_lm.models import qwen3_vl
+    from tests.test_mrope import MOE
 
     config = dict(
         model_type="qwen3",
@@ -468,9 +472,20 @@ def test_qwen3_vl_wrapper_takes_deepstack_extras():
         rope_theta=10000,
         head_dim=16,
         tie_word_embeddings=False,
-    )
+    ) | (MOE if moe else {})
     model = qwen3_vl.Model(qwen3_vl.ModelArgs("qwen3_vl", config))
     mx.eval(model.parameters())
+    text, ids, seen = model.model.language_model, mx.array([[1, 62, 62, 2, 3]]), []
+    assert type(text).__name__ == ("Qwen3MoeModel" if moe else "Qwen3Model")
+
+    def hook(index, hidden):
+        seen.append(index)
+        return hidden + 1.0 if index == 1 else hidden
+
+    changed = text(ids, layer_hook=hook)
+    assert seen == [0, 1]
+    assert mx.array_equal(text(ids), text(ids, layer_hook=lambda i, h: h))
+    assert not mx.allclose(changed, text(ids), atol=1e-5)
     with Engine(model) as engine:
         assert engine.image_capabilities == {
             "input_embeddings": True,

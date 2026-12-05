@@ -560,6 +560,7 @@ IDENTITY = {
     },
     "mlx": mx.__version__,
     "engine": "test",
+    "mlx_lm": "test",
     "vision": None,
     "head_digest": None,
 }
@@ -765,6 +766,7 @@ def test_a_changed_configuration_is_a_miss(tmp_path):
     for name, change in (
         ("model", {"model": {**IDENTITY["model"], "config": "deadbeef"}}),
         ("engine", {"engine": "other"}),
+        ("mlx_lm", {"mlx_lm": "other"}),
     ):
         with persistent_engine(model, copy(name), identity={**IDENTITY, **change}) as c:
             wait_loaded(c)

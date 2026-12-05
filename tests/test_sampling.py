@@ -3,7 +3,7 @@
 import mlx.core as mx
 import pytest
 
-from mlx_beam._vendor.mlx_lm.sample_utils import apply_top_p
+from mlx_beam._vendor.mlx_lm.sample_utils import apply_top_p, apply_xtc
 from mlx_beam.engine import Engine, GenerationRequest
 from mlx_beam.engine.request import SamplingParams
 from mlx_beam.engine.sampling import (
@@ -56,6 +56,15 @@ def test_seeded_sampler_ignores_the_global_state():
     # XTC with probability 1 removes every candidate above the threshold but
     # the least likely of them: index 3 (0.15) and the tail below stay.
     assert set(draws(SeededSampler(xtc))) == {3, 4}
+
+
+def test_xtc_without_a_seed_draws_for_each_row_of_a_step():
+    # 64 equal rows at probability 0.5: one draw for the whole step would cut
+    # the most likely token in every row or in none.
+    logits = mx.log(mx.array([[0.5, 0.3, 0.15, 0.05]] * 64))
+    mx.random.seed(5)
+    cut = (apply_xtc(logits, 0.5, 0.2, [])[:, 0] == -mx.inf).tolist()
+    assert any(cut) and not all(cut)
 
 
 def chi_square(counts, expected):
@@ -161,12 +170,14 @@ def test_ruled_out_tokens_are_no_alternatives():
         (mx.float32, 1e-8),
         (mx.float16, 1e-4),
         (mx.bfloat16, 1e-3),
+        (mx.float32, 1e-40),
+        (mx.bfloat16, 1e-40),
     ],
 )
 def test_top_p_always_keeps_the_most_likely_token(dtype, top_p):
-    """A tiny top_p, or bfloat16 where `1 - top_p` rounds to 1.0, must not
-    empty the candidate set: the most likely token stays, and a seeded
-    draw picks it rather than falling back on token 0."""
+    """A tiny top_p, bfloat16 where `1 - top_p` rounds to 1.0, or a top_p
+    under float32's range must not empty the candidate set: the most likely
+    token stays, and a seeded draw picks it rather than token 0."""
     logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=dtype)
     logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     filtered = apply_top_p(logprobs, top_p)

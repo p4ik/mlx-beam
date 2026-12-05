@@ -11,25 +11,53 @@ difference must be listed here). Updating a part is its own commit
 | | |
 |---|---|
 | Upstream | https://github.com/ml-explore/mlx-lm |
-| Commit | `dcbcf786c0cf56f9a12fabe9468c887781431ae2` (2026-09-12, "Refactor/detokenizers (#1879)"; 108 commits after v0.31.3) |
-| Upstream version string | 0.32.0 (unreleased at the time) |
+| Commit | `3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca` (2026-12-01, "Skip blocking logprob reads when logprobs are not requested (#1950)"; `git describe`: `v0.32.2-26-g3c5fda5`) |
+| Upstream version string | none in the tree (setuptools-scm since mlx-lm #1916); `__init__.py` carries the last tag before the commit, 0.32.2 |
 | License | MIT, `mlx_beam/_vendor/mlx_lm/LICENSE` |
-| Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `tool_parsers/`, `chat_templates/` |
-| Left out | the CLIs (`chat`, `generate`, `server`, `convert`, `manage`, ...), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
-| Next check | monthly against `main`; earlier when one of mlx-lm #1788, #990, #1872, #1821 merges |
+| Taken | `generate.py`, `generate_utils.py`, `sample_utils.py`, `tokenizer_utils.py`, `utils.py`, `py.typed`, `models/`, `layers/`, `kernels/`, `processors/`, `tool_parsers/`, `chat_templates/` |
+| Left out | the other CLIs (`chat`, `server`, `convert`, `manage`, ...; `generate.py` is taken with its `main`), the second server (`server_v2/`), training (`lora`, `tuner/`, `fuse`), `evaluate`, `perplexity`, `benchmark`, `quant/`, `gguf`, `cache_prompt`, examples and docs |
+| Next check | monthly against `main`; earlier when one of mlx-lm #990 (native MTP speculative decoding), #1821 (a trimmable `ArraysCache`), #2135 (new cache API), #2140 or #2141 (Qwen4 MoE, then its image input) merges - all five open on 2026-12-05. #1872 left the list: closed without a merge |
 
-Why a commit from `main` and not the 0.31.3 release: the release is five
-months old and structurally behind (stop-sequence matcher, counters object,
-cache state with offsets, `make_prompt_cache` as the one constructor,
-CVE-2026-5843 fix). The engine starts from the state the next release will
-have.
+Why a commit from `main` and not the 0.32.2 release: the release
+(2026-10-16) predates the Qwen3.8-Flash-Next model code (`qwen4_exp`,
+mlx-lm #1788, its sparse attention #2112) and the package layout (#2082),
+which the engine needs next.
+
+Since mlx-lm #2082 every model is a package (`models/<name>/` with
+`config.py`, `layers.py`, `model.py`, `checkpoint.py`), the code the models
+share is in `layers/`, and the multimodal wrappers keep the text model under
+`model.language_model` with the head and the args on the wrapper. The paths
+below are the paths of that layout. The engine reads the text model of
+either wrapper layout through `mlx_beam/engine/layout.py`.
+
+`layers/`, `kernels/` and `processors/` are taken because the vendored
+files import them: the model files the shared layers and their Metal
+kernels, `generate.py` the image processors (its CLI reads images since
+mlx-lm #1976). Of `processors/` the engine calls nothing, and pillow is
+imported only inside the two calls that read an image
+(`Processor.preprocess_image` in `models/muse_spark/processor.py`, the
+CLI's `main`).
 
 ### Local changes
 
-`import paths` - `utils.py`, `tokenizer_utils.py`, `models/plamo2.py`: three
-dynamic imports and one absolute import used the top-level name `mlx_lm`;
-they now use the vendored package path. Nothing else about them changed
-except the next entry.
+`import paths` - every Python file, by rule: upstream imports itself by
+its top-level name (`from mlx_lm.… import …`,
+`importlib.import_module(f"mlx_lm.…")`; since mlx-lm #2082 in nearly
+every file). The vendored copy must not: an installed mlx-lm would load
+beside it, with two copies of every class and no error. The tree carries
+those lines with `mlx_lm.` replaced by `mlx_beam._vendor.mlx_lm.`. The rule is
+the `rewrite` list of the part in `tools/vendor.toml`;
+`tools/vendor_diff.py` applies it to upstream's text before it compares,
+so a line the rule alone changed is no difference and its file is not
+listed as modified, and `--export` writes upstream at the pin with the
+rule applied. Nothing is aliased in `sys.modules`. The rule asks for the
+dot after the name, so the sample code of a model card (`utils.py`,
+`from mlx_lm import load, generate`) stays upstream's text; an import
+without the dot would stay too, and
+`test_no_vendored_file_imports_the_top_level_name` fails on it. Tests:
+`tests/test_vendor_mlx_lm.py` (that one,
+`test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep`,
+`test_import_is_self_contained`).
 
 `sidecar download` - `utils.py`, `_download` and `package_files`: after the
 default snapshot (`*.json`, `model*.safetensors`, ...) a second
@@ -41,19 +69,15 @@ but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
 (`optiq/…`), and `--draft-model bundled` fails on a fresh machine. Tests:
 `tests/test_cli.py`.
 
-`top-p floor` - `sample_utils.py`, `apply_top_p`: the probabilities are
-summed in float32 and the most likely token is always kept. Upstream sums in
-the logits' width and keeps what passes `cumulative > 1 - top_p`: in
-bfloat16 `1 - 0.001` is already 1.0, the sum reaches 1.0, nothing passes
-and the draw falls on token 0 (in float32 the same from top_p 1e-8 on).
-Test: `test_top_p_always_keeps_the_most_likely_token`.
-
-`mask` - `models/cache.py`, `ArraysCache.make_mask`: `lengths` decides before
-`left_padding`. A right-padded prefill sets `lengths`, but `merge()` of fresh
-caches leaves `left_padding = [0] * B` behind, and upstream checks that first:
-the recurrent layers of a hybrid then get an all-true mask and run the padding
-through the delta rule, so the shorter prompt of a batch decodes from a
-corrupted state. Test: `test_arrays_cache_mask_prefers_lengths`.
+`top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped
+tokens is held under the vocabulary size, so the most likely token always
+stays. Upstream compares each token's mass above it with
+`top_p * total_mass`; for a top_p under float32's range the product is 0.0,
+every token counts as dropped, the threshold is read past the end of the row
+and all logits become -inf - the draw then falls on token 0 with a seed and
+on any token without one. No token was left at top_p 1e-38 on Metal and at
+1e-46 on the CPU (measured 2026-12-05, M4 Pro). Test:
+`test_top_p_always_keeps_the_most_likely_token`.
 
 `cache eval` - `generate.py`, `GenerationBatch._step`: the cache state is
 evaluated after every step (`_cache_arrays`). The per-step cache assignments
@@ -63,10 +87,12 @@ not bytes: a 48-layer recurrent model died after ~10k generated tokens
 (mlx-lm #1332, #1845, #1871). Synchronous on purpose - measured equal to the
 async variant at 125 ms/step (2026-09-02, M4 Pro, 6.23 vs 6.03 tok/s per
 request); on a machine with much shorter steps the sync may cost 15-25 % and
-the async variant should be measured again.
+the async variant should be measured again. Test:
+`test_a_step_evaluates_the_arrays_of_the_cache`.
 
-`scheduler` - `generate.py`, `BatchGenerator._next` and two constructor
-arguments (`prefill_slice=512`, `decode_share=0.5`). Upstream right-pads every
+`scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
+three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
+`on_step`). Upstream right-pads every
 prompt of a prefill batch to the longest slice, runs one uninterruptible call
 of `prefill_step_size` width, and gives decoding sequences one token per such
 call. Measured on a 27B GDN hybrid (2026-09-13, M4 Pro 64 GB): a 281-token
@@ -93,22 +119,27 @@ admitted: a newcomer would push the waiting rows behind itself again, for
 as long as newcomers arrive. Alone, a prompt sees
 upstream's chunking at slice width; greedy output is byte-identical
 (`test_prefill_slice_keeps_output`, and the greedy replay against an unpatched
-worker on the 27B). Tests: `test_batch_matches_solo_on_hybrid`,
-`test_scheduler_alternates_under_sharing`.
+worker on the 27B). (6) `on_step` is called with the responses of each
+decode step before the next step runs: a burst returns several steps at
+once, and the engine's reasoning budget must see a token before the step
+after it. Tests: `test_batch_matches_solo_on_hybrid`,
+`test_scheduler_alternates_under_sharing`; for `on_step`
+`tests/test_thinking.py`
+(`test_engine_forces_the_close_and_reports_the_flags`).
 
-`tiled SDPA` - `models/base.py`, `scaled_dot_product_attention`: with a
+`tiled SDPA` - `layers/attention.py`, `scaled_dot_product_attention`: with a
 quantized cache, the tiled attention from the optiq part below runs whenever
 it supports the shape (4/8 bit, group 32/64/128, fp16/bf16 queries, causal or
 no mask, a prefill's worth of query tokens - the threshold is that part's);
 the stock path stays for everything else.
 
-`packed K/V without a cache` - `models/base.py`, `scaled_dot_product_attention`
-and `_packed_layout`: a layer that shares another layer's cache (Gemma 4's
+`packed K/V without a cache` - `layers/attention.py`,
+`scaled_dot_product_attention` and `_packed_layout`: a layer that shares another layer's cache (Gemma 4's
 KV-shared layers) receives that cache's packed `(packed, scales, biases)`
 triple with no cache of its own, and the dispatch keyed on `cache.bits` sent
 it down the stock path, which cannot take a triple. Bits and group size are
 now read off the packed shapes when the cache does not carry them. And
-`models/plamo2.py` calls `base.scaled_dot_product_attention` instead of
+`models/plamo2/layers.py` (`Attention`) calls that function instead of
 `mx.fast.scaled_dot_product_attention` directly, so its attention layers
 take a quantized cache like every other model's. Tests:
 `test_quantized_kv_on_kv_sharing_and_direct_sdpa_models` (Gemma 4 with and
@@ -149,7 +180,8 @@ a prefill call that ran, not by the valve's answer. With the argument
 left out nothing changes. Tests: `tests/test_valve.py`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
-`_infer_structural_markers`, `_infer_tool_parser`, `TokenizerWrapper`: two
+`_infer_structural_markers`, `_infer_tool_parser`, `load`,
+`TokenizerWrapper`: two
 families next to upstream's think pairs, Gemma's channels and xtml.
 Harmony (gpt-oss: `<|channel|>` opens a label up to `<|message|>`, `analysis`
 is the reasoning, `final` the answer, a `commentary` with a `to=functions.*`
@@ -166,9 +198,25 @@ call comes through the label (`tool_call_via_label`) and the parser's name
 (JSON body after the header) and `atem.py` (the `<atem:invoke>` block,
 values typed by the tool's schema). Routing by label is in
 `mlx_beam/api/text.py`. Tests: `tests/test_families.py` against the models'
-own chat templates (`tests/fixtures/templates`).
-`layer hook` - `models/qwen3_5.py`, `Qwen3_5TextModel.__call__`;
-`models/qwen3.py`, `Qwen3Model.__call__`; `models/qwen3_moe.py`,
+own chat templates (`tests/fixtures/templates`). Upstream has a parser of
+its own for the `<atem:invoke>` block since mlx-lm #1976
+(`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
+says: a string argument that holds JSON text fails its schema, `1e3`
+comes back as `1000.0`, line breaks around a value are cut).
+`_infer_tool_parser` asks for `atem` first, so a template never selects
+upstream's. The inference comes last, though: a checkpoint's
+`tokenizer_config.json` can name `muse_spark` (upstream's loader writes
+the name it inferred into a conversion, mlx-lm 0.32.2 and later), and so
+does the `muse_spark` model package in its `TOKENIZER_DEFAULTS`
+(`models/muse_spark/config.py`). `load` therefore gives `atem` to a
+tokenizer with the Muse vocabulary whichever way that name came;
+upstream's parser is left to a tokenizer of another vocabulary that names
+it. Test: `test_a_muse_vocabulary_parses_its_calls_with_atem`. Upstream's
+`[THINK]` pair (mlx-lm #1974) is in `THINK_FAMILIES` as a `think` family
+like the other pairs.
+
+`layer hook` - `models/qwen3_5/model.py`, `Qwen3_5TextModel.__call__`;
+`models/qwen3/model.py`, `Qwen3Model.__call__`; `models/qwen3_moe/model.py`,
 `Qwen3MoeModel.__call__`: one keyword argument, `layer_hook`, a callable
 applied to the hidden states before every decoder layer, index first -
 the layer's index in the whole model, `start_idx` added where the model
@@ -179,29 +227,31 @@ Qwen3-VL's own text models `qwen3`/`qwen3_moe` as much as on Qwen3.5's -
 and Granite Vision's projected features ahead of its target layers); with
 the argument left out the loop is upstream's. The text models already
 took `input_embeddings` upstream; that is how the image features enter
-at the placeholder positions. Tests: `tests/test_vision_core.py` (Qwen3.5
-and Qwen3-VL's wrapper over `qwen3`).
+at the placeholder positions. Tests: `tests/test_vision_core.py` (Qwen3.5,
+and Qwen3-VL's wrapper over `qwen3` and over `qwen3_moe`:
+`test_qwen3_vl_wrapper_takes_deepstack_extras`).
 
-`input embeddings` - `models/muse_glimmer.py`, `MuseGlimmerModel`: one
-keyword argument, `input_embeddings`, standing in for `embed_inputs(ids)`
-(the token embeddings after the model's scaleless RMSNorm; that method is
-new too, so the engine's prefill can build the text positions the same
-way); `models/granite.py`, `GraniteModel` and `Model`: `input_embeddings`
-(standing in for `embed_tokens(ids)`, the multiplier still applies) and
-`layer_hook` as on Qwen3.5, for Granite Vision; `models/granitemoehybrid.py`,
-`GraniteMoeHybridModel` and `Model`: the same two, the Mamba-2 hybrid
-being the text model Granite Vision 4.1 ships with. Upstream's Qwen3.5,
-Mistral 3 and Gemma 4 text models took `input_embeddings` already, so
-those files carry no change for it. `muse_glimmer.py`'s `sanitize` also
-drops the tower under either layout (`vision_tower.*` and
-`model.vision_tower.*`). Tests: `tests/test_vision_core.py` (the engine
-path against a direct forward per text model); the towers themselves in
+`input embeddings` - `models/muse_glimmer/model.py`,
+`MuseGlimmerTextModel` and `Model.__call__`: one keyword argument,
+`input_embeddings`, standing in for `embed_inputs(ids)` (the token
+embeddings after the model's scaleless RMSNorm; that method of
+`MuseGlimmerTextModel` is new too, so the engine's prefill can build the
+text positions the same way); `models/granite/model.py`, `GraniteModel`
+and `Model`: `input_embeddings` (standing in for `embed_tokens(ids)`, the
+multiplier still applies) and `layer_hook` as on Qwen3.5, for Granite
+Vision; `models/granitemoehybrid/model.py`, `GraniteMoeHybridModel` and
+`Model`: the same two, the Mamba-2 hybrid being the text model Granite
+Vision 4.1 ships with. Upstream's Qwen3.5, Mistral 3 and Gemma 4 text
+models took `input_embeddings` already, so those files carry no change
+for it. Tests: `tests/test_vision_core.py` (the engine path against a
+direct forward per text model); the towers themselves in
 `packages/mlx-beam-vision/tests`.
 
-`image blocks` - `models/base.py`, `with_image_blocks`; `models/gemma4_text.py`,
-`ModelArgs.use_bidirectional_attention`, `Gemma4TextModel._make_masks` and
-`__call__`, `Model.__call__`; `models/gemma4.py`, `Model.__call__`: one
-keyword argument, `block_ids` (B, N), the block of every query position
+`image blocks` - `layers/attention.py`, `with_image_blocks`;
+`models/gemma4_text/config.py`, `ModelArgs.use_bidirectional_attention`;
+`models/gemma4_text/model.py`, `Gemma4TextModel._make_masks` and
+`__call__`, `Model.__call__`; `models/gemma4/model.py`, `Model.__call__`:
+one keyword argument, `block_ids` (B, N), the block of every query position
 and -1 for text. On a model whose text config says
 `use_bidirectional_attention: "vision"` (Gemma 4 12B and up, the
 encoder-free ones) a sliding layer's mask becomes transformers'
@@ -210,9 +260,12 @@ other both ways; the full layers stay causal, as upstream's
 `create_masks_for_vision_model` has it. A key before the chunk belongs to
 no block: the engine prefills a block whole (`PrimingPromptBatch`,
 `block_widths`). Tests: `tests/test_vision_core.py`
-(`test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids`).
+(`test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids`), and
+for the wrapper `tests/test_layout.py`
+(`test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model`).
 
-`block width` - `generate.py`, `BatchGenerator._next`: the valve decides
+`block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
+decides
 the width of a prefill call first (shortest segment, step, slice, then
 `width()`); only then do the block rules apply, through the prompt
 batch's `block_widths`: the call is cut back to the first block start a
@@ -230,8 +283,8 @@ right-padded for it, as upstream pads every call. Tests:
 `test_a_row_at_a_block_start_is_not_cut_by_the_valve`,
 `test_unequal_prefill_rows_with_spans_are_right_padded`).
 
-`prefill progress` - `generate.py`, `BatchGenerator._next`: a row's
-progress advances by the tokens it handed to the call, not by the call's
+`prefill progress` - `generate.py`, `BatchGenerator._prefill_round`: a
+row's progress advances by the tokens it handed to the call, not by the call's
 width. A row right-padded for a call over another row's block reported
 the call's width and the engine filed its checkpoint under a position the
 row had never reached; a later prefix hit then assembled states of
@@ -286,19 +339,26 @@ the next tokens and never replaces the current ones), which held the
 arrays of every emptied batch alive. Tests: `tests/test_vendor_mlx_lm.py`
 (`test_an_emptied_batch_keeps_no_current_tokens`).
 
-`text pieces` - `generate.py`, `TextStateMachine.step_pieces`: `step` released
+`text state machine` - `text_state_machine.py`, ours (no upstream file):
+`_build_trie` and `TextStateMachine` as upstream's `generate.py` had them
+at `dcbcf78`, plus `step_pieces`. Upstream replaced the class with a reader
+over five fixed states that returns content, reasoning and tool calls
+(mlx-lm #1973, `ab7f704`). `mlx_beam/api/text.py` drives states of its own
+(`frame`, `label`), ends the text on the state `None` and routes by piece;
+the reader offers none of that. So the old class stays as a local file,
+`generate.py` carries upstream's new class unchanged, and the engine does
+not use the new one. `step_pieces`: `step` released
 the text before a marker and the text after it as one string with only the
 end state, so a `<` held back inside a think block came out with the block's
 close and was read as the answer's, and the raw endpoint had no way to give
 a structural marker back. `step_pieces` returns the released text as
 (text, kind, state) pieces - text by the state it was released in, markers
-as their own pieces - and `step` is `step_pieces` joined, unchanged for
-upstream's callers. Tests: `tests/test_api.py`
+as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api.py`
 (`test_a_marker_prefix_held_back_before_the_close_stays_in_the_block`,
 `test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
 `test_the_raw_endpoint_keeps_structural_markers`).
 
-`quantized HF names` - `models/granitemoehybrid.py`, `sanitize`: a dense
+`quantized HF names` - `models/granitemoehybrid/checkpoint.py`, `sanitize`: a dense
 checkpoint quantized under the HF names (mlx-vlm's conversions, the
 Granite Vision 8-bit packs) carries `shared_mlp.input_linear.{scales,biases}`
 and a quantized `lm_head` beside the weights; upstream renames the weight
@@ -316,11 +376,14 @@ label, not of the label alone; where the vocabulary merges the two
 pair and no label follows. Tests: `tests/test_families.py`
 (`test_muse_opener_tokens_follow_the_vocabulary`).
 
-`multimodal positions` - `models/mrope.py` (ours, no upstream file),
-`models/qwen3_next.py`, `models/qwen3.py`, `models/qwen3_moe.py`
-(`Attention`, the decoder layers and the models), `models/qwen3_5.py`,
-`models/qwen3_vl.py`, `models/qwen3_vl_moe.py` (the wrappers): the text
-models of Qwen's vision families rotate every token with three positions
+`multimodal positions` - `models/mrope.py` (ours, no upstream file);
+`models/qwen3_next/layers.py`, `models/qwen3/layers.py`,
+`models/qwen3_moe/layers.py` (the attention and the decoder layers);
+`models/qwen3/model.py`, `models/qwen3_moe/model.py` (the models);
+`models/qwen3_5/layers.py` (`DecoderLayer`), `models/qwen3_5/model.py`
+(`Qwen3_5TextModel`, `Model`) and `models/qwen3_vl/model.py` (`Model`;
+upstream's one wrapper for the dense and the MoE text model since mlx-lm
+#2082): the text models of Qwen's vision families rotate every token with three positions
 (time, height, width; `mrope_section` in the config, interleaved layout),
 which upstream reads for text only through the cache offset. The
 attention takes `position_ids` (3, B, L) and rotates by them
@@ -333,16 +396,19 @@ fills (`families/qwen3_vl.py`, `positions`, the reference's
 `get_rope_index` for images). The layout selector is an array on the
 attention module under a `_`-prefixed name: mlx keeps such attributes
 out of `parameters()`, so a strict `load_weights` does not miss it as a
-weight the checkpoint never had. Tests: `tests/test_mrope.py` (against
-transformers' `Qwen3VLTextRotaryEmbedding` when torch is installed),
+weight the checkpoint never had. Tests: `tests/test_mrope.py` (the dense
+and the MoE text model; against transformers'
+`Qwen3VLTextRotaryEmbedding` when torch is installed),
 `packages/mlx-beam-vision/tests/test_qwen3_vl.py`.
 
 `granite4_vision` - `models/granite4_vision.py`, ours (no upstream file):
-the text-only view of a Granite Vision 4.1 checkpoint, after upstream's
-`qwen3_vl.py` - `language_model` is `granite` or `granitemoehybrid` by the
-text config, `sanitize` drops the tower and the projectors (the vision
-package loads them itself) and moves the nested `model.language_model`
-up, `make_cache` is the hybrid's. Without it the loader has no class for
+the text-only view of a Granite Vision 4.1 checkpoint - `language_model`
+is the whole text model, `granite` or `granitemoehybrid` by the text
+config (the layout upstream's wrappers had until mlx-lm #2082; the file
+keeps it, `mlx_beam/engine/layout.py` reads both), `sanitize` drops the
+tower and the projectors (the vision package loads them itself) and moves
+the nested `model.language_model` up, `make_cache` is the hybrid's.
+Without it the loader has no class for
 `model_type: granite4_vision` and the CLI cannot load the checkpoint at
 all. Tests: `tests/test_vision_core.py`.
 
@@ -365,14 +431,34 @@ the hidden states to the draft head. Nothing about the plain path changed:
 with the arguments left out the defaults are upstream's classes. Tests:
 `tests/test_speculative.py`.
 
-`exact verify` - `models/base.py`, `scaled_dot_product_attention`: with
+`exact verify` - `layers/attention.py`, `scaled_dot_product_attention`: with
 `EXACT_PER_QUERY` set (by `mlx_beam.engine.exact.exact_forward`) a block of
 L queries is attended one query at a time with its own mask row, so the
 quantized KV path sums the way plain decoding does; off, the function is
-upstream's.
+upstream's. The switch is a global of the module the function is defined
+in, and every model imports the function from there. Test:
+`test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from`.
+Attention a model computes without that function is outside the switch, for
+example the sparse paths of `models/qwen4_exp/layers.py` (mlx-lm #2112: the
+picked keys go through `mx.fast.scaled_dot_product_attention` or the index
+kernel of `kernels/sparse_attention.py`), the sparse path of the DSA models
+(`sparse_attention` in `layers/attention.py`; any call of one row and more
+than one token takes it past the threshold, a prefill chunk and a verify
+block alike), `models/deepseek_v41/layers.py` and Muse Spark's vision tower.
+The engine's warm-up check (`speculative.width_check`) decides per model
+whether the exact mode holds, but only for what its probe runs: the few
+tokens of the warm-up prompt, never the context length a sparse path starts
+at. For a model
+whose attention carries a sparse flag (`sparse_prefill`, `sparse_attention`)
+the engine therefore does not grant the mode at all
+(`mlx_beam.engine.exact.outside_the_switch`); it runs the block verify and
+`/health.speculative.exact` names the reason. No local change in the
+attention classes. Tests:
+`test_kernels_are_not_granted_where_a_block_can_leave_the_switch`,
+`test_the_sparse_flags_of_both_attention_kinds_are_read`.
 
-`recurrent stash` - `models/qwen3_5.py`, `models/qwen3_next.py`,
-`GatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
+`recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
+`models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
 that is not None, the layer stores what a partial rollback needs - the conv
 input, the state before the call, the projected and normalised `q`, `k`,
 `v`, `a`, `b`, the mask and the kernel flag. The speculative verify arms
@@ -387,21 +473,27 @@ in `speculative.py`. Without the attribute the layer runs as upstream.
 Tests: `tests/test_speculative.py` (`test_committed_tokens_equal_plain_greedy`
 with nothing, everything and a ragged mix accepted;
 `test_rollback_on_metal_matches_a_shorter_forward` on the Metal kernels).
-The stash names its `kind` (`gated_delta`); `models/granitemoehybrid.py`,
+The stash names its `kind` (`gated_delta`); `models/granitemoehybrid/layers.py`,
 `GraniteMoeHybridMamba2Mixer`, keeps the same kind of stash for Mamba-2
-(`kind` `mamba2`: the padded conv input, the SSM inputs and the state
-before the call), and `_conv` keeps the padded input on the module for it.
-`speculative.rollback_recurrent` replays either kind. Tests:
-`test_mamba2_rollback_matches_a_shorter_forward` (bit for bit, the scan
-runs the same ops on both sides) and the Granite class in
-`tests/test_model_classes.py`.
+(`kind` `mamba2`: the padded conv input, the SSM inputs, the cache's
+`lengths` and the state before the call), and `_conv` keeps the padded input
+on the module for it. `speculative.rollback_recurrent` replays either kind;
+it refuses a Mamba-2 stash whose `lengths` is set, because a kept prefix has
+no value for it (a verify runs without `lengths`). Tests:
+`test_mamba2_rollback_matches_a_shorter_forward` (within 1e-5; bit for bit
+only where the layer's four-token call equals four single steps, and at one
+kept token in float32 it differs by 1.8e-7, measured 2026-12-05, M4 Pro),
+`test_the_stash_holds_every_argument_the_forward_gave_the_recurrence` (all
+three layers), `test_mamba2_rollback_refuses_a_forward_that_ran_with_lengths`
+and the Granite class in `tests/test_model_classes.py`.
 
 `rotating merge` - `models/cache.py`, `BatchRotatingKVCache.merge`: a cache
 trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`
 is the whole buffer, so the assignment into a zero-width destination raised a
 broadcast error and took the generation thread down. Reached by any
 sliding-window model reusing a cached prefix across turns. Guarded with
-`or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache`.
+`or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache` (a
+window that wrapped, then trimmed to 0).
 
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in
@@ -432,16 +524,6 @@ single-token opener. Tests: `test_a_channel_is_thinking_whatever_token_
 its_label_comes_as`, `test_the_channel_family_is_inferred_on_the_marker_
 alone`.
 
-`tool parsers, picked from upstream` - `tool_parsers/qwen3_coder.py` at
-mlx-lm `e99e3df` (2026-09-14, #1881): the parameter name survives a missing
-`>` (`_name_regex`) instead of raising `ValueError: substring not found`.
-`tool_parsers/mistral.py` at mlx-lm `5681834` (2026-09-14, #1394): the JSON
-list form `[{"name": ..., "arguments": ...}]` is parsed, and a header-form
-call cut short raises instead of being skipped in silence. Both files are
-the upstream files at those commits, nothing else; they postdate the pin and
-go away with the next pin bump. Tests: `test_qwen_parameter_without_closing_bracket`,
-`test_mistral_json_list_and_cut_call`.
-
 `anchored headers` - `tool_parsers/mistral.py`, `_parse_header_calls`:
 upstream searches the text for the next `name[ARGS]` header, so a cut-off
 JSON list (`[{"name": …, "arguments": {"content": "see other[ARGS]{}"}}, {`)
@@ -454,11 +536,12 @@ returns the block as text. Test:
 `test_mistral_headers_are_anchored_never_read_out_of_a_json_string`.
 
 `thinking switch` - `tokenizer_utils.py`, `_infer_thinking_switch`,
-`_template_opens_thinking`, `TokenizerWrapper.has_thinking`,
-`thinking_switch`: upstream reports `has_thinking` whenever the vocabulary
-holds a marker pair, and a reserved pair is no capability (Granite 4.0
-carries `<think>` tokens, its template never writes them, the model never
-thinks). The wrapper now reads the template: `thinking_switch` is
+`_template_opens_thinking`, `_prompt_opens_thinking`,
+`TokenizerWrapper.has_thinking`, `thinking_switch`: upstream reports
+`has_thinking` whenever it finds a marker pair, in the vocabulary or as
+`<think>` in the template text, and a reserved pair is no capability
+(Granite 4.0 carries `<think>` tokens, its template never writes them, the
+model never thinks). The wrapper now reads the template: `thinking_switch` is
 `"template"` when it takes the kwarg (`enable_thinking` or `thinking`,
 as text or as a renderer's parameter), `"opener"` when the family's
 answer can be opened in the prompt instead (Harmony), `None` otherwise;
@@ -467,8 +550,27 @@ reasoning in its frame (Harmony, Muse), or the template opens the marker
 itself (distilled reasoning models). Muse lost its `answer_opener`: primed
 with `<|message|>` the model keeps reasoning inside the answer, so the
 API refuses `enable_thinking: false` for a model without a switch
-(`mlx_beam/api/chat.py`, `no_switch`). Tests: `tests/test_api.py`
-(`test_the_channel_family_is_inferred_on_the_marker_alone`),
+(`mlx_beam/api/chat.py`, `no_switch`). For two of upstream's inferences
+(mlx-lm #1974) the marker's name in the template is no evidence that the
+template opens it: `<think>` read from the template text when the
+vocabulary has no such token, which that same text selected, and the pair
+`[THINK]` / `[/THINK]`, which a template writes around the thinking of a
+past message. For these `_prompt_opens_thinking` renders one user message
+with the generation prompt and asks whether the text after that message
+ends inside the block. A template that only names the marker gives no
+thinking: the block stays answer text and a request with thinking off is
+answered, not refused. A template that cannot render a lone user message
+counts as one that opens nothing. Neither local function reads a template
+given as a dict of named templates (upstream's `_chat_template_text`
+reads its `default` entry): for such a checkpoint the template is no
+evidence of a switch or of an opened block. Tests: `tests/test_api.py`
+(`test_the_channel_family_is_inferred_on_the_marker_alone`,
+`test_the_bracket_pair_is_a_think_family_behind_the_same_gate`,
+`test_a_template_that_tests_thinking_takes_the_switch_under_that_name`,
+`test_think_markers_a_template_writes_as_text_open_a_block`,
+`test_a_template_that_only_names_a_marker_opens_no_block`),
+`tests/test_renderer.py`
+(`test_a_think_pair_in_the_vocabulary_is_no_capability_on_ids_alone`),
 `tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`).
 
 `parameter end` - `tool_parsers/qwen3_coder.py`, `_parameter_bodies` and
@@ -488,6 +590,18 @@ Unescaped markup stays ambiguous, so the promise is "never silently", not
 Tests: `test_qwen_literal_end_tag_in_a_value`,
 `test_qwen_parameter_tag_inside_a_value_is_refused_not_silently_split`,
 `test_qwen_text_between_parameters_is_an_error_not_dropped`.
+
+`string parameter` - `tool_parsers/qwen3_coder.py`, `_admits_string` and its
+call in `_convert_param_value`: since mlx-lm #1910 a parameter whose schema
+has no `type` key is read as JSON when its text is a list or an object. A
+schema that names its types inside `anyOf` or `oneOf` (what an optional
+string gives: string or null) or by an `enum` has no such key either, so a
+string argument that holds a JSON document arrived as an object, which the
+schema rules out. The text now stays a string when a branch of `anyOf` /
+`oneOf` is a string or the `enum` holds one; a schema that names no type at
+all keeps upstream's rule. Tests:
+`test_qwen_text_stays_a_string_where_the_schema_admits_one`,
+`test_qwen_parameter_without_any_type_is_read_as_json`.
 
 `byte pieces` - `tokenizer_utils.py`, `BytePieceStreamingDetokenizer` and
 `load`: a streaming detokenizer over the tokenizer's own byte pieces, chosen
@@ -514,8 +628,23 @@ that carry ids; the id is taken over as written, an empty one is none.
 Upstream's header regex knows no `[CALL_ID]`, so such a call failed to parse
 as a whole and came back as text. Test: `test_the_mistral_parser_reads_a_call_id`.
 
-Fixed upstream since 0.31.3 and therefore not carried: the float32 promotion
-in `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
+Fixed upstream and therefore not carried: the float32 promotion in
+`BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
+Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`
+sums in float32 and keeps the most likely token for a top_p float32 can hold
+(mlx-lm #1912, `87b7b58`; the entry `top-p floor` carries what remains);
+`ArraysCache.make_mask` combines `left_padding` and `lengths`, so a
+right-padded prefill after `merge()` of fresh caches masks by its lengths
+(mlx-lm #1227, `8eb6c70`; `test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths` stays);
+the two tool-parser fixes picked ahead of the old pin (`e99e3df`, #1881;
+`5681834`, #1394) are inside the pin
+(`test_qwen_parameter_without_closing_bracket`,
+`test_mistral_json_list_and_cut_call` stay).
+Carried until the pin moved to `2d4df8d`, now upstream's code: Muse
+Glimmer's `sanitize` drops the tower, the adapter and the projection under
+either layout (`vision_tower.*` and `model.vision_tower.*`; mlx-lm #2082,
+`models/muse_glimmer/checkpoint.py`;
+`test_muse_glimmer_loads_with_its_tower_under_either_layout` guards it).
 
 ## optiq
 
@@ -529,8 +658,8 @@ in `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 
 Both files are ports, not copies: they were written against mlx-lm 0.31.3
 and installed themselves by monkeypatching at run time. Here they target the
-vendored mlx-lm commit and are wired in explicitly - `models/base.py` calls
-the tiled attention, and the engine builds the quantized per-request caches
+vendored mlx-lm commit and are wired in explicitly - mlx-lm's
+`layers/attention.py` calls the tiled attention, and the engine builds the quantized per-request caches
 itself and hands them to `BatchGenerator.insert`.
 
 For these two files the upstream is, in effect, cut off: optiq publishes no
@@ -592,8 +721,8 @@ upstream moved on exactly these files. Two files only,
 ### Local changes
 
 `switch import` - `quantized_verifier.py` imports `QuantizedSwitchLinear`
-from the vendored mlx-lm instead of mlx-vlm's own module; the class is the
-same one mlx-lm serves. Nothing else changed.
+from the vendored mlx-lm (`layers/moe.py`) instead of mlx-vlm's own module;
+the class is the same one mlx-lm serves. Nothing else changed.
 
 ### Where it is used
 
@@ -601,8 +730,9 @@ same one mlx-lm serves. Nothing else changed.
 `nn.QuantizedLinear` of the model (its class swapped to a subclass of ours at
 start, the instance and its weights untouched) projects through
 `optimized_affine_linear`, falling back to `_exact_time_batch`; the vendored
-`base.scaled_dot_product_attention` attends one query at a time under the
-same switch (`EXACT_PER_QUERY`, the `exact verify` change to `base.py`).
+`scaled_dot_product_attention` attends one query at a time under the same
+switch (`EXACT_PER_QUERY`, the `exact verify` change to mlx-lm's
+`layers/attention.py`).
 The engine measures at warm-up whether that is bit-equal to single forwards
 (`speculative.width_check`) and keeps the block verify otherwise, saying so
 in `/health.speculative.exact`. Tests: `tests/test_speculative.py`

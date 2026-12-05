@@ -3,7 +3,7 @@
 
 [parts.mlx-lm]
 repo = "https://github.com/ml-explore/mlx-lm"
-commit = "dcbcf786c0cf56f9a12fabe9468c887781431ae2"
+commit = "3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca"
 upstream_subdir = "mlx_lm"
 dest = "mlx_beam/_vendor/mlx_lm"
 # Files and directories taken from upstream_subdir; everything else stays out.
@@ -17,11 +17,21 @@ include = [
   "models",
   "tool_parsers",
   "chat_templates",
+  "layers",
+  "kernels",
+  "processors",
+]
+# Upstream imports itself by its top-level name; an installed mlx-lm would
+# load beside the copy. vendor_diff.py applies the rules before it compares.
+rewrite = [
+  { pattern = '^([ \t]*from )mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
+  { pattern = '(import_module\(\s*f?")mlx_lm\.', replacement = '\1mlx_beam._vendor.mlx_lm.' },
 ]
 # Files under dest that are ours, not upstream's (never diffed).
 local = [
   "__init__.py",
   "LICENSE",
+  "text_state_machine.py",
   "tool_parsers/harmony.py",
   "tool_parsers/atem.py",
   "models/granite4_vision.py",
@@ -30,25 +40,30 @@ local = [
 # Upstream files we changed on purpose; a diff anywhere else is an error.
 modified = [
   "generate.py",
-  "sample_utils.py",
-  "models/base.py",
-  "models/cache.py",
-  "models/qwen3_5.py",
-  "models/qwen3_next.py",
-  "models/granitemoehybrid.py",
   "utils.py",
   "tokenizer_utils.py",
-  "models/plamo2.py",
+  "sample_utils.py",
+  "layers/attention.py",
+  "models/cache.py",
+  "models/gemma4/model.py",
+  "models/gemma4_text/config.py",
+  "models/gemma4_text/model.py",
+  "models/granite/model.py",
+  "models/granitemoehybrid/checkpoint.py",
+  "models/granitemoehybrid/layers.py",
+  "models/granitemoehybrid/model.py",
+  "models/muse_glimmer/model.py",
+  "models/plamo2/layers.py",
+  "models/qwen3/layers.py",
+  "models/qwen3/model.py",
+  "models/qwen3_5/layers.py",
+  "models/qwen3_5/model.py",
+  "models/qwen3_moe/layers.py",
+  "models/qwen3_moe/model.py",
+  "models/qwen3_next/layers.py",
+  "models/qwen3_vl/model.py",
   "tool_parsers/qwen3_coder.py",
   "tool_parsers/mistral.py",
-  "models/muse_glimmer.py",
-  "models/granite.py",
-  "models/qwen3.py",
-  "models/qwen3_moe.py",
-  "models/qwen3_vl.py",
-  "models/qwen3_vl_moe.py",
-  "models/gemma4_text.py",
-  "models/gemma4.py",
 ]
 
 [parts.optiq]

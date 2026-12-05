@@ -3,9 +3,10 @@
 
 import os
 
-# Upstream version string at the vendored commit (setup.py / _version.py).
-__version__ = "0.32.0"
-UPSTREAM_COMMIT = "dcbcf786c0cf56f9a12fabe9468c887781431ae2"
+# Upstream's last release tag before the vendored commit: the version comes
+# from setuptools-scm there, so the tree carries no string of its own.
+__version__ = "0.32.2"
+UPSTREAM_COMMIT = "3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca"
 
 os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
 

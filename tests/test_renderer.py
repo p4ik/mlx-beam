@@ -194,6 +194,29 @@ def test_the_prompt_path_runs_on_ids_alone():
     assert backend.calls[-1]["tools"] == TOOLS
 
 
+def test_a_think_pair_in_the_vocabulary_is_no_capability_on_ids_alone():
+    """`[THINK]` and `[/THINK]` in the vocabulary are known as markers, but
+    this renderer has no template text that could switch the block or open
+    it: no thinking is reported, a block the model writes stays answer
+    text, and thinking off is nothing to refuse."""
+
+    class WithThinkPair(MistralCommonBackend):
+        SPECIAL = {**MistralCommonBackend.SPECIAL, "[THINK]": 14, "[/THINK]": 15}
+
+    tok = TokenizerWrapper(WithThinkPair())
+    assert (tok.think_start, tok.think_family) == ("[THINK]", "think")
+    assert tok.think_start_tokens == (14,) and tok.think_end_tokens == (15,)
+    assert not tok.has_thinking and tok.thinking_switch is None
+    body = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": False}
+    prompt = chat.build_prompt(tok, chat.parse_chat_request(body, "m"))
+    assert chat.reasoning_limits(tok, prompt, 100) is None
+    asm = TextAssembler(tok, prompt_tokens=prompt, tools=None)
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (14, 101, 15, 102)]
+    deltas.append(asm.feed(TokenEvent(tok.eos_token_id, -0.1, "stop")))
+    assert not any(d.reasoning for d in deltas)
+    assert "".join(d.content for d in deltas).split() == ["14", "101", "15", "102"]
+
+
 # What mistral-common's validators take as a tool-call id (v3 to v11).
 VALID_ID = re.compile(r"^[a-zA-Z0-9]{9}$")
 BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase

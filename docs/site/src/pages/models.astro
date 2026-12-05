@@ -24,11 +24,11 @@ const families = [
     name: "Qwen3.8 Flash-Next",
     example: "Qwen/Qwen3.8-Flash-Next",
     cells: [
-      ["planned", "Flash-Next MoE", "Flash-Next MoE with experts streamed from SSD; the model class and expert streaming are the next release's work."],
+      ["planned", "Flash-Next MoE", "Flash-Next MoE with experts streamed from SSD; the model class decodes as text, expert streaming is the next release's work."],
       ["planned", "<think>", "<think> blocks; enable_thinking and reasoning_effort go through the template."],
       ["planned", "qwen3_coder", "qwen3_coder parser."],
       ["planned", "Flash-Next tower", "The tower the checkpoint carries is not vendored yet."],
-      ["planned", "mtp.* bundled", "Bundled mtp.* head, one hybrid layer with its own experts; needs the model class first."],
+      ["planned", "mtp.* bundled", "Bundled mtp.* head, one hybrid layer with its own experts; the next release's work."],
     ],
   },
   {
@@ -130,7 +130,8 @@ families.sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base"
           <h1>Models</h1>
           <p class="lead">The model classes the engine handles and the families it was checked with.</p>
           <p>
-            Any architecture mlx-lm loads runs as text; the table lists what the engine adds per family,
+            An architecture mlx-lm loads runs as text, unless its cache has no batched form
+            (<code>deepseek_v41</code>, <code>llama4</code>): such a model is refused when the engine starts. The table lists what the engine adds per family,
             with one model standing for each. A mark is built, a ring is planned, a dash means the family
             has no such thing. Hover a mark for what it stands for. Every class has a tiny model in
             the test suite; measured numbers are published as they are measured, with machine, model and date.

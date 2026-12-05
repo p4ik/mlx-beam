@@ -11,11 +11,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   engine writes its store on a clean stop (within
   `--prompt-cache-save-seconds`, system entries first, then conversations
   newest first) and reads it back once it is ready. An entry is taken only
-  for the same model files, KV layout, format, MLX version and mlx-beam
-  version (an image entry also needs the same vision packages and
-  processor settings); anything partial, damaged or from another
-  configuration is a miss and is removed. A second process on the same
-  configuration is refused at start. The directory is capped by
+  for the same model files, KV layout, format, MLX version, mlx-beam
+  version and vendored mlx-lm commit (an image entry also needs the same
+  vision packages and processor settings); anything partial, damaged or
+  from another configuration is a miss and is removed. A second process
+  on the same configuration is refused at start. The directory is capped by
   `--prompt-cache-disk-bytes` (default 100 GB): when a save would exceed
   it, whole caches of other configurations go, the least recently saved
   first, never one another process holds.
@@ -32,6 +32,103 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ignored by git.
 - `tools/check_content.py` loads under Python 3.9, so the `content` hooks
   run with a system `python3` of that version.
+- The vendored mlx-lm moves from `dcbcf78` (2026-09-12) to `3c5fda5`
+  (2026-12-01, 26 commits after mlx-lm 0.32.2), and the floor of mlx from
+  0.32 to 0.32.3: quantized expert layers pass a `global_scale` to
+  `mx.gather_qmm`. What changes with it, each point checked on tiny
+  random-weight models or a toy tokenizer, none on a real checkpoint:
+  - Model types that load now. `bailing_hybrid`, `flint`, `mistral4`,
+    `muse_spark`, `olmo_hybrid`, `qwen4_exp` (Qwen3.8-Flash-Next) and
+    `spark2_5` decode as text with the tokens of the model's own forward,
+    alone and beside a shorter row in a batch (`muse_spark` with Metal
+    only: mlx-lm runs its attention through Metal kernels and has no
+    other path). `minimax_m3_vl` does so alone; in a batch, a row whose
+    padding is not a whole number of the model's key blocks picks other
+    blocks than alone (mlx-lm's own batched forward does the same), so its
+    answer can depend on what shares the batch.
+    `deepseek_v41` is refused when the engine starts: its cache has no
+    batched form. `prism_hadamard_qwen35` is in the tree and was not run.
+    Beyond text decode these types are not checked. On `olmo_hybrid` and
+    `qwen4_exp` the block verify of speculative decoding is refused at
+    start, because their gated delta layers do not record what a rollback
+    reads.
+  - Gated delta models (`qwen3_5`, `qwen3_5_moe`, `qwen3_next`): the
+    logits are not bit-identical to those under the old pin. mlx-lm #1896
+    scales the epsilon of the query and key normalisation; on tiny
+    random-weight models of `qwen3_next` and `qwen3_5` the difference was
+    of the order of 1e-4 in float32 and 1e-2 in float16, with the same most
+    likely token at every position.
+  - `mistral3` with a Mistral text model: the context length is 131072
+    when the checkpoint's text config names none, where it was unknown.
+    `/health` reports it, a request that does not fit is refused and a
+    larger `--max-context` is lowered to it.
+  - `[THINK]` and `[/THINK]` in a vocabulary are known as a pair of
+    reasoning markers. The block between them is routed as reasoning when
+    the chat template takes the reasoning switch or opens the block in the
+    generation prompt. A template that only names the pair (around the
+    thinking of a past message) changes nothing, and neither does a
+    checkpoint rendered through mistral-common, which has no template
+    text: `capabilities.thinking` stays false and the block stays in the
+    answer text.
+  - A chat template that writes `<think>` where the vocabulary has no such
+    token: the markers are read from the template text and are several
+    ordinary tokens. When the template takes the reasoning switch, or the
+    generation prompt it renders ends inside the block, the block is
+    routed as reasoning, where it was answer text. In the second case
+    there is no switch, and a request with thinking off is refused, where
+    it was accepted. A template that only names `<think>` changes nothing.
+  - A template that tests `thinking is defined` and has no
+    `enable_thinking` gets the request's reasoning switch as `thinking`,
+    and `/health` reports the switch as `template`. With `<think>` in the
+    vocabulary such a template had no switch, and a request with thinking
+    off was refused; it is answered now.
+  - Qwen's XML tool calls: a parameter whose schema names no type at all
+    is read as JSON when its text is a list or an object; it stayed a
+    string. A parameter whose schema admits a string - `type` string, a
+    string branch in `anyOf` or `oneOf`, or an `enum` with a string value -
+    stays a string, as before.
+  - A checkpoint that names no tool parser gets `pythonic` when its
+    vocabulary holds `<|tool_call_start|>` and `<|tool_call_end|>` and its
+    chat template names neither, and `minicpm5` when its template writes
+    `<function name="` and `<param name="`. Such a checkpoint had no
+    parser, and its calls were answer text.
+  - XTC without a seed draws once per row, where one draw decided for
+    every row of a batch step.
+  - Top-p sums the probabilities in float32 for every logit type. For a
+    model whose logits are bfloat16 or float16 the kept set can differ by
+    a few tokens at the cut, so a seeded answer can differ from the one
+    the old pin gave: at top_p 0.95 the set differed in 71 of 200 random
+    rows of 257 bfloat16 logits and in 9 of 200 float16 rows, in no
+    float32 row (2026-12-05, M4 Pro).
+  - `--exact-verify kernels` is not kept for a model whose attention has a
+    sparse path switched on (`deepseek_v32`, `glm_moe_dsa`): from a context
+    length on, mlx-lm now runs a block of such a model outside the
+    attention function the exact kernels replace, and the warm-up prompt
+    is too short to show it. The engine falls back to the plain block
+    verify at start, and `/health.speculative.exact` names the reason.
+
+### Fixed
+- A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
+  parser `muse_spark` failed at load: the tree had no parser of that name
+  (mlx-lm 0.32.2 and later write the name into a conversion). It loads,
+  and its calls are read by the ATEM parser that types a value by the
+  tool's schema, as for a checkpoint without the name. mlx-lm's own parser
+  reads every value as JSON, which changes a string argument that holds a
+  number and fails one that holds JSON text.
+- MiniMax XML tool calls: a parameter whose schema allows null came out
+  as null whatever its text was, and the words `none` and `nil` became
+  null for a parameter that does not allow it, which failed the schema
+  and left the call in the answer text. `none` and `nil` are null only
+  where the schema allows null, and every other text keeps its value.
+- Pythonic tool calls (`[f(a=1), g(b=2)]`): a list of several calls was
+  read as one call that carried the arguments of all of them. Every call
+  is read.
+- A conversation with a past tool call was refused with "the chat
+  template rejected the messages" for a checkpoint rendered by mlx-lm's
+  DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
+  renderer read the arguments as JSON text, and the API hands them over
+  as an object. It takes both, and it ignores a `chat_template_kwargs`
+  name it does not know, where it refused the request.
 
 ## [0.1.0a12] - 2026-11-05
 
