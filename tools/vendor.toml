@@ -43,6 +43,7 @@ modified = [
   "generate.py",
   "utils.py",
   "tokenizer_utils.py",
+  "sample_utils.py",
   "layers/attention.py",
   "models/cache.py",
   "models/gemma4/model.py",

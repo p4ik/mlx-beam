@@ -225,6 +225,9 @@ def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
     mass_above = mx.cumsum(sorted_probs, axis=-1, reverse=True, inclusive=False)
     total_mass = mass_above[..., :1] + sorted_probs[..., :1]
     num_dropped = (mass_above >= top_p * total_mass).sum(axis=-1, keepdims=True)
+    # A top_p under float32's range makes the product 0.0 and every token
+    # count as dropped: the most likely one stays (VENDORED.md, top-p floor).
+    num_dropped = mx.minimum(num_dropped, logprobs.shape[-1] - 1)
     threshold = mx.take_along_axis(sorted_logprobs, num_dropped, axis=-1)
     return mx.where(logprobs < threshold, -float("inf"), logprobs)
 

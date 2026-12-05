@@ -69,6 +69,16 @@ but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
 (`optiq/…`), and `--draft-model bundled` fails on a fresh machine. Tests:
 `tests/test_cli.py`.
 
+`top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped
+tokens is held under the vocabulary size, so the most likely token always
+stays. Upstream compares each token's mass above it with
+`top_p * total_mass`; for a top_p under float32's range the product is 0.0,
+every token counts as dropped, the threshold is read past the end of the row
+and all logits become -inf - the draw then falls on token 0 with a seed and
+on any token without one. No token was left at top_p 1e-38 on Metal and at
+1e-46 on the CPU (measured 2026-12-05, M4 Pro). Test:
+`test_top_p_always_keeps_the_most_likely_token`.
+
 `cache eval` - `generate.py`, `GenerationBatch._step`: the cache state is
 evaluated after every step (`_cache_arrays`). The per-step cache assignments
 are lazy; each step's array references the previous one, and a live graph
@@ -596,8 +606,8 @@ as a whole and came back as text. Test: `test_the_mistral_parser_reads_a_call_id
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`
-sums in float32 and never drops the most likely token (mlx-lm #1912,
-`87b7b58`; `test_top_p_always_keeps_the_most_likely_token` stays);
+sums in float32 and keeps the most likely token for a top_p float32 can hold
+(mlx-lm #1912, `87b7b58`; the entry `top-p floor` carries what remains);
 `ArraysCache.make_mask` combines `left_padding` and `lengths`, so a
 right-padded prefill after `merge()` of fresh caches masks by its lengths
 (mlx-lm #1227, `8eb6c70`; `test_arrays_cache_mask_prefers_lengths` stays);
