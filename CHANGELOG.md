@@ -26,10 +26,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Changed
 - The repository carries Claude Code project settings
   (`.claude/settings.json`) that switch off the attribution lines and
-  session links an agent session would add to commits and pull requests;
-  `.claude/settings.local.json` and `.claude/worktrees/` are ignored.
-  `tools/check_content.py` loads under Python 3.9, so the `content`
-  hooks run with a system `python3` of that version.
+  session links an agent session would add to commits and pull requests:
+  the default trailer carries an address `tools/check_identity.py`
+  refuses. `.claude/settings.local.json` and `.claude/worktrees/` are
+  ignored by git.
+- `tools/check_content.py` loads under Python 3.9, so the `content` hooks
+  run with a system `python3` of that version.
 
 ## [0.1.0a12] - 2026-11-05
 
