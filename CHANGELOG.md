@@ -36,7 +36,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   (2026-12-01, 26 commits after mlx-lm 0.32.2), and the floor of mlx from
   0.32 to 0.32.3: quantized expert layers pass a `global_scale` to
   `mx.gather_qmm`. What changes with it, each point checked on tiny
-  random-weight models or a fake tokenizer, none on a real checkpoint:
+  random-weight models or a toy tokenizer, none on a real checkpoint:
   - Model types that load now. `bailing_hybrid`, `flint`, `mistral4`,
     `muse_spark`, `olmo_hybrid`, `qwen4_exp` (Qwen3.8-Flash-Next) and
     `spark2_5` decode as text with the tokens of the model's own forward,
@@ -60,14 +60,39 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     when the checkpoint's text config names none, where it was unknown.
     `/health` reports it, a request that does not fit is refused and a
     larger `--max-context` is lowered to it.
-  - `[THINK]` and `[/THINK]` in a vocabulary are reasoning markers.
+  - `[THINK]` and `[/THINK]` in a vocabulary are known as a pair of
+    reasoning markers. The block between them is routed as reasoning when
+    the chat template takes the reasoning switch or opens the block in the
+    generation prompt. A template that only names the pair (around the
+    thinking of a past message) changes nothing, and neither does a
+    checkpoint rendered through mistral-common, which has no template
+    text: `capabilities.thinking` stays false and the block stays in the
+    answer text.
+  - A chat template that writes `<think>` where the vocabulary has no such
+    token: the markers are read from the template text and are several
+    ordinary tokens. When the template takes the reasoning switch, or the
+    generation prompt it renders ends inside the block, the block is
+    routed as reasoning, where it was answer text. In the second case
+    there is no switch, and a request with thinking off is refused, where
+    it was accepted. A template that only names `<think>` changes nothing.
   - A template that tests `thinking is defined` and has no
     `enable_thinking` gets the request's reasoning switch as `thinking`,
-    and `/health` reports the switch as `template`.
+    and `/health` reports the switch as `template`. With `<think>` in the
+    vocabulary such a template had no switch, and a request with thinking
+    off was refused; it is answered now.
   - Qwen's XML tool calls: a parameter whose schema names no type is read
     as JSON when its text is a list or an object; it stayed a string.
   - XTC without a seed draws once per row, where one draw decided for
     every row of a batch step.
+
+### Fixed
+- A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
+  parser `muse_spark` failed at load: the tree had no parser of that name
+  (mlx-lm 0.32.2 and later write the name into a conversion). It loads,
+  and its calls are read by the ATEM parser that types a value by the
+  tool's schema, as for a checkpoint without the name. mlx-lm's own parser
+  reads every value as JSON, which changes a string argument that holds a
+  number and fails one that holds JSON text.
 
 ## [0.1.0a12] - 2026-11-05
 
