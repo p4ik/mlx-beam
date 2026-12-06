@@ -313,8 +313,9 @@ class ChainedProposer:
         # uid -> the part that drafted the proposal in flight, and its length
         self._source: dict[int, tuple[Any, int]] = {}
         self._pair: dict[int, tuple] = {}
-        # Rows the lookup sits out (the warm-up's head row).
-        self._skip: set[int] = set()
+        # While set, the lookup sits out every row: the warm-up's head row,
+        # and the cycles that measure the head's own price.
+        self.regulated_only = False
         self.drafted_by = {first.kind: 0, second.kind: 0}
         self.accepted_by = {first.kind: 0, second.kind: 0}
 
@@ -327,13 +328,10 @@ class ChainedProposer:
         part, _ = self._source.get(uid, (None, 0))
         return None if part is None else part.kind
 
-    def skip_lookup(self, uid: int) -> None:
-        self._skip.add(uid)
-
     def propose(self, uid, hidden, token, choose=None, depth=None):
         self._source.pop(uid, None)
         self._pair.pop(uid, None)
-        parts = [] if uid in self._skip else [self.first]
+        parts = [] if self.regulated_only else [self.first]
         if depth != 0:
             parts.append(self.second)
         for part in parts:
@@ -386,7 +384,6 @@ class ChainedProposer:
     def drop(self, uid: int) -> None:
         self._source.pop(uid, None)
         self._pair.pop(uid, None)
-        self._skip.discard(uid)
         self.first.drop(uid)
         self.second.drop(uid)
 

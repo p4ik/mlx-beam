@@ -149,7 +149,10 @@ families.sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base"
           </p>
           <p>
             <code>--lookup</code> drafts copies from a request's own context for every family whose text model the
-            verify path reads; the Draft head column is about <code>--draft-model</code>.
+            verify path reads and whose recurrent layers, where it has them, the verify can take back (Qwen3.5,
+            Qwen3.8 Flash-Next and Granite 4 here). A family where it cannot, Qwen4 MoE here, speculates only under
+            <code>--exact-verify positions</code>; a start without it is refused. The Draft head column is about
+            <code>--draft-model</code>.
           </p>
 
           <table class="models">

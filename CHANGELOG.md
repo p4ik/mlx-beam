@@ -153,28 +153,37 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   its recurrent layers, and a start without it is refused before the
   load). Beside `--draft-model bundled` the lookup goes first and the head
   drafts where it finds nothing; the head's history stays whole either
-  way. The regulator's acceptance table and park are the head's alone: in
-  a cycle beside the lookup's rows the head's rows are judged on their
-  own, at the cost of a cycle at the head's depth, so a head that loses
-  beside a row that copies still parks; a parked head leaves the lookup
-  drafting, and those cycles count the park down too. A row whose long
+  way. The regulator's acceptance table, prices and park are the head's
+  alone: in a cycle beside the lookup's rows the head's rows are judged
+  on their own, against the measured cost of a cycle the head drafted
+  alone at its depth, and not at all while there is none; where rows copy
+  beside the head, the lookup sits out a cycle whenever that cost is
+  missing or 32 of the width's cycles old. A head that loses beside a row
+  that copies still parks; a parked head leaves the lookup drafting, and
+  those cycles count the park down too. A row whose long
   copies fail is cut to 8 drafts, a row whose copies keep failing drafts
   nothing; both probe again. A copy longer than the depth a row was asked
   for runs as far as the row's logits processors hold still, under
   `--exact-verify positions` or `kernels` no wider than the warm-up
-  checked; what the lookup counts as drafted, and what its gate judges, is
-  the part that ran. A row's index of its context is built at its first
-  draft, not when the request is admitted: a request that waits for a
-  slot holds its tokens only. The warm-up checks up to the lookup's cap
+  checked, also for a proposer set after the start; what the lookup
+  counts as drafted, and what its gate judges, is the part that ran. A
+  row's index of its context is built at its first draft, not when the
+  request is admitted: a request that waits for a slot holds its tokens
+  only. The warm-up checks up to the lookup's cap
   and takes one row to its first cycle for the lookup and one for the
-  head; without a head `--max-draft-tokens` sizes nothing.
+  head; without a head `--max-draft-tokens` sizes nothing. Its copies all
+  hold, so it also takes a rejected draft back under the verify that will
+  serve, whatever was drafted: a model whose recurrent layers cannot is
+  refused at start, with any proposer, unless `--exact-verify positions`.
   `/health.speculative.proposer` reports both proposers, what each drafted
   and what held, `cap` the head's cap (`null` without a head, here and
   under `regulator`), `depth` 0 without a head and `max_depth` the widest
   block;
   `regulator.applies_to` names what the regulator judges (`null` for a
-  lookup alone, with `rate` and `acceptance_by_position` `null`), and
-  `regulator.sources` the cycles each kind drafted in, per batch width.
+  lookup alone, with `rate` and `acceptance_by_position` `null`),
+  `regulator.sources` the cycles each kind drafted in, per batch width,
+  and `regulator.cost_ms.copies` the cost of the cycles with a copy, by
+  the block that ran (`cost_ms.cycle` holds the head's own cycles).
   A proposer's `begin` may take the prompt's tokens (`tokens=`); one
   written without the argument is called as before.
 
@@ -310,13 +319,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
   backend it could end the test process with a segmentation fault.
-- The engine no longer sets a proposer's `depth` to `max_draft_tokens`: a
-  proposer keeps its own, and the cycle asks the draft head for the depth
-  the regulator picks below the cap, as before. The engine reads a
-  proposer's `kind` (the protocol asks for one): a proposer with no kind
-  for the regulator to pick a depth for and no `free_depth` to draft on
-  its own is refused when the engine is built, with its name - no cycle
-  would ask it.
+- A proposer keeps its own `depth`; the draft head is asked for the depth
+  the regulator picks below `max_draft_tokens`, as before. A proposer
+  needs a `kind` for the regulator to pick a depth for, or `free_depth` to
+  draft on its own; one with neither is refused by name when the engine
+  is built.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the

@@ -57,6 +57,7 @@ from mlx_beam.engine.sampling import SamplerPool, SeededSampler, is_greedy, top_
 from mlx_beam.engine.speculative import (
     SpeculativeGenerationBatch,
     Speculator,
+    rollback_check,
     width_check,
 )
 from mlx_beam.engine.thinking import (
@@ -1318,6 +1319,7 @@ class Engine:
                 )
             probe = (list(self.warmup_tokens), spec.max_width + 1)
             spec.exact = width_check(self.model, self.kv_policy, *probe)
+            spec.checked_width = spec.max_width
             one_row = dict(spec.exact)
             outside = spec.mode == "kernels" and exact.outside_the_switch(self.model)
             if outside:
@@ -1355,6 +1357,12 @@ class Engine:
             if spec.mode == "kernels":
                 one_row = {k: v for k, v in spec.exact.items() if k != "installed"}
             spec.exact["rows"] = {1: one_row}
+            if spec.mode != "positions":
+                # The warm-up's copies all hold: a rejected draft is taken
+                # back here under the mode that serves, whatever was drafted.
+                rollback_check(
+                    self.model, self.kv_policy, *probe, exact=spec.mode == "kernels"
+                )
             if gen.completion_batch_size >= 2:
                 self._warmup_two_rows(gen, probe)
             else:
@@ -1369,8 +1377,8 @@ class Engine:
     def _warmup_cycle(self, gen: BatchGenerator, copies: bool) -> None:
         """One row up to its first verify cycle. `copies`: the target is made
         to write zeros on the prompt of zeros, so a lookup finds its copy
-        whatever the weights; else a chain's lookup sits the row out and the
-        head drafts."""
+        whatever the weights; else a chain's lookup sits the cycle out and
+        the head drafts."""
         spec = self.speculator
         tokens = list(self.warmup_tokens)
         (uid,) = gen.insert(
@@ -1383,13 +1391,18 @@ class Engine:
         )
         self._spec_coupling[uid] = None
         self._begin(uid, tokens, None)
-        if not copies and hasattr(spec.proposer, "skip_lookup"):
-            spec.proposer.skip_lookup(uid)
+        alone = not copies and spec.isolates
+        if alone:
+            spec.proposer.regulated_only = True
         cycles = spec.cycles
         live = True
-        while live and spec.cycles == cycles:
-            _, generated = gen.next()
-            live = not any(r.uid == uid and r.finish_reason for r in generated)
+        try:
+            while live and spec.cycles == cycles:
+                _, generated = gen.next()
+                live = not any(r.uid == uid and r.finish_reason for r in generated)
+        finally:
+            if alone:
+                spec.proposer.regulated_only = False
         if live:
             gen.remove([uid])
         self._forget_row(uid)
@@ -1425,6 +1438,7 @@ class Engine:
         if held_back is not None:
             self._exact_reason(f"{held_back}; a batch decodes plainly")
             return
+        rollback_check(self.model, self.kv_policy, *probe, exact=kernels, rows=2)
         if kernels and gen.completion_batch_size > 2:
             self._exact_reason(
                 "the exact kernels were checked at 1 and 2 rows; a batch of 3 "

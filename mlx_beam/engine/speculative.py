@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 import mlx.core as mx
@@ -97,6 +98,9 @@ class Speculator:
         # forwards from the same state, logits compared bit for bit;
         # `rows` holds it per row count (1, and 2 where a batch can form).
         self.exact: dict | None = None
+        # The most drafts that check covered; a proposer set later does not
+        # widen it.
+        self.checked_width: int | None = None
         self.cycles = 0
         self.plain_steps = 0
         self.drafted = 0
@@ -133,9 +137,19 @@ class Speculator:
         if self.regulator is None or self.regulator.cap != self.cap:
             self.regulator = Regulator(self.cap)
         self.regulator.applies_to = applies_to
-        # The widest block a cycle verifies and the warm-up checks.
+        # The widest block the proposer drafts and the warm-up checks.
         self.max_width = max(self.cap or 0, getattr(proposer, "depth", 0) or 0)
+        # A chain can leave a cycle to the regulated part alone.
+        self.isolates = hasattr(proposer, "regulated_only")
         self.begin_takes_tokens = takes_tokens(proposer)
+
+    @property
+    def widest(self) -> int:
+        """The most drafts a cycle verifies: under an exact mode no more
+        than the warm-up checked."""
+        if self.mode == "block" or self.checked_width is None:
+            return self.max_width
+        return min(self.max_width, self.checked_width)
 
     def source(self, uid: int) -> str | None:
         """The kind that drafted the row's last proposal."""
@@ -188,7 +202,7 @@ class Speculator:
             "depth": reg["depth_last"],
             # The widest block, a lookup's copies included; the head's cap,
             # None without a head.
-            "max_depth": self.max_width,
+            "max_depth": self.widest,
             "cap": reg["cap"],
             "mode": self.mode,
             "exact": self.exact,
@@ -349,6 +363,82 @@ def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) ->
             state[rows] = _replay_mamba2(stash, e, rows)
     cache[1] = state
     cache.advance(-(total - counts))
+
+
+def arm(caches: list) -> tuple[list[ArraysCache], dict]:
+    """Prepare every cache for a possible rollback: recurrent layers stash
+    what the forward computes, sliding windows keep the state they had
+    before the cycle (a rotated ring cannot trim - its stale tail would
+    stay in the buffer), the rest must trim. The recurrent layers, and the
+    window states by layer."""
+    recurrent, windows = [], {}
+    for i, c in enumerate(caches):
+        if isinstance(c, ArraysCache):
+            c.stash = {}
+            recurrent.append(c)
+        elif isinstance(c, BatchRotatingKVCache):
+            # Views, not references: an in-place write copies first.
+            windows[i] = tuple(v[:] if isinstance(v, mx.array) else v for v in c.state)
+        elif not (hasattr(c, "is_trimmable") and c.is_trimmable()):
+            raise RollbackUnsupported(
+                f"{type(c).__name__} cannot trim; the speculative verify "
+                "cannot take a rejected draft back from it"
+            )
+    return recurrent, windows
+
+
+def take_back(caches: list, windows: dict, keep: list[int], total: int) -> None:
+    """Take back what the block wrote past each row's `keep` of its `total`
+    tokens."""
+    top = max(keep)
+    if min(keep) == total:
+        return
+    ragged = min(keep) < top
+    for i, c in enumerate(caches):
+        if isinstance(c, ArraysCache):
+            rollback_recurrent(c, keep if ragged else top, total)
+        elif i in windows:
+            rollback_window(c, windows[i], keep if ragged else top, total)
+        else:
+            # Trim to the longest row, then move the shorter rows right
+            # so every row ends at the write position: the cache grows
+            # by the longest count, not by the block.
+            c.trim(total - top)
+            if ragged:
+                c.prepare(right_padding=[top - e for e in keep])
+                c.finalize()
+                # Per layer, not all at once: the roll rebuilds the buffer
+                # (1.36 GB over active at once, 0.27 GB a layer; 4 rows,
+                # 32768 tokens, 27B at 5 bit, M4 Pro 64 GB, 2026-12-06).
+                mx.eval(*_cache_arrays([c]))
+
+
+def rollback_check(
+    model, policy, prompt: list[int], width: int, exact: bool = False, rows: int = 1
+) -> None:
+    """Take a rejected draft back the way a cycle does, whatever a proposer
+    drafts: a block of `width` tokens over the prompt, on caches built the
+    way the engine builds them, then all of it but the first token taken
+    back - at two rows, on both ways a batch comes to its caches, the first
+    token of one row and two of the other. `RollbackUnsupported` where a
+    layer cannot."""
+    probe = (prompt * width)[-width:]
+    keep = [1 + i % 2 for i in range(rows)]
+    for way in ("packed", "masked") if rows > 1 else ("masked",):
+        caches = probe_caches(model, policy, prompt, rows, way)
+        recurrent, windows = arm(caches)
+        try:
+            with exact_forward() if exact else nullcontext():
+                mx.eval(model(mx.array([probe] * rows), cache=caches))
+            take_back(caches, windows, keep, width)
+            mx.eval(*_cache_arrays(caches))
+        except RollbackUnsupported as e:
+            raise RollbackUnsupported(
+                f"{e}; the positions verify takes nothing back"
+            ) from None
+        finally:
+            for c in recurrent:
+                c.stash = None
 
 
 def probe_caches(model, policy, prompt: list[int], rows: int, path: str) -> list:
@@ -592,8 +682,17 @@ class SpeculativeGenerationBatch(GenerationBatch):
             if k:
                 spec.regulator.skipped(width)
             return self._plain(width)
+        # Rows copy beside the head at this width and its own price at k is
+        # due: the lookup sits this cycle out, every row is the head's.
+        alone = k > 0 and spec.isolates and spec.regulator.price_due(width, k)
+        if alone:
+            spec.proposer.regulated_only = True
         tic = time.perf_counter()
-        cycle = self._cycle(k, asked)
+        try:
+            cycle = self._cycle(k, asked)
+        finally:
+            if alone:
+                spec.proposer.regulated_only = False
         if cycle is None:
             if k:
                 spec.regulator.skipped(width)
@@ -615,26 +714,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         return responses
 
     def _arm(self) -> list[ArraysCache]:
-        """Prepare every cache for a possible rollback: recurrent layers
-        stash what the forward computes, sliding windows keep the state
-        they had before the cycle (a rotated ring cannot trim - its stale
-        tail would stay in the buffer), the rest must trim."""
-        recurrent = []
-        self._window_states = {}
-        for i, c in enumerate(self.prompt_cache):
-            if isinstance(c, ArraysCache):
-                c.stash = {}
-                recurrent.append(c)
-            elif isinstance(c, BatchRotatingKVCache):
-                # Views, not references: an in-place write copies first.
-                self._window_states[i] = tuple(
-                    v[:] if isinstance(v, mx.array) else v for v in c.state
-                )
-            elif not (hasattr(c, "is_trimmable") and c.is_trimmable()):
-                raise RollbackUnsupported(
-                    f"{type(c).__name__} cannot trim; the speculative verify "
-                    "cannot take a rejected draft back from it"
-                )
+        recurrent, self._window_states = arm(self.prompt_cache)
         return recurrent
 
     def _processed(self, i: int, logits: mx.array, fed: list[int]) -> mx.array:
@@ -863,36 +943,13 @@ class SpeculativeGenerationBatch(GenerationBatch):
         row was asked for only while its processors hold still - never cut
         below them, the proposer has taken the row's token."""
         spec = self.speculator
-        n = len(drafts) if spec.mode == "block" else min(len(drafts), spec.max_width)
+        n = min(len(drafts), spec.widest)
         while n > cleared and not spec.eligible(uid, 1 + n):
             n -= 1
         return drafts[:n]
 
     def _rollback(self, keep: list[int], total: int) -> None:
-        """Take back what the block wrote past each row's `keep` tokens."""
-        top = max(keep)
-        if min(keep) == total:
-            return
-        ragged = min(keep) < top
-        for i, c in enumerate(self.prompt_cache):
-            if isinstance(c, ArraysCache):
-                rollback_recurrent(c, keep if ragged else top, total)
-            elif i in self._window_states:
-                rollback_window(
-                    c, self._window_states[i], keep if ragged else top, total
-                )
-            else:
-                # Trim to the longest row, then move the shorter rows right
-                # so every row ends at the write position: the cache grows
-                # by the longest count, not by the block.
-                c.trim(total - top)
-                if ragged:
-                    c.prepare(right_padding=[top - e for e in keep])
-                    c.finalize()
-                    # Per layer, not all at once: the roll rebuilds the buffer
-                    # (1.36 GB over active at once, 0.27 GB a layer; 4 rows,
-                    # 32768 tokens, 27B at 5 bit, M4 Pro 64 GB, 2026-12-06).
-                    mx.eval(*_cache_arrays([c]))
+        take_back(self.prompt_cache, self._window_states, keep, total)
 
     def _finish_cycle(
         self, responses, finishes, sampled, logprobs, hidden, accepted, drafts

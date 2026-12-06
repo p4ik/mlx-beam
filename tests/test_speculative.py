@@ -1879,6 +1879,12 @@ def test_boundary_checkpoint_carries_the_head_and_a_prefix_hit_resumes_it(tmp_pa
         assert proposer.describe()["histories_restored"] == 1
 
 
+# A head fed the pairs cycle by cycle against one call: at most 2.6e-6 apart
+# over every caller (tiny model, mlx 0.32.5, M4 Pro 64 GB, 2026-12-06); rtol
+# placeholder.
+HISTORY_TOLERANCE = dict(atol=1e-5, rtol=1e-4)
+
+
 def assert_head_histories_whole(engine, rows):
     """Each row's head history in the store: one pair per position but the
     last, as a fresh head holds them fed the transcript's pairs from one
@@ -1897,9 +1903,9 @@ def assert_head_histories_whole(engine, rows):
             head.head(hidden[:, :-1, :], mx.array([tokens[1:]]), head._embed, reference)
         )
         ref_keys, ref_values = reference[0].keys_and_values()
-        assert mx.allclose(keys, ref_keys, atol=1e-5, rtol=1e-4).item()
-        assert mx.allclose(values, ref_values, atol=1e-5, rtol=1e-4).item()
-        assert mx.allclose(tail, hidden[:, -1:, :], atol=1e-5, rtol=1e-4).item()
+        assert mx.allclose(keys, ref_keys, **HISTORY_TOLERANCE).item()
+        assert mx.allclose(values, ref_values, **HISTORY_TOLERANCE).item()
+        assert mx.allclose(tail, hidden[:, -1:, :], **HISTORY_TOLERANCE).item()
 
 
 def test_head_histories_stay_whole_across_batched_cycles(tmp_path):

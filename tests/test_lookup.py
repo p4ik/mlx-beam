@@ -188,9 +188,10 @@ def test_lookup_drafts_from_a_periodic_transcript_and_matches_plain(forced):
     assert spec["drafted"] > before["drafted"] and spec["accepted"] > before["accepted"]
     assert spec["proposer"]["matches"] > 0 and spec["proposer"]["kind"] == "lookup"
     # No head, no cap: the copies run deeper than 3, and each cycle's cost
-    # is booked at the block that ran.
+    # is booked at the block that ran, apart from a head's prices.
     assert spec["max_depth"] == 16 and spec["cap"] is None
-    assert max(spec["regulator"]["cost_ms"]["cycle"][1]) > 3
+    costs = spec["regulator"]["cost_ms"]
+    assert max(costs["copies"][1]) > 3 and costs["cycle"] == {}
     # No head: the regulator picks no depth and holds no acceptance.
     reg = spec["regulator"]
     assert reg.get("applies_to", "mtp") is None and reg["cap"] is None

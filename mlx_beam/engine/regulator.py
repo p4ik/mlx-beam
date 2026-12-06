@@ -21,11 +21,14 @@ its time is held apart, the second replaces it, and it is not a loss.
 
 The regulator picks the depth of one part, `applies_to` (the draft head);
 rows another part drafted (a lookup, on its own depth, with a gate of its
-own) feed the cost of the block that ran but not the acceptance table. In a
-cycle with such rows the head's rows - those it drafted and those nobody
-drafted - are judged on their own, at the cost of a cycle at the head's
-depth: a lookup's wide block is not the head's loss. With no part to
-regulate (cap None) it picks no depth and only measures.
+own) feed neither the acceptance table nor the head's prices: a cycle with
+such a row is booked apart, at the block that ran. In such a cycle the
+head's rows - those it drafted and those nobody drafted - are judged on
+their own, against the head's own measured price at its depth, and not
+at all while there is none. Where rows copy beside the head, a cycle now
+and then is the head's alone (`price_due`), so that price exists and
+follows the context. With no part to regulate (cap None) it picks no depth
+and only measures.
 """
 
 from __future__ import annotations
@@ -79,6 +82,15 @@ class Regulator:
         # (width, depth) whose only sample is its first cycle; the second
         # replaces it (one cold sample: placeholder).
         self._cold: set[tuple[int, int]] = set()
+        # Cycles with a row another part drafted, by the block that ran:
+        # measured, never a price of the head's.
+        self.copy_cost: dict[tuple[int, int], float] = {}
+        self._copy_cold: set[tuple[int, int]] = set()
+        # (width, depth) -> the width's cycle count at the head's last cycle
+        # there.
+        self._priced: dict[tuple[int, int], int] = {}
+        # Widths where rows copied beside the head's.
+        self._mixed: dict[int, bool] = defaultdict(bool)
         self.depth: dict[int, int] = {}
         self.depth_last = cap or 0
         self.losses: dict[int, int] = defaultdict(int)
@@ -125,6 +137,14 @@ class Regulator:
         # on, until the depth's second cycle replaces the guess.
         return plain * (1 + width * k * HEAD_SHARE)
 
+    def _price(self, width: int, k: int) -> float | None:
+        """The head's own measured price of a cycle at depth k, or None
+        while it has none or only a cold one."""
+        key = (width, k)
+        if k == 0 or key not in self.cycle_cost or key in self._cold:
+            return None
+        return self.cycle_cost[key]
+
     def rate(self, width: int, k: int) -> float | None:
         c = self.cost(width, k)
         return None if not c else width * self.expected_committed(k) / c
@@ -164,8 +184,15 @@ class Regulator:
 
     def price_due(self, width: int, k: int) -> bool:
         """Whether the next cycle of `width` rows at depth k is the head's
-        alone, to measure its own price there."""
-        return False
+        alone, to measure its own price there: rows copied beside the head
+        at this width, and that price is missing, cold or PROBE_EVERY of
+        the width's cycles old - the cadence of the depth probe."""
+        if not self.measure or self.fixed is not None or not self._mixed[width]:
+            return False
+        if self._price(width, k) is None:
+            return True
+        last = self._priced.get((width, k), self._cycles[width])
+        return self._cycles[width] - last >= PROBE_EVERY
 
     def tick(self, width: int) -> None:
         """A step of `width` rows went by: one step of a park's cooldown."""
@@ -193,6 +220,9 @@ class Regulator:
         self.plain_cost = {}
         self.cycle_cost = {}
         self._cold = set()
+        self.copy_cost = {}
+        self._copy_cold = set()
+        self._priced = {}
         self.depth = {}
         # Without a part to regulate no depth is chosen: 0, not the cap.
         self.depth_last = (self.cap or 0) if self.applies_to is not None else 0
@@ -204,6 +234,7 @@ class Regulator:
             self.parks,
             self._cycles,
             self.sources,
+            self._mixed,
         ):
             per_width.clear()
         self.tokens_saved = 0
@@ -247,19 +278,16 @@ class Regulator:
                 if i >= m:
                     break  # the chain ended here: deeper positions were not tried
         self.tokens_saved += sum(accepted)
-        key = (width, k)
+        shared = any(kind not in (None, self.applies_to) for kind in sources)
+        if shared and self.applies_to is not None and self.applies_to in sources:
+            self._mixed[width] = True
         cold = False
         if self.measure and k > 0:
-            old = self.cycle_cost.get(key)
-            if old is None:
-                self.cycle_cost[key] = seconds
-                self._cold.add(key)
-                cold = True
-            elif key in self._cold:
-                self.cycle_cost[key] = seconds
-                self._cold.discard(key)
+            if shared:
+                self._book(self.copy_cost, self._copy_cold, (width, k), seconds)
             else:
-                self.cycle_cost[key] = old + EMA * (seconds - old)
+                cold = self._book(self.cycle_cost, self._cold, (width, k), seconds)
+                self._priced[(width, k)] = self._cycles[width]
         plain = self.plain_cost.get(width)
         if plain is None or cold or self.fixed is not None or self.applies_to is None:
             return
@@ -269,9 +297,13 @@ class Regulator:
         if not any(sources[i] == self.applies_to for i in mine):
             return
         drafted = lengths or [k] * len(sources)
-        # Priced at the head's own depth: a copy that makes the block wider
-        # is no loss of the head's, which drafts the same either way.
-        cost = self.cost(width, max(drafted[i] for i in mine))
+        # Beside a copy, only the head's own measured price at its depth: the
+        # block that ran is not the head's, and an estimate is no verdict.
+        cost = (
+            self._price(width, max(drafted[i] for i in mine))
+            if shared
+            else self.cost(width, k)
+        )
         if not cost:
             return
         # Against the depth's smoothed cost, not this one sample: a loss is
@@ -284,6 +316,22 @@ class Regulator:
         else:
             self.losses[width] = 0
             self._next_cooldown[width] = COOLDOWN_MIN
+
+    @staticmethod
+    def _book(table: dict, cold: set, key: tuple[int, int], seconds: float) -> bool:
+        """Smooth one cycle's time into `table`; True for the key's first
+        sample, which is held apart until the second replaces it."""
+        old = table.get(key)
+        if old is None:
+            table[key] = seconds
+            cold.add(key)
+            return True
+        if key in cold:
+            table[key] = seconds
+            cold.discard(key)
+        else:
+            table[key] = old + EMA * (seconds - old)
+        return False
 
     def observe_plain(self, width: int, seconds: float) -> None:
         """A plain step of `width` rows took `seconds`; while the width is
@@ -307,9 +355,10 @@ class Regulator:
         """Costs, rates and the park state per batch width (the widths that
         took a step); the acceptance table is one for all."""
         # Copies first: /health reads from another thread than the worker.
-        plain, cycle, depth = (
+        plain, cycle, copies, depth = (
             dict(self.plain_cost),
             dict(self.cycle_cost),
+            dict(self.copy_cost),
             dict(self.depth),
         )
         parked, cooldown = dict(self.parked), dict(self.cooldown)
@@ -329,14 +378,9 @@ class Regulator:
             "positions_seen": list(self._seen),
             "cost_ms": {
                 "plain": {w: round(c * 1e3, 3) for w, c in sorted(plain.items())},
-                "cycle": {
-                    w: {
-                        k: round(c * 1e3, 3)
-                        for (cw, k), c in sorted(cycle.items())
-                        if cw == w
-                    }
-                    for w in sorted({cw for cw, _ in cycle})
-                },
+                # The head's own cycles, its prices; cycles with a copy apart.
+                "cycle": _by_width(cycle),
+                "copies": _by_width(copies),
             },
             "rate": (
                 {
@@ -360,3 +404,11 @@ class Regulator:
             "losses": {w: losses.get(w, 0) for w in widths},
             "reason": {w: PARKED if parked.get(w) else None for w in widths},
         }
+
+
+def _by_width(costs: dict) -> dict:
+    """{(width, depth): seconds} as {width: {depth: ms}}."""
+    return {
+        w: {k: round(c * 1e3, 3) for (cw, k), c in sorted(costs.items()) if cw == w}
+        for w in sorted({cw for cw, _ in costs})
+    }
