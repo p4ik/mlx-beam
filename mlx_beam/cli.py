@@ -286,11 +286,12 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--exact-verify",
         choices=("auto", "off", "kernels", "positions"),
         default="auto",
-        help="how the verify runs: 'auto' is 'off', except on a model whose "
-        "recurrent layers cannot take a verify block back (the qwen4_exp "
-        "package: Qwen4 MoE, Qwen3.8 Flash-Next), where the server starts "
+        help="how the verify runs: 'auto' is 'off', except on the qwen4_exp "
+        "model package (Qwen4 MoE, Qwen3.8 Flash-Next), whose recurrent "
+        "layers cannot take a verify block back: there the server starts "
         "without speculative decoding and says why in the log and in "
-        "/health.speculative; 'off' checks the k+1 drafts in one forward "
+        "/health.speculative (another model that cannot is refused at start, "
+        "as under 'off'); 'off' checks the k+1 drafts in one forward "
         "(the fast path; /health.speculative.exact says whether that forward "
         "gives the same logits as one-token forwards on this machine); "
         "'kernels' runs that forward through projections and attention that "
@@ -830,8 +831,9 @@ def check_speculative_flags(args) -> None:
 
 
 # Model packages, by the loader's own mapping (`model_type` qwen4_moe and
-# qwen4_exp alike), whose recurrent layers take no verify block back:
-# RollbackUnsupported on tiny models (2026-12-06, M4 Pro).
+# qwen4_exp alike), that `auto` and `kernels` start without speculative
+# decoding: their recurrent layers take no verify block back
+# (RollbackUnsupported on tiny models, 2026-12-06, M4 Pro).
 POSITIONS_VERIFY_ONLY = ("qwen4_exp",)
 
 

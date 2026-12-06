@@ -335,10 +335,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   checks are for the one it finds, and setting `speculator.proposer`
   after the start raises `ValueError`.
 - `--exact-verify` takes `auto`, its new default: the block verify
-  (`off`), except on a model whose recurrent layers cannot take a verify
-  block back - the `qwen4_exp` package, `model_type` `qwen4_moe` (Qwen4
-  MoE) or `qwen4_exp` (Qwen3.8 Flash-Next). With `--lookup` or
-  `--draft-model bundled` such a server starts without speculative
+  (`off`), except on the `qwen4_exp` model package - `model_type`
+  `qwen4_moe` (Qwen4 MoE) or `qwen4_exp` (Qwen3.8 Flash-Next) - whose
+  recurrent layers cannot take a verify block back (another model that
+  cannot is refused at start under `auto` as under `off`). With `--lookup`
+  or `--draft-model bundled` such a server starts without speculative
   decoding, loads no proposer, logs a warning, and
   `/health.speculative` is `{"active": false, "reason": ...}`: the reason
   and the ways out, `--exact-verify positions` (one position per
