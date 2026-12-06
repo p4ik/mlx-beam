@@ -867,9 +867,7 @@ def serve(args) -> int:
             )
     log.info("loading %s", args.model)
     try:
-        # A resolution of its own, so that a flag the format or the family
-        # refuses stops the start before the weights are fetched. The format
-        # and the table are taken from the download below, not from here.
+        # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
         renderer.check_flags(config_folder, template, args.chat_template_args)
         if args.stream_ngram_table:

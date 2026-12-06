@@ -1,8 +1,9 @@
 """The frontend mlx-beam calls for a request with images: the checkpoint's
-own processor renders the chat template and expands every image part into
-its placeholder tokens; the tower encodes the images (once per digest,
-then from the cache); the placeholder runs become the image spans the
-engine's prefill embeds. Nothing here touches the language model."""
+own processor, mistral-common for a tekken checkpoint, or the engine's own
+format (`NativePrompt`, Qwen4) renders the prompt and expands every image
+part into its placeholder tokens; the tower encodes the images (once per
+digest, then from the cache); the placeholder runs become the image spans
+the engine's prefill embeds. Nothing here touches the language model."""
 
 from __future__ import annotations
 
