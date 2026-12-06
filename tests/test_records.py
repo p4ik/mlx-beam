@@ -116,6 +116,39 @@ def test_groups_end_to_end_read_each_row_once_and_merge_neighbours(tmp_path):
     assert records.stats.reads == 4 + 1
 
 
+def test_a_wave_reads_each_file_by_rising_offsets(tmp_path, monkeypatch):
+    """The later group and the scales lie first in their files: read in the
+    order the groups and sources are asked, the offsets would fall."""
+    w = [rows(6, 4, 21 + g) for g in range(2)]
+    s = [rows(6, 2, 23 + g, "<u2") for g in range(2)]
+    write(tmp_path / "model-00001-of-00002.safetensors", [("w1", w[1]), ("w0", w[0])])
+    write(tmp_path / "model-00002-of-00002.safetensors", [("s1", s[1]), ("s0", s[0])])
+    index = TensorIndex(tmp_path)
+    groups = [
+        RecordGroup((index[f"w{g}"].records(), index[f"s{g}"].records()))
+        for g in range(2)
+    ]
+    records = Records(RecordReader(index), groups)
+    seen = []
+    real = os.preadv
+
+    def recording(fd, buffers, offset):
+        seen.append((os.fstat(fd).st_ino, offset))
+        return real(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", recording)
+    asked = np.array([11, 0, 7, 2, 4, 9])
+    (got_w, got_s), inverse = records.read(asked)
+    assert np.array_equal(got_w.view("<u4")[inverse], np.concatenate(w)[asked])
+    assert np.array_equal(got_s.view("<u2")[inverse], np.concatenate(s)[asked])
+    by_file = {}
+    for inode, offset in seen:
+        by_file.setdefault(inode, []).append(offset)
+    assert sorted(len(o) for o in by_file.values()) == [6, 6]
+    for offsets in by_file.values():
+        assert offsets == sorted(set(offsets)), offsets
+
+
 def test_the_last_record_of_a_file_is_read(tmp_path):
     codes = rows(4, 4, 6)
     path = write(tmp_path / "model.safetensors", [("w", codes)])
@@ -179,6 +212,32 @@ def test_a_file_that_changed_its_size_is_an_error(tmp_path, change):
     assert records.stats.read_errors == 1
 
 
+@pytest.mark.parametrize(
+    "first_read, said",
+    [
+        (False, "not the file the index read"),
+        (True, "was modified since the index read it"),
+    ],
+    ids=["before the first read", "after it"],
+)
+def test_a_file_rewritten_in_place_is_an_error(tmp_path, first_read, said):
+    codes = rows(4, 4, 19)
+    path = write(tmp_path / "model.safetensors", [("w", codes)])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    if first_read:
+        records.read(np.array([0]))
+    stamp = path.stat()
+    with path.open("r+b") as f:
+        f.seek(-16, os.SEEK_END)
+        f.write(rows(1, 4, 20).tobytes())
+    # Stamped a second later: some file systems keep coarse clock ticks.
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+    assert path.stat().st_size == stamp.st_size
+    with pytest.raises(ReadError, match=said):
+        records.read(np.array([3]))
+    assert records.stats.read_errors == 1
+
+
 def test_a_file_replaced_after_the_index_is_refused(tmp_path):
     path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 11))])
     records, _ = table(TensorIndex(tmp_path), ["w"])
@@ -186,6 +245,22 @@ def test_a_file_replaced_after_the_index_is_refused(tmp_path):
     os.replace(tmp_path / "other.safetensors", path)
     with pytest.raises(ReadError, match="not the file the index read"):
         records.read(np.array([0]))
+
+
+def test_a_file_replaced_once_open_is_still_read_as_indexed(tmp_path):
+    """The open descriptor keeps the file the index read; a new file under
+    its name is checked when the descriptors are opened again."""
+    codes = rows(4, 4, 11)
+    path = write(tmp_path / "model.safetensors", [("w", codes)])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    records.read(np.array([0]))
+    write(tmp_path / "other.safetensors", [("w", rows(4, 4, 12))])
+    os.replace(tmp_path / "other.safetensors", path)
+    (got,), _ = records.read(np.array([2]))
+    assert np.array_equal(got.view("<u4"), codes[2:3])
+    reader.close()
+    with pytest.raises(ReadError, match="not the file the index read"):
+        records.read(np.array([2]))
 
 
 def test_a_header_the_index_cannot_trust_is_refused(tmp_path):

@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import socket
+from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -125,6 +126,12 @@ def streamed(folder):
     return model, stream
 
 
+def hash_constants(model) -> list[mx.array]:
+    """What the model's own hashing reads: all a streamed table may hold."""
+    h = model.model.layers[1].ple.ple_embedding._hash
+    return [h._mults, h._sizes, h._offsets]
+
+
 def bits(a: mx.array) -> mx.array:
     return a.view({1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[a.dtype.size])
 
@@ -183,9 +190,31 @@ def test_the_table_is_never_resident(tmp_path):
     assert [
         k for k, _ in tree_flatten(model.parameters()) if "ngram_embedding" in k
     ] == []
-    assert stream.describe()["resident_parameters"] == 0
+    constants = hash_constants(model)
+    stats = stream.describe()
+    assert (stats.get("held_arrays"), stats.get("held_bytes")) == (
+        len(constants),
+        sum(a.nbytes for a in constants),
+    )
     assert grown < held + table // 4, (grown, held, table)
     stream.close()
+
+
+def test_a_table_kept_out_of_the_parameters_stops_the_swap(checkpoints, monkeypatch):
+    """A private attribute is no parameter, but the engine's walk evaluates
+    what it holds: the swap counts what that walk reaches."""
+
+    class Keeping(ngram.StreamedNGramEmbedding):
+        def __init__(self, resident, table):
+            head = resident.ngram_embedding[0]
+            super().__init__(resident, table)
+            self._keep = head
+
+    monkeypatch.setattr(ngram, "StreamedNGramEmbedding", Keeping)
+    folder = checkpoints[ngram.ROW_SHARDS]
+    model, _ = utils.load_model(folder, lazy=True)
+    with pytest.raises(ValueError, match="the n-gram table is still held: 3 arrays"):
+        ngram.stream_tables(model, folder)
 
 
 def refusal(model, folder) -> str:
@@ -201,6 +230,11 @@ def refusal(model, folder) -> str:
     "scale, said",
     [
         (mx.array([2.0], dtype=mx.bfloat16), "weight_scale is 2.0, not 1.0"),
+        # The next bfloat16 above 1.0.
+        (
+            mx.array([1.0078125], dtype=mx.bfloat16),
+            "weight_scale is 1.0078125, not 1.0",
+        ),
         # Resident, a float32 scale turns the table float32: another dtype.
         (mx.array([1.0], dtype=mx.float32), "BF16; the resident table holds .*float32"),
     ],
@@ -308,7 +342,8 @@ def test_two_rows_decode_as_each_alone_with_the_table_on_disk(checkpoints, layou
         assert [collect(s) for s in rows] == alone
         health = engine.health()["streamed"]["ngram_table"]
         fds = list(stream.reader._fds.values())
-    assert health["layout"] == layout and health["resident_parameters"] == 0
+    assert health["layout"] == layout
+    assert health.get("held_bytes") == sum(a.nbytes for a in hash_constants(model))
     assert health["rows"] >= sum(
         model.model.layers[1].ple.ple_embedding._hash.head_vocab_sizes
     )
@@ -428,13 +463,16 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
 
 
-def test_the_flag_on_a_model_without_the_table_stops_the_start(
-    tmp_path, monkeypatch, caplog
-):
+def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
+    """(exit code, folders fetched, `lazy` of each load) of a start whose
+    load gives a model without the table."""
     from tests.test_families import MUSE
 
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    asked = []
+    fetched, asked = [], []
+
+    def download(model, *a, **k):
+        fetched.append(model)
+        return Path(model)
 
     def load(*a, **k):
         asked.append(k.get("lazy"))
@@ -443,9 +481,26 @@ def test_the_flag_on_a_model_without_the_table_stops_the_start(
     def past(*a, **k):
         raise Past
 
+    monkeypatch.setattr(utils, "_download", download)
     monkeypatch.setattr(utils, "load", load)
     monkeypatch.setattr(modalities, "load_frontend", past)
-    argv = ["serve", "--model", str(tmp_path), "--port", free_port()]
-    assert cli.main([*argv, "--stream-ngram-table"]) == 3
-    assert asked == [True]
+    argv = ["serve", "--model", str(folder), "--port", free_port()]
+    return cli.main([*argv, "--stream-ngram-table"]), fetched, asked
+
+
+def test_the_flag_for_another_family_stops_the_start_before_the_weights(
+    tmp_path, monkeypatch, caplog
+):
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    code, fetched, asked = start_with_the_flag(tmp_path, monkeypatch)
+    assert (code, fetched, asked) == (3, [], [])
+    assert "--stream-ngram-table: a llama checkpoint has no n-gram table" in caplog.text
+
+
+def test_the_flag_on_a_model_without_the_table_stops_the_start(
+    tmp_path, monkeypatch, caplog
+):
+    (tmp_path / "config.json").write_text('{"model_type": "qwen4_moe"}')
+    code, fetched, asked = start_with_the_flag(tmp_path, monkeypatch)
+    assert (code, asked) == (3, [True])
     assert "--stream-ngram-table: the model has no n-gram table" in caplog.text
