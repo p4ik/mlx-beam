@@ -3,6 +3,7 @@ right, everything right, or a ragged mix - the committed tokens are the
 plain greedy transcript, the caches hold exactly the committed tokens, and
 finishes inside a block cut the block short."""
 
+import copy
 import json
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchKVCache,
     BatchRotatingKVCache,
     KVCache,
+    make_prompt_cache,
 )
 from mlx_beam._vendor.optiq.kv_batch import BatchQuantizedKVCache
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
@@ -398,22 +400,22 @@ def entry_of(engine, prompt, out):
 
 def assert_entry_holds_exactly(model, engine, prompt, out):
     """The stored caches of a finished row cover prompt + emitted tokens and
-    nothing else: attention at that length, the recurrent state the one a
-    fresh prefill of the same tokens builds."""
+    nothing else: every layer with an offset at that length, a recurrent
+    state the one a fresh prefill of the same tokens builds, and the step
+    after them the logits that prefill gives (which reads a sliding
+    window's content too)."""
     entry = entry_of(engine, prompt, out)
     attention = [c for c in entry.cache if hasattr(c, "offset")]
     assert attention and all(c.offset == entry.length for c in attention)
-    fresh = model.make_cache()
+    fresh = make_prompt_cache(model)
     mx.eval(model(mx.array([prompt + out]), cache=fresh))
-    recurrent = [
-        (got, want)
-        for got, want in zip(entry.cache, fresh, strict=True)
-        if isinstance(want, ArraysCache)
-    ]
-    assert recurrent
-    for got, want in recurrent:
-        for g, w in zip(got.cache, want.cache, strict=True):
-            assert mx.allclose(g, w, atol=1e-4, rtol=1e-3)
+    for got, want in zip(entry.cache, fresh, strict=True):
+        if isinstance(want, ArraysCache):
+            for g, w in zip(got.cache, want.cache, strict=True):
+                assert mx.allclose(g, w, atol=1e-4, rtol=1e-3)
+    step = mx.array([[out[-1]]])
+    stored = model(step, cache=copy.deepcopy(entry.cache))
+    assert mx.allclose(stored, model(step, cache=fresh), atol=1e-4, rtol=1e-3)
 
 
 def test_ragged_acceptance_across_rows_keeps_every_cache_exact():
