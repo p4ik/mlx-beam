@@ -34,6 +34,7 @@ from mlx_beam.api.reasoning import (
     normalise_effort,
     read_aliases,
     renderer_reasoning_keys,
+    settle_effort_switch,
     translate_effort,
 )
 from mlx_beam.api.roles import check_role, for_template
@@ -57,7 +58,7 @@ from mlx_beam.engine.thinking import (
     outside_budget,
 )
 from mlx_beam.modalities import Image
-from mlx_beam.renderer import is_mistral_common, mistral_tool_call_ids
+from mlx_beam.renderer import is_mistral_common, is_qwen4, mistral_tool_call_ids
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +466,16 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     if is_mistral_common(tokenizer):
         # On the request itself: the boundary re-renders read req.messages.
         mistral_tool_call_ids(req.messages)
+    if is_qwen4(tokenizer):
+        # On the request itself too: every later render reads the same pair.
+        settle_effort_switch(
+            req.template_kwargs,
+            req.reasoning_effort,
+            req.thinking_requested,
+            effort_capability(tokenizer),
+            "thinking" if req.surface == "messages" else "enable_thinking",
+            effort_field(req.surface),
+        )
     kwargs = dict(req.template_kwargs)
     if req.tools:
         kwargs["tools"] = req.tools
@@ -929,6 +940,10 @@ def to_generation_request(
             tokenizer, "thinking_switch", "template"
         ):
             req.template_kwargs["enable_thinking"] = False
+            if is_qwen4(tokenizer):
+                # The format takes no effort word beside a switch that is off.
+                req.template_kwargs.pop("reasoning_effort", None)
+                req.reasoning_effort = None
             prompt = build_prompt(tokenizer, req, frontend)
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
