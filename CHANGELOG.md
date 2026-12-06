@@ -104,7 +104,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     are not proven), and `/health.speculative.image_rows` says so.
     Video and audio parts are a 400. `/health.vision` names the tower
     family `qwen3_vl`, `positions: mrope`, the vendored commit and the
-    processor (`source: transformers`, its class and backend). A prompt
+    processor (`source: transformers`, its class and backend). A
+    checkpoint whose rope parameters name no interleaved MRoPE section
+    serves text only: the vision package is refused at load, and
+    `/health.vision.refused` says why. A prompt
     built outside the chat API whose image ends fewer than four tokens
     before its end is refused: the decode reads those tokens at their
     index plus the delta.
