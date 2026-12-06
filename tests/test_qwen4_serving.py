@@ -1245,9 +1245,8 @@ def piece(tok, text: str) -> int:
     return token
 
 
-# Name (its ids in stop_case_ids), stop string, tools, reasoning, content.
-# The engine stops where the ids are the stop string's encoded ones; where
-# the model wrote other tokens, only the text finds it.
+# Name (ids in stop_case_ids), stop, tools, reasoning, content. Where the model
+# wrote other ids than the stop string's encoded ones, only the text finds it.
 STOPS = [
     ("call-opener-then-text-tools-off", ["<tool_call>x"], False, "plan", "Hello "),
     ("call-opener-then-text", ["<tool_call>x"], True, "plan", "Hello "),

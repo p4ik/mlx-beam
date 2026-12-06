@@ -231,11 +231,9 @@ def admits_null(schema) -> bool:
 
 
 def decode_value(raw: str, schema=None):
-    """A parameter's text as the family's serving parser types it: `null`
-    is None where the schema admits null; a string keeps the text (`null`
-    too where it does not); another type takes the text's JSON value when
-    it is of that type, else the text; no type takes any JSON value. An
-    integer keeps every digit, and a word that is no boolean stays text."""
+    """A parameter's text typed by its schema: `null` is None where null is
+    admitted, a string keeps the text, another type takes the JSON value of
+    that type or else the text, and no type takes any JSON value."""
     # The format writes a None argument as null, a nullable string's too.
     if raw.strip(" \t\r\n") == "null" and admits_null(schema):
         return None

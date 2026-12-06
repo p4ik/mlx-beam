@@ -85,11 +85,8 @@ def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
 
 
 def marker_stand_ins(tokenizer) -> dict[str, str]:
-    """For a family whose markers are boundaries only as their control
-    tokens (`marker_tokens`): each marker's text and the character the
-    automaton matches instead, written for the control token alone. A lone
-    surrogate: no UTF-8 decoding gives one, so ordinary tokens cannot spell
-    it. Empty for every other family."""
+    """Each marker's text in `marker_tokens` and the lone surrogate written for
+    its control token alone, which no UTF-8 decoding gives."""
     texts = sorted(set((getattr(tokenizer, "marker_tokens", None) or {}).values()))
     return {text: chr(0xDC80 + i) for i, text in enumerate(texts)}
 
@@ -386,8 +383,7 @@ class ToolCallParser:
         try:
             calls = self._read(text)
         except (ValueError, TypeError, KeyError, OverflowError) as e:
-            # TypeError: a literal the parser evaluated (a set, bytes) that
-            # JSON cannot carry; KeyError: a call without arguments;
+            # TypeError: a set or bytes literal; KeyError: no arguments;
             # OverflowError: an infinite number read as an integer.
             mended = repair.repair_json_text(text) if closed and self._json else text
             if mended == text:
@@ -480,10 +476,8 @@ class _Part:
 
 @dataclass
 class _Unit:
-    """One step of the automaton: text, then at most one marker or a stop
-    match. `parts` are what the step releases (None: no stop match runs,
-    `_book` decides), `dropped` what a match cut, `cut` a marker it cut
-    inside."""
+    """One automaton step: text, then one marker or stop match at most. `parts`
+    it releases (None: no stop match runs), `dropped` and `cut` what a match cut."""
 
     segment: str
     parts: list[_Part] | None = None
@@ -606,12 +600,8 @@ class TextAssembler:
         delta = TextDelta()
         booked = len(self.pending_events)
 
-        # An eos token is never shown, nor read as a marker. The last token
-        # of a stop sequence is: it goes through the detokenizer so the
-        # automaton sees the whole word and cuts there - held back as a
-        # prefix, its start would otherwise come out as text. What the
-        # detokenizer and the automaton still hold is text - a marker that
-        # never completed is what the model said.
+        # An eos is no text or marker. A stop word's last token is read, else its held
+        # start comes out as text; what stays held at the end is what the model said.
         stop = event.finish_reason == "stop"
         unread = stop and event.token in self._eos
         if not stop:
@@ -1033,12 +1023,9 @@ class TextAssembler:
     def _units(
         self, event: TokenEvent, written: str, end: bool, unread: bool
     ) -> list[_Unit]:
-        """What the token's text `written` gives the automaton: a marker's
-        control token as its stand-in (`marker_stand_ins`; not an eos, whose
-        text was not written). With stand-ins, the client's stop strings
-        are matched here on the text as written: what may begin one is held,
-        and what comes out is cut after each marker, so each marker steps
-        the automaton alone. `end`: the last token, nothing is held."""
+        """The automaton's steps for `written`, the token's text, with a control
+        token as its stand-in (not an eos). Stop strings are matched here on the
+        text as written: what may begin one is held, unless `end`."""
         parts = [(written, None)]
         stand_in = None if unread else self._stand_in.get(event.token)
         if stand_in is not None:
