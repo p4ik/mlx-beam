@@ -16,6 +16,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mlx_beam.qwen4.bpe import SPLIT_EXPRESSION, merge_list
+from mlx_beam.qwen4.chat import (
+    IM_END,
+    IM_START,
+    THINK_CLOSE,
+    THINK_OPEN,
+    TOOL_CALL_CLOSE,
+    TOOL_CALL_OPEN,
+)
 
 TIKTOKEN_MODEL = "tiktoken.model"
 TOKENIZER_JSON = "tokenizer.json"
@@ -25,6 +33,26 @@ TOKENIZER_CONFIG = "tokenizer_config.json"
 # gives no name gets the family's reserved name.
 CONTROL_SLOTS = 276
 RESERVED_NAME = "<|reserved_token_{id}|>"
+# Without one of these as a control token, the served format would encode
+# that marker as plain text.
+FORMAT_CONTROLS = (
+    IM_START,
+    IM_END,
+    THINK_OPEN,
+    THINK_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_CALL_CLOSE,
+)
+
+# What the family's own tokenizer.json sets around its BPE model: the engine
+# adds no token, decodes bytes, and reads a control token as it stands.
+_BYTE_LEVEL = {
+    "type": "ByteLevel",
+    "add_prefix_space": False,
+    "trim_offsets": False,
+    "use_regex": False,
+}
+_ADDED_TOKEN_FLAGS = ("lstrip", "rstrip", "normalized", "single_word")
 
 
 class VocabularyError(ValueError):
@@ -91,6 +119,12 @@ def read(folder: str | os.PathLike) -> Vocabulary:
         if added is not None and added != named:
             raise _Unusable(
                 f"its control tokens are not the added_tokens of {TOKENIZER_JSON}"
+            )
+        missing = [text for text in FORMAT_CONTROLS if text not in named.values()]
+        if missing:
+            raise _Unusable(
+                "it does not name the control tokens the chat format writes: "
+                + ", ".join(missing)
             )
         first = len(tokens)
         controls = {
@@ -163,6 +197,12 @@ def _read_tokenizer_json(path: Path) -> tuple[list[bytes], dict[int, str]]:
     data = _load_json(path)
     if data.get("normalizer") is not None:
         raise _Unusable("it has a normalizer, the family's tokenizer has none")
+    if data.get("truncation") is not None or data.get("padding") is not None:
+        raise _Unusable("it truncates or pads, the family's tokenizer does neither")
+    if data.get("decoder") != _BYTE_LEVEL:
+        raise _Unusable("its decoder is not the family's ByteLevel decoder")
+    if data.get("post_processor") != _BYTE_LEVEL:
+        raise _Unusable("its post_processor is not the family's ByteLevel one")
     pre = _object(data.get("pre_tokenizer"))
     steps = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
     if not (isinstance(steps, list) and len(steps) == 2):
@@ -208,6 +248,11 @@ def _read_tokenizer_json(path: Path) -> tuple[list[bytes], dict[int, str]]:
     try:
         for entry in data.get("added_tokens") or []:
             added[int(entry["id"])] = str(entry["content"])
+            if any(entry.get(flag) is not False for flag in _ADDED_TOKEN_FLAGS):
+                raise _Unusable(
+                    "its added_tokens set lstrip, rstrip, normalized or "
+                    "single_word; the family's are all false"
+                )
     except (KeyError, TypeError, ValueError):
         raise _Unusable("its added_tokens have no id and content") from None
     return tokens, added
