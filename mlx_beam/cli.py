@@ -287,7 +287,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         choices=("auto", "off", "kernels", "positions"),
         default="auto",
         help="how the verify runs: 'auto' speculates only where the verify is "
-        "exact or lossless up to rounding - with the block verify, except on a "
+        "exact or lossless up to rounding - with the block verify, lossless up "
+        "to rounding, except on a "
         "model the checkpoint's configuration shows needs one position per "
         "forward: there the server starts without speculative decoding, and "
         "the log and /health.speculative name the reason and the ways out (a "

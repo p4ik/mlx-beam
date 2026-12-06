@@ -339,7 +339,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   after the start raises `ValueError`.
 - `--exact-verify` takes `auto`, its new default: speculative decoding
   runs only where the verify is exact or lossless up to rounding. That is
-  the block verify, except on a model whose checkpoint configuration shows
+  the block verify, lossless up to rounding, except on a model whose checkpoint configuration shows
   that it needs one position per forward: with `--lookup` or
   `--draft-model bundled` such a server starts without speculative
   decoding, loads no proposer, logs a warning, and `/health.speculative`
