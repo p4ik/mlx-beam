@@ -92,9 +92,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     begin, end or lie inside a marker's control token or run across one,
     and no part of it shows. Of a marker it covers in part, the part before
     it stays where the client sees that marker as text (on the completions
-    endpoint, or a call marker in a request without tools); a marker that
-    is a boundary goes whole. Text held back for a stop string that does
-    not complete comes out as it would without one, its logprobs too.
+    endpoint, a call marker in a request without tools, the block's
+    markers where the server does not split the reasoning out); a marker
+    that is a boundary goes whole. Text held back for a stop string that
+    does not complete comes out as it would without one, its logprobs too.
   - Tool calls are read in the `qwen3_coder` markup by the family's own
     parser (`/health.tools.parser` says `qwen4`), also with `\r\n` line
     ends; a value keeps its own line ends and any end tag written in it.
