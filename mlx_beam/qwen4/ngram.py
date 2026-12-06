@@ -324,7 +324,9 @@ def stream_tables(model, model_path: str | Path) -> NGramStream:
     reads from the files in `model_path`. Call it before anything of the
     model is evaluated: the tables the loader built are dropped unread.
     ValueError when the model has no such table, or one the reader cannot
-    stream; nothing is replaced then."""
+    stream; nothing is replaced then. ValueError too when the model still
+    holds the table after the swap; that model is half swapped, not to be
+    used."""
     model_path = Path(model_path)
     ples = _ple_layers(model)
     if not ples:
@@ -363,26 +365,34 @@ def stream_tables(model, model_path: str | Path) -> NGramStream:
     except BaseException:
         reader.close()
         raise
+    # Held until the walk below: a freed array's id can come back on another.
+    built = reachable(
+        *(h for ple in ples.values() for h in ple.ple_embedding.ngram_embedding)
+    )
     for layer, ple in ples.items():
         ple.ple_embedding = StreamedNGramEmbedding(ple.ple_embedding, tables[layer])
     # The checks' descriptors go back; the first wave opens what it reads.
     reader.close()
     layout = layouts.pop() if len(layouts) == 1 else "mixed"
     stream = NGramStream(reader, tables, layout, groups_total)
-    # The engine evaluates every array this walk reaches, private
-    # attributes included: anything but the hash's constants is the table.
+    # The engine evaluates every array its walk reaches from the model,
+    # private attributes included: none of the tables the loader built, and
+    # under the streamed embeddings nothing but the hash's constants.
     held = reachable(*(ple.ple_embedding for ple in ples.values()))
     hashing = {
         id(getattr(ple.ple_embedding._hash, name, None))
         for ple in ples.values()
         for name in ("_mults", "_sizes", "_offsets")
     }
-    kept = [a for a in held if id(a) not in hashing]
+    table = {id(a) for a in built}
+    kept = {id(a): a for a in held if id(a) not in hashing}
+    kept |= {id(a): a for a in reachable(model) if id(a) in table}
     stream.held_arrays = len(held)
     stream.held_bytes = sum(a.nbytes for a in held)
     if kept:
         raise ValueError(
             f"the n-gram table is still held: {len(kept)} arrays, "
-            f"{sum(a.nbytes for a in kept)} bytes beside the hash's constants"
+            f"{sum(a.nbytes for a in kept.values())} bytes beside the hash's "
+            "constants"
         )
     return stream
