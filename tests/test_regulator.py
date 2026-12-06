@@ -177,20 +177,21 @@ def test_a_neighbour_is_probed_now_and_then():
 
 def test_lookup_rows_feed_the_cost_but_not_the_acceptance():
     """Rows a lookup drafted: the cycle's cost is measured at the block that
-    ran, the acceptance table and the losses stay the head's - the lookup
-    has a gate of its own. A cycle the regulator did not choose counts a
-    park down, and a 0 from `choose` says whether it is a measured plain
-    step or a park."""
+    ran, the acceptance table stays the head's, and the head's rows of a
+    mixed cycle are judged on their own - the lookup has a gate of its own.
+    A cycle the regulator did not choose counts a park down, and a 0 from
+    `choose` says whether it is a measured plain step or a park."""
     reg = loaded(costs={3: 1.2}, width=2)
     reg.observe_cycle(2, 3, [0, 0], 1.2, [True, True], sources=["lookup", "mtp"])
-    assert reg._seen == [1, 0, 0] and reg.losses[2] == 0
+    # The head's row: one token at the price of 1.2 plain steps, a loss.
+    assert reg._seen == [1, 0, 0] and reg.losses[2] == 1
     reg.observe_cycle(2, 3, [0, 0], 1.2, [True, True], sources=["mtp", None])
-    assert reg._seen == [2, 0, 0] and reg.losses[2] == 1
+    assert reg._seen == [2, 0, 0] and reg.losses[2] == 2
     table = list(reg.acceptance)
     reg.measure = True
     reg.observe_cycle(1, 8, [5], 0.02, [True], sources=["lookup"])
     assert reg.cycle_cost[(1, 8)] == 0.02 and reg.acceptance == table
-    assert reg.tokens_saved == 5
+    assert reg.tokens_saved == 5 and reg.losses[1] == 0
     assert reg.describe().get("sources") == {
         1: {"lookup": 1},
         2: {"lookup": 1, "mtp": 2},
@@ -215,6 +216,48 @@ def test_lookup_rows_feed_the_cost_but_not_the_acceptance():
     described = reg.describe()
     assert described.get("applies_to", "mtp") is None
     assert described["rate"] is None and described["acceptance_by_position"] is None
+
+
+def test_a_head_that_loses_beside_a_copying_row_parks_and_comes_back():
+    """Every cycle of the width is mixed: a lookup row whose copies hold
+    beside a head row that holds nothing. The head's rows are judged on
+    their own: the width parks after PARK_AFTER such cycles, the cycles the
+    lookup drafts during the park count it down, and the head drafts again."""
+    reg = loaded(costs={1: 1.2, 2: 1.2, 3: 1.2}, width=2)
+    mixed = {"sources": ["lookup", "mtp"]}
+    for _ in range(PARK_AFTER):
+        k, plain = reg.choose(2)
+        assert k >= 1 and not plain
+        reg.observe_cycle(2, 3, [3, 0], 1.2, [False, True], **mixed)
+    assert reg.parked[2] and reg.parks[2] == 1
+    for _ in range(COOLDOWN_MIN):
+        assert reg.choose(2) == (0, False)
+        # The parked head is not asked: the lookup drafts alone.
+        reg.observe_cycle(2, 3, [3, 0], 1.2, [False, False], ["lookup", None])
+        reg.tick(2)
+    assert not reg.parked[2] and reg.losses[2] == 0
+    assert reg.choose(2)[0] >= 1
+    reg.observe_cycle(2, 3, [3, 0], 1.2, [False, True], **mixed)
+    assert reg.losses[2] == 1
+
+
+def test_a_mixed_cycle_prices_the_heads_rows_at_their_own_depth():
+    """A copy of 16 makes the block dear; the head's row beside it holds 2
+    of its 3 drafts. Priced at its own depth the head wins. At the block's
+    price it would lose and park, though without it the row commits one
+    token in the same block."""
+    reg = loaded(costs={3: 1.3, 16: 3.5}, width=2)
+    for _ in range(PARK_AFTER):
+        reg.observe_cycle(
+            2,
+            16,
+            [16, 2],
+            3.5,
+            [False, True],
+            sources=["lookup", "mtp"],
+            lengths=[16, 3],
+        )
+    assert reg.losses[2] == 0 and not reg.parked[2]
 
 
 def test_fixed_depth_neither_regulates_nor_parks():

@@ -207,6 +207,7 @@ class Regulator:
         seconds: float,
         rejected: list[bool],
         sources: list[str | None] | None = None,
+        lengths: list[int] | None = None,
     ) -> None:
         """A cycle of `width` rows over a block of k drafts took `seconds`;
         row i committed `accepted[i]` drafts, and `rejected[i]` says the

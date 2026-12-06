@@ -13,7 +13,7 @@ import pytest
 
 from mlx_beam.api.metrics import render
 from mlx_beam.cli import _head_digest, cache_identity
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core, regulator
 from mlx_beam.engine.lookup import (
     GATE_BASE,
     GATE_LONG_MISSES,
@@ -30,6 +30,7 @@ from tests.test_speculative import (
     assert_head_histories_whole,
     collect,
     plain_transcript,
+    submit_together,
     synthetic_head_checkpoint,
     tiny_qwen35,
 )
@@ -198,6 +199,36 @@ def test_without_a_head_the_widest_block_is_the_lookups():
         spec = engine.speculator.describe()
     assert spec["max_depth"] == 2 and spec["cap"] is None
     assert spec["exact"]["width"] == 3
+
+
+def test_without_a_head_the_draft_cap_sizes_nothing():
+    """--max-draft-tokens caps a draft head: with the lookup alone the
+    warm-up and the regulator are the same at any value, and each warm-up
+    row stops after the cycle it needs."""
+    seen = []
+    for cap in (1, 64):
+        engine = Engine(
+            tiny_qwen35(), proposer=LookupProposer(3, 4), max_draft_tokens=cap
+        )
+        with started(engine):
+            spec = engine.speculator.describe()
+        reg = spec["regulator"]
+        seen.append((spec["by_width"], reg["positions_seen"], spec["exact"]["width"]))
+    assert seen[0] == seen[1]
+    by_width, positions, width = seen[0]
+    assert by_width[1]["cycles"] == 1 and by_width[2]["cycles"] == 1
+    assert positions == [] and width == 5
+
+
+def test_without_a_head_no_depth_is_reported_after_the_start():
+    """Right after the start with the lookup alone the regulator has chosen
+    no depth, and there is no head cap to stand in for one."""
+    lookup = LookupProposer(3, 16)
+    with started(Engine(tiny_qwen35(), proposer=lookup, max_draft_tokens=3)) as engine:
+        health = engine.health()
+    spec = health["speculative"]
+    assert spec["depth"] == 0 and spec["cap"] is None
+    assert 'mlx_beam_speculative_depth{model="m"} 0' in render(health, "m").splitlines()
 
 
 def test_lookup_sees_the_covered_prefix(forced):
@@ -385,7 +416,7 @@ def test_a_cut_copy_is_counted_and_judged_at_the_length_that_ran(
 
 def test_chain_keeps_the_head_history_whole(tmp_path, forced):
     """The head drafts where the lookup finds nothing, the lookup where it
-    finds a copy; either way the head's history holds every pair once."""
+    finds a copy; either way the head's history is the one it builds alone."""
     model = tiny_qwen35()
     engine, chain, head, _ = chain_engine(tmp_path, model)
     with started(engine):
@@ -402,6 +433,45 @@ def test_chain_keeps_the_head_history_whole(tmp_path, forced):
         assert chain.drafted_by["lookup"] > before["lookup"]
         assert chain.accepted_by["lookup"] > 0
         assert_head_histories_whole(engine, [(prompt, out)])
+        # The lookup drafted those cycles at the depth the regulator chose
+        # for the head: the depth in health is that choice, not 0.
+        health = engine.health()
+    depth = health["speculative"]["depth"]
+    assert not health["speculative"]["parked"] and depth >= 1
+    assert f'mlx_beam_speculative_depth{{model="m"}} {depth}' in render(health, "m")
+
+
+def test_the_head_history_holds_through_a_change_of_the_drafting_part(tmp_path, forced):
+    """One row counts up, then repeats a period, then counts up again: the
+    head drafts, then the lookup, then the head. Its history equals a head
+    fed the transcript's pairs in one call."""
+
+    def phases(context, logits):
+        t = context.size
+        token = 1 + t % 3 if 10 <= t < 28 else 20 + t
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    forced(phases)
+    model = tiny_qwen35()
+    engine, chain, head, _ = chain_engine(tmp_path, model)
+    sources, propose = [], chain.propose
+
+    def recording(uid, *args, **kwargs):
+        out = propose(uid, *args, **kwargs)
+        sources.append(chain.source_of(uid))
+        return out
+
+    with started(engine):
+        # Every cycle at depth 3: no park cuts the head's turns short.
+        engine.speculator.regulator.fixed = 3
+        chain.propose = recording
+        prompt = list(range(20, 24))
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=36)))
+        assert_head_histories_whole(engine, [(prompt, out)])
+    assert out == [1 + t % 3 if 10 <= t < 28 else 20 + t for t in range(4, 40)]
+    drafted = [kind for kind in sources if kind]
+    turns = [b for a, b in zip(drafted, drafted[1:], strict=False) if a != b]
+    assert drafted[0] == "mtp" and turns[:2] == ["lookup", "mtp"]
 
 
 def test_chain_depth_is_the_maximum_and_the_cap_stays_the_heads(tmp_path):
@@ -488,26 +558,67 @@ def test_health_reports_both_proposers(tmp_path):
 
 
 def test_index_cost_at_long_prompts():
-    """A 64k prompt into `begin`: one index entry per distinct n-gram. Time
-    and memory are logged, not held to a bound."""
+    """A 64k prompt: `begin` keeps the tokens, the row's first draft builds
+    one index entry per distinct n-gram. Time and memory are logged, not
+    held to a bound."""
     rng = random.Random(0)
     tokens = [rng.randrange(150_000) for _ in range(65_536)]
     lookup = LookupProposer(3, 16)
     tracemalloc.start()
     tic = time.perf_counter()
     lookup.begin(0, len(tokens), None, tokens=tokens)
-    seconds = time.perf_counter() - tic
+    begun = time.perf_counter() - tic
+    _, at_begin = tracemalloc.get_traced_memory()
+    assert lookup.describe()["rows"] == 1 and not lookup._rows[0].index
+    tracemalloc.reset_peak()
+    tic = time.perf_counter()
+    lookup.propose(0, None, mx.array([tokens[0]], dtype=mx.uint32))
+    built = time.perf_counter() - tic
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    assert lookup.describe()["rows"] == 1
     index = lookup._rows[0].index
     # Random ids from a vocabulary of 150 000: no trigram comes twice.
     assert len(index) == len(tokens) - 2
     assert max(len(starts) for starts in index.values()) == 1
     print(
-        f"begin over {len(tokens)} tokens: {seconds * 1e3:.1f} ms, "
-        f"tracemalloc peak {peak / 2**20:.1f} MiB, {len(index)} entries"
+        f"begin over {len(tokens)} tokens: {begun * 1e3:.1f} ms, "
+        f"tracemalloc {at_begin / 2**20:.1f} MiB; first draft builds the index: "
+        f"{built * 1e3:.1f} ms, tracemalloc peak {peak / 2**20:.1f} MiB, "
+        f"{len(index)} entries"
     )
+
+
+def test_waiting_rows_hold_no_index_before_they_decode():
+    """Long prompts admitted together into a batch of one row: a row's index
+    is built at its first draft, so the rows that wait for the slot hold
+    their tokens and no index."""
+    rng = random.Random(1)
+    prompts = [[rng.randrange(1, 64) for _ in range(480)] for _ in range(3)]
+    lookup = LookupProposer(3, 16)
+    engine = Engine(
+        tiny_qwen35(),
+        proposer=lookup,
+        max_draft_tokens=3,
+        decode_concurrency=1,
+        prompt_concurrency=1,
+    )
+    asked, early, waiting = set(), [], []
+    propose = lookup.propose
+
+    def proposing(uid, *args, **kwargs):
+        indexed = {u for u, row in lookup._rows.items() if row.index}
+        early.append(indexed - asked)
+        waiting.append(len(set(lookup._rows) - asked - {uid}))
+        asked.add(uid)
+        return propose(uid, *args, **kwargs)
+
+    with started(engine):
+        lookup.propose = proposing
+        requests = [GenerationRequest(p, max_tokens=8) for p in prompts]
+        for s in submit_together(engine, requests):
+            collect(s)
+    assert len(asked) == 3 and max(waiting) == 2
+    assert not any(early)
 
 
 def test_regulator_park_keeps_the_lookup_drafting(tmp_path, forced):
@@ -550,6 +661,52 @@ def test_regulator_park_keeps_the_lookup_drafting(tmp_path, forced):
         assert reg.parked[1] and reg.cooldown[1] == 10_000 - (steps - 1)
         assert_head_histories_whole(engine, [(prompt, out)])
     assert prompt + out in contexts.values()
+
+
+def test_a_head_that_loses_beside_a_copying_row_parks_in_a_batch(
+    tmp_path, forced, monkeypatch
+):
+    """Two rows decode together: one repeats a period of 3, which the lookup
+    copies; the other counts up, where the lookup finds nothing and the
+    random head holds nothing. Every cycle is mixed. The head's row is
+    judged on its own: the width parks, the lookup drafts through the
+    cooldown, the head is asked again after it - and parks again."""
+    monkeypatch.setattr(regulator, "PARK_AFTER", 4)
+    monkeypatch.setattr(regulator, "COOLDOWN_MIN", 4)
+
+    def rows(context, logits):
+        t = context.size
+        token = 1 + t % 3 if context[0].item() == 1 else 20 + t
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    forced(rows)
+    model = tiny_qwen35()
+    engine, chain, head, _ = chain_engine(tmp_path, model)
+    copying, counting = stream(0, 6, 3), list(range(20, 26))
+    parked_when_asked, propose = [], head.propose
+
+    def asking(uid, *args, **kwargs):
+        parked_when_asked.append(engine.speculator.regulator.parked[2])
+        return propose(uid, *args, **kwargs)
+
+    with started(engine):
+        reg = engine.speculator.regulator
+        reg.measure = False
+        reg.plain_cost = {1: 1.0, 2: 1.0}
+        reg.cycle_cost = {(2, k): 1.5 for k in range(1, 17)}
+        head.propose = asking
+        requests = [
+            GenerationRequest(copying, max_tokens=120),
+            GenerationRequest(counting, max_tokens=30),
+        ]
+        a, b = (collect(s) for s in submit_together(engine, requests))
+        two = engine.speculator.describe()["regulator"]["sources"][2]
+    assert a == stream(6, 120, 3) and b == list(range(26, 56))
+    assert two["lookup"] > 0 and two["mtp"] > 0
+    assert reg.parks[2] >= 2
+    # Asked before the first park and again after it, never while parked.
+    assert parked_when_asked and not any(parked_when_asked)
+    assert len(parked_when_asked) > regulator.PARK_AFTER
 
 
 def test_chain_head_history_survives_a_restart(tmp_path, forced):

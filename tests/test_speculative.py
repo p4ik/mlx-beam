@@ -1882,10 +1882,26 @@ def test_boundary_checkpoint_carries_the_head_and_a_prefix_hit_resumes_it(tmp_pa
 
 
 def assert_head_histories_whole(engine, rows):
+    """Each row's head history in the store: one pair per position but the
+    last, as a fresh head holds them fed the transcript's pairs from one
+    forward, and the last position's hidden state as the tail."""
+    proposer = engine.speculator.proposer
+    head = getattr(proposer, "second", proposer)  # a chain's head
+    inner, _, _ = trunk(engine.model)
     for prompt, out in rows:
-        entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
-        keys, _, tail = entry.checkpoints[len(prompt) + len(out)][HEAD]
-        assert keys.shape[2] == len(prompt) + len(out) - 1 and tail is not None
+        tokens = prompt + out
+        entry = engine.prefix_store._trie.get(engine.model_key, tokens)
+        keys, values, tail = entry.checkpoints[len(tokens)][HEAD]
+        assert keys.shape[2] == len(tokens) - 1 and tail is not None
+        hidden = inner(mx.array([tokens]))
+        reference = [KVCache()]
+        mx.eval(
+            head.head(hidden[:, :-1, :], mx.array([tokens[1:]]), head._embed, reference)
+        )
+        ref_keys, ref_values = reference[0].keys_and_values()
+        assert mx.allclose(keys, ref_keys, atol=1e-5, rtol=1e-4).item()
+        assert mx.allclose(values, ref_values, atol=1e-5, rtol=1e-4).item()
+        assert mx.allclose(tail, hidden[:, -1:, :], atol=1e-5, rtol=1e-4).item()
 
 
 def test_head_histories_stay_whole_across_batched_cycles(tmp_path):
