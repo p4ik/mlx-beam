@@ -35,8 +35,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   state per width, `regulator` its costs, rates, depth and park state per
   width, `exact.rows` the width check at one and two rows.
   `--exact-verify positions` still verifies one row at a time (a batch
-  decodes plainly under it), and `--exact-verify kernels` runs in a batch
-  only where its width check holds at two rows.
+  decodes plainly under it), and `--exact-verify kernels` cycles a batch
+  only at two rows, where its width check held too (a wider batch decodes
+  plainly, with the reason in `/health`).
 
 ### Changed
 - `/health.speculative` reports per batch width, which changes the form of

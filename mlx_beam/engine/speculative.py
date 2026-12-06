@@ -116,8 +116,12 @@ class Speculator:
         if self.mode == "positions":
             return "exact-verify positions verifies one row at a time"
         if self.mode == "kernels":
-            two = ((self.exact or {}).get("rows") or {}).get(2)
-            if not (two and two["block_equals_positions"]):
+            # A check at two rows is no evidence for three: the exact path
+            # runs at the shape of the batch.
+            checked = ((self.exact or {}).get("rows") or {}).get(rows)
+            if checked is None:
+                return f"the exact kernels were not checked at {rows} rows"
+            if not checked["block_equals_positions"]:
                 return "the exact kernels are not bit-equal at two rows on this machine"
         return None
 

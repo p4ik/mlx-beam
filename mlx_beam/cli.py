@@ -281,8 +281,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
         "no sparse attention path they do not reach, else falls back "
-        "to 'off' and says so (in a batch they run only if the check also "
-        "holds at two rows; else a batch decodes plainly); 'positions' feeds "
+        "to 'off' and says so (in a batch they run only at two rows, where "
+        "the check also held; a wider batch, or one where it failed, decodes "
+        "plainly); 'positions' feeds "
         "one token per forward and stops at the first rejected draft - exact "
         "by construction at plain decoding's cost, the reference for the other "
         "two, one row at a time (a batch decodes plainly)",

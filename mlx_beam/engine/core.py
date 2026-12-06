@@ -1318,6 +1318,11 @@ class Engine:
         if held_back is not None:
             self._exact_reason(f"{held_back}; a batch decodes plainly")
             return
+        if kernels and gen.completion_batch_size > 2:
+            self._exact_reason(
+                "the exact kernels were checked at 1 and 2 rows; a batch of 3 "
+                "rows or more decodes plainly"
+            )
         # Both rows in one insert: with a prompt concurrency of 1 they still
         # prefill one after the other, so the first row gets room to wait
         # (how much is a placeholder).
