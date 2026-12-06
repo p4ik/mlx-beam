@@ -30,9 +30,8 @@ _OUTPUT_ARGUMENTS = (
 
 
 class ServedTokenizer(Qwen4Tokenizer):
-    """The tokenizer as the API calls it: `apply_chat_template` takes text
-    parts only, `encode_with_images` also image parts; and the template
-    arguments the format reads."""
+    """The tokenizer as the API calls it: text parts in `apply_chat_template`, image
+    parts too in `encode_with_images`, and the template arguments the format reads."""
 
     # What the format reads, for the API: no template text to search.
     effort_kwarg = "reasoning_effort"
