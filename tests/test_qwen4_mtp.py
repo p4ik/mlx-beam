@@ -266,6 +266,7 @@ def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):
     ref = reference(hidden, ids, embed, reference.make_cache())
     mx.eval(out, ref)
     assert out.shape == (1, 5, WIDTH)
+    # Gaps up to 7.2e-7 here, 3.6e-7 after the mixer (2026-12-06, M4 Pro 64 GB).
     assert mx.allclose(out, ref, atol=1e-4, rtol=1e-4)
     mixed = head.hyper_connection_mixer(out)
     assert mx.allclose(
@@ -350,6 +351,7 @@ def test_the_fuse_against_a_hand_written_expectation(hidden_norm):
         h = rms(hidden.reshape(1, 3, hc, d), w.reshape(hc, d))
     want = (h @ head.fc_hidden.weight.T + e[..., None, :]).reshape(1, 3, hc * d)
     got = head.fuse(hidden, ids, embed)
+    # Gaps up to 6.0e-7; the other form is 2.0 away (2026-12-06, M4 Pro 64 GB).
     assert mx.allclose(got, want, atol=1e-5, rtol=1e-4)
     other = new_head(model, "per_stream" if hidden_norm == "global" else "global")
     assert not mx.allclose(other.fuse(hidden, ids, embed), got, atol=1e-3)
@@ -424,6 +426,7 @@ def test_the_prefill_primes_the_head_with_the_streams():
     reference = proposer.head.make_cache()
     mx.eval(proposer.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
     want = [a for c in reference[0].caches for a in c.keys_and_values()]
+    # Gaps up to 9.5e-7, the tail 6.1e-7 (2026-12-06, M4 Pro 64 GB).
     for got, ref in zip(arrays, want, strict=True):
         assert mx.allclose(got, ref, atol=1e-4, rtol=1e-3)
     assert mx.allclose(tail, streams[:, -1:], atol=1e-4, rtol=1e-3)
@@ -473,7 +476,8 @@ def assert_caches_hold_exactly(model, engine, prompt, out):
             if slot == 3:
                 assert mx.array_equal(g, w)
             else:
-                # One prefill against steps and blocks rounds apart.
+                # One prefill against steps and blocks rounds apart: gaps up
+                # to 1.2e-6, the next step's logits 5.4e-7 (2026-12-06, M4 Pro 64 GB).
                 assert mx.allclose(g, w, atol=1e-4, rtol=1e-3), slot
     step = mx.array([[out[-1]]])
     stored = model(step, cache=copy.deepcopy(entry.cache))
@@ -675,6 +679,7 @@ def test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward(
     mx.eval(layer(x[:, 5 : 5 + keep], cache=plain))
     for got, want in zip(spec.cache, plain.cache, strict=True):
         g, w = got.astype(mx.float32), want.astype(mx.float32)
+        # Gaps up to 7.2e-7, in float32 at one token (2026-12-06, M4 Pro 64 GB).
         assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
         if same_kernels(keep, dtype):
             assert mx.array_equal(got, want)
@@ -731,6 +736,7 @@ def test_the_n_gram_layer_rolls_back_all_four_slots_on_metal(dtype, keep):
             assert mx.array_equal(got, want), slot
         else:
             g, w = got.astype(mx.float32), want.astype(mx.float32)
+            # Gaps up to 7.2e-7 (2026-12-06, M4 Pro 64 GB).
             assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), slot
 
 
@@ -765,6 +771,8 @@ def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
         rollback_recurrent(group, e, 4)
         for got, want in zip(spec.cache, group.cache, strict=True):
             assert mx.array_equal(got[mx.array(rows)], want), (e, rows)
+    # Gaps up to 2.9e-11 in bf16, 7.2e-7 in float32 (2026-12-06, M4 Pro 64 GB); the
+    # bf16 room for another chip's rounding is a placeholder.
     tolerance = 2e-2 if dtype == mx.bfloat16 else 1e-4
     for i, e in enumerate(keep):
         if e == 4:
@@ -813,6 +821,7 @@ def test_the_attention_pair_trims_past_the_indexer_budget_on_metal(dtype, keep):
 
     def check(a, b):
         a, b = a.astype(mx.float32), b.astype(mx.float32)
+        # Gaps up to 4.8e-7 where the kernels differ (2026-12-06, M4 Pro 64 GB).
         assert mx.array_equal(a, b) if exact else mx.allclose(a, b, atol=1e-4)
 
     for s, p in zip(spec.caches, plain.caches, strict=True):
@@ -892,6 +901,7 @@ def test_drafts_two_and_three_read_the_head_s_own_streams():
         own = chain(hidden, token, own=True)
         assert proposer.propose(seed, hidden, token).tolist() == own
         parted += own[1:] != chain(hidden, token, own=False)[1:]
+    # 6 of the 8 part (2026-12-06, M4 Pro 64 GB).
     assert parted >= 4
 
 
@@ -907,6 +917,7 @@ def test_the_drafts_read_the_head_s_own_mixer():
     streams = head(hidden, token[None], embed, head.make_cache())
     want = model.lm_head(head.hyper_connection_mixer(streams))[:, -1, :]
     trunk_mixed = model.lm_head(model.model.hyper_connection_mixer(streams))
+    # 0.076 apart here (2026-12-06, M4 Pro 64 GB).
     assert not mx.allclose(want, trunk_mixed[:, -1, :], atol=1e-3)
     assert mx.array_equal(proposer._lm_head(streams)[:, -1, :], want)
     draft = proposer.propose(1, hidden, token, depth=1)
