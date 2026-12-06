@@ -41,6 +41,20 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   kernels` runs in a batch only where its width check holds at two rows.
 
 ### Changed
+- `/health.speculative` reports per batch width, which changes the form of
+  fields 0.1.0a12 had. Under `regulator`, `depth`, `cost_ms.plain`,
+  `parked`, `cooldown_left`, `parks`, `losses` and `reason` are maps by
+  batch width (they were single values; the `parked` map also holds the
+  widths that are not parked, so read its values), and `cost_ms.cycle` and
+  `rate` are keyed by width, then depth. `parked` at the top is true while
+  any width is parked, and stays true until that width has run its
+  cooldown in plain steps of its own, also while rows of another width
+  cycle; `reason` names the width (`batch width 2: ...`), `by_width` holds
+  the state of each. `depth` at the top and the gauge
+  `mlx_beam_speculative_depth` are the depth chosen last at whatever
+  width: 0 for a plain step and for every step of a parked width.
+  `mlx_beam_speculative_parked` follows the top `parked`.
+  `tokens_per_cycle` counts per row of a cycle.
 - The repository carries Claude Code project settings
   (`.claude/settings.json`) that switch off the attribution lines and
   session links an agent session would add to commits and pull requests:
