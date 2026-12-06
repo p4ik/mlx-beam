@@ -473,8 +473,8 @@ HYPER_HEAD_NORMS = (
     "layers.0.self_attn.indexer.q_layernorm.weight",
     "layers.0.self_attn.indexer.k_layernorm.weight",
 )
-# How the Qwen4 head norms the trunk's streams, for a measurement of both
-# forms; no serve option. Default "global": placeholder, not measured.
+# How the Qwen4 head norms the trunk's streams; no serve option. Default
+# per_stream: 1.82 tokens per cycle against global's 1.76 (2026-12-06, M4 Pro 64 GB).
 HIDDEN_NORM_ENV = "MLX_BEAM_MTP_HIDDEN_NORM"
 
 
@@ -490,7 +490,7 @@ def _hyper_connection_head(
     from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _merge_linears
     from mlx_beam._vendor.mlx_lm.utils import infer_quant_config
 
-    hidden_norm = os.environ.get(HIDDEN_NORM_ENV) or "global"
+    hidden_norm = os.environ.get(HIDDEN_NORM_ENV) or "per_stream"
     if hidden_norm not in ("global", "per_stream"):
         raise ValueError(
             f"{HIDDEN_NORM_ENV} must be global or per_stream, got {hidden_norm!r}"
