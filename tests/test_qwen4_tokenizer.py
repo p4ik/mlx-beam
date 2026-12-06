@@ -318,7 +318,7 @@ def test_real_vocabulary_gives_the_reference_ids_of_every_chat_case(real):
         )
 
         assert ids == expected, case["name"]
-    assert len(rendered) == 149
+    assert len(rendered) == 150
 
 
 def test_real_vocabulary_gives_the_reference_ids_of_plain_text(real):

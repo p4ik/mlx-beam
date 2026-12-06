@@ -55,9 +55,9 @@ def _reference(case) -> list[tuple[str, bool, str]]:
 
 
 def test_fixture_has_the_reference_cases():
-    assert len(RENDERED) + len(REFUSED) == len(FIXTURE["chat"]) == 176
+    assert len(RENDERED) + len(REFUSED) == len(FIXTURE["chat"]) == 177
     assert len(REFUSED) == 27
-    assert len({case["name"] for case in FIXTURE["chat"]}) == 176
+    assert len({case["name"] for case in FIXTURE["chat"]}) == 177
 
 
 @pytest.mark.parametrize("case", RENDERED, ids=lambda case: case["name"])
