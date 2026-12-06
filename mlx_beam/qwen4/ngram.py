@@ -176,14 +176,23 @@ def _table_tensors(index: TensorIndex, layer: int) -> tuple[str, dict, str | Non
         rest = m["rest"]
         if rest == "weight_scale":
             scale = name
-        elif s := _SHARD.match(rest):
-            found.setdefault(ROW_SHARDS, {}).setdefault(int(s[1]), {})[s[2]] = name
+            continue
+        if s := _SHARD.match(rest):
+            layout, group, part = ROW_SHARDS, int(s[1]), s[2]
         elif h := _HEAD.match(rest):
-            found.setdefault(PER_HEAD, {}).setdefault(int(h[1]), {})[h[2]] = name
+            layout, group, part = PER_HEAD, int(h[1]), h[2]
         else:
             raise ValueError(
                 f"{name}: a part of the n-gram table the reader does not know"
             )
+        parts = found.setdefault(layout, {}).setdefault(group, {})
+        # The loader keeps one of two names by the order the files are listed.
+        if part in parts:
+            raise ValueError(
+                f"layer {layer}: {parts[part]} and {name} name the same part of "
+                "the n-gram table"
+            )
+        parts[part] = name
     if not found:
         raise ValueError(f"layer {layer} has no n-gram table in the checkpoint's files")
     if len(found) > 1 or len(prefixes) > 1:
