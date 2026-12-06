@@ -38,6 +38,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   decodes plainly under it), and `--exact-verify kernels` cycles a batch
   only at two rows, where its width check held too (a wider batch decodes
   plainly, with the reason in `/health`).
+- `/health.speculative.image_rows` says whether a row with an image may
+  draft, on a server whose text model takes image positions (the Qwen
+  vision families): `{"draft": true, "reason": null}` where image rows
+  draft as before, `false` with the reason for Qwen4 MoE. A text model
+  without image positions has no such field.
 - Qwen4 MoE checkpoints (`model_type` `qwen4_moe`, for example
   Qwen4-35B-A3B and its MLX conversions) are served, text and, with
   `mlx-beam[vision]`, images.

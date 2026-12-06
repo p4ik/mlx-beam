@@ -604,11 +604,17 @@ class Engine:
         thinking = self._budgets.get(uid)
         return thinking is None or thinking.stable_for(tokens)
 
-    def _image_rows(self) -> dict:
-        """Whether a row with image positions may draft, and why not."""
-        if self._positions_before:
-            return {"draft": False, "reason": IMAGE_ROWS_PLAIN}
-        return {"draft": True, "reason": None}
+    def _speculative_health(self) -> dict:
+        out = dict(self.speculator.describe())
+        # Whether a row with image positions may draft; only a trunk that
+        # takes such positions has rows the rule decides on.
+        if self.image_capabilities["position_ids"]:
+            out["image_rows"] = (
+                {"draft": False, "reason": IMAGE_ROWS_PLAIN}
+                if self._positions_before
+                else {"draft": True, "reason": None}
+            )
+        return out
 
     def _death_message(self) -> str:
         if self._error is not None:
@@ -682,9 +688,7 @@ class Engine:
             "sampling": self._samplers.describe(),
             # None: no proposer configured, every row decodes plainly.
             "speculative": (
-                {**self.speculator.describe(), "image_rows": self._image_rows()}
-                if self.speculator is not None
-                else None
+                self._speculative_health() if self.speculator is not None else None
             ),
             # None: every weight is in memory.
             "streamed": (
