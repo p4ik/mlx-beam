@@ -29,9 +29,11 @@ language model is mlx-beam's.
 
 `tools/vendor_diff.py` in the repository root compares these files against
 upstream at the pin (`tools/vendor.toml`, part `mlx-vlm-vision`).
-`mlx_vlm/__init__.py` names the pin (`UPSTREAM_COMMIT`); the frontend
-reports it in `/health.vision.vendored`, and an image entry of the
-persistent prompt cache is continued only by a build with the same one.
+`mlx_vlm/__init__.py` names the pin (`UPSTREAM_COMMIT`). The frontend
+reports it in `/health.vision.vendored` when the loaded tower holds a
+module from these files, and `{}` when it does not (Gemma 4's encoder-free
+embedder is this package's own code); an image entry of the persistent
+prompt cache is continued only by a build that reports the same.
 The files import mlx, numpy and each other, nothing else
 (`tests/test_vendored_towers.py`,
 `test_the_vendored_towers_import_only_mlx_numpy_and_their_own_tree`).
@@ -49,9 +51,13 @@ names. Tests: `tests/test_qwen3_vl.py`
 (`test_the_tower_takes_every_vision_type_name_of_its_family`).
 
 `base pieces` - `base.py`: three pieces of upstream's module instead of
-the module (see above). `check_array_shape` is new here with `v0.8.3`: the
-Pixtral and Granite towers import it since mlx-vlm #2414, where they
-carried their own copy before.
+the module (see above), each with upstream's text, decorator included.
+`check_array_shape` is new here with `v0.8.3`: the Pixtral and Granite
+towers import it since mlx-vlm #2414, where they carried their own copy
+before. `ensure_fused_sdpa` carries upstream's `@mx.compile`, which the
+copy under the old pin lacked; compiled and plain give the same bytes at
+the towers' attention shapes, positional and keyword calls, with and
+without a mask, float32 and bfloat16 (2026-12-06, M4 Pro, mlx 0.32.5).
 
 ## What changed upstream from v0.7.1 to v0.8.3
 

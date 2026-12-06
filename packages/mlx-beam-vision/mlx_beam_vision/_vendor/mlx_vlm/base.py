@@ -50,6 +50,7 @@ def check_array_shape(arr):
         return False
 
 
+@mx.compile
 def ensure_fused_sdpa(q, k, v, scale, mask=None):
     fused_dims = (64, 80, 128)  # supported by MLX's fused SDPA kernel
     d = q.shape[-1]
