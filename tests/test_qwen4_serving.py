@@ -332,6 +332,17 @@ def test_the_word_off_is_the_switch(tok, fields):
             },
             ("enable_thinking: true", "reasoning_effort: off"),
         ),
+        (
+            {"enable_thinking": True, "reasoning_effort": "off"},
+            ("enable_thinking: true", "reasoning_effort: off"),
+        ),
+        (
+            {
+                "chat_template_kwargs": {"enable_thinking": True},
+                "reasoning_effort": "none",
+            },
+            ("enable_thinking: true", "reasoning_effort: none"),
+        ),
     ],
 )
 def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, named):
@@ -381,6 +392,12 @@ def test_the_other_surfaces_name_their_own_fields(tok):
     assert effort_of(tok, chat.to_generation_request(tok, req)) == "low"
     req = responses.parse_responses_request({**body, "enable_thinking": False}, "m")
     with pytest.raises(ApiError, match="enable_thinking: false and reasoning.effort"):
+        chat.to_generation_request(tok, req.chat)
+    on = {**body, "enable_thinking": True, "reasoning": {"effort": "none"}}
+    req = responses.parse_responses_request(on, "m")
+    with pytest.raises(
+        ApiError, match="enable_thinking: true and reasoning.effort: none"
+    ):
         chat.to_generation_request(tok, req.chat)
     body = {
         "model": "m",
