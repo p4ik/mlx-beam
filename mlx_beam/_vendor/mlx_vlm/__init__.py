@@ -4,4 +4,4 @@
 # its `kernels` verify mode; the import of the switch layer points at the
 # vendored mlx-lm, otherwise the files are upstream's.
 
-UPSTREAM_VERSION = "0.7.1"
+UPSTREAM_VERSION = "0.8.3"

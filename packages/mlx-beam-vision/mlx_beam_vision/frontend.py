@@ -14,8 +14,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 from jinja2.exceptions import TemplateError
 from mlx_beam_vision import families
+from mlx_beam_vision._vendor import mlx_vlm as vendored
 from mlx_beam_vision.cache import FeatureCache
 
 from mlx_beam.engine.request import ImageSpan
@@ -144,6 +146,21 @@ def _engine_stage(what: str) -> _Stage:
     return _Stage((RuntimeError,), RuntimeError, f"the {what} failed")
 
 
+def vendored_in(tower) -> dict:
+    """{"mlx_vlm": commit} when a module the tower holds comes from the
+    vendored mlx-vlm files, {} when it runs only this package's code."""
+    prefix = vendored.__name__ + "."
+    todo = list(getattr(tower, "__dict__", {}).values())
+    while todo:
+        value = todo.pop()
+        if isinstance(value, nn.Module):
+            if any(type(m).__module__.startswith(prefix) for m in value.modules()):
+                return {"mlx_vlm": vendored.UPSTREAM_COMMIT}
+        elif isinstance(value, (list, tuple)):
+            todo.extend(value)
+    return {}
+
+
 def _image_parts(messages) -> int:
     """The `{"type": "image"}` parts in the messages' content lists, the
     ones the engine put there, one per image."""
@@ -175,6 +192,8 @@ class VisionFrontend:
         self.processor = processor
         self.tower = tower
         self.family = family
+        # Features can change with the upstream commit of the tower code.
+        self.vendored = vendored_in(tower)
         # A tekken checkpoint has no processor: mistral-common (transformers'
         # MistralCommonBackend, handed in as `renderer`) turns the messages
         # with their images into ids and pixel values in one call.
@@ -431,6 +450,7 @@ class VisionFrontend:
             "provider": self.name,
             "family": self.family,
             "tower": self.tower.describe(),
+            "vendored": self.vendored,
             # The checkpoint's own, or built from the model when it ships no
             # preprocessor_config.json - then with where each setting came from.
             "processor": self.processor_info,

@@ -13,15 +13,19 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   newest first) and reads it back once it is ready. An entry is taken only
   for the same model files, KV layout, format, MLX version, mlx-beam
   version and vendored mlx-lm commit (an image entry also needs the same
-  vision packages and processor settings); anything partial, damaged or
-  from another configuration is a miss and is removed. A second process
-  on the same configuration is refused at start. The directory is capped by
-  `--prompt-cache-disk-bytes` (default 100 GB): when a save would exceed
-  it, whole caches of other configurations go, the least recently saved
-  first, never one another process holds.
+  vision packages, vendored tower commit and processor settings); anything
+  partial, damaged or from another configuration is a miss and is removed.
+  A second process on the same configuration is refused at start. The
+  directory is capped by `--prompt-cache-disk-bytes` (default 100 GB):
+  when a save would exceed it, whole caches of other configurations go,
+  the least recently saved first, never one another process holds.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
+- `/health.vision.vendored` names the upstream commit of the vendored code
+  the loaded tower runs (`{"mlx_vlm": "<commit>"}`), and `{}` for a tower
+  built only of the vision package's own code (Gemma 4's encoder-free
+  models, 12B and up).
 
 ### Changed
 - The repository carries Claude Code project settings
@@ -34,8 +38,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   run with a system `python3` of that version.
 - The vendored mlx-lm moves from `dcbcf78` (2026-09-12) to `3c5fda5`
   (2026-12-01, 26 commits after mlx-lm 0.32.2), and the floor of mlx from
-  0.32 to 0.32.3: quantized expert layers pass a `global_scale` to
-  `mx.gather_qmm`. What changes with it, each point checked on tiny
+  0.32 to 0.32.4, for two reasons: quantized expert layers pass a
+  `global_scale` to `mx.gather_qmm` (from 0.32.3 on), and the block
+  kernels of `--exact-verify kernels` from the vendored mlx-vlm (below)
+  give the bytes of MLX's own kernel from 0.32.4 on; with 0.32.3 they do
+  not (195 734 of 414 720 output elements differ on a 512-to-64 layer,
+  2026-12-06, M4 Pro). What changes with it, each point checked on tiny
   random-weight models or a toy tokenizer, none on a real checkpoint:
   - Model types that load now. `bailing_hybrid`, `flint`, `mistral4`,
     `muse_spark`, `olmo_hybrid`, `qwen4_exp` (Qwen3.8-Flash-Next) and
@@ -106,6 +114,27 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     attention function the exact kernels replace, and the warm-up prompt
     is too short to show it. The engine falls back to the plain block
     verify at start, and `/health.speculative.exact` names the reason.
+- The vendored mlx-vlm files move from `1ecf1ec` (v0.7.1) to `d3effe6`
+  (v0.8.3, 2026-12-04): the exact-verify kernels in the core package and
+  the towers in mlx-beam-vision. Upstream's repository is
+  `Neywa-Labs/mlx-vlm` now. What changes with it, each point checked on
+  tiny towers and single layers with fixed weights (the three repairs are
+  under Fixed). On a real checkpoint of each of the five tower families
+  all image checks but one pass, and the one that fails (Granite Vision,
+  two images in one message) gives the same answer without the update.
+  - The towers of Gemma 4 (E-series), Granite Vision and Mistral 3 give
+    the same bytes as under the old pin. The Qwen3-VL tower (Qwen3-VL,
+    Qwen3.5, Qwen3.8) gives other bytes in float32 and in bfloat16, by
+    rounding: its patch embedding is a matrix product where it was a
+    convolution. At the width of Qwen3.5's tower (random weights, four
+    layers, 2026-12-06, M4 Pro), about one patch-embedding output in 7 000
+    to 10 500 differs, by at most 0.008, and most features differ after the
+    four layers, by at most 0.05 in bfloat16 and 2e-5 in float32 on
+    features up to 6.
+  - The Qwen3-VL tower takes the vision type names of Qwen4 (`qwen4`,
+    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`). A Qwen4 checkpoint
+    still gets no image frontend: the vision package has no family for
+    it.
 - Two tests keep their token ids inside the vocabulary of their tiny
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
@@ -178,6 +207,33 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   its recipient answer text, as the budget already reads it; before, the
   text after such a recipient was routed as reasoning or as a call that
   the budget did not count.
+- Muse Glimmer got the positions of an image that is not square wrong
+  since 0.1.0a5: the tower resampled its position table with height and
+  width in order, and the reference implementation - so the trained
+  checkpoint - takes them in each other's place. The features of such an
+  image differed from the reference (by up to 0.96 on a tiny tower, where
+  the largest feature is about 2); a square image was not affected. The
+  tower has the reference's order now.
+- A Qwen3-VL tower whose position table a conversion quantized gave
+  wrong features since 0.1.0a10, the first release that loads a quantized
+  tower layer: the weights that mix the four table rows around a patch
+  were cast to the packed table's integer type, so every fractional
+  weight became 0 and a patch between rows got no position. The weights
+  keep their fractions. A tower with a float table was not affected.
+- `--exact-verify kernels` did not keep its kernels for a model with 4- or
+  5-bit layers on MLX 0.32.4 and later, since 0.1.0a5: the block kernel
+  added up the input row in the input's 16-bit type, and from 0.32.4 on
+  MLX's single-row kernel gives the bytes of a float32 sum. On a
+  512-to-64 layer, 195 464 of 414 720 output elements differed from
+  single-row calls (2026-12-06, M4 Pro, mlx 0.32.5, blocks of 2 to 12
+  rows, groups of 32 and 64; the same picture with 0.32.4, none with
+  0.32.3); 8-bit layers were bit-equal. The check at start saw the
+  difference, the engine ran the plain block verify instead, and
+  `/health.speculative.exact` said so. The kernel adds in float32 now and
+  no element differs with mlx 0.32.4 and 0.32.5. Whether a model keeps
+  the kernels is still measured at start: a 4-bit 9B checkpoint with a
+  bundled draft head keeps them now, bit-equal, where it fell back to the
+  plain block verify before (2026-12-06, M4 Pro, mlx 0.32.5).
 
 ## [0.1.0a12] - 2026-11-05
 

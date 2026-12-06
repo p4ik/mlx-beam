@@ -10,7 +10,7 @@ tokens - beside text-only requests in the same batch, with the prefix cache
 keyed on the image's digest. Without this package the engine answers image
 input with a 400 that names the `vision` extra.
 
-Towers vendored from [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) (MIT,
+Towers vendored from [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) (MIT,
 see `mlx_beam_vision/_vendor/VENDORED.md`):
 
 | Family | Models | Notes |

@@ -607,6 +607,31 @@ def test_the_head_digest_follows_the_files_without_reading_them(
     assert second["head_digest"] != first["head_digest"]
 
 
+def test_the_vision_identity_names_the_towers_pin(monkeypatch, tmp_path):
+    """The package version of an editable checkout stays when the vendored
+    tower code moves; an image entry must not outlive that move."""
+    import tests
+    from mlx_beam.cli import cache_identity
+
+    monkeypatch.setattr(tests, "__version__", "0.1", raising=False)
+
+    class Frontend:
+        processor = SimpleNamespace(image_processor=SimpleNamespace(to_dict=dict))
+        renderer = None
+
+        def __init__(self, commit):
+            self.commit = commit
+
+        def describe(self):
+            return {"provider": "stub", "vendored": {"mlx_vlm": self.commit}}
+
+    (tmp_path / "config.json").write_text("{}")
+    old = cache_identity(tmp_path, Frontend("a" * 40), None)["vision"]
+    new = cache_identity(tmp_path, Frontend("b" * 40), None)["vision"]
+    assert old["vendored"] == {"mlx_vlm": "a" * 40}
+    assert {k for k in old if old[k] != new[k]} == {"vendored"}
+
+
 def test_the_vision_identity_names_the_processor_settings(monkeypatch, tmp_path):
     """The identity of an image entry carries the libraries that compute
     the features and a digest of the processor's effective settings."""

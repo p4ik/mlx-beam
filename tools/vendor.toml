@@ -83,12 +83,12 @@ modified = ["kv_batch.py", "fused_quant_sdpa.py"]
 "fused_quant_sdpa.py" = "runtime/fused_quant_sdpa.py"
 
 [parts.mlx-vlm]
-# The exact-verify kernels only, at the commit tagged v0.7.1 (the same
-# files the PyPI wheel 0.7.1 carries); a commit pin so the clock can say
-# how far upstream moved.
-repo = "https://github.com/Blaizzy/mlx-vlm"
-commit = "1ecf1ecdd28af102eded679be0daa5c76ab2a068"
-version = "0.7.1"
+# The exact-verify kernels only, at the commit tagged v0.8.3; a commit pin
+# so the clock can say how far upstream moved. The repository's former
+# address (Blaizzy/mlx-vlm) redirects here.
+repo = "https://github.com/Neywa-Labs/mlx-vlm"
+commit = "d3effe6db7dbb16747529738b985709da36b864f"
+version = "0.8.3"
 upstream_subdir = "mlx_vlm"
 dest = "mlx_beam/_vendor/mlx_vlm"
 local = ["__init__.py", "LICENSE"]
@@ -102,9 +102,9 @@ modified = ["quantized_verifier.py"]
 
 [parts.mlx-vlm-vision]
 # The towers of the vision package, from the same commit.
-repo = "https://github.com/Blaizzy/mlx-vlm"
-commit = "1ecf1ecdd28af102eded679be0daa5c76ab2a068"
-version = "0.7.1"
+repo = "https://github.com/Neywa-Labs/mlx-vlm"
+commit = "d3effe6db7dbb16747529738b985709da36b864f"
+version = "0.8.3"
 upstream_subdir = "mlx_vlm"
 dest = "packages/mlx-beam-vision/mlx_beam_vision/_vendor/mlx_vlm"
 local = [
@@ -116,13 +116,14 @@ local = [
   "muse_glimmer/__init__.py",
   "granite4_vision/__init__.py",
 ]
-# base.py holds two pieces of upstream's models/base.py, nothing else;
-# qwen3_vl/vision.py takes the MoE type names and the dense _vision name
-# too (the package's VENDORED.md).
+# base.py holds three pieces of upstream's models/base.py, nothing else;
+# qwen3_vl/vision.py takes the Qwen3-VL-MoE type names and the dense
+# _vision name too (the package's VENDORED.md).
 modified = ["base.py", "qwen3_vl/vision.py"]
 
 [parts.mlx-vlm-vision.files]
 "base.py" = "models/base.py"
+"rope_utils.py" = "models/rope_utils.py"
 "qwen3_vl/vision.py" = "models/qwen3_vl/vision.py"
 "qwen3_vl/config.py" = "models/qwen3_vl/config.py"
 "pixtral/vision.py" = "models/pixtral/vision.py"
