@@ -123,7 +123,7 @@ class Regulator:
         if self.fixed is not None:
             return self._chosen(width, self.fixed)
         if self.parked[width]:
-            return 0
+            return self._chosen(width, 0)
         if width not in self.plain_cost:
             # Nothing measured at this width: one plain step first, the
             # price every cycle is held against; the cap follows.
@@ -248,7 +248,7 @@ class Regulator:
         self.cooldown[width] = self._next_cooldown[width]
         self._next_cooldown[width] = min(self._next_cooldown[width] * 2, COOLDOWN_MAX)
         self.losses[width] = 0
-        self.depth[width] = 0
+        self._chosen(width, 0)
 
     def describe(self) -> dict:
         """Costs, rates and the park state per batch width (the widths that
