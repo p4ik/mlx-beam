@@ -407,7 +407,13 @@ a structural marker back. `step_pieces` returns the released text as
 as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api.py`
 (`test_a_marker_prefix_held_back_before_the_close_stays_in_the_block`,
 `test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
-`test_the_raw_endpoint_keeps_structural_markers`).
+`test_the_raw_endpoint_keeps_structural_markers`). `step_pieces` also
+matches the held text again from the trie's root: the class went on from
+the node the held text had reached and walked that text a second time, so
+a stop word whose first character came with an earlier token let that
+character out (`\n\n` as two tokens), and a stop word could match text
+that did not hold it (`  x` after `a ` and `x`). Tests: `tests/test_api.py`
+(`test_a_stop_word_begun_in_an_earlier_token_matches_as_written`).
 
 `quantized HF names` - `models/granitemoehybrid/checkpoint.py`, `sanitize`: a dense
 checkpoint quantized under the HF names (mlx-vlm's conversions, the
