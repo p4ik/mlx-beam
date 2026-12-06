@@ -1,11 +1,14 @@
 """The Qwen4 MoE family (`model_type` qwen4_moe, package qwen4_exp): its
-checkpoint layouts through the model's sanitize, and a checkpoint packed
-per module, in the layout the converted checkpoints have, through the
-loader."""
+checkpoint layouts through the model's sanitize, a checkpoint packed per
+module, in the layout the converted checkpoints have, through the loader,
+and what the engine does with the caches of the class - a pair of caches
+on an attention layer, recurrent state on the others."""
 
+import collections
 import copy
 import json
 import math
+import re
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -14,8 +17,14 @@ from mlx.utils import tree_flatten
 
 from mlx_beam._vendor.mlx_lm import utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+from mlx_beam._vendor.mlx_lm.models.cache import CacheList, make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy, exact
+from mlx_beam.engine.proposer import bundled_head_files, load_bundled_head
+from tests import test_model_classes_text as classes
+from tests.test_engine import IDENTITY, wait_loaded
 from tests.test_layout import QWEN4_EXP
+from tests.test_model_classes import SYSTEM, A, B, collect, plain
 
 TABLE = "layers.1.ple.ple_embedding.ngram_embedding."
 # (prefix, norms stored as `w` for a `1 + w` scale, name of a table shard)
@@ -87,14 +96,16 @@ def tiny(config=QWEN4_EXP, seed=0):
     mx.random.seed(seed)
     model = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(config))
     mx.eval(model.parameters())
-    return model
+    # As the loader leaves a model: in training mode the attention reads
+    # all keys under a mask, never the picked ones alone.
+    return model.eval()
 
 
 def packed(model, *args, **kwargs):
     ref = copy.deepcopy(model)
     nn.quantize(ref, *args, **kwargs)
     mx.eval(ref.parameters())
-    return ref
+    return ref.eval()
 
 
 def flat(model):
@@ -323,3 +334,157 @@ def test_a_checkpoint_packed_per_module_loads_by_its_tensors(checkpoint):
     assert type(layer.mlp.gate) is nn.Linear
     x = mx.array([PROMPT])
     assert mx.array_equal(loaded(x), ref(x))
+
+
+def test_the_engine_decodes_a_loaded_checkpoint_as_its_own_forward(checkpoint):
+    loaded, _ = utils.load_model(checkpoint[0])
+    with Engine(loaded) as engine:
+        out = collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=6)))
+    assert out == classes.own_forward(loaded, SYSTEM + A, 6)
+
+
+def test_the_exact_switch_counts_every_packed_projection(checkpoint):
+    loaded, _ = utils.load_model(checkpoint[0])
+    kinds = collections.Counter(type(m).__name__ for _, m in loaded.named_modules())
+    counts = exact.install(loaded)
+    # Three expert projections a layer; the router is not packed.
+    assert counts == {"linear": kinds["QuantizedLinear"], "switch": 3 * 4}
+    assert counts["linear"] == 57
+    after = {type(m).__name__ for _, m in loaded.named_modules()}
+    assert not after & {"QuantizedLinear", "QuantizedSwitchLinear"}
+    exact.uninstall(loaded)
+
+
+def test_the_bundled_head_is_found_and_refused_for_the_form_it_lacks(checkpoint):
+    folder, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+    files, _ = bundled_head_files(folder, verify=False)
+    assert [f.name for f in files] == ["model-00002-of-00002.safetensors"]
+    # The head fuses through `fc_embedding` and `fc_hidden`, not one `fc`.
+    with pytest.raises(ValueError, match="no fc.weight"):
+        load_bundled_head(loaded, folder)
+
+
+def test_prefill_and_steps_equal_a_whole_prefill_past_the_indexer_budget():
+    model = tiny()
+    a = mx.array([list(range(2, 24))])
+    assert a.shape[1] > model.args.text.indexer_budget
+    whole = model(a)
+    cache = make_prompt_cache(model)
+    steps = [model(a[:, :15], cache=cache)]
+    steps += [model(a[:, i : i + 1], cache=cache) for i in range(15, 22)]
+    assert mx.allclose(whole, mx.concatenate(steps, axis=1), atol=1e-4)
+
+
+def test_the_engine_s_prefill_in_slices_decodes_as_a_whole_prefill():
+    model = tiny()
+    prompt = SYSTEM + A
+    with Engine(model, prefill_step_size=4, prefill_slice=4) as engine:
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=6)))
+    assert out == classes.own_forward(model, prompt, 6)
+
+
+def test_two_rows_decode_as_each_alone():
+    model = tiny()
+    prompts = [SYSTEM + A, SYSTEM[:10] + B]
+    alone = [classes.own_forward(model, p, 6) for p in prompts]
+    with Engine(model) as engine:
+        streams = [engine.submit(GenerationRequest(p, max_tokens=6)) for p in prompts]
+        assert [collect(s) for s in streams] == alone
+
+
+def test_a_system_prefix_is_reused_across_the_boundary():
+    model = tiny()
+    n = len(SYSTEM)
+    solo = plain(model, SYSTEM + B, 4)
+    with Engine(model) as engine:
+        for turn in (A, B):
+            before = engine.health()["prompt_cache"]
+            request = GenerationRequest(
+                SYSTEM + turn, max_tokens=4, boundaries=[n], system_end=n
+            )
+            out = collect(engine.submit(request))
+        after = engine.health()["prompt_cache"]
+    assert after["hits"] == before["hits"] + 1
+    assert after["tokens_restored"] - before["tokens_restored"] == n
+    assert out == solo
+
+
+@pytest.mark.parametrize("name", ["qwen4_exp", "minimax_m3_vl"])
+def test_a_system_entry_owns_the_keys_of_its_own_tokens_only(name):
+    model = classes.tiny(name)
+    n = len(SYSTEM)
+    with Engine(model) as engine:
+        request = GenerationRequest(
+            SYSTEM + A, max_tokens=4, boundaries=[n], system_end=n
+        )
+        collect(engine.submit(request))
+    (entry,) = [e for _, e in engine.prefix_store.entries() if e.cache_type == "system"]
+    pairs = [c for c in entry.cache if isinstance(c, CacheList)]
+    assert pairs and {c.caches[0].offset for c in pairs} == {n}
+    assert all(k.keys.shape[2] == k.offset for c in pairs for k in c.caches)
+
+
+def refusal(model, policy):
+    """What the start says when it refuses the policy: the count of layers
+    and the reasons it names; None when the engine starts."""
+    engine = Engine(model, kv_policy=policy)
+    try:
+        engine.start()
+    except EngineDead as dead:
+        said = re.search(
+            r"asks for (\d) bits on (\d+) layer\(s\) the model cannot serve "
+            r"quantized \(([^;)]+); layers (\[[^\]]*\])",
+            str(dead),
+        )
+        return said and (int(said[1]), int(said[2]), said[3].split(", "), said[4])
+    finally:
+        engine.stop()
+    return None
+
+
+@pytest.mark.parametrize("name", ["qwen4_exp", "minimax_m3_vl"])
+def test_kv_bits_no_layer_can_take_are_refused_at_start(name):
+    model = classes.tiny(name)
+    with Engine(model) as engine:
+        kv = engine.health()["kv"]
+    by_reason = collections.Counter(e["reason"] for e in kv["exceptions"])
+    layers = len(make_prompt_cache(model))
+    assert kv["quantizable_layers"] == 0 and sum(by_reason.values()) == layers
+    said = refusal(model, KVPolicy(bits=8, group_size=32))
+    assert said is not None
+    bits, count, reasons, _ = said
+    # The refusal names what /health names, for as many layers.
+    assert bits == 8 and count == layers == sum(by_reason[r] for r in reasons)
+    assert reasons == sorted(by_reason)
+
+
+def test_kv_bits_for_one_layer_that_cannot_take_them_are_refused_at_start():
+    said = refusal(tiny(), KVPolicy(layers={3: 4}, group_size=32))
+    assert said == (4, 1, ["CacheList cache"], "[3]")
+
+
+def test_health_shows_the_caches_of_the_class():
+    with Engine(tiny()) as engine:
+        kv = engine.health()["kv"]
+    recurrent = [{"layer": i, "reason": "recurrent state"} for i in range(3)]
+    assert kv["exceptions"] == recurrent + [{"layer": 3, "reason": "CacheList cache"}]
+    assert [a["type"] for a in kv["applied"]] == ["ArraysCache"] * 3 + ["CacheList"]
+    assert kv["quantizable_layers"] == 0
+
+
+def test_health_says_the_store_on_disk_carries_nothing_of_the_class(tmp_path, caplog):
+    n = len(SYSTEM)
+    engine = Engine(tiny(), prompt_cache_dir=str(tmp_path), cache_identity=IDENTITY)
+    with engine:
+        wait_loaded(engine)
+        started = engine.health()["prompt_cache"]["persistent"]
+        said_at_start = "CacheList" in caplog.text
+        request = GenerationRequest(
+            SYSTEM + A, max_tokens=4, boundaries=[n], system_end=n
+        )
+        collect(engine.submit(request))
+    stopped = engine.health()["prompt_cache"]["persistent"]
+    assert started.get("unsupported_classes") == ["CacheList"]
+    assert said_at_start
+    assert stopped["saved_entries"] == 0 and stopped["save_skipped_unsupported"] == 2
