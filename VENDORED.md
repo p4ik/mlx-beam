@@ -70,7 +70,9 @@ but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
 second pass asks for the commit the first resolved, the name of the Hub
 cache's snapshot folder (`snapshots/<40 hex>`), so a branch that moves
 between the passes cannot put the sidecars in another snapshot than the
-weights; a folder not named so keeps the revision as given. Tests:
+weights. It asks only for the named files that folder does not hold yet,
+so a complete cache makes no second call. A folder not named so keeps the
+revision as given and asks for every named file. Tests:
 `tests/test_cli.py`, `tests/test_qwen4_ngram.py`.
 
 `top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped

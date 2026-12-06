@@ -308,11 +308,14 @@ def _download(
         # (mtp/, optiq/) that `model*.safetensors` never matches. A second
         # pass fetches exactly those (VENDORED.md, sidecar download).
         extra = package_files(model_path)
+        # A branch can move: get the sidecars from the commit of the weights.
+        pinned = model_path.parent.name == "snapshots" and re.fullmatch(
+            r"[0-9a-f]{40}", model_path.name
+        )
+        if pinned:
+            # A file in a commit's folder is that commit's file: ask only for the rest.
+            extra = [name for name in extra if not (model_path / name).is_file()]
         if extra:
-            # A branch can move: get the sidecars from the commit of the weights.
-            pinned = model_path.parent.name == "snapshots" and re.fullmatch(
-                r"[0-9a-f]{40}", model_path.name
-            )
             snapshot_download(
                 path_or_hf_repo,
                 revision=model_path.name if pinned else revision,
