@@ -700,6 +700,24 @@ def test_a_chained_draft_that_held_keeps_its_entry():
     assert ts == drafts.tolist()[2:] and mx.array_equal(hs[0], confirmed[:, 2:])
 
 
+def test_the_drafts_read_the_head_s_own_mixer():
+    """The head's streams reach the trunk's lm_head through the head's own
+    mixer, not the trunk's: one draft is the argmax of those logits."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    head, embed = proposer.head, model.model.embed_tokens
+    mx.random.seed(37)
+    hidden = mx.random.normal((1, 1, WIDTH))
+    token = mx.array([5], dtype=mx.uint32)
+    streams = head(hidden, token[None], embed, head.make_cache())
+    want = model.lm_head(head.hyper_connection_mixer(streams))[:, -1, :]
+    trunk_mixed = model.lm_head(model.model.hyper_connection_mixer(streams))
+    assert not mx.allclose(want, trunk_mixed[:, -1, :], atol=1e-3)
+    assert mx.array_equal(proposer._lm_head(streams)[:, -1, :], want)
+    draft = proposer.propose(1, hidden, token, depth=1)
+    assert draft.tolist() == mx.argmax(want, axis=-1).tolist()
+
+
 def test_the_history_is_kept_whole_past_the_window(monkeypatch):
     """No window for this head: a prompt past HEAD_HISTORY is primed whole,
     and a restored history longer than it is taken back whole."""
