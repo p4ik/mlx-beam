@@ -462,6 +462,8 @@ def assert_entry_holds_exactly(model, engine, prompt, out):
     assert attention and all(c.offset == entry.length for c in attention)
     fresh = make_prompt_cache(model)
     mx.eval(model(mx.array([prompt + out]), cache=fresh))
+    # One prefill against steps and blocks rounds apart: gaps up to 1.2e-6,
+    # Metal and CPU (2026-12-06, M4 Pro 64 GB).
     for got, want in zip(entry.cache, fresh, strict=True):
         if isinstance(want, ArraysCache):
             for g, w in zip(got.cache, want.cache, strict=True):
@@ -2082,12 +2084,15 @@ def verify_rows(layer, x, keep: list[int], masked: bool):
     return cache, stash, forward
 
 
-def assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward):
+def assert_rows_rolled_back(
+    layer, x, keep, masked, cache, stash, forward, same_kernels=lambda e: False
+):
     """Every row holds the state after its own count: the padding moved back
     by the tokens taken away, the state bit-equal to the replay a batch of
     only the rows with that count runs from the same stash, a row that kept
-    the block with the forward's own state, and each row close to a forward
-    of only its kept tokens (which rounds its projections at another width)."""
+    the block with the forward's own state, and each row equal to a forward
+    of only its kept tokens where `same_kernels(e)` says both sides run the
+    same kernels, else close to it (its projections round at another width)."""
     if masked:
         assert cache.left_padding.tolist() == [-5 - e for e in keep]
     else:
@@ -2108,7 +2113,11 @@ def assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward):
         mx.eval(layer(x[i : i + 1, 5 : 5 + e], mask=None, cache=plain))
         for got, want in zip(cache.cache, plain.cache, strict=True):
             g, w = got[i : i + 1].astype(mx.float32), want.astype(mx.float32)
-            assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), (i, e)
+            if same_kernels(e):
+                assert mx.array_equal(g, w), (i, e)
+            else:
+                # Gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
+                assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), (i, e)
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -2131,13 +2140,22 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 @pytest.mark.parametrize("masked", [False, True])
 def test_rollback_on_metal_rows_with_different_keeps(family, head_dim, dtype, masked):
     """The per-row rollback through the Metal kernel: single rows, a group
-    of two and a row that kept the whole block, in both families."""
+    of two and a row that kept the whole block, in both families. Bit for
+    bit against a row's own forward where both sides run the same Metal
+    kernels: bf16, and float32 from two tokens on (at one the single row's
+    projections take the GEMV path)."""
     layer = gdn_layer(family, head_dim, dtype)
     keep = [1, 3, 4, 3]
     x = mx.random.normal((len(keep), 9, 32)).astype(dtype)
     cache, stash, forward = verify_rows(layer, x, keep, masked)
     assert stash["use_kernel"] and stash["k"].shape[-1] == head_dim
-    assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward)
+
+    def same_kernels(e):
+        return mx.default_device() == mx.gpu and (e > 1 or dtype == mx.bfloat16)
+
+    assert_rows_rolled_back(
+        layer, x, keep, masked, cache, stash, forward, same_kernels=same_kernels
+    )
 
 
 def test_the_trunk_head_reproduces_the_model_logits_or_is_refused():
