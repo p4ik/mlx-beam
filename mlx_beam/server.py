@@ -675,6 +675,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.vision_refused,
         )
         gen_request = chat.to_generation_request(
             tok,
@@ -712,6 +713,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.vision_refused,
         )
         gen_request = messages.to_generation_request(
             tok,
@@ -735,6 +737,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.vision_refused,
         )
         self._send_json(
             200,
@@ -749,6 +752,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.vision_refused,
         )
         gen_request = responses.to_generation_request(
             tok,

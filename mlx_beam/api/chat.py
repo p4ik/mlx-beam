@@ -250,13 +250,15 @@ def _normalise_messages(
     messages: Any,
     images: list[Image] | None = None,
     text_parts: dict[int, list[str]] | None = None,
+    images_refused: str | None = None,
 ) -> list[dict]:
     """Messages as the template renders them. Text parts fold into a
     string, and `text_parts` keeps them by message index; with `images`
     given, image parts are decoded into it and the content stays a list of
     parts (`{"type": "image"}` in place), which is what a vision template
     renders; without it, an image is refused with the extra that serves
-    it."""
+    it, or with `images_refused`, why the server refused its vision
+    provider for this model."""
     if not isinstance(messages, list) or not messages:
         raise ApiError("messages must be a non-empty list", param="messages")
     out = []
@@ -280,7 +282,7 @@ def _normalise_messages(
                     )
                 elif kind in ("image_url", "input_image"):
                     if images is None:
-                        raise no_vision()
+                        raise no_vision(images_refused)
                     images.append(decode_image(part, where))
                     parts.append({"type": "image"})
                     with_image = True
@@ -354,9 +356,11 @@ def parse_chat_request(
     default_model: str,
     defaults: RequestDefaults = DEFAULTS,
     vision: bool = False,
+    images_refused: str | None = None,
 ) -> ChatRequest:
     """`vision` says a frontend serves images: their parts are decoded and
-    kept; without one an image part is a 400 naming the extra."""
+    kept; without one an image part is a 400 naming the extra, or
+    `images_refused`, why this model's images are not served."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     _reject_unsupported(body)
@@ -404,7 +408,9 @@ def parse_chat_request(
     stream_opts = object_field(body, "stream_options")
     parts: dict[int, list[str]] = {}
     return ChatRequest(
-        messages=_normalise_messages(body.get("messages"), images, parts),
+        messages=_normalise_messages(
+            body.get("messages"), images, parts, images_refused
+        ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),

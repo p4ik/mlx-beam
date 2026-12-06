@@ -274,6 +274,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   backend it could end the test process with a segmentation fault.
 
 ### Fixed
+- An image sent to a server that refused its vision provider for the
+  model (`/health.vision.refused`) was a 400 that asked for the `vision`
+  extra, with `code: extra_not_installed`, though the extra was installed.
+  The 400 names the reason the provider was refused, with
+  `code: unsupported`, on chat completions, Messages and Responses.
 - A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
   parser `muse_spark` failed at load: the tree had no parser of that name
   (mlx-lm 0.32.2 and later write the name into a conversion). It loads,
