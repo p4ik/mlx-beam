@@ -281,17 +281,20 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
         "no sparse attention path they do not reach, else falls back "
-        "to 'off' and says so; 'positions' feeds one token per forward and "
-        "stops at the first rejected draft - exact by construction at plain "
-        "decoding's cost, the reference for the other two",
+        "to 'off' and says so (in a batch they run only at two rows, where "
+        "the check also held; a wider batch, or one where it failed, decodes "
+        "plainly); 'positions' feeds "
+        "one token per forward and stops at the first rejected draft - exact "
+        "by construction at plain decoding's cost, the reference for the other "
+        "two, one row at a time (a batch decodes plainly)",
     )
     spec.add_argument(
         "--max-draft-tokens",
         type=_positive_int,
         default=3,
-        help="cap on the drafts verified per cycle; the regulator picks each "
-        "cycle's depth below it from the acceptance and the cycle cost it "
-        "measures (default: 3, the depth with the best gain measured on a 27B)",
+        help="cap on the drafts verified per cycle and row; the regulator "
+        "picks each cycle's depth below it from the acceptance and the cycle "
+        "cost it measures per batch width (default: 3)",
     )
     cache = p.add_argument_group("prompt cache")
     cache.add_argument(

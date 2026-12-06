@@ -1,20 +1,22 @@
 """The verify path: a generation batch that decodes several tokens per model
 call when a proposer drafts them.
 
-One cycle for a single row: the proposer drafts k tokens after the token the
-target just sampled; the target runs one forward over those k + 1 tokens; the
-longest prefix of drafts the target's own argmax reproduces is committed,
-plus the target's token after it; everything the forward wrote past that
-point is rolled back - attention caches trim, recurrent layers redo their
-recurrence over the accepted prefix from what the layer stashed. Every
-committed token is the target's own: its argmax over the verify forward for
-a greedy row, its own draw for a sampled one. A sampled row draws by
-Gumbel-max under a key per position (`SeededSampler`); the proposer drafts
-under the same keys, and a draft is accepted when it equals the target's
-draw - no residual distribution, no draft probabilities: the noise does not
-depend on the logits, so the committed token at every position has exactly
-the target's distribution whatever was drafted (measured against
-Leviathan/Chen under the production sampler: within 0.005, 2026-09-19).
+One cycle, per row of the batch: the proposer drafts up to k tokens after the
+token the target just sampled; the target runs one forward over a block of
+k + 1 tokens for every row; the longest prefix of a row's drafts the target's
+own argmax reproduces is committed, plus the target's token after it;
+everything the forward wrote past that point is rolled back, per row -
+attention caches trim (and roll, where rows keep different counts), recurrent
+layers redo their recurrence over the accepted prefix from what the layer
+stashed. Every committed token is the target's own: its argmax over the
+verify forward for a greedy row, its own draw for a sampled one. A sampled
+row draws by Gumbel-max under a key per position (`SeededSampler`); the
+proposer drafts under the same keys, and a draft is accepted when it equals
+the target's draw - no residual distribution, no draft probabilities: the
+noise does not depend on the logits, so the committed token at every
+position has exactly the target's distribution whatever was drafted
+(measured against Leviathan/Chen under the production sampler: within
+0.005, 2026-09-19).
 Against plain decoding, one token per forward, the block verify agrees up
 to the rounding of kernels that run at a different width (on Metal the
 quantized matmul from two rows on, the multi-query attention; the warm-up
@@ -23,12 +25,16 @@ exact modes close that gap: `positions` runs one forward per token and is
 exact by construction, `kernels` runs the block through per-row kernels and
 keeps them only where its own check finds them bit-equal (exact.py).
 
-Rows speculate one at a time (measured: a batch of four gains under 1.2x on
-this hardware without a small-M kernel, 2026-09-19). Logits processors run
-per verify position over the context that position would have seen in a
-plain step; a thinking budget only while its state cannot change within the
-cycle (`ThinkingBudget.stable_for`) - while it forces a close the row
-decodes plainly through the same class, so no request is refused for it.
+The rows of a batch speculate together: one block, the drafts of each row
+padded to the longest, acceptance, limits and rollback per row. The
+regulator measures the plain step and the cycle per batch width and parks a
+width that loses. `positions` verifies one row at a time: a batch decodes
+plainly under it. `kernels` cycles a batch only at two rows, where its
+warm-up check held; a wider batch decodes plainly. Logits processors run
+per row and verify position over the context that position would have seen
+in a plain step; a thinking budget only while its state cannot change
+within the cycle (`ThinkingBudget.stable_for`) - such a row gets no drafts
+and commits its one token inside the block.
 """
 
 from __future__ import annotations
@@ -39,7 +45,11 @@ from typing import Any
 
 import mlx.core as mx
 
-from mlx_beam._vendor.mlx_lm.generate import GenerationBatch, _cache_arrays
+from mlx_beam._vendor.mlx_lm.generate import (
+    GenerationBatch,
+    _cache_arrays,
+    _merge_caches,
+)
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 from mlx_beam.engine.exact import exact_forward
@@ -82,18 +92,63 @@ class Speculator:
         # reference the other two are measured against.
         self.mode = "block"
         # The warm-up's width check: the block forward against single
-        # forwards from the same state, logits compared bit for bit.
+        # forwards from the same state, logits compared bit for bit;
+        # `rows` holds it per row count (1, and 2 where a batch can form).
         self.exact: dict | None = None
         self.cycles = 0
         self.plain_steps = 0
         self.drafted = 0
         self.accepted = 0
+        # Rows over all cycles: a cycle of B rows commits B tokens before
+        # any draft holds.
+        self.row_cycles = 0
+        # Batch width -> the same counters for steps of that width.
+        self.by_width: dict[int, dict] = {}
+
+    def held_back(self, rows: int) -> str | None:
+        """Why a batch of `rows` rows decodes plainly under this mode, or
+        None when it may cycle."""
+        if rows < 2:
+            return None
+        if self.mode == "positions":
+            return "exact-verify positions verifies one row at a time"
+        if self.mode == "kernels":
+            # A check at two rows is no evidence for three: the exact path
+            # runs at the shape of the batch.
+            checked = ((self.exact or {}).get("rows") or {}).get(rows)
+            if checked is None:
+                return f"the exact kernels were not checked at {rows} rows"
+            if not checked["block_equals_positions"]:
+                return f"the exact kernels are not bit-equal at {rows} rows on this machine"
+        return None
+
+    def _width(self, width: int) -> dict:
+        return self.by_width.setdefault(
+            width, {"cycles": 0, "plain_steps": 0, "drafted": 0, "accepted": 0}
+        )
+
+    def count_plain(self, width: int) -> None:
+        self.plain_steps += 1
+        self._width(width)["plain_steps"] += 1
+
+    def count_cycle(self, width: int, drafted: int, accepted: int) -> None:
+        self.cycles += 1
+        self.row_cycles += width
+        self.drafted += drafted
+        self.accepted += accepted
+        counters = self._width(width)
+        counters["cycles"] += 1
+        counters["drafted"] += drafted
+        counters["accepted"] += accepted
 
     def describe(self) -> dict:
         reg = self.regulator.describe()
+        parked = [w for w, p in reg["parked"].items() if p]
         return {
             "proposer": self.proposer.describe(),
-            "depth": reg["depth"],
+            # The regulator's last choice: a chosen cycle that did not run,
+            # or a batch the mode holds back, leaves it.
+            "depth": reg["depth_last"],
             "max_depth": self.depth,
             "mode": self.mode,
             "exact": self.exact,
@@ -104,39 +159,120 @@ class Speculator:
             "acceptance": (
                 round(self.accepted / self.drafted, 3) if self.drafted else None
             ),
+            # Per row of a cycle.
             "tokens_per_cycle": (
-                round(1 + self.accepted / self.cycles, 2) if self.cycles else None
+                round(1 + self.accepted / self.row_cycles, 2)
+                if self.row_cycles
+                else None
             ),
-            "parked": reg["parked"],
-            "reason": reg["reason"],
+            "by_width": {
+                w: {
+                    **counters,
+                    "parked": reg["parked"].get(w, False),
+                    "cooldown_left": reg["cooldown_left"].get(w, 0),
+                    "reason": reg["reason"].get(w) or self.held_back(w),
+                }
+                for w, counters in sorted(dict(self.by_width).items())
+            },
+            # True while any width is parked; by_width says which.
+            "parked": bool(parked),
+            "reason": (
+                "; ".join(f"batch width {w}: {reg['reason'][w]}" for w in parked)
+                or None
+            ),
             "regulator": reg,
         }
 
 
-def rollback_window(cache, before: tuple, keep: int, total: int) -> None:
+def rollback_window(cache, before: tuple, keep: int | list[int], total: int) -> None:
     """Put a sliding-window layer back to `keep` of the `total` tokens the
-    verify wrote. The verify goes through the concat path, which leaves the
-    buffer in temporal order with the cycle's tokens last: the kept ones are
-    sliced out, the state before the cycle is restored, and they are written
-    again - the same buffers a plain decode of just those tokens would have
-    built. A rotated ring cannot simply trim: its stale tail would stay."""
+    verify wrote; a list keeps a count per row. The verify goes through the
+    concat path, which leaves the buffer in temporal order with the cycle's
+    tokens last: the kept ones are sliced out, the state before the cycle is
+    restored, and they are written again - the same buffers a plain decode
+    of just those tokens would have built. Rows that keep fewer than the
+    longest are written right-padded, the way a prefill of unequal prompts
+    is. A rotated ring cannot simply trim: its stale tail would stay."""
     n = cache.keys.shape[2]
-    kept_keys = cache.keys[..., n - total : n - total + keep, :]
-    kept_values = cache.values[..., n - total : n - total + keep, :]
+    top = keep if isinstance(keep, int) else max(keep)
+    kept_keys = cache.keys[..., n - total : n - total + top, :]
+    kept_values = cache.values[..., n - total : n - total + top, :]
     cache.state = before
-    if keep:  # a cycle always keeps y; a direct caller may keep nothing
-        cache.update_and_fetch(mx.contiguous(kept_keys), mx.contiguous(kept_values))
+    if not top:  # a cycle always keeps y; a direct caller may keep nothing
+        return
+    if not isinstance(keep, int):
+        cache.prepare(lengths=keep, right_padding=[top - e for e in keep])
+    cache.update_and_fetch(mx.contiguous(kept_keys), mx.contiguous(kept_values))
+    if not isinstance(keep, int):
+        cache.finalize()
 
 
-def rollback_recurrent(cache: ArraysCache, keep: int, total: int) -> None:
+def _replay_gated_delta(stash: dict, keep: int | list[int]):
+    """The delta-rule state after `keep` tokens of the stashed forward. Per
+    row, the recurrence runs once over the whole block with the positions
+    past a row's count masked out: one call for all rows, bit-equal to a
+    call per group of equal counts (measured on a 27B at 4 and 5 bit, 72
+    cases at 2 to 4 rows, M4 Pro 64 GB, 2026-12-06)."""
+    mask = stash["mask"]
+    if isinstance(keep, int):
+        upto = keep
+        mask = None if mask is None else mask[:, :keep]
+    else:
+        upto = stash["q"].shape[1]
+        kept = mx.arange(upto)[None, :] < mx.array(keep)[:, None]
+        mask = kept if mask is None else mask & kept
+    _, state = gated_delta_update(
+        stash["q"][:, :upto],
+        stash["k"][:, :upto],
+        stash["v"][:, :upto],
+        stash["a"][:, :upto],
+        stash["b"][:, :upto],
+        stash["A_log"],
+        stash["dt_bias"],
+        stash["state"],
+        mask,
+        use_kernel=stash["use_kernel"],
+    )
+    return state
+
+
+def _replay_mamba2(stash: dict, keep: int, rows: mx.array | None = None):
+    """The selective-scan state after `keep` tokens of the stashed forward,
+    for all rows or for `rows` of them."""
+
+    def cut(name):
+        value = stash[name]
+        if value is None:
+            return None
+        value = value if rows is None else value[rows]
+        return value if name == "state" else value[:, :keep]
+
+    _, state = ssm_update(
+        cut("hidden"),
+        stash["A_log"],
+        cut("B"),
+        cut("C"),
+        stash["D"],
+        cut("dt"),
+        stash["dt_bias"],
+        cut("state"),
+        stash["time_step_limit"],
+        cut("mask"),
+        None,
+    )
+    return state
+
+
+def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) -> None:
     """Put a recurrent layer back to the state after `keep` of the `total`
-    tokens the last forward ran, from what the layer stashed: the conv window
-    is a slice of the conv input, the delta-rule state is the recurrence over
-    the kept prefix. Exact with respect to that forward: the kernel advances
-    one token at a time, so the state equals the forward's own state after
-    `keep` tokens (bit for bit, measured 2026-09-24). A separate forward of
-    just those tokens can differ by its projections' rounding at another
-    width; see the module docstring."""
+    tokens the last forward ran, from what the layer stashed; a list keeps a
+    count per row. The conv window is a slice of the conv input, the state
+    is the recurrence over the kept prefix. Exact with respect to that
+    forward: the kernel advances one token at a time, so the state equals
+    the forward's own state after `keep` tokens (bit for bit, measured
+    2026-09-24). A separate forward of just those tokens can differ by its
+    projections' rounding at another width; see the module docstring. A row
+    that keeps all `total` tokens keeps the forward's own state."""
     stash = cache.stash
     if not stash:
         raise RollbackUnsupported(
@@ -144,80 +280,60 @@ def rollback_recurrent(cache: ArraysCache, keep: int, total: int) -> None:
             "model's recurrent layer does not support the speculative verify"
         )
     n_keep = stash["n_keep"]
-    cache[0] = mx.contiguous(stash["conv_input"][:, keep : keep + n_keep, :])
-    mask = stash["mask"]
     kind = stash.get("kind", "gated_delta")
-    if kind == "gated_delta":
-        _, state = gated_delta_update(
-            stash["q"][:, :keep],
-            stash["k"][:, :keep],
-            stash["v"][:, :keep],
-            stash["a"][:, :keep],
-            stash["b"][:, :keep],
-            stash["A_log"],
-            stash["dt_bias"],
-            stash["state"],
-            None if mask is None else mask[:, :keep],
-            use_kernel=stash["use_kernel"],
-        )
-    elif kind == "mamba2":
-        # Mamba-2 (Granite 4, Nemotron-H): the same replay over the
-        # selective-scan update the layer ran, on the kept prefix.
-        if stash["lengths"] is not None:
-            raise RollbackUnsupported(
-                "the forward ran with per-row lengths; the Mamba-2 replay "
-                "over a kept prefix has no value for them"
-            )
-        _, state = ssm_update(
-            stash["hidden"][:, :keep],
-            stash["A_log"],
-            stash["B"][:, :keep],
-            stash["C"][:, :keep],
-            stash["D"],
-            stash["dt"][:, :keep],
-            stash["dt_bias"],
-            stash["state"],
-            stash["time_step_limit"],
-            None if mask is None else mask[:, :keep],
-            stash["lengths"],
-        )
-    else:
+    if kind not in ("gated_delta", "mamba2"):
         raise RollbackUnsupported(f"recurrent stash of kind {kind!r} has no replay")
+    if kind == "mamba2" and stash["lengths"] is not None:
+        raise RollbackUnsupported(
+            "the forward ran with per-row lengths; the Mamba-2 replay "
+            "over a kept prefix has no value for them"
+        )
+    if isinstance(keep, int):
+        cache[0] = mx.contiguous(stash["conv_input"][:, keep : keep + n_keep, :])
+        replay = _replay_gated_delta if kind == "gated_delta" else _replay_mamba2
+        cache[1] = replay(stash, keep)
+        cache.advance(-(total - keep))
+        return
+    counts = mx.array(keep)
+    positions = (counts[:, None] + mx.arange(n_keep))[..., None]
+    cache[0] = mx.take_along_axis(stash["conv_input"], positions, axis=1)
+    state = cache[1]
+    if kind == "gated_delta":
+        whole = (counts == total).reshape(-1, *([1] * (state.ndim - 1)))
+        state = mx.where(whole, state, _replay_gated_delta(stash, keep))
+    else:
+        # Mamba-2 picks its kernel by the length: one call per group of
+        # rows with the same count, as a row alone would get.
+        for e in sorted(set(keep) - {total}):
+            rows = mx.array([i for i, n in enumerate(keep) if n == e])
+            state[rows] = _replay_mamba2(stash, e, rows)
     cache[1] = state
-    cache.advance(-(total - keep))
+    cache.advance(-(total - counts))
 
 
-def width_check(
-    model, policy, prompt: list[int], width: int, exact: bool = False
-) -> dict:
-    """Does a forward over `width` tokens give the same logits as `width`
-    forwards of one token from the same state? On Metal the answer is no
-    for the quantized matmul from two rows on (measured 2026-09-25); this
-    is the evidence /health carries for the block verify, and what the
-    kernel path (`exact=True`) is held to. Fresh caches under the policy,
-    the warm-up prompt prefilled, then the last `width` tokens of it again
-    as the probe."""
-    import copy
-
+def probe_caches(model, policy, prompt: list[int], rows: int, path: str) -> list:
+    """The caches of a batch of `rows` rows after the prompt, built the way
+    the engine builds them: "packed" merges caches that were filled row by
+    row (a prefix hit, a row that joins - recurrent layers run without a
+    mask), "masked" merges empty caches and prefills the rows together (a
+    fresh request - recurrent layers get a mask)."""
     from mlx_beam.engine.kv import make_request_cache
 
-    probe = (prompt * width)[-width:]
-    cache_block = make_request_cache(model, policy)
-    mx.eval(model(mx.array([prompt]), cache=cache_block))
-    cache_single = copy.deepcopy(cache_block)
-    if exact:
-        with exact_forward():
-            block = model(mx.array([probe]), cache=cache_block)
+    caches = [make_request_cache(model, policy) for _ in range(rows)]
+    if path == "packed":
+        for c in caches:
+            mx.eval(model(mx.array([prompt]), cache=c))
+        merged = _merge_caches(caches)
     else:
-        block = model(mx.array([probe]), cache=cache_block)
-    singles = mx.concatenate(
-        [model(mx.array([[t]]), cache=cache_single) for t in probe], axis=1
-    )
+        merged = _merge_caches(caches)
+        mx.eval(model(mx.array([prompt] * rows), cache=merged))
+    return [c.quantized() if hasattr(c, "quantized") else c for c in merged]
+
+
+def _compare(block: mx.array, singles: mx.array) -> dict:
     mx.eval(block, singles)
     diff = mx.abs(block.astype(mx.float32) - singles.astype(mx.float32)).max()
     return {
-        "width": width,
-        "path": "kernels" if exact else "block",
         "block_equals_positions": bool(mx.array_equal(block, singles).item()),
         "max_abs_logit_diff": float(diff.item()),
         "argmax_equal": bool(
@@ -225,6 +341,60 @@ def width_check(
                 mx.argmax(block, axis=-1), mx.argmax(singles, axis=-1)
             ).item()
         ),
+    }
+
+
+def width_check(
+    model, policy, prompt: list[int], width: int, exact: bool = False, rows: int = 1
+) -> dict:
+    """Does a forward over `width` tokens give the same logits as `width`
+    forwards of one token from the same state? On Metal the answer is no
+    for the quantized matmul from two rows on (measured 2026-09-25); this
+    is the evidence /health carries for the block verify, and what the
+    kernel path (`exact=True`) is held to. Fresh caches under the policy,
+    the warm-up prompt prefilled, then the last `width` tokens of it again
+    as the probe. With `rows` above one the block is (rows, width), held to
+    `width` steps of (rows, 1) - the plain step of that batch - on both
+    ways a batch comes to its caches (`probe_caches`); the result holds one
+    comparison per way and their conjunction."""
+    import copy
+
+    from mlx_beam.engine.kv import make_request_cache
+
+    probe = (prompt * width)[-width:]
+
+    def compare(cache_block, n):
+        cache_single = copy.deepcopy(cache_block)
+        inputs = mx.array([probe] * n)
+        if exact:
+            with exact_forward():
+                block = model(inputs, cache=cache_block)
+        else:
+            block = model(inputs, cache=cache_block)
+        singles = mx.concatenate(
+            [model(inputs[:, j : j + 1], cache=cache_single) for j in range(width)],
+            axis=1,
+        )
+        return _compare(block, singles)
+
+    out = {"width": width, "path": "kernels" if exact else "block"}
+    if rows == 1:
+        cache_block = make_request_cache(model, policy)
+        mx.eval(model(mx.array([prompt]), cache=cache_block))
+        return {**out, **compare(cache_block, 1)}
+    ways = {
+        way: compare(probe_caches(model, policy, prompt, rows, way), rows)
+        for way in ("packed", "masked")
+    }
+    return {
+        **out,
+        "rows": rows,
+        **ways,
+        "block_equals_positions": all(
+            w["block_equals_positions"] for w in ways.values()
+        ),
+        "max_abs_logit_diff": max(w["max_abs_logit_diff"] for w in ways.values()),
+        "argmax_equal": all(w["argmax_equal"] for w in ways.values()),
     }
 
 
@@ -308,7 +478,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         for sti, ti in zip(self.tokens, inputs, strict=True):
             sti.append(ti)
         if self.speculator is not None:
-            self.speculator.plain_steps += 1
+            self.speculator.count_plain(len(self.uids))
             if before is not None:
                 # The pair this step went through, so the proposer's
                 # history stays in step: the state before it, the token fed.
@@ -349,43 +519,46 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     # -- the cycle -------------------------------------------------------------
 
-    def _alone(self) -> bool:
+    def _may_cycle(self) -> bool:
         spec = self.speculator
         return (
-            spec is not None and len(self.uids) == 1 and self._hidden_slot is not None
+            spec is not None
+            and bool(self.uids)
+            and self._hidden_slot is not None
+            and spec.held_back(len(self.uids)) is None
         )
 
-    def _plain(self, measure: bool):
-        """One plain step; alone, its wall time is the regulator's depth 0."""
+    def _plain(self, width: int):
+        """One plain step; its wall time is the regulator's depth 0 at this
+        width."""
         tic = time.perf_counter()
         out = super().next()
-        if measure:
-            self.speculator.regulator.observe_plain(time.perf_counter() - tic)
+        self.speculator.regulator.observe_plain(width, time.perf_counter() - tic)
         return out
 
     def next(self):
-        if not self._alone():
+        if not self._may_cycle():
             return super().next()
         spec = self.speculator
-        k = spec.regulator.choose()
+        width = len(self.uids)
+        k = spec.regulator.choose(width)
         if k == 0:
-            return self._plain(measure=True)
-        if not spec.eligible(self.uids[0], k + 1):
-            spec.regulator.skipped()
-            return self._plain(measure=True)
+            return self._plain(width)
+        # A row whose processors could change state within the cycle is not
+        # asked; it commits its one token inside the block.
+        asked = [spec.eligible(uid, k + 1) for uid in self.uids]
+        if not any(asked):
+            spec.regulator.skipped(width)
+            return self._plain(width)
         tic = time.perf_counter()
-        accepted, drafted = spec.accepted, spec.drafted
-        self._compared = True
-        responses = self._cycle(k)
-        if responses is None:
-            spec.regulator.skipped()
-            return self._plain(measure=True)
-        # What the proposer actually drafted, not the depth asked for.
+        cycle = self._cycle(k, asked)
+        if cycle is None:
+            spec.regulator.skipped(width)
+            return self._plain(width)
+        responses, depth, accepted, rejected = cycle
+        # The block as it ran: the longest draft, not the depth asked for.
         spec.regulator.observe_cycle(
-            spec.drafted - drafted,
-            spec.accepted - accepted,
-            time.perf_counter() - tic,
-            rejected=self._compared,
+            width, depth, accepted, time.perf_counter() - tic, rejected
         )
         return responses
 
@@ -412,16 +585,16 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 )
         return recurrent
 
-    def _processed(self, logits: mx.array, fed: list[int]) -> mx.array:
-        """The row's logits processors over the cycle's positions, each with
+    def _processed(self, i: int, logits: mx.array, fed: list[int]) -> mx.array:
+        """Row i's logits processors over the cycle's positions, each with
         the context a plain step would have handed it: the tokens before
         the cycle plus `fed` up to and including the token that produced
         the position. Normalised to logprobs. The processors are stateless
         here - a budget in a state that could change is kept out of the
         cycle by `eligible`, a bias or penalty reads only the context."""
-        processors = self.logits_processors[0] if self.logits_processors else ()
+        processors = self.logits_processors[i] if self.logits_processors else ()
         if processors:
-            base = self._token_context[0].tokens
+            base = self._token_context[i].tokens
             rows = []
             n = logits.shape[1]
             for j in range(n):
@@ -458,80 +631,118 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
         return choose
 
-    def _cycle_by_position(self, uid, y, lp_y, drafts, k):
-        """The verify one token at a time: feed y, read the model's token;
-        feed the draft only while it is that token. Nothing rejected ever
-        enters a cache, so nothing rolls back - the same forwards plain
-        decoding runs, and the same bytes (the check mode). The row's
-        limits are checked on each token before the next is fed: a token
-        past the stop or the length limit never enters the caches either,
-        so the entry the store gets is exactly what was emitted."""
-        spec = self.speculator
-        drafts_l = drafts.tolist()
-        tokens = [int(y.item()), *drafts_l]
+    def _cycle_by_position(self, y: int, lp_y, drafts: list[int]):
+        """The verify one token at a time, for a row alone: feed y, read the
+        model's token; feed the draft only while it is that token. Nothing
+        rejected ever enters a cache, so nothing rolls back - the same
+        forwards plain decoding runs, and the same bytes (the check mode).
+        The row's limits are checked on each token before the next is fed: a
+        token past the stop or the length limit never enters the caches
+        either, so the entry the store gets is exactly what was emitted."""
+        uid, k = self.uids[0], len(drafts)
+        tokens = [y, *drafts]
+        dtype = self._next_tokens.dtype
         hiddens, logprob_rows, chosen, responses = [], [], [], []
-        m, finish = 0, None
+        m, finish, compared = 0, None, True
         for j, token in enumerate(tokens):
-            hidden, logits = self._forward(mx.array([[token]], dtype=y.dtype))
-            logprobs = self._processed(logits[:, -1:, :], tokens[: j + 1])
+            hidden, logits = self._forward(mx.array([[token]], dtype=dtype))
+            logprobs = self._processed(0, logits[:, -1:, :], tokens[: j + 1])
             nxt = self._choose(uid, logprobs[:, -1, :], j)
             hiddens.append(hidden)
             logprob_rows.append(logprobs[0, -1])
             chosen.append(nxt)
-            finish = self._limit(token)
+            finish = self._limit(0, token)
             responses.append((token, lp_y if j == 0 else logprob_rows[j - 1], finish))
             if finish is not None:
                 # Ended by the row's limit: draft j was never compared.
-                self._compared = j >= k
+                compared = j >= k
                 break
-            if j < k and int(nxt.item()) == drafts_l[j]:
+            if j < k and int(nxt.item()) == drafts[j]:
                 m += 1
             else:
-                self._compared = j < k
+                compared = j < k
                 break
-        spec.cycles += 1
-        spec.drafted += k
-        spec.accepted += m
-        hidden = mx.concatenate(hiddens, axis=1)  # (1, m + 1, H)
-        sampled = mx.concatenate(chosen)[None]
-        return self._finish_cycle(
-            uid, responses, finish, sampled, logprob_rows, hidden, m, drafts_l
+        self.speculator.count_cycle(1, k, m)
+        out = self._finish_cycle(
+            [responses],
+            [finish],
+            [mx.concatenate(chosen)],
+            [logprob_rows],
+            mx.concatenate(hiddens, axis=1),  # (1, m + 1, H)
+            [m],
+            [drafts],
         )
+        return out, k, [m], [compared]
 
-    def _limit(self, token: int) -> str | None:
-        """One emitted token against the row's limits: the count and the
-        stop matcher advance, the finish reason comes back if it ends here."""
+    def _limit(self, i: int, token: int) -> str | None:
+        """One emitted token against row i's limits: the count and the stop
+        matcher advance, the finish reason comes back if it ends here."""
         finish = None
-        self._num_tokens[0] += 1
-        if self._num_tokens[0] >= self.max_tokens[0]:
+        self._num_tokens[i] += 1
+        if self._num_tokens[i] >= self.max_tokens[i]:
             finish = "length"
-        if self._matchers[0].advance(token):
+        if self._matchers[i].advance(token):
             finish = "stop"
         return finish
 
-    def _emit(self, emitted):
-        """Cut the cycle's tokens short at the row's own limits."""
+    def _emit(self, i: int, emitted):
+        """Cut the cycle's tokens short at row i's own limits."""
         responses, finish = [], None
         for token, lp in emitted:
-            finish = self._limit(token)
+            finish = self._limit(i, token)
             responses.append((token, lp, finish))
             if finish is not None:
                 break
         return responses, finish
 
-    def _cycle(self, depth: int):
+    def _cycle(self, k: int, asked: list[bool]):
+        """One verify cycle over every row: (responses, the block's depth,
+        accepted and refused per row), or None when nobody drafted - then
+        no proposer saw its row's pair, and a plain step delivers it."""
         spec = self.speculator
-        uid = self.uids[0]
-        y = self._next_tokens  # (1,), sampled, not yet in the caches
-        lp_y = self._next_logprobs[0]
+        uids = self.uids
+        rows = range(len(uids))
+        y = self._next_tokens  # (B,), sampled, not yet in the caches
+        lp_y = self._next_logprobs
         h = self._hidden_slot
-        drafts = spec.proposer.propose(uid, h, y, self._chooser(uid), depth)
-        k = int(drafts.shape[0]) if drafts.ndim else 0
-        if k == 0:
+        proposals = [
+            (
+                spec.proposer.propose(
+                    uid, h[i : i + 1], y[i : i + 1], self._chooser(uid), k
+                )
+                if asked[i]
+                else None
+            )
+            for i, uid in enumerate(uids)
+        ]
+        # One evaluation for the drafts of all rows.
+        mx.eval(y, *[d for d in proposals if d is not None])
+        y_l = y.tolist()
+        drafts = [d.tolist() if d is not None and d.ndim else [] for d in proposals]
+        # The row was cleared for k drafts: a longer draft stays whole only
+        # where its processors hold still for all of it.
+        drafts = [
+            d if len(d) <= k or spec.eligible(uid, 1 + len(d)) else d[:k]
+            for uid, d in zip(uids, drafts, strict=True)
+        ]
+        # A proposer may draft fewer than asked, or more: the block is as
+        # deep as the longest draft.
+        depth = max(len(d) for d in drafts)
+        if depth == 0:
             return None
-        inputs = mx.concatenate([y, drafts])[None]  # (1, 1 + k)
         if spec.mode == "positions":
-            return self._cycle_by_position(uid, y, lp_y, drafts, k)
+            return self._cycle_by_position(y_l[0], lp_y[0], drafts[0])
+        for i, uid in enumerate(uids):
+            if not drafts[i]:
+                # An empty draft did not consume the pair (hidden, y).
+                spec.proposer.follow(uid, h[i : i + 1], y[i : i + 1])
+        # A short row is padded with its own y: a valid id that is never
+        # committed, the row accepts at most its own drafts.
+        inputs = mx.array(
+            [[y_l[i], *drafts[i], *[y_l[i]] * (depth - len(drafts[i]))] for i in rows],
+            dtype=y.dtype,
+        )
+        total = 1 + depth
         recurrent = self._arm()
         try:
             if spec.mode == "kernels":
@@ -539,98 +750,137 @@ class SpeculativeGenerationBatch(GenerationBatch):
                     hidden, logits = self._forward(inputs)
             else:
                 hidden, logits = self._forward(inputs)
-            drafts_l = drafts.tolist()
-            logprobs = self._processed(logits, [int(y.item()), *drafts_l])
-            sampled = mx.concatenate(
-                [self._choose(uid, logprobs[:, j, :], j) for j in range(1 + k)]
-            )[
-                None
-            ]  # (1, 1 + k)
-            mx.eval(sampled)
-            sampled_l = sampled[0].tolist()
-            m = 0
-            while m < k and sampled_l[m] == drafts_l[m]:
-                m += 1
-            # All k held: no position was refused; else draft m was.
-            self._compared = m < k
-            spec.cycles += 1
-            spec.drafted += k
-            spec.accepted += m
-            # Tokens the caller sees this cycle: y and the accepted drafts, in
-            # order, each cut short by the row's own limits.
-            emitted: list[tuple[int, mx.array]] = [(int(y.item()), lp_y)]
-            emitted += [(drafts_l[i], logprobs[0, i]) for i in range(m)]
-            responses, finish = self._emit(emitted)
-            e = len(responses)
-            total = 1 + k
-            if e < total:
-                for i, c in enumerate(self.prompt_cache):
-                    if isinstance(c, ArraysCache):
-                        rollback_recurrent(c, e, total)
-                    elif i in self._window_states:
-                        rollback_window(c, self._window_states[i], e, total)
-                    else:
-                        c.trim(total - e)
+            # Processors and draws over a row's own positions, not the padding.
+            logprobs = [
+                self._processed(
+                    i, logits[i : i + 1, : 1 + len(drafts[i])], [y_l[i], *drafts[i]]
+                )
+                for i in rows
+            ]
+            sampled = [
+                mx.concatenate(
+                    [
+                        self._choose(uids[i], logprobs[i][:, j, :], j)
+                        for j in range(1 + len(drafts[i]))
+                    ]
+                )
+                for i in rows
+            ]
+            mx.eval(*sampled)
+            accepted, rejected, responses, finishes = [], [], [], []
+            for i in rows:
+                sampled_l = sampled[i].tolist()
+                m = 0
+                while m < len(drafts[i]) and sampled_l[m] == drafts[i][m]:
+                    m += 1
+                # Tokens the caller sees this cycle: y and the accepted
+                # drafts, in order, each cut short by the row's own limits.
+                emitted: list[tuple[int, mx.array]] = [(y_l[i], lp_y[i])]
+                emitted += [(drafts[i][j], logprobs[i][0, j]) for j in range(m)]
+                out, finish = self._emit(i, emitted)
+                responses.append(out)
+                finishes.append(finish)
+                # A row its limit ended counts the drafts it committed; the
+                # draft after its last token is no refusal, the row never
+                # got there.
+                accepted.append(len(out) - 1)
+                rejected.append(finish is None and m < len(drafts[i]))
+            spec.count_cycle(len(uids), sum(map(len, drafts)), sum(accepted))
+            self._rollback([len(r) for r in responses], total)
         finally:
             for c in recurrent:
                 c.stash = None
             self._window_states = {}
-        return self._finish_cycle(
-            uid,
-            responses,
-            finish,
-            sampled,
-            [logprobs[0, i] for i in range(m + 1)],
-            hidden,
-            m,
-            drafts_l,
+        out = self._finish_cycle(
+            responses, finishes, sampled, logprobs, hidden, accepted, drafts
         )
+        return out, depth, accepted, rejected
+
+    def _rollback(self, keep: list[int], total: int) -> None:
+        """Take back what the block wrote past each row's `keep` tokens."""
+        top = max(keep)
+        if min(keep) == total:
+            return
+        ragged = min(keep) < top
+        for i, c in enumerate(self.prompt_cache):
+            if isinstance(c, ArraysCache):
+                rollback_recurrent(c, keep if ragged else top, total)
+            elif i in self._window_states:
+                rollback_window(
+                    c, self._window_states[i], keep if ragged else top, total
+                )
+            else:
+                # Trim to the longest row, then move the shorter rows right
+                # so every row ends at the write position: the cache grows
+                # by the longest count, not by the block.
+                c.trim(total - top)
+                if ragged:
+                    c.prepare(right_padding=[top - e for e in keep])
+                    c.finalize()
+                    # Per layer, not all at once: the roll rebuilds the buffer
+                    # (1.36 GB over active at once, 0.27 GB a layer; 4 rows,
+                    # 32768 tokens, 27B at 5 bit, M4 Pro 64 GB, 2026-12-06).
+                    mx.eval(*_cache_arrays([c]))
 
     def _finish_cycle(
-        self, uid, responses, finish, sampled, logprob_rows, hidden, m, drafts_l
+        self, responses, finishes, sampled, logprobs, hidden, accepted, drafts
     ):
-        """Book the cycle: committed tokens into the row, the token after the
-        accepted prefix as the next cycle's start, the proposer told what
-        held. `logprob_rows[i]` is the row at position i, i in 0..m."""
+        """Book the cycle, per row: committed tokens into the row, the token
+        after the accepted prefix as the next cycle's start, the proposer
+        told what held. `sampled[i][j]` and `logprobs[i]` at position j, j
+        in 0..m, are row i's; `logprobs[i]` is a list of rows or (1, n, V)."""
         spec = self.speculator
-        committed = [t for t, _, _ in responses]
-        self.tokens[0].extend(committed)
-        coupling = spec.coupling(uid)
-        if coupling is not None:
-            # Positions 0..m were drawn: the accepted drafts' successors and
-            # the token after them, the next cycle's start.
-            coupling.advance(m + 1)
-        if self.logits_processors and self.logits_processors[0]:
-            # An inert budget still watches the context for its opener.
-            self._token_context[0].update_and_fetch(mx.array(committed, dtype=mx.int32))
-        if finish is None:
-            # The target's token after the accepted prefix is the next
-            # cycle's start; the hidden state that produced it drafts from.
-            self._next_tokens = sampled[:, m]
-            self._next_logprobs = [logprob_rows[m]]
-            self._hidden_slot = hidden[:, m : m + 1, :]
-            mx.async_eval(self._next_tokens, self._next_logprobs, self._hidden_slot)
-            spec.proposer.commit(uid, hidden[:, :m, :], drafts_l[:m])
-        else:
-            # The row ends here: its history closes on the drafts that were
-            # committed (the cut may have dropped some), the engine takes
-            # the snapshot for the store before it drops the row.
-            kept = len(committed) - 1
-            spec.proposer.commit(uid, hidden[:, :kept, :], drafts_l[:kept])
-            self._hidden_slot = hidden[:, kept : kept + 1, :]
+        uids = list(self.uids)
+        next_tokens, next_logprobs, slots, keep = [], [], [], []
+        for i, uid in enumerate(uids):
+            m = accepted[i]
+            committed = [t for t, _, _ in responses[i]]
+            self.tokens[i].extend(committed)
+            coupling = spec.coupling(uid)
+            if coupling is not None:
+                # Positions 0..m were drawn: the accepted drafts' successors
+                # and the token after them, the next cycle's start.
+                coupling.advance(m + 1)
+            if self.logits_processors and self.logits_processors[i]:
+                # An inert budget still watches the context for its opener.
+                self._token_context[i].update_and_fetch(
+                    mx.array(committed, dtype=mx.int32)
+                )
+            if finishes[i] is None:
+                # The target's token after the accepted prefix is the next
+                # cycle's start; the hidden state that produced it drafts from.
+                keep.append(i)
+                at = m
+            else:
+                # The row ends here: its history closes on the drafts that
+                # were committed (the cut may have dropped some), the engine
+                # takes the snapshot for the store before it drops the row.
+                at = len(committed) - 1
+            if drafts[i]:
+                # A row without drafts was followed before the forward.
+                spec.proposer.commit(uid, hidden[i : i + 1, :at, :], drafts[i][:at])
+            row = logprobs[i]
+            next_tokens.append(sampled[i][at : at + 1])
+            next_logprobs.append(row[at] if isinstance(row, list) else row[0, at])
+            slots.append(hidden[i : i + 1, at : at + 1, :])
+        self._next_tokens = mx.concatenate(next_tokens)
+        self._next_logprobs = next_logprobs
+        self._hidden_slot = mx.concatenate(slots)
+        mx.async_eval(self._next_tokens, self._next_logprobs, self._hidden_slot)
         mx.eval(*_cache_arrays(self.prompt_cache))
         out = []
-        for token, lp, fin in responses:
-            out.append(
-                self.Response(
-                    uid=uid,
-                    token=token,
-                    logprobs=lp,
-                    finish_reason=fin,
-                    prompt_cache=self.extract_cache(0) if fin else None,
-                    all_tokens=self.tokens[0] if fin else None,
+        for i, uid in enumerate(uids):
+            for token, lp, fin in responses[i]:
+                out.append(
+                    self.Response(
+                        uid=uid,
+                        token=token,
+                        logprobs=lp,
+                        finish_reason=fin,
+                        prompt_cache=self.extract_cache(i) if fin else None,
+                        all_tokens=self.tokens[i] if fin else None,
+                    )
                 )
-            )
-        if finish is not None:
-            self.filter([])
+        if len(keep) < len(uids):
+            self.filter(keep)
         return out

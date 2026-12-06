@@ -52,7 +52,9 @@ class Proposer(Protocol):
         own depth) following `token` (shape (1,)), given the target's hidden
         state at that position ((1, 1, H)). `choose(logits, i)` turns the
         (1, V) logits of draft i into its token ((1,)); None means argmax.
-        An empty array means: nothing to draft, decode this step plainly."""
+        An empty array means: nothing to draft, decode this step plainly -
+        and the pair (hidden, token) was not consumed: the cycle delivers it
+        through `follow`."""
 
     def commit(self, uid: int, hidden: mx.array, tokens: list[int]) -> None:
         """The verify's outcome: `tokens` are the drafts that held (in order),
@@ -523,7 +525,10 @@ class BundledHeadProposer:
     (measured 2026-09-19: 2.39 against 2.23 tokens per cycle with and
     without the prompt primed). Pairs the head has not seen yet wait in a
     queue and go in with the next draft's first call, so a cycle costs
-    `depth` head calls, no more."""
+    `depth` head calls, no more: one chain per row, B chains per cycle in
+    a batch (three drafts for two rows: 27.4 ms row by row against 14.4 ms
+    as one batched chain would take, four rows 54.4 ms against 17.2 ms; a
+    27B head at 5 bit, 2048 tokens of history, M4 Pro 64 GB, 2026-12-06)."""
 
     kind = "mtp"
 

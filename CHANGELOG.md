@@ -26,8 +26,37 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the loaded tower runs (`{"mlx_vlm": "<commit>"}`), and `{}` for a tower
   built only of the vision package's own code (Gemma 4's encoder-free
   models, 12B and up).
+- Speculative decoding runs for every row of a batch: one verify forward
+  over all rows, acceptance, limits and rollback per row; the regulator
+  measures the plain step and the cycle cost per batch width and parks a
+  width that loses; the warm-up runs a two-row cycle so the first measured
+  cycle of a batch does not pay for the block's first shapes.
+  `/health.speculative.by_width` reports cycles, drafted and accepted
+  counts and the park state per width, `regulator` its costs, rates, depth and park state per
+  width, `exact.rows` the width check at one and two rows.
+  `--exact-verify positions` still verifies one row at a time (a batch
+  decodes plainly under it), and `--exact-verify kernels` cycles a batch
+  only at two rows, where its width check held too (a wider batch decodes
+  plainly, with the reason in `/health`).
 
 ### Changed
+- `/health.speculative` reports per batch width, which changes the form of
+  fields 0.1.0a12 had. Under `regulator`, `depth`, `cost_ms.plain`,
+  `parked`, `cooldown_left`, `parks`, `losses` and `reason` are maps by
+  batch width (they were single values; the `parked` map also holds the
+  widths that are not parked, so read its values), and `cost_ms.cycle` and
+  `rate` are keyed by width, then depth. `parked` at the top is true while
+  any width is parked, and stays true until that width has run its
+  cooldown in plain steps of its own, also while rows of another width
+  cycle; `reason` names the width (`batch width 2: ...`), `by_width` holds
+  the state of each. `depth` at the top and the gauge
+  `mlx_beam_speculative_depth` are the depth the regulator chose last, at
+  whatever width: 0 where it chose a plain step, as on every step of a
+  parked width; a chosen cycle that did not run (no row could draft) and
+  the plain steps of a batch that `--exact-verify` holds back leave it as
+  it was.
+  `mlx_beam_speculative_parked` follows the top `parked`.
+  `tokens_per_cycle` counts per row of a cycle.
 - The repository carries Claude Code project settings
   (`.claude/settings.json`) that switch off the attribution lines and
   session links an agent session would add to commits and pull requests:
@@ -234,6 +263,16 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the kernels is still measured at start: a 4-bit 9B checkpoint with a
   bundled draft head keeps them now, bit-equal, where it fell back to the
   plain block verify before (2026-12-06, M4 Pro, mlx 0.32.5).
+- A request that ended on its stop or length limit inside a verify block
+  counted the drafts the target accepted after its last token, which it
+  never committed (`/health.speculative` since 0.1.0a4, the depth
+  regulator since 0.1.0a5; in 0.1.0a12 for a request alone): `accepted`,
+  `acceptance` and `tokens_per_cycle` came out too high, and the regulator
+  counted those drafts as saved, also where it judges whether a cycle
+  lost, and took a refused draft after the last token as a verdict on its
+  position. Only the drafts a request commits count as accepted now, and
+  the regulator takes no verdict on the position after its last token; a
+  draft verified after a request's end still counts as drafted.
 
 ## [0.1.0a12] - 2026-11-05
 

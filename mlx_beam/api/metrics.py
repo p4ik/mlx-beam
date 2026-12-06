@@ -168,25 +168,27 @@ def render(health: dict, model: str) -> str:
         metric(
             "mlx_beam_speculative_drafted_total",
             "counter",
-            "Draft tokens verified.",
+            "Draft tokens verified, also those after a request's end.",
             spec.get("drafted"),
         )
         metric(
             "mlx_beam_speculative_accepted_total",
             "counter",
-            "Draft tokens accepted.",
+            "Draft tokens accepted and committed.",
             spec.get("accepted"),
         )
         metric(
             "mlx_beam_speculative_depth",
             "gauge",
-            "Draft depth the regulator chose for the next cycle (0 while parked).",
+            "Draft depth the regulator chose last, at whatever batch width (0 "
+            "where it chose a plain step, as on every step of a parked width; a "
+            "cycle that did not run and a held-back batch leave it).",
             spec.get("depth"),
         )
         metric(
             "mlx_beam_speculative_parked",
             "gauge",
-            "1 while the proposer is parked.",
+            "1 while the proposer is parked at any batch width.",
             spec.get("parked"),
         )
         for i, p in enumerate(

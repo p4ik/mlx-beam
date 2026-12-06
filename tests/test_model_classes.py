@@ -22,7 +22,17 @@ from mlx_beam._vendor.mlx_lm.models import (
     muse_glimmer,
 )
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
-from tests.test_speculative import OracleProposer, bit_exact, run_speculative
+from mlx_beam.engine.speculative import SpeculativeGenerationBatch
+from tests.test_speculative import (
+    OracleProposer,
+    assert_entry_holds_exactly,
+    bit_exact,
+    cycles_at,
+    plain_rows,
+    run_speculative,
+    submit_together,
+    tokens_of,
+)
 
 WINDOW = 8
 
@@ -308,6 +318,50 @@ def test_speculative_verify_matches_plain_greedy(name, mode):
             assert spec["exact"]["fallback"] == "block" and spec["exact"]["reason"]
     else:
         assert spec["mode"] == mode
+
+
+@pytest.mark.parametrize("name", list(CLASSES))
+def test_two_rows_speculate_together_like_plain_rows(name, monkeypatch):
+    """Two rows in one verify block, each with its own ragged mix of right
+    and wrong drafts, so that most cycles keep different counts per row:
+    each row commits the tokens of the plain run of the two, and each row's
+    stored caches hold exactly its own tokens - sliding, recurrent and plain
+    layers took back per row what that row rejected. The caches are read
+    directly: a tiny model's argmax can stay the same over a wrong cache."""
+    model = tiny(name)
+    prompts = [SYSTEM + A, SYSTEM + B]
+    requests = [GenerationRequest(p, max_tokens=24) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests)]
+    oracle = OracleProposer(lambda call: 3)
+    oracle.row_plans = {
+        A[-1]: lambda call: [3, 1, 0, 2, 1, 0][call % 6],
+        B[-1]: lambda call: [0, 3, 1, 2, 0, 1][call % 6],
+    }
+    keeps = []
+    rollback = SpeculativeGenerationBatch._rollback
+
+    def kept(self, keep, total):
+        if len(keep) == 2:
+            keeps.append(tuple(keep))
+        return rollback(self, keep, total)
+
+    engine = run_speculative(model, oracle)
+    with engine:
+        monkeypatch.setattr(SpeculativeGenerationBatch, "_rollback", kept)
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        spec = engine.speculator.describe()
+        assert engine.alive
+    assert outs == truth and not oracle.diverged
+    # Each row kept fewer than the other in more than one cycle.
+    assert sum(a < b for a, b in keeps) > 1 and sum(a > b for a, b in keeps) > 1
+    for prompt, out in zip(prompts, outs, strict=True):
+        assert_entry_holds_exactly(model, engine, prompt, out)
+    assert cycles_at(spec, 2) > cycles_at(before, 2)
+    drafted = spec["drafted"] - before["drafted"]
+    assert 0 < spec["accepted"] - before["accepted"] < drafted
 
 
 def test_a_dense_granite_quantized_under_hf_names_loads():
