@@ -300,7 +300,7 @@ def test_health_reports_cycles_by_width():
         reg = h["regulator"]
         # After the warm-up the regulator starts over: nothing measured at
         # any width, the priors in place, the cap as the depth to come.
-        assert reg["cost_ms"] == {"plain": {}, "cycle": {}}
+        assert reg["cost_ms"] == {"plain": {}, "cycle": {}, "copies": {}}
         assert len(reg["acceptance_by_position"]) == 3
         assert reg["reason"] == {} and reg["parked"] == {} and h["reason"] is None
         # No prefix of a or b: a stored prefix would let one row start to
@@ -778,10 +778,8 @@ def test_a_parked_regulator_still_asks_a_proposer_that_drafts_on_its_own(room, b
 
 @pytest.mark.parametrize("unasked", [{"kind": None}, {"regulated": None}])
 def test_a_proposer_no_cycle_would_ask_is_refused_by_name(unasked):
-    """No kind for the regulator to pick a depth for and no depth of its
-    own: no cycle would ever ask the proposer. It is refused where it is
-    set, by its name, not by a warm-up that finds no cycle - nor started
-    without a word where the batch holds one row and no warm-up cycle runs."""
+    """A proposer needs a kind for the regulator to pick a depth for, or a
+    depth of its own: one with neither is refused by name where it is set."""
     proposer = type("Unasked", (FixedDraftProposer,), unasked)([1, 2, 3])
     with pytest.raises(ValueError, match="Unasked"):
         Engine(tiny_qwen35(), proposer=proposer, max_draft_tokens=3)
@@ -885,7 +883,7 @@ def test_warm_up_runs_a_two_row_cycle_then_resets(settings):
     with engine:
         spec = engine.speculator.describe()
     assert cycles_at(spec, 2) >= 1
-    assert spec["regulator"]["cost_ms"] == {"plain": {}, "cycle": {}}
+    assert spec["regulator"]["cost_ms"] == {"plain": {}, "cycle": {}, "copies": {}}
     assert set(spec["exact"]["rows"]) == {1, 2}
     assert set(spec["exact"]["rows"][2]) >= {"packed", "masked"}
     assert "reason" not in spec["exact"]

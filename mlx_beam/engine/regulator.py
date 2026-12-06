@@ -162,6 +162,11 @@ class Regulator:
                 best = neighbours[(cycles // PROBE_EVERY) % len(neighbours)]
         return self._chosen(width, best), False
 
+    def price_due(self, width: int, k: int) -> bool:
+        """Whether the next cycle of `width` rows at depth k is the head's
+        alone, to measure its own price there."""
+        return False
+
     def tick(self, width: int) -> None:
         """A step of `width` rows went by: one step of a park's cooldown."""
         if self.parked[width]:

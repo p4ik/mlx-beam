@@ -486,6 +486,48 @@ def test_chain_depth_is_the_maximum_and_the_cap_stays_the_heads(tmp_path):
     assert described["exact"]["width"] == 17
 
 
+@pytest.mark.parametrize("mode", ["positions", "kernels"])
+def test_a_wider_proposer_set_after_the_start_runs_no_wider_than_was_checked(
+    mode, forced, monkeypatch
+):
+    """The warm-up checked blocks for a lookup of four; a lookup of sixteen
+    set in its place afterwards has its copies cut to four."""
+    real = core.width_check
+
+    def passing(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs.get("exact"):
+            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
+        return result
+
+    monkeypatch.setattr(core, "width_check", passing)
+    forced(periodic(20))
+    engine = Engine(
+        tiny_qwen35(),
+        proposer=LookupProposer(3, 4),
+        max_draft_tokens=3,
+        exact_verify=mode,
+    )
+    verified = []
+    with started(engine):
+        spec = engine.speculator
+        spec.proposer = LookupProposer(3, 16)
+        count = spec.count_cycle
+
+        def counting(width, drafted, accepted):
+            verified.append(drafted)
+            count(width, drafted, accepted)
+
+        spec.count_cycle = counting
+        out = collect(
+            engine.submit(GenerationRequest(stream(0, 40, 20), max_tokens=48))
+        )
+        described = spec.describe()
+    assert out == stream(40, 48, 20)
+    assert described["mode"] == mode and described["exact"]["width"] == 5
+    assert verified and max(verified) == 4 and described["max_depth"] == 4
+
+
 @pytest.mark.parametrize("n", [2, 3, 5])
 def test_lookup_warm_up_runs_a_cycle_for_any_min_match(n):
     lookup = LookupProposer(n, 16)
@@ -707,6 +749,45 @@ def test_a_head_that_loses_beside_a_copying_row_parks_in_a_batch(
     # Asked before the first park and again after it, never while parked.
     assert parked_when_asked and not any(parked_when_asked)
     assert len(parked_when_asked) > regulator.PARK_AFTER
+
+
+def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
+    tmp_path, forced
+):
+    """Two rows decode together, one copying a period of 3, the other
+    drafted by the head: now and then every row is left to the head, and
+    only those cycles price the head's depth. The cycles with a copy are
+    booked apart."""
+
+    def rows(context, logits):
+        t = context.size
+        token = 1 + t % 3 if context[0].item() == 1 else 20 + t
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    forced(rows)
+    model = tiny_qwen35()
+    engine, chain, head, _ = chain_engine(tmp_path, model)
+    copying, counting = stream(0, 6, 3), list(range(20, 26))
+    seen = []
+    with started(engine):
+        reg = engine.speculator.regulator
+        observe = reg.observe_cycle
+
+        def recording(width, k, accepted, seconds, rejected, *rest):
+            if width == 2:
+                seen.append(tuple(rest[0]))
+            return observe(width, k, accepted, seconds, rejected, *rest)
+
+        reg.observe_cycle = recording
+        requests = [
+            GenerationRequest(copying, max_tokens=120),
+            GenerationRequest(counting, max_tokens=30),
+        ]
+        a, b = (collect(s) for s in submit_together(engine, requests))
+        costs = reg.describe()["cost_ms"]
+    assert a == stream(6, 120, 3) and b == list(range(26, 56))
+    assert ("lookup", "mtp") in seen and ("mtp", "mtp") in seen
+    assert costs["cycle"].get(2) and costs.get("copies", {}).get(2)
 
 
 def test_chain_head_history_survives_a_restart(tmp_path, forced):
