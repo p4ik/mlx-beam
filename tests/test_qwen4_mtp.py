@@ -7,6 +7,7 @@ prefix store."""
 
 import copy
 import json
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -14,12 +15,13 @@ import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
 from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
 from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
 from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import GatedDeltaNet
-from mlx_beam.engine import Engine, GenerationRequest, core
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core, speculative
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
 from mlx_beam.engine.proposer import (
@@ -31,7 +33,12 @@ from mlx_beam.engine.proposer import (
     load_bundled_head,
     trunk,
 )
-from mlx_beam.engine.speculative import rollback_recurrent
+from mlx_beam.engine.speculative import (
+    SpeculativeGenerationBatch,
+    Speculator,
+    rollback_recurrent,
+)
+from tests.test_cli import serve_args
 from tests.test_engine import IDENTITY, wait_loaded
 from tests.test_model_classes import SYSTEM, A, B
 from tests.test_qwen4_moe import MOE, as_checkpoint, flat, packed, packing, tiny
@@ -46,6 +53,7 @@ from tests.test_speculative import (
     submit_together,
     tiny_qwen35,
     tokens_of,
+    warm_script,
 )
 
 TEXT = MOE["text_config"]
@@ -364,6 +372,21 @@ def test_the_trunk_hands_out_the_streams_and_its_head_gives_the_model_s_logits()
     assert image_capabilities(model)["input_embeddings"]
 
 
+def test_the_bound_trunk_reads_its_attributes_from_the_model():
+    """What the engine reads off the trunk (the positions ahead of a call,
+    how an image's ids are hashed) is the model's own through the keyword
+    binding; a name the model lacks still gives the reader's default."""
+    model = trunk_model()
+    inner = model.model
+    inner.positions_before, inner.image_placeholder_ids = 3, True
+    bound, _, _ = trunk(model)
+    assert getattr(bound, "positions_before", 0) == 3
+    assert getattr(bound, "image_placeholder_ids", False) is True
+    mixer = getattr(bound, "hyper_connection_mixer", None)
+    assert mixer is inner.hyper_connection_mixer
+    assert getattr(bound, "embed_inputs", None) is None
+
+
 def proposer_of(model, hidden_norm="per_stream"):
     head = new_head(model, hidden_norm)
     return BundledHeadProposer(model, head, 3, {"kind": "mtp", "form": "qwen4_mtp"})
@@ -424,6 +447,7 @@ def block_served(monkeypatch):
     """The block verify, which the engine refuses for the family, served
     anyway: the rollback it needs stays held to the plain tokens."""
     monkeypatch.setattr(core, "block_refused", lambda model: None)
+    monkeypatch.setattr(speculative, "block_refused", lambda model: None)
 
 
 def exact_verify_of(mode, request):
@@ -556,6 +580,60 @@ def test_health_says_why_the_block_verify_is_off():
     with run_speculative(tiny_qwen35(), OracleProposer(lambda call: 1)) as other:
         h = other.health()["speculative"]
     assert h["mode"] == "block" and "block_refused" in h and h["block_refused"] is None
+
+
+def test_the_refusal_names_its_source_beside_this_server_s_own_check():
+    """The refusal is the family's rule with the measurement it rests on;
+    this server's own width check stays in `exact`, here far from it."""
+    model = trunk_model()
+    with Engine(model, proposer=proposer_of(model), exact_verify="positions") as engine:
+        h = engine.health()["speculative"]
+    refused = h["block_refused"] or ""
+    assert refused.startswith("family rule") and "warm-up" not in refused
+    assert "Qwen4-35B-A3B oQ4e, 2026-12-06, M4 Pro 64 GB" in refused
+    # 4.0e-7 on this float32 trunk (2026-12-06, M4 Pro 64 GB).
+    assert h["exact"]["max_abs_logit_diff"] < 1e-3
+
+
+def test_a_speculator_attached_after_the_build_meets_the_refusal():
+    """A library caller that sets the engine's speculator after the build,
+    in the block verify: the batch refuses the cycle and the start fails."""
+    model = trunk_model()
+    oracle = OracleProposer(lambda call: 1)
+    engine = Engine(model)
+    engine.warmup_tokens = [1]
+    oracle.start(warm_script(model))
+    engine.speculator = Speculator(
+        oracle, oracle.depth, engine._may_speculate, engine._spec_coupling.get
+    )
+    try:
+        with pytest.raises(EngineDead, match="block verify is not served"):
+            engine.start()
+    finally:
+        engine.stop()
+
+
+@pytest.mark.parametrize("mode", ["block", "kernels"])
+def test_a_batch_driven_directly_does_not_verify_a_block(mode):
+    """A generation batch bound to a speculator outside the engine: the
+    family's rule holds where the verify is dispatched."""
+    model = trunk_model()
+    oracle = OracleProposer(lambda call: 3)
+    oracle.start(plain_transcript(model, PROMPT, 8))
+    spec = Speculator(oracle, oracle.depth, lambda uid, n: True)
+    spec.mode, spec.regulator.fixed = mode, 3
+    gen = BatchGenerator(
+        model,
+        stop_tokens=[],
+        generation_batch=SpeculativeGenerationBatch.bound(spec),
+    )
+    gen.insert([PROMPT], max_tokens=[8])
+    with pytest.raises(RuntimeError, match="block verify is not served"):
+        for _ in range(16):
+            _, generated = gen.next()
+            if any(r.finish_reason for r in generated):
+                break
+    assert spec.cycles == 0
 
 
 # -- the rollback of the trunk's caches, on the Metal kernels -----------------
@@ -951,14 +1029,15 @@ def test_the_store_on_disk_writes_nothing_of_the_family_head_included(tmp_path):
 
 def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog):
     import logging
-    from types import SimpleNamespace
 
     from mlx_beam.cli import proposer_from_args
 
     folder, _, _ = checkpoint
     loaded, _ = utils.load_model(folder)
     log = logging.getLogger("beam-test")
-    args = SimpleNamespace(model=str(folder), draft_model=None, max_draft_tokens=3)
+    # The parser's own defaults: every flag the proposer reads is there.
+    args = serve_args()
+    args.model = str(folder)
     with caplog.at_level(logging.INFO, logger="beam-test"):
         assert proposer_from_args(args, loaded, folder, log) is None
     assert (
@@ -985,18 +1064,20 @@ def free_port() -> str:
         return str(free.getsockname()[1])
 
 
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_exp"])
 def test_the_family_s_start_without_the_verify_by_position_stops_before_the_load(
-    tmp_path, monkeypatch, caplog
+    model_type, tmp_path, monkeypatch, caplog
 ):
-    """config.json names the family: exit 3 before the weights are read,
-    under the default verify and `kernels`; `positions` goes on to the load."""
+    """config.json names the family, under either name the loader takes:
+    exit 3 before the weights are read, under the default verify and
+    `kernels`; `positions` goes on to the load."""
     import mlx_beam._vendor.mlx_lm.utils as utils
     from mlx_beam.cli import main
 
     def no_load(*args, **kwargs):
         raise AssertionError("the model was loaded")
 
-    (tmp_path / "config.json").write_text(json.dumps(MOE))
+    (tmp_path / "config.json").write_text(json.dumps({**MOE, "model_type": model_type}))
     monkeypatch.setattr(utils, "_download", no_load)
     monkeypatch.setattr(utils, "load", no_load)
     argv = ["serve", "--model", str(tmp_path), "--port", free_port()]
@@ -1006,6 +1087,18 @@ def test_the_family_s_start_without_the_verify_by_position_stops_before_the_load
         assert "needs --exact-verify positions" in caplog.text
     with pytest.raises(AssertionError, match="the model was loaded"):
         main([*argv, "--draft-model", "bundled", "--exact-verify", "positions"])
+
+
+def test_the_start_check_holds_for_any_proposer_flag(tmp_path):
+    """A proposer named by another flag (`lookup`) meets the same check; a
+    namespace without that flag and without a proposer passes."""
+    from mlx_beam.cli import check_verify_family
+
+    (tmp_path / "config.json").write_text(json.dumps(MOE))
+    lookup = SimpleNamespace(lookup=True, draft_model=None, exact_verify="off")
+    with pytest.raises(ValueError, match="needs --exact-verify positions"):
+        check_verify_family(tmp_path, lookup)
+    check_verify_family(tmp_path, SimpleNamespace(draft_model=None, exact_verify="off"))
 
 
 def test_a_start_without_the_verify_by_position_is_exit_3(
