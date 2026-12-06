@@ -286,22 +286,25 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--exact-verify",
         choices=("auto", "off", "kernels", "positions"),
         default="auto",
-        help="how the verify runs: 'auto' is 'off', except on the qwen4_exp "
-        "model package (Qwen4 MoE, Qwen3.8 Flash-Next), whose recurrent "
-        "layers cannot take a verify block back: there the server starts "
-        "without speculative decoding and says why in the log and in "
-        "/health.speculative (another model that cannot is refused at start, "
-        "as under 'off'); 'off' checks the k+1 drafts in one forward "
-        "(the fast path; /health.speculative.exact says whether that forward "
-        "gives the same logits as one-token forwards on this machine); "
+        help="how the verify runs: 'auto' speculates only where the verify is "
+        "exact or lossless up to rounding - with the block verify, except on a "
+        "model the checkpoint's configuration shows needs one position per "
+        "forward: there the server starts without speculative decoding, and "
+        "the log and /health.speculative name the reason and the ways out (a "
+        "model whose recurrent layers the warm-up finds cannot take a verify "
+        "block back is refused at start, as under 'off', and the refusal "
+        "names 'positions'); 'off' forces the block verify, a cycle's drafts "
+        "in one forward (the fast path; /health.speculative.exact says whether "
+        "that forward gives the same logits as one-token forwards on this "
+        "machine); "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
         "no sparse attention path they do not reach, else falls back to what "
         "'auto' does and says so - where 'auto' starts without speculative "
-        "decoding, it does so at once (in a batch they run only at two rows, "
-        "where the check also held; a wider batch, or one where it failed, "
-        "decodes plainly); 'positions' feeds "
+        "decoding, it does so at once (in a batch they run only at a width "
+        "the warm-up checked, where the check also held; a wider batch, or "
+        "one where it failed, decodes plainly); 'positions' feeds "
         "one token per forward and stops at the first rejected draft - exact "
         "by construction at plain decoding's cost, the reference for the other "
         "two, one row at a time (a batch decodes plainly)",
@@ -311,7 +314,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         type=_positive_int,
         default=3,
         help="cap on the draft head's drafts per cycle and row; the regulator "
-        "picks each cycle's depth below it from the acceptance and the cycle "
+        "picks each cycle's depth up to it from the acceptance and the cycle "
         "cost it measures per batch width, a lookup's copies run to "
         "--max-lookup-tokens (default: 3)",
     )

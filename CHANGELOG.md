@@ -113,10 +113,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     built outside the chat API whose image ends fewer than four tokens
     before its end is refused: the decode reads those tokens at their
     index plus the delta.
-  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
-    and `--draft-model bundled` under `--exact-verify off` or `positions`
-    (the head's form is not built; under `auto` the server starts without
-    speculative decoding and loads no head).
+  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache).
+    The bundled draft head has a form the engine does not build yet: with
+    `--draft-model bundled` the start is refused, or the server starts
+    without speculative decoding. The family speculates on request, see
+    `--exact-verify` under Changed.
     `--prompt-cache-dir` writes nothing of this model.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
@@ -150,10 +151,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   row wrote since - the tokens that followed them are proposed, a match of
   m tokens 2m of them, up to `--max-lookup-tokens` (default 16, at most 32)
   whatever depth the regulator picks for a draft head. It needs no draft
-  head and serves any model the verify path serves (on a model whose
-  recurrent layers cannot take a verify block back, `qwen4_moe` among
-  them, under `--exact-verify positions`: see `--exact-verify auto` under
-  Changed). Beside `--draft-model bundled` the lookup goes first and the
+  head and serves any model the verify path serves; one whose recurrent
+  layers cannot take a verify block back it serves on request, under
+  `--exact-verify positions` (see `--exact-verify` under Changed). Beside
+  `--draft-model bundled` the lookup goes first and the
   head drafts where it finds nothing; the head's history stays whole
   either way. The regulator's acceptance table, prices and park are the
   head's alone: in a cycle beside the lookup's rows the head's rows are
@@ -243,10 +244,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     `deepseek_v41` is refused when the engine starts: its cache has no
     batched form. `prism_hadamard_qwen35` is in the tree and was not run.
     Beyond text decode these types are not checked. On `olmo_hybrid` and
-    `qwen4_exp` the block verify of speculative decoding is refused at
-    start, because their gated delta layers do not record what a rollback
-    reads (on `qwen4_exp` the default `--exact-verify auto` starts the
-    server without speculative decoding instead).
+    `qwen4_exp` the block verify of speculative decoding is not served,
+    because their gated delta layers do not record what a rollback reads.
   - Gated delta models (`qwen3_5`, `qwen3_5_moe`, `qwen3_next`): the
     logits are not bit-identical to those under the old pin. mlx-lm #1896
     scales the epsilon of the query and key normalisation; on tiny
@@ -334,21 +333,23 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   is built. The proposer is set before the engine starts: the warm-up's
   checks are for the one it finds, and setting `speculator.proposer`
   after the start raises `ValueError`.
-- `--exact-verify` takes `auto`, its new default: the block verify
-  (`off`), except on the `qwen4_exp` model package - `model_type`
-  `qwen4_moe` (Qwen4 MoE) or `qwen4_exp` (Qwen3.8 Flash-Next) - whose
-  recurrent layers cannot take a verify block back (another model that
-  cannot is refused at start under `auto` as under `off`). With `--lookup`
-  or `--draft-model bundled` such a server starts without speculative
-  decoding, loads no proposer, logs a warning, and
-  `/health.speculative` is `{"active": false, "reason": ...}`: the reason
-  and the ways out, `--exact-verify positions` (one position per
-  forward) and `--exact-verify off` (the block verify, which the start
-  refuses on these layers). `--exact-verify kernels` does the same there;
-  elsewhere, where its kernels are not kept, it falls back to what `auto`
-  does, the block verify, as before. `/health.speculative.active` is true
-  while a proposer runs, and the `mlx_beam_speculative_*` metrics are
-  rendered only then.
+- `--exact-verify` takes `auto`, its new default: speculative decoding
+  runs only where the verify is exact or lossless up to rounding. That is
+  the block verify, except on a model whose checkpoint configuration shows
+  that it needs one position per forward: with `--lookup` or
+  `--draft-model bundled` such a server starts without speculative
+  decoding, loads no proposer, logs a warning, and `/health.speculative`
+  is `{"active": false, "reason": ...}`, the reason and the ways out. A
+  model whose recurrent layers the warm-up finds cannot take a verify
+  block back is refused at start under `auto` as under `off`, and the
+  refusal names `--exact-verify positions`. `--exact-verify off` forces
+  the block verify; `/health.speculative.exact` says whether its forward
+  gives the same logits as one-token forwards on this machine.
+  `--exact-verify kernels` starts without speculative decoding where
+  `auto` does; elsewhere, where its kernels are not kept, it falls back to
+  what `auto` does, the block verify, as before.
+  `/health.speculative.active` is true while a proposer runs, and the
+  `mlx_beam_speculative_*` metrics are rendered only then.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the

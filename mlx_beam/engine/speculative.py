@@ -75,7 +75,7 @@ class Speculator:
         eligible: Callable[[int, int], bool],
         coupling: Callable[[int], Any] = lambda uid: None,
     ):
-        # The regulator picks each cycle's depth for the draft head below it.
+        # The regulator picks each cycle's depth for the draft head up to it.
         self._draft_cap = cap
         self.regulator: Regulator | None = None
         # The most drafts the warm-up's checks covered; set, the proposer
