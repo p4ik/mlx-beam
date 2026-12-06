@@ -1320,7 +1320,8 @@ class Engine:
             self._exact_reason(f"{held_back}; a batch decodes plainly")
             return
         # Both rows in one insert: with a prompt concurrency of 1 they still
-        # prefill one after the other, so the first row gets room to wait.
+        # prefill one after the other, so the first row gets room to wait
+        # (how much is a placeholder).
         uids = gen.insert(
             [list(self.warmup_tokens)] * 2,
             max_tokens=[16 * (spec.depth + 2)] * 2,
