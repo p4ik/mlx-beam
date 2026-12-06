@@ -18,7 +18,7 @@ import pytest
 
 from mlx_beam import cli, renderer
 from mlx_beam._vendor.mlx_lm import tokenizer_utils, utils
-from mlx_beam.api import chat, messages, responses, roles
+from mlx_beam.api import chat, completions, messages, responses, roles
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import (
@@ -1120,48 +1120,71 @@ def test_logprobs_cover_the_content_where_markers_are_spelled_out(tok, stream):
     assert content == SHOWN_CALL + REPLY
 
 
-def engine_events(tok, ids: list[int], stop: list[str]) -> list[TokenEvent]:
+def engine_events(tok, ids: list[int], stop, end: str = "eos") -> list[TokenEvent]:
     """The events of the generated `ids` as the engine gives them: it stops
-    at the last id of an encoded stop string, else at the stop id after them."""
+    at the last id of an encoded stop string, else at the stop id after them
+    (`end` "eos") or at the length on the last of them ("length")."""
     sequences = stop_sequence_ids(tok, stop)
     out = []
-    for token in [*ids, IM_END]:
+    for token in [*ids, IM_END] if end == "eos" else ids:
         out.append(token)
         if any(tuple(out[-len(s) :]) == s for s in sequences if len(s) <= len(out)):
-            break
-    return [TokenEvent(t, -0.1) for t in out[:-1]] + [TokenEvent(out[-1], -0.1, "stop")]
+            return [TokenEvent(t, -0.1) for t in out[:-1]] + [
+                TokenEvent(out[-1], -0.1, "stop")
+            ]
+    return [TokenEvent(t, -0.1) for t in out[:-1]] + [
+        TokenEvent(out[-1], -0.1, "length")
+    ]
 
 
-def stopped_answer(tok, surface, stream, ids, stop, tools) -> dict:
-    """What chat or messages gives for the generated `ids` (the prompt
-    opened the block) under the client's stop strings."""
-    events = engine_events(tok, ids, stop)
+def client_answer(
+    tok,
+    surface,
+    stream,
+    events,
+    stop,
+    tools,
+    thinking=True,
+    reasoning_field="reasoning",
+) -> dict:
+    """What chat (with the bytes of its logprobs) or messages gives for the
+    engine's `events` under the client's stop strings."""
     if surface == "chat":
-        body = {"messages": USER, "stream": stream, "stop": stop}
+        body = {"messages": USER, "stream": stream, "logprobs": True}
+        body.update({"stop": stop} if stop else {})
         body.update({"tools": TOOLS} if tools else {})
+        body.update({} if thinking else OFF)
         req = chat.parse_chat_request(body, "m")
         prompt = chat.to_generation_request(tok, req).tokens
-        responder = chat.ChatResponder(tok, req, prompt)
+        responder = chat.ChatResponder(
+            tok, req, prompt, reasoning_field=reasoning_field
+        )
         if stream:
             out = [c["choices"][0] for c in responder.stream(iter(events), 0)]
             deltas = [c["delta"] for c in out]
             calls = [c for d in deltas for c in d.get("tool_calls", [])]
+            entries = [e for c in out for e in (c["logprobs"] or {}).get("content", [])]
             return {
                 "reasoning": "".join(d.get("reasoning", "") for d in deltas),
                 "content": "".join(d.get("content", "") for d in deltas),
                 "calls": [c["function"]["name"] for c in calls],
                 "end": out[-1]["finish_reason"],
+                "logprobs": bytes(b for e in entries for b in e["bytes"]),
             }
         choice = responder.complete(iter(events), 0)["choices"][0]
         message = choice["message"]
+        entries = choice["logprobs"]["content"]
         return {
             "reasoning": message.get("reasoning", ""),
             "content": message["content"] or "",
             "calls": [c["function"]["name"] for c in message.get("tool_calls", [])],
             "end": choice["finish_reason"],
+            "logprobs": bytes(b for e in entries for b in e["bytes"]),
         }
     weather = TOOLS[0]["function"]
-    body = {"messages": USER, "max_tokens": 64, "stop_sequences": stop}
+    body = {"messages": USER, "max_tokens": 64}
+    body.update({"stop_sequences": stop} if stop else {})
+    body.update({} if thinking else {"thinking": {"type": "disabled"}})
     if tools:
         body["tools"] = [
             {"name": weather["name"], "input_schema": weather["parameters"]}
@@ -1192,6 +1215,15 @@ def stopped_answer(tok, surface, stream, ids, stop, tools) -> dict:
         "calls": [b["name"] for b in blocks if b["type"] == "tool_use"],
         "end": (final["stop_reason"], final["stop_sequence"]),
     }
+
+
+def stopped_answer(tok, surface, stream, ids, stop, tools) -> dict:
+    """What chat or messages gives for the generated `ids` (the prompt
+    opened the block) under the client's stop strings."""
+    events = engine_events(tok, ids, stop)
+    got = client_answer(tok, surface, stream, events, stop, tools)
+    got.pop("logprobs", None)
+    return got
 
 
 def piece(tok, text: str) -> int:
@@ -1265,6 +1297,164 @@ def test_a_stop_string_matches_the_text_across_a_marker_s_control_token(
         "calls": [],
         "end": "stop" if surface == "chat" else ("stop_sequence", stop[0]),
     }
+
+
+CALL_TEXT = "<tool_call>" + WEATHER_BODY + "</tool_call>"
+
+
+def held_case_ids(tok, name: str) -> list[int]:
+    plan = [*plain(tok, "plan"), THINK_END]
+    call = [TOOL_CALL, *plain(tok, WEATHER_BODY), TOOL_CALL_END]
+    block = [THINK, *plain(tok, "r"), THINK_END]
+    return {
+        "text": [*plan, *plain(tok, "Answer")],
+        "end-marker-then-text": [*plan, *plain(tok, "\n\nAnswer")],
+        "end-marker-text-then-call": [*plan, *plain(tok, "Hello "), *call],
+        "call-then-text": [*plan, *plain(tok, "Hello "), *call, *plain(tok, "\nY")],
+        "end-marker-then-two-tokens": [*plan, *plain(tok, "X"), *plain(tok, "Z")],
+        "block": block,
+        "block-then-text": [*block, *plain(tok, "Y")],
+        "call": [*plan, *call],
+        "call-then-a-token": [*plan, *call, *plain(tok, "Y")],
+    }[name]
+
+
+# Ids (held_case_ids), stop string, thinking, end, and the answer without the
+# stop string: reasoning, content, calls.
+HELD = [
+    ("text", ["wer!"], True, "eos", ("plan", "Answer", [])),
+    ("text", ["wer!"], True, "length", ("plan", "Answer", [])),
+    (
+        "end-marker-then-text",
+        ["</think>\n\nAnsX"],
+        True,
+        "eos",
+        ("plan", "\n\nAnswer", []),
+    ),
+    ("end-marker-then-text", [">\n\nX"], True, "eos", ("plan", "\n\nAnswer", [])),
+    (
+        "end-marker-text-then-call",
+        ["</think>Hello <x"],
+        True,
+        "eos",
+        ("plan", "Hello ", ["get_weather"]),
+    ),
+    (
+        "call-then-text",
+        ["</tool_call>\nX"],
+        True,
+        "eos",
+        ("plan", "Hello \nY", ["get_weather"]),
+    ),
+    ("end-marker-then-two-tokens", ["</think>XYZ"], True, "eos", ("plan", "XZ", [])),
+    ("block-then-text", ["<think>r</think>X"], False, "eos", ("r", "Y", [])),
+    ("block", ["<think>r</think>X"], False, "eos", ("r", "", [])),
+    ("block", ["<think>r</think>X"], False, "length", ("r", "", [])),
+    (
+        "call-then-a-token",
+        [CALL_TEXT + "X"],
+        True,
+        "eos",
+        ("plan", "Y", ["get_weather"]),
+    ),
+    ("call", [CALL_TEXT + "X"], True, "eos", ("plan", "", ["get_weather"])),
+    ("call", [CALL_TEXT + "X"], True, "length", ("plan", "", ["get_weather"])),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize(
+    "name, stop, thinking, end, want",
+    HELD,
+    ids=[f"{i}-{h[0]}-{h[3]}" for i, h in enumerate(HELD)],
+)
+def test_a_stop_string_that_never_completes_changes_nothing(
+    tok, surface, stream, name, stop, thinking, end, want
+):
+    ids = held_case_ids(tok, name)
+    events = engine_events(tok, ids, stop, end)
+    assert events == engine_events(tok, ids, None, end)
+    held = client_answer(tok, surface, stream, events, stop, True, thinking)
+    plain_answer = client_answer(tok, surface, stream, events, None, True, thinking)
+    assert held == plain_answer
+    assert (held["reasoning"], held["content"], held["calls"]) == want
+    if surface == "chat":
+        assert held["logprobs"] == held["content"].encode()
+
+
+@pytest.fixture(scope="module")
+def end_marker_eos(folder):
+    """The family's tokenizer with the end marker among its stop ids, as a
+    checkpoint's configuration may list it."""
+    chosen = renderer.choose(folder)
+    return tokenizer_utils.load(
+        folder, dict(chosen.tokenizer_kwargs), eos_token_ids=[IM_END, THINK_END]
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize("stop", [None, ["an!"]], ids=["no-stop", "held-stop"])
+def test_a_stop_id_that_is_a_marker_ends_the_answer_unread(
+    end_marker_eos, surface, stream, stop
+):
+    tok = end_marker_eos
+    ids = [*plain(tok, "plan"), THINK_END, *plain(tok, "Answer")]
+    events = engine_events(tok, ids, stop)
+    assert events[-1] == TokenEvent(THINK_END, -0.1, "stop")
+    got = client_answer(tok, surface, stream, events, stop, True)
+    got.pop("logprobs", None)
+    assert got == {
+        "reasoning": "plan",
+        "content": "",
+        "calls": [],
+        "end": "stop" if surface == "chat" else ("end_turn", None),
+    }
+
+
+def client_text(tok, where: str, stop) -> str:
+    """The text the client gets where it sees markers as text: the raw
+    endpoint, chat without tools, chat that does not route the reasoning."""
+    if where == "raw":
+        prompt = [*plain(tok, "Question"), THINK]
+        ids = [*plain(tok, "a b"), THINK_END, *plain(tok, "c "), TOOL_CALL]
+        ids += [*plain(tok, "e"), TOOL_CALL_END, *plain(tok, " f")]
+        body = {"prompt": prompt, **({"stop": stop} if stop else {})}
+        req = completions.parse_completion_request(body, "m")
+        prompt = completions.to_generation_request(tok, req).tokens
+        responder = completions.CompletionResponder(tok, req, prompt)
+        events = engine_events(tok, ids, stop)
+        return responder.complete(iter(events), 0)["choices"][0]["text"]
+    if where == "chat-without-tools":
+        ids = [*plain(tok, "plan"), THINK_END, *plain(tok, "Hello "), TOOL_CALL]
+        ids += plain(tok, "x y")
+        got = client_answer(
+            tok, "chat", False, engine_events(tok, ids, stop), stop, False
+        )
+        return got["content"]
+    ids = [*plain(tok, "plan"), THINK_END, *plain(tok, "Yes please")]
+    events = engine_events(tok, ids, stop)
+    got = client_answer(tok, "chat", False, events, stop, True, reasoning_field="none")
+    return got["content"]
+
+
+@pytest.mark.parametrize(
+    "where, stop",
+    [
+        ("raw", ["k>c"]),
+        ("raw", ["call>e"]),
+        ("raw", ["</think>c <tool"]),
+        ("chat-without-tools", ["call>x"]),
+        ("chat-unrouted", ["k>Yes"]),
+    ],
+)
+def test_a_marker_a_stop_string_covers_in_part_is_cut_as_the_client_sees_it(
+    tok, where, stop
+):
+    whole = client_text(tok, where, None)
+    assert stop[0] in whole
+    assert client_text(tok, where, stop) == whole[: whole.index(stop[0])]
 
 
 class _MarkerWrittenOtherwise:
@@ -1368,6 +1558,11 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
         ("null", {"type": ["string", "null"]}, None),
         ("null", {"type": ["integer", "null"]}, None),
         ("null", {"anyOf": [{"type": "integer"}, {"type": "null"}]}, None),
+        ("null", {"oneOf": [{"type": "integer"}, {"const": None}]}, None),
+        ("null", {"anyOf": [{"type": "string"}, {"const": None}]}, None),
+        (" null\n", {"type": ["integer", "null"]}, None),
+        # JSON's null is the lower-case word alone.
+        ("NULL", {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "NULL"),
         ("null", {"oneOf": [{"type": "string"}, {"type": "null"}]}, None),
         ("null", {"enum": ["a", None]}, None),
         ("null", {"type": "string"}, "null"),
