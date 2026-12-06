@@ -365,6 +365,47 @@ def test_the_bundled_head_is_found_and_refused_for_the_form_it_lacks(checkpoint)
         load_bundled_head(loaded, folder)
 
 
+def test_the_lookup_needs_the_positions_verify_on_this_family(
+    checkpoint, monkeypatch, caplog
+):
+    """A verify block cannot be taken back on the family's recurrent layers:
+    a speculative start without --exact-verify positions is refused before
+    the load, with the flag named; with it the lookup serves, every token
+    the model's own."""
+    import socket
+
+    from mlx_beam.cli import main
+    from mlx_beam.engine.lookup import LookupProposer
+
+    folder, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+
+    def no_load(*args, **kwargs):
+        raise AssertionError("the model was loaded")
+
+    monkeypatch.setattr(utils, "_download", no_load)
+    monkeypatch.setattr(utils, "load", no_load)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = str(s.getsockname()[1])
+    start = ["serve", "--model", str(folder), "--host", "127.0.0.1", "--port", port]
+    for verify in ([], ["--exact-verify", "kernels"]):
+        caplog.clear()
+        assert main([*start, "--lookup", *verify]) == 3
+        assert "needs --exact-verify positions" in caplog.text
+    with pytest.raises(AssertionError, match="the model was loaded"):
+        main([*start, "--lookup", "--exact-verify", "positions"])
+    prompt = SYSTEM + A
+    lookup = LookupProposer(3, 16)
+    engine = Engine(
+        loaded, proposer=lookup, max_draft_tokens=3, exact_verify="positions"
+    )
+    with engine:
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=6)))
+        mode = engine.speculator.mode
+    assert out == classes.own_forward(loaded, prompt, 6) and mode == "positions"
+
+
 def test_prefill_and_steps_equal_a_whole_prefill_past_the_indexer_budget():
     model = tiny()
     a = mx.array([list(range(2, 24))])
