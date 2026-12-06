@@ -29,7 +29,8 @@ from mlx_beam._vendor.mlx_lm import tokenizer_utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
-from mlx_beam.engine import Engine
+from mlx_beam.engine import Engine, GenerationRequest
+from mlx_beam.engine.core import InvalidRequest
 from mlx_beam.modalities import Image
 from mlx_beam.server import BeamServer, Served
 
@@ -446,6 +447,59 @@ def test_an_image_request_decodes_as_the_whole_forward(model, front, tok):
     )
     assert [e.token for e in events] == want
     np.testing.assert_allclose([e.logprob for e in events], want_lp, atol=1e-4)
+
+
+@pytest.mark.parametrize("layout", ["no section", "not interleaved"])
+def test_a_trunk_without_the_mrope_layout_refuses_images_and_serves_text(
+    folder, tok, layout
+):
+    """The trunk takes `position_ids` by its signature but has no layout to
+    apply them with: the frontend is refused at load with the reason, an
+    image is a 400, a request with positions is refused before the worker
+    sees it, and text is served."""
+    config = copy.deepcopy(CONFIG)
+    rope = config["text_config"]["rope_parameters"]
+    if layout == "no section":
+        del rope["mrope_section"]
+    else:
+        rope["mrope_interleaved"] = False
+    mx.random.seed(0)
+    trunk = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(config)).eval()
+    modalities.register(provider)
+    try:
+        loaded, reason = modalities.load_frontend(trunk, folder, config, tok)
+    finally:
+        modalities._registered.remove(provider)
+    assert loaded is None
+    assert "position_ids" in reason and "MRoPE" in reason
+    engine = Engine(trunk).start()
+    httpd = BeamServer(
+        Served(engine, tok, "tiny-qwen4", vision_refused=reason), "127.0.0.1", 0
+    )
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(InvalidRequest, match="position ids"):
+            engine.submit(
+                GenerationRequest(
+                    images_core.PROMPT,
+                    positions=mx.array(images_core.POSITIONS),
+                    rope_delta=images_core.DELTA,
+                )
+            )
+        status, _, raw = call(httpd, "GET", "/health")
+        health = json.loads(raw)
+        assert health["vision"] == {"refused": reason}
+        assert health["capabilities"]["vision"] is False and health["alive"]
+        status, _, raw = call(
+            httpd, "POST", "/v1/chat/completions", body_with(png(64, 64), max_tokens=2)
+        )
+        assert status == 400
+        text = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+        status, _, raw = call(httpd, "POST", "/v1/chat/completions", text)
+        assert status == 200, raw
+    finally:
+        httpd.shutdown()
+        engine.stop()
 
 
 @pytest.fixture(scope="module")
