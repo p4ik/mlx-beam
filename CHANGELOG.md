@@ -38,8 +38,16 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   decodes plainly under it), and `--exact-verify kernels` cycles a batch
   only at two rows, where its width check held too (a wider batch decodes
   plainly, with the reason in `/health`).
+- `/health.speculative.image_rows` says whether a row with an image may
+  draft: `{"draft": true, "reason": null}` where image rows draft as
+  before, `false` with the reason for Qwen4 MoE. The field is there only
+  where an image row can be served: the text model takes `position_ids`
+  and its rope parameters name the interleaved MRoPE section it rotates
+  them by (the text models of the Qwen vision checkpoints). A Qwen3 text
+  model without that section has no such field, as any other model.
 - Qwen4 MoE checkpoints (`model_type` `qwen4_moe`, for example
-  Qwen4-35B-A3B and its MLX conversions) are served as text.
+  Qwen4-35B-A3B and its MLX conversions) are served, text and, with
+  `mlx-beam[vision]`, images.
   - The family ships its tokenizer and its prompt format as Python inside
     the checkpoint. mlx-beam never runs that code, with
     `--trust-remote-code` neither (the flag is reported as without effect):
@@ -81,11 +89,32 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     names a parameter twice goes back as text (the family's parser keeps
     the last value). An answer that ends at either of the two stop ids is
     complete.
+  - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
+    format writes one vision-start, image-pad and vision-end per image
+    part, and the pad grows to the image's token count; the pixels come
+    from the image processor transformers ships for the checkpoint's
+    `preprocessor_config.json` (Qwen2-VL's). The processor code the
+    checkpoint ships is never loaded, with `--trust-remote-code` neither.
+    Every token rotates at its time, height and width position (MRoPE) in
+    the attention, in the sparse indexer's query and in its key blocks,
+    each block at the position of its first token; the n-gram embedding
+    reads the image placeholder's own id there, as the reference does.
+    The format puts tool results into the order of their calls; an image
+    in a tool result moves with its result, also when a client sends the
+    results in another order. With speculative decoding an image row of
+    this family decodes without drafts (a draft head's positions for it
+    are not proven), and `/health.speculative.image_rows` says so.
+    Video and audio parts are a 400. `/health.vision` names the tower
+    family `qwen3_vl`, `positions: mrope`, the vendored commit and the
+    processor (`source: transformers`, its class and backend). A
+    checkpoint whose rope parameters name no interleaved MRoPE section
+    serves text only: the vision package is refused at load, and
+    `/health.vision.refused` says why. A prompt
+    built outside the chat API whose image ends fewer than four tokens
+    before its end is refused: the decode reads those tokens at their
+    index plus the delta.
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
-    and `--draft-model bundled` (the head's form is not built). An image
-    is a 400 that names the family's reason, and `/health.vision.refused`
-    says it, with `mlx-beam[vision]` installed or not; neither the
-    checkpoint's processor nor its tokenizer is loaded.
+    and `--draft-model bundled` (the head's form is not built).
     `--prompt-cache-dir` writes nothing of this model.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
@@ -106,7 +135,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     embedding holds (the hash's constants alone), and the passes, rows,
     reads, bytes and read errors so far.
   - Checked on tiny random-weight models and a small vocabulary in the
-    checkpoint's file formats.
+    checkpoint's file formats; with images also against transformers' own
+    Qwen4 MoE classes on the same weights, where torch and a transformers
+    that has the family are installed.
 - `/health.prompt_cache.persistent.unsupported_classes` names the cache
   classes of the loaded model that `--prompt-cache-dir` does not write.
   When there is one, the start logs a warning; until now only the save at
@@ -243,6 +274,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   backend it could end the test process with a segmentation fault.
 
 ### Fixed
+- An image sent to a server that refused its vision provider for the
+  model (`/health.vision.refused`) was a 400 that asked for the `vision`
+  extra, though the extra was installed. The 400 names the reason the
+  provider was refused, on chat completions, Messages (with
+  `count_tokens`) and Responses; on chat completions and Responses its
+  code is `unsupported` (it was `extra_not_installed`).
 - A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
   parser `muse_spark` failed at load: the tree had no parser of that name
   (mlx-lm 0.32.2 and later write the name into a conversion). It loads,

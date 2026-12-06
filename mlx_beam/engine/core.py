@@ -38,7 +38,13 @@ from mlx_beam.engine.prefix import (
     snapshot_window,
     window_layers,
 )
-from mlx_beam.engine.priming import PrimingPromptBatch, image_capabilities
+from mlx_beam.engine.priming import (
+    PrimingPromptBatch,
+    image_capabilities,
+    mrope_layout,
+    positions_before,
+    rotates_by_positions,
+)
 from mlx_beam.engine.proposer import check_head, trunk
 from mlx_beam.engine.request import (
     GenerationRequest,
@@ -71,6 +77,12 @@ logger = logging.getLogger(__name__)
 # round while something else may free memory.
 STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
+
+# An image row of a trunk that reads positions ahead of a call (Qwen4's key
+# blocks) decodes without drafts until a head's positions for it are proven.
+IMAGE_ROWS_PLAIN = (
+    "a draft head's positions for an image row of this model are not proven"
+)
 
 
 class EngineDead(RuntimeError):
@@ -211,6 +223,10 @@ class Engine:
         # What the trunk takes of an image request; checked at submit so a
         # frontend the model cannot serve is a 400, not a dead worker.
         self.image_capabilities = image_capabilities(model)
+        self._positions_before = positions_before(model)
+        # Image rows exist only where the trunk has the layout to rotate them.
+        takes = self.image_capabilities["position_ids"]
+        self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
         if proposer is not None:
             if max_draft_tokens < 1:
@@ -507,10 +523,27 @@ class Engine:
             request.positions is not None
             and not self.image_capabilities["position_ids"]
         ):
-            raise InvalidRequest(
-                "this model takes no position ids; the frontend's multimodal "
-                "positions cannot be applied"
+            why = (
+                "this model's rope parameters name no interleaved MRoPE section"
+                if mrope_layout(self.model) is False
+                else "this model takes no position ids"
             )
+            raise InvalidRequest(
+                f"{why}; the frontend's multimodal positions cannot be applied"
+            )
+        if request.positions is not None and self._positions_before:
+            # The decode reads the key blocks of the prompt's last tokens at
+            # their index plus the delta (the trunk's `rope_offset`).
+            n = len(request.tokens)
+            k = min(self._positions_before + 1, n)
+            tail = mx.array(request.positions)[:, n - k :]
+            if not mx.all(tail == mx.arange(n - k, n) + request.rope_delta).item():
+                raise InvalidRequest(
+                    f"the prompt's last {k} tokens must sit at their index plus "
+                    "rope_delta: this model's decode reads their positions that "
+                    f"way, so an image must end {k} tokens or more before the "
+                    "prompt does"
+                )
         p = request.sampling
         # These raise inside the sampler, i.e. inside the worker.
         if not 0.0 <= p.xtc_probability <= 1.0 or not 0.0 <= p.xtc_threshold <= 0.5:
@@ -575,8 +608,22 @@ class Engine:
         skipped over. A row that may not commits one token of the block."""
         if uid not in self._spec_coupling:
             return False
+        if self._positions_before and uid in self._positions:
+            return False  # see IMAGE_ROWS_PLAIN
         thinking = self._budgets.get(uid)
         return thinking is None or thinking.stable_for(tokens)
+
+    def _speculative_health(self) -> dict:
+        out = dict(self.speculator.describe())
+        # Whether a row with image positions may draft; only a trunk that
+        # can rotate by such positions has rows the rule decides on.
+        if self._image_rows:
+            out["image_rows"] = (
+                {"draft": False, "reason": IMAGE_ROWS_PLAIN}
+                if self._positions_before
+                else {"draft": True, "reason": None}
+            )
+        return out
 
     def _death_message(self) -> str:
         if self._error is not None:
@@ -650,7 +697,7 @@ class Engine:
             "sampling": self._samplers.describe(),
             # None: no proposer configured, every row decodes plainly.
             "speculative": (
-                self.speculator.describe() if self.speculator is not None else None
+                self._speculative_health() if self.speculator is not None else None
             ),
             # None: every weight is in memory.
             "streamed": (

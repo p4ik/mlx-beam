@@ -121,6 +121,8 @@ def load_frontend(
     provider was refused, why - the health carries it. No provider at all:
     (None, None), the core stays text-only and says so. A provider that
     states its needs up front is refused before its tower is read."""
+    from mlx_beam.engine.priming import mrope_layout
+
     reason = None
     for provider in providers():
         name = getattr(provider, "__name__", str(provider))
@@ -154,6 +156,11 @@ def load_frontend(
                 f"{name} needs {', '.join(missing)} of the text model, "
                 f"which {type(model).__name__} does not take"
             )
+            if "position_ids" in missing and mrope_layout(model) is False:
+                reason += (
+                    " (its rope parameters name no interleaved MRoPE section, "
+                    "so it rotates by one position per token)"
+                )
             logger.warning("modality provider refused: %s", reason)
             continue
         logger.info("modality: %s", frontend.describe())

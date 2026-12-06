@@ -635,7 +635,8 @@ def _settings_digest(frontend) -> str:
             else vars(config)
         )
     else:
-        processor = getattr(
+        # The frontend's own when it has one (a prompt the engine renders).
+        processor = getattr(frontend, "image_processor", None) or getattr(
             getattr(frontend, "processor", None), "image_processor", None
         )
         if processor is None or not hasattr(processor, "to_dict"):

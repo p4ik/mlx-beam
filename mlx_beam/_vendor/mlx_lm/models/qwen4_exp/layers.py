@@ -1,7 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -10,6 +10,11 @@ from mlx_beam._vendor.mlx_lm.kernels import sparse_attention
 from mlx_beam._vendor.mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_beam._vendor.mlx_lm.layers.moe import SwitchGLU
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
+from mlx_beam._vendor.mlx_lm.models.mrope import (
+    apply_mrope,
+    interleaved_selector,
+    mrope_section_of,
+)
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
 
 __all__ = [
@@ -20,11 +25,28 @@ __all__ = [
     "MLP",
     "NGramEmbedding",
     "PLELayer",
+    "Positions",
     "QSAIndexer",
     "RMSNorm",
     "RMSNormGated",
     "SparseMoeBlock",
 ]
+
+
+class Positions(NamedTuple):
+    """A call's rotary positions when they are not the token indices (MRoPE,
+    VENDORED.md): `ids` (3, B, L) with `before` (3, B, r - 1), the positions
+    of the tokens ahead of the call where an open key block starts; or
+    `shift` (B,), added to every index."""
+
+    ids: mx.array | None = None
+    before: mx.array | None = None
+    shift: mx.array | None = None
+
+
+def _mrope_selector(args: TextArgs, rope: nn.RoPE) -> mx.array | None:
+    section = mrope_section_of(args.rope_parameters)
+    return interleaved_selector(section, rope.dims // 2) if section else None
 
 # splitmix64 and n-gram hash constants.
 _MASK64 = (1 << 64) - 1
@@ -190,9 +212,14 @@ class QSAIndexer(nn.Module):
         self.block_rope = nn.RoPE(
             rotary_dim, base=args.rope_theta, scale=self.compress_ratio
         )
+        self._mrope_selector = _mrope_selector(args, self.rope)
 
     def _update_cache(
-        self, raw_k: mx.array, cache: Any, pad: mx.array | None
+        self,
+        raw_k: mx.array,
+        cache: Any,
+        pad: mx.array | None,
+        positions: Positions | None = None,
     ) -> mx.array:
         """Add the raw keys to the cache and return all of them. The values buffer
         holds the key of each complete block at the block's last row; no other row is
@@ -213,14 +240,26 @@ class QSAIndexer(nn.Module):
         B, m, d = rows.shape
         windows = mx.as_strided(rows, (B, S, r, d), (m * d, d, d, 1))
         pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
-        # Row t gets RoPE at t - pad - (r - 1): the first token of a block ending at t.
-        offset = start if pad is None else start - pad
-        block_keys = self.rope(self.k_layernorm(pooled), offset=offset)
+        block_keys = self.k_layernorm(pooled)
+        if positions is None or positions.ids is None:
+            # Row t gets RoPE at t - pad - (r - 1): the first token of a block ending at t.
+            offset = start if pad is None else start - pad
+            if positions is not None:
+                offset = offset + positions.shift
+            block_keys = self.rope(block_keys, offset=offset)
+        else:
+            at = mx.concatenate([positions.before, positions.ids], axis=-1)[..., :S]
+            block_keys = apply_mrope(
+                block_keys[:, None], at, self.rope, self._mrope_selector
+            )[:, 0]
         cache.values[..., n - S : n, :] = block_keys[:, None]
         return keys
 
     def __call__(
-        self, x: mx.array, cache: Any | None = None
+        self,
+        x: mx.array,
+        cache: Any | None = None,
+        positions: Positions | None = None,
     ) -> tuple[mx.array, mx.array] | None:
         """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
         picked blocks, then the query's own partial block. None when all keys fit in
@@ -237,7 +276,7 @@ class QSAIndexer(nn.Module):
         # With left padding, each row's blocks start at its first real token.
         pad = getattr(cache, "left_padding", None)
         if cache is not None:
-            raw_k = self._update_cache(raw_k, cache, pad)
+            raw_k = self._update_cache(raw_k, cache, pad, positions)
         kv_len = raw_k.shape[1]
 
         # Every visible token fits in the budget: the causal mask is enough.
@@ -248,7 +287,22 @@ class QSAIndexer(nn.Module):
         if cache is None:
             blocks = raw_k[:, : n_blocks * r].reshape(B, n_blocks, r, self.head_dim)
             block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-            block_keys = self.block_rope(self.k_layernorm(block_keys))
+            block_keys = self.k_layernorm(block_keys)
+            if positions is None:
+                block_keys = self.block_rope(block_keys)
+            elif positions.ids is None:
+                # Block n at n * r plus the row's shift, as the cached path puts it.
+                at = mx.arange(n_blocks) * r + mx.array(positions.shift).reshape(-1, 1)
+                at = mx.broadcast_to(at, (B, n_blocks)).reshape(-1)
+                block_keys = self.rope(
+                    block_keys.reshape(B * n_blocks, 1, -1), offset=at
+                ).reshape(B, n_blocks, -1)
+            else:
+                # Block n at the position of its first token.
+                at = positions.ids[..., : n_blocks * r : r]
+                block_keys = apply_mrope(
+                    block_keys[:, None], at, self.rope, self._mrope_selector
+                )[:, 0]
         elif pad is None:
             block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
         else:
@@ -258,7 +312,13 @@ class QSAIndexer(nn.Module):
             block_keys = mx.take_along_axis(cache.values[:, 0], ends, axis=1)
 
         q = self.q_layernorm(q).transpose(0, 2, 1, 3)
-        q = self.rope(q, offset=offset).astype(mx.float32)
+        if positions is None:
+            q = self.rope(q, offset=offset)
+        elif positions.ids is None:
+            q = self.rope(q, offset=offset + positions.shift)
+        else:
+            q = apply_mrope(q, positions.ids, self.rope, self._mrope_selector)
+        q = q.astype(mx.float32)
 
         # Only blocks fully in the query's past; positions exclude the padding.
         if isinstance(offset, int):
@@ -334,6 +394,7 @@ class Attention(nn.Module):
         self.rope = nn.RoPE(
             int(args.head_dim * args.partial_rotary_factor), base=args.rope_theta
         )
+        self._mrope_selector = _mrope_selector(args, self.rope)
         self.indexer = QSAIndexer(args)
         self.sparse_attention = args.sparse_attention
         self.sparse_prefill_min_context = args.sparse_prefill_min_context
@@ -344,6 +405,7 @@ class Attention(nn.Module):
         x: mx.array,
         mask: mx.array | str | None = None,
         cache: Any | None = None,
+        positions: Positions | None = None,
     ) -> mx.array:
         B, S, _ = x.shape
         # `cache` holds the attention keys and values, then the indexer keys.
@@ -360,12 +422,19 @@ class Attention(nn.Module):
         )
         v = self.v_proj(x).reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
+        if positions is None:
+            q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
+        elif positions.ids is None:
+            offset = offset + positions.shift
+            q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
+        else:
+            q = apply_mrope(q, positions.ids, self.rope, self._mrope_selector)
+            k = apply_mrope(k, positions.ids, self.rope, self._mrope_selector)
 
         if kv_cache is not None:
             k, v = kv_cache.update_and_fetch(k, v)
 
-        selection = self.indexer(x, idx_cache)
+        selection = self.indexer(x, idx_cache, positions)
         # A hand-built quantized cache gives (packed keys, scales, biases) and uses
         # the masked path (quantized SDPA).
         quantized = hasattr(kv_cache, "bits")
@@ -740,6 +809,7 @@ class DecoderLayer(nn.Module):
         conv_mask: mx.array | None,
         cache: Any | None,
         ids: mx.array,
+        positions: Positions | None = None,
     ) -> mx.array:
         if self.ple is not None:
             h = h + self.ple(h, ids, cache, mask=conv_mask)
@@ -748,7 +818,7 @@ class DecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             x = self.linear_attn(x, conv_mask, cache)
         else:
-            x = self.self_attn(x, mask, cache)
+            x = self.self_attn(x, mask, cache, positions)
         h = _inject(h, x, inject)
 
         x, inject = self.mlp_hyper_connection(h)

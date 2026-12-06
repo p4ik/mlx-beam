@@ -46,13 +46,47 @@ def image_capabilities(model) -> dict[str, bool]:
     multimodal positions, Qwen's MRoPE) and `block_mask` (an image's
     tokens attending both ways within their block, Gemma 4's encoder-free
     models - the trunk takes `block_ids`). Read from the signature, not
-    the config: a text model that lacks one cannot serve that frontend,
-    and the engine refuses the request before the worker sees it."""
+    the config, and for `position_ids` from the layout the trunk states
+    (`mrope_layout`): a text model that lacks one cannot serve that
+    frontend, and the engine refuses the request before the worker sees it."""
     try:
         inner, _, _ = trunk(model)
     except ValueError:
         return {name: False for name in IMAGE_NEEDS}
-    return {name: _inner_takes(inner, kw) for name, kw in IMAGE_NEEDS.items()}
+    can = {name: _inner_takes(inner, kw) for name, kw in IMAGE_NEEDS.items()}
+    can["position_ids"] = can["position_ids"] and mrope_layout(model) is not False
+    return can
+
+
+def mrope_layout(model) -> bool | None:
+    """Whether the trunk has the interleaved MRoPE layout that explicit
+    positions need, as it states it (`mrope`); None when it does not say."""
+    try:
+        inner, _, _ = trunk(model)
+    except ValueError:
+        return None
+    return getattr(inner, "mrope", None)
+
+
+def rotates_by_positions(model) -> bool:
+    """Whether a layer of the trunk holds the interleaved MRoPE selector
+    that explicit positions rotate by (`models/mrope.py`): without one no
+    image row can be served, whatever the signature takes."""
+    try:
+        inner, _, _ = trunk(model)
+    except ValueError:
+        return False
+    return any(getattr(m, "_mrope_selector", None) is not None for m in inner.modules())
+
+
+def positions_before(model) -> int:
+    """How many tokens ahead of a call the trunk reads the positions of
+    (`positions_before` on the trunk; 0 for a trunk without it)."""
+    try:
+        inner, _, _ = trunk(model)
+    except ValueError:
+        return 0
+    return getattr(inner, "positions_before", 0)
 
 
 class PrimingPromptBatch(PromptProcessingBatch):
@@ -85,6 +119,12 @@ class PrimingPromptBatch(PromptProcessingBatch):
         self._hook_kw = _inner_takes(self._inner, "layer_hook")
         self._positions_kw = _inner_takes(self._inner, "position_ids")
         self._blocks_kw = _inner_takes(self._inner, "block_ids")
+        # Positions the trunk reads ahead of a call: where a key block that
+        # the call closes began (Qwen4's sparse attention).
+        self._before = getattr(self._inner, "positions_before", 0)
+        # A trunk that hashes its ids (Qwen4's n-gram layer) reads the
+        # placeholder's own id at an image's positions.
+        self._placeholder_ids = getattr(self._inner, "image_placeholder_ids", False)
         super().__init__(model, *args, **kwargs)
 
     @property
@@ -114,20 +154,23 @@ class PrimingPromptBatch(PromptProcessingBatch):
         return h
 
     def _positions(self, starts: list[int], done: int, n: int):
-        """The chunk's positions (3, B, n) when a row carries multimodal
-        positions, every other row at its indices; None when no row does."""
+        """The chunk's positions (3, B, before + n) when a row carries
+        multimodal positions, every other row at its indices; None when no
+        row does. The `before` the trunk reads ahead of the chunk come
+        first; a row's place before its first token holds 0, read by no
+        key block."""
         given = [self.positions_of(uid) for uid in self.uids]
         if all(g is None for g in given):
             return None
         rows = []
         for i, g in enumerate(given):
-            lo = starts[i] + done
+            lo = starts[i] + done - self._before
             if g is None:
-                rows.append(
-                    mx.tile(mx.arange(lo, lo + n, dtype=mx.int32)[None], (3, 1))
-                )
+                row = mx.tile(mx.arange(lo, lo + self._before + n)[None], (3, 1))
+                rows.append(mx.maximum(row, 0).astype(mx.int32))
             else:
-                rows.append(g[:, lo : lo + n].astype(mx.int32))
+                row = g[:, max(lo, 0) : lo + self._before + n].astype(mx.int32)
+                rows.append(mx.pad(row, [(0, 0), (max(-lo, 0), 0)]))
         return mx.stack(rows, axis=1)
 
     def block_widths(self, width: int, rows=None) -> tuple[int, int, dict[int, int]]:
@@ -253,9 +296,10 @@ class PrimingPromptBatch(PromptProcessingBatch):
                 # per position beside them (Gemma's per-layer inputs); the
                 # image positions read the pad id there, as the reference
                 # implementations do.
-                ids = mx.array(chunk)
-                for i, a, b, _, _ in overlaps:
-                    ids[i, a:b] = 0
+                if not self._placeholder_ids:
+                    ids = mx.array(chunk)
+                    for i, a, b, _, _ in overlaps:
+                        ids[i, a:b] = 0
                 if not self._embeds_kw:
                     raise ValueError(
                         f"{type(self.model).__name__} takes no input embeddings; "

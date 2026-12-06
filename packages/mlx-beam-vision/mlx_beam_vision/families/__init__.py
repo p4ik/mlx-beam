@@ -35,6 +35,9 @@ FAMILIES: dict[str, str] = {
     "qwen3_vl_moe": "qwen3_vl",
     "qwen3_5": "qwen3_vl",
     "qwen3_5_moe": "qwen3_vl",
+    # Qwen4 MoE carries the Qwen3-VL tower and positions; the engine renders
+    # its prompt (frontend.NativePrompt).
+    "qwen4_moe": "qwen3_vl",
     "mistral3": "mistral3",
     "gemma4": "gemma4",
     "gemma4_unified": "gemma4_unified",
@@ -44,12 +47,7 @@ FAMILIES: dict[str, str] = {
 
 # Model types with images this package knows and does not serve, and why;
 # the reason reaches /health.vision.refused instead of a wrong tower.
-UNSERVED: dict[str, str] = {
-    "qwen4_moe": (
-        "the tower and the processor of this family are not built yet; "
-        "the checkpoint is served as text only"
-    ),
-}
+UNSERVED: dict[str, str] = {}
 
 
 def module_for(family: str) -> ModuleType:

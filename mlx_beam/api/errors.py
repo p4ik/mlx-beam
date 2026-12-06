@@ -53,7 +53,7 @@ def no_vision(refused: str | None = None) -> ApiError:
     tower the text trunk can take; this server has no such frontend -
     the package is missing, or the checkpoint brings no tower, or the
     provider was refused, and /health.vision says which. `refused`: the
-    reason itself, where the model's family is it (a tower not built)."""
+    reason the provider was refused, when there is one."""
     if refused:
         return ApiError(
             f"image input is not served for this model: {refused}",

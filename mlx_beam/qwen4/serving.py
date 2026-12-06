@@ -8,17 +8,11 @@ from __future__ import annotations
 import os
 from functools import partial
 
-from mlx_beam.qwen4 import vocabulary
+from mlx_beam.qwen4 import chat, vocabulary
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
 # The key the tokenizer loader takes this module's `load_wrapper` under.
 LOADER_KEY = "native_loader"
-
-# Why an image is refused for this family, in the 400 and in /health.vision.
-IMAGES_REFUSED = (
-    "the tower and the processor of the Qwen4 MoE family are not built yet; "
-    "the checkpoint is served as text only"
-)
 
 # Content parts whose placeholder a processor must expand to the features'
 # length; rendered as they are, the prompt would hold one pad token each.
@@ -58,16 +52,7 @@ class ServedTokenizer(Qwen4Tokenizer):
         **kwargs,
     ):
         conversation = list(conversation)
-        for message in conversation:
-            content = message.get("content") if isinstance(message, dict) else None
-            for part in content if isinstance(content, list) else ():
-                kind = part.get("type") if isinstance(part, dict) else None
-                if kind in MEDIA_PARTS:
-                    raise ValueError(
-                        f"a content part of type {kind!r} cannot be rendered: "
-                        "this renderer is text only and nothing expands the "
-                        "part's placeholder"
-                    )
+        _refuse_media(conversation, (), "this renderer is text only")
         # A Jinja template ignores a variable it does not read, and a request
         # may carry any; the base would warn on every render.
         output = {k: kwargs[k] for k in _OUTPUT_ARGUMENTS if k in kwargs}
@@ -81,6 +66,70 @@ class ServedTokenizer(Qwen4Tokenizer):
             preserve_thinking=preserve_thinking,
             **output,
         )
+
+    def encode_with_images(
+        self,
+        conversation,
+        tools=None,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        preserve_thinking: bool | None = True,
+        **kwargs,
+    ) -> list[int]:
+        """The ids of `conversation` with one vision-start, image-pad and
+        vision-end per `{"type": "image"}` part, the pads in `image_order`;
+        a video or audio part raises `ValueError`."""
+        conversation = list(conversation)
+        _refuse_media(conversation, ("image",), "only images are served")
+        return super().apply_chat_template(
+            conversation,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=True,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+        )
+
+    def image_order(
+        self, conversation, preserve_thinking: bool | None = True, **kwargs
+    ) -> list[int]:
+        """Each `{"type": "image"}` part's index in `conversation`, in the
+        order `encode_with_images` writes their pads: the format puts each
+        run of tool results into the order of its calls."""
+        tagged, n = [], 0
+        for message in conversation:
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image":
+                        part = {**part, "index": n}
+                        n += 1
+                    parts.append(part)
+                message = {**message, "content": parts}
+            tagged.append(message)
+        rendered = chat.normalize_messages(tagged, preserve_thinking=preserve_thinking)
+        return [
+            part["index"]
+            for message in rendered
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") == "image"
+        ]
+
+
+def _refuse_media(conversation, allowed: tuple[str, ...], why: str) -> None:
+    for message in conversation:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in MEDIA_PARTS and kind not in allowed:
+                raise ValueError(
+                    f"a content part of type {kind!r} cannot be rendered: {why}, "
+                    "and nothing expands the part's placeholder"
+                )
 
 
 def parse_tool_call(text: str, tools=None):

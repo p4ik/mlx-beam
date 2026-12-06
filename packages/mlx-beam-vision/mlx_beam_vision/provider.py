@@ -11,9 +11,12 @@ from pathlib import Path
 from mlx_beam_vision import families
 from mlx_beam_vision.families import FAMILIES, UNSERVED
 from mlx_beam_vision.frontend import (
+    NativePrompt,
     VisionFrontend,
+    load_image_processor,
     load_processor,
     mistral_common_backend,
+    native_encoder,
 )
 
 logger = logging.getLogger("beam.vision")
@@ -62,5 +65,11 @@ def load(model, model_path, config: dict, tokenizer, *, trust_remote_code=False)
     backend = mistral_common_backend(tokenizer)
     if backend is not None:
         return VisionFrontend(None, tower, family, renderer=backend)
+    if native_encoder(tokenizer) is not None:
+        # The engine renders the prompt: no processor, tokenizer or code of
+        # the checkpoint is loaded, with remote code allowed or not.
+        image_processor, info = load_image_processor(Path(model_path), tower)
+        native = NativePrompt(tokenizer, image_processor, config)
+        return VisionFrontend(None, tower, family, processor_info=info, native=native)
     processor, info = load_processor(Path(model_path), config, trust_remote_code)
     return VisionFrontend(processor, tower, family, processor_info=info)

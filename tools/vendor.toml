@@ -64,6 +64,8 @@ modified = [
   "models/qwen3_vl/model.py",
   "models/qwen4_exp/checkpoint.py",
   "models/qwen4_exp/config.py",
+  "models/qwen4_exp/layers.py",
+  "models/qwen4_exp/model.py",
   "tool_parsers/qwen3_coder.py",
   "tool_parsers/mistral.py",
 ]

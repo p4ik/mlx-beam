@@ -16,6 +16,7 @@ see `mlx_beam_vision/_vendor/VENDORED.md`):
 | Family | Models | Notes |
 |---|---|---|
 | `qwen3_vl` | Qwen3-VL, Qwen3.5, Qwen3.8 | DeepStack applied: the tower's intermediate features are added after the text model's first layers; the text model's multimodal positions (MRoPE: time, height, width per image token) are built from the processor's grids and applied through prefill, cache and decoding |
+| `qwen3_vl` | Qwen4 MoE | the same tower, no DeepStack. The checkpoint's processor and tokenizer are Python files that never run: the engine's own format writes one vision-start, image-pad, vision-end per image, the pad grows to the image's tokens, and the pixels come from transformers' Qwen2-VL image processor as `preprocessor_config.json` names it. The positions also reach the sparse indexer's query and its key blocks, and the n-gram embedding reads the placeholder's id at the image, as the reference does. The format puts tool results into call order, and an image in a result moves with it |
 | `mistral3` | Mistral Small 3.x (Pixtral tower) | the image's rows are separate spans (`[IMG_BREAK]` between them) |
 | `gemma4` | Gemma 4 E2B, E4B | image only; audio is not served yet |
 | `gemma4_unified` | Gemma 4 12B and up | encoder-free: the checkpoint's own patch embedder (after transformers' `Gemma4UnifiedVisionEmbedder`, no mlx-vlm part) in place of a tower; an image's tokens attend to each other both ways in the text model's sliding layers, which the engine's prefill masks and keeps in one call |

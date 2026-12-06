@@ -257,7 +257,8 @@ def _normalise_messages(
     given, image parts are decoded into it and the content stays a list of
     parts (`{"type": "image"}` in place), which is what a vision template
     renders; without it, an image is refused with the extra that serves
-    it, or with `images_refused` when the model's family is the reason."""
+    it, or with `images_refused`, why the server refused its vision
+    provider for this model."""
     if not isinstance(messages, list) or not messages:
         raise ApiError("messages must be a non-empty list", param="messages")
     out = []
