@@ -1,0 +1,325 @@
+"""The Qwen4 MoE family (`model_type` qwen4_moe, package qwen4_exp): its
+checkpoint layouts through the model's sanitize, and a checkpoint packed
+per module, in the layout the converted checkpoints have, through the
+loader."""
+
+import copy
+import json
+import math
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+from mlx.utils import tree_flatten
+
+from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE
+from tests.test_layout import QWEN4_EXP
+
+TABLE = "layers.1.ple.ple_embedding.ngram_embedding."
+# (prefix, norms stored as `w` for a `1 + w` scale, name of a table shard)
+LAYOUTS = {
+    "hf": ("model.language_model.", True, "shard_"),
+    "mlx-vlm": ("language_model.model.", True, "shards."),
+    "tensorfold": ("language_model.model.", False, "shard_"),
+    "mlx-lm": ("model.", False, "shards."),
+}
+# The converted checkpoint's config: the family name on top, the text model
+# with widths every packing below divides.
+MOE = dict(
+    model_type="qwen4_moe",
+    eos_token_id=[2, 1],
+    tie_word_embeddings=False,
+    language_model_only=False,
+    image_token_id=60,
+    vision_config=dict(depth=1, hidden_size=32, patch_size=16),
+    text_config=dict(
+        model_type="qwen4_moe_text",
+        hidden_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        rope_parameters=dict(
+            mrope_interleaved=True,
+            mrope_section=[11, 11, 10],
+            partial_rotary_factor=0.25,
+            rope_theta=10000000,
+            type="default",
+        ),
+        eos_token_id=1,
+        full_attention_interval=4,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+        output_gate_type="sigmoid",
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=128,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        hc_count=4,
+        hc_lowrank=64,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=101,
+        ple_embed_dim=256,
+        ple_conv_kernel_size=4,
+        ple_layer_ids=[2],
+        split_ngram_parts=8,
+        mtp=dict(num_hidden_layers=1, layer_types=["full_attention"]),
+    ),
+)
+PROMPT = [5, 9, 2, 33, 60, 17, 4, 4, 21, 8, 13, 40]
+
+
+def tiny(config=QWEN4_EXP, seed=0):
+    mx.random.seed(seed)
+    model = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(config))
+    mx.eval(model.parameters())
+    return model
+
+
+def packed(model, *args, **kwargs):
+    ref = copy.deepcopy(model)
+    nn.quantize(ref, *args, **kwargs)
+    mx.eval(ref.parameters())
+    return ref
+
+
+def flat(model):
+    return dict(tree_flatten(model.parameters()))
+
+
+def differing(got, want):
+    return [k for k, v in want.items() if not mx.array_equal(got[k], v)]
+
+
+def as_checkpoint(
+    model, prefix, folded, shard, *, shards=4, scale=2.0, filler=False
+) -> dict:
+    """The model's weights under a checkpoint's names: the block inject of
+    a layer apart from its mix down, the n-gram tables as equal row shards
+    with padding rows, and the table's scale as a tensor of its own."""
+    rank = model.args.text.hc_lowrank
+    ckpt = {}
+    for k, v in flat(model).items():
+        if folded and k.endswith(_FOLD_ONE):
+            v = v - 1
+        ckpt[k.replace("model.", prefix, 1)] = v
+    for k in [k for k in ckpt if k.endswith("input_mix_weight_down.weight")]:
+        p = k[: -len("weight")]
+        inject = p.replace("input_mix_weight_down", "block_inject_weight")
+        # The mixer after the last layer has no inject rows.
+        if ckpt[k].shape[0] == rank:
+            continue
+        for name in ("weight", "scales", "biases"):
+            if p + name in ckpt:
+                v = ckpt.pop(p + name)
+                ckpt[p + name], ckpt[inject + name] = v[:rank], v[rank:]
+    p = prefix + TABLE
+    heads = len(model.model.layers[1].ple.ple_embedding.ngram_embedding)
+    ckpt[p + "weight_scale"] = mx.array([scale])
+    for name in ("weight", "scales", "biases"):
+        if f"{p}0.{name}" not in ckpt:
+            continue
+        table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(heads)])
+        floating = mx.issubdtype(table.dtype, mx.floating)
+        if floating:
+            table = table / scale
+        pad = (math.ceil(table.shape[0] / 128) * 128 - table.shape[0], table.shape[1])
+        if not filler:
+            rows = mx.zeros(pad, dtype=table.dtype)
+        elif floating:
+            rows = mx.random.normal(pad).astype(table.dtype)
+        else:
+            rows = mx.random.randint(1, 1 << 30, pad).astype(table.dtype)
+        table = mx.concatenate([table, rows])
+        for i, part in enumerate(mx.split(table, shards)):
+            ckpt[f"{p}{shard}{i}.{name}"] = part
+    return ckpt
+
+
+@pytest.mark.parametrize("prefix, folded, shard", LAYOUTS.values(), ids=list(LAYOUTS))
+def test_each_checkpoint_layout_sanitizes_to_the_model_s_weights(prefix, folded, shard):
+    ref = packed(
+        tiny(),
+        32,
+        4,
+        class_predicate=lambda _, m: hasattr(m, "to_quantized")
+        and m.weight.shape[-1] % 32 == 0,
+    )
+    weights = flat(ref)
+    assert set(ref.sanitize(weights)) == set(weights)
+    out = ref.sanitize(as_checkpoint(ref, prefix, folded, shard))
+    assert set(out) == set(weights)
+    assert differing(out, weights) == []
+
+
+def test_the_family_name_resolves_to_the_package():
+    assert utils.MODEL_REMAPPING.get("qwen4_moe") == "qwen4_exp"
+    model_class, args_class = utils._get_classes({"model_type": "qwen4_moe"})
+    assert model_class is qwen4_exp.Model and args_class is qwen4_exp.ModelArgs
+
+
+def test_a_config_as_transformers_saves_it_reads_as_the_package_s():
+    kinds = ["linear_attention"] * 3
+    text = {**QWEN4_EXP["text_config"], "layer_types": kinds + ["indexed_attention"]}
+    moe = qwen4_exp.ModelArgs.from_dict(
+        {"model_type": "qwen4_moe", "text_config": text}
+    )
+    assert moe.text.layer_types == kinds + ["full_attention"]
+
+
+def test_experts_stored_one_by_one_are_stacked():
+    model = tiny()
+    weights = flat(model)
+    ckpt = as_checkpoint(model, "model.language_model.", True, "shard_")
+    for k in [k for k in ckpt if ".switch_mlp." in k]:
+        base, proj = k[: -len(".weight")].split(".switch_mlp.")
+        for e, w in enumerate(ckpt.pop(k)):
+            ckpt[f"{base}.experts.{e}.{proj}.weight"] = w
+    out = model.sanitize(ckpt)
+    assert set(out) == set(weights)
+    assert differing(out, weights) == []
+
+
+def test_an_fp8_weight_takes_its_block_scales():
+    model = tiny()
+    weights = flat(model)
+    mixer = "model.hyper_connection_mixer.input_mix_weight_"
+    ckpt, want = dict(weights), {}
+    # 256 x 16 and 16 x 256: two blocks of 128 down, two across.
+    for k in (mixer + "up.weight", mixer + "down.weight"):
+        m, n = weights[k].shape
+        scale = mx.random.uniform(0.5, 2.0, (math.ceil(m / 128), math.ceil(n / 128)))
+        ckpt[k] = mx.to_fp8(weights[k])
+        ckpt[k + "_scale_inv"] = scale
+        each = mx.repeat(mx.repeat(scale, 128, axis=0), 128, axis=1)[:m, :n]
+        want[k] = (mx.from_fp8(ckpt[k], dtype=mx.bfloat16) * each).astype(mx.bfloat16)
+    out = model.sanitize(ckpt)
+    assert set(out) == set(weights)
+    assert differing(out, {**weights, **want}) == []
+    assert all(out[k].dtype == mx.bfloat16 for k in want)
+
+
+def test_an_fp8_table_takes_the_table_s_scale():
+    model = tiny()
+    weights = flat(model)
+    ckpt, want = dict(weights), {}
+    ckpt[f"model.{TABLE}weight_scale"] = mx.array([0.5])
+    for k in [k for k in weights if k.startswith(f"model.{TABLE}")]:
+        ckpt[k] = mx.to_fp8(weights[k])
+        want[k] = mx.from_fp8(ckpt[k], dtype=mx.float32) * 0.5
+    out = model.sanitize(ckpt)
+    assert set(out) == set(weights)
+    assert len(want) == 4 and differing(out, {**weights, **want}) == []
+
+
+def test_the_tower_and_the_head_are_dropped_under_either_prefix():
+    model = tiny()
+    weights = flat(model)
+    prefixes = ("vision_tower.", "model.vision_tower.", "visual.", "model.visual.")
+    extra = {f"{p}blocks.0.norm1.weight": mx.ones(4) for p in prefixes}
+    extra |= {f"{p}fc_hidden.weight": mx.ones((4, 4)) for p in ("mtp.", "model.mtp.")}
+    assert set(model.sanitize({**weights, **extra})) == set(weights)
+
+
+def packing(path, module):
+    """Bits and group size by the kind of module, as a mixed-precision
+    conversion assigns them; the MoE router stays at model precision."""
+    if not hasattr(module, "to_quantized") or path.endswith("mlp.gate"):
+        return False
+    if ".ngram_embedding." in path:
+        return {"bits": 4, "group_size": 32}
+    if ".switch_mlp." in path:
+        return {"bits": 4, "group_size": 64}
+    if path == "lm_head":
+        return {"bits": 6, "group_size": 64}
+    if ".shared_expert." in path:
+        return {"bits": 8, "group_size": 128}
+    return {"bits": 8, "group_size": 64}
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    """(folder, reference model): a converted checkpoint as the family's
+    are laid out - text model under `language_model.`, the draft head and
+    the tower beside it, two weight files with an index."""
+    folder = tmp_path_factory.mktemp("qwen4_moe")
+    ref = packed(tiny(MOE), class_predicate=packing)
+    ckpt = as_checkpoint(
+        ref, "language_model.model.", True, "shards.", shards=8, filler=True
+    )
+    ckpt = {
+        ("language_model." + k if k.startswith("lm_head.") else k): v
+        for k, v in ckpt.items()
+    }
+    table = ref.model.layers[1].ple.ple_embedding
+    p = "language_model.model.layers.1.ple.ple_embedding."
+    ckpt[p + "layer_multipliers"] = table._mults
+    ckpt[p + "ngram_heads_vocab_sizes"] = table._sizes
+    ckpt[p + "ngram_heads_offsets"] = table._offsets
+    for name in ("mtp.fc_embedding", "mtp.fc_hidden", "mtp.layers.0.mlp.gate"):
+        ckpt[name + ".weight"] = mx.random.normal((128, 128))
+    ckpt["mtp.pre_fc_norm_hidden.weight"] = mx.zeros(128)
+    ckpt["vision_tower.patch_embed.proj.weight"] = mx.random.normal((32, 16))
+    ckpt["vision_tower.blocks.0.norm1.weight"] = mx.ones(32)
+    # The map is keyed by checkpoint paths and names other packings than
+    # the tensors hold: a loader that read it would not load this folder.
+    quantization = {"group_size": 64, "bits": 4, "mode": "affine"}
+    for k in ckpt:
+        if k.endswith(".scales"):
+            quantization[k[: -len(".scales")]] = {"bits": 2, "group_size": 16}
+    config = {**MOE, "quantization": quantization, "quantization_config": quantization}
+    (folder / "config.json").write_text(json.dumps(config))
+    keys = sorted(ckpt)
+    files = {
+        "model-00001-of-00002.safetensors": keys[: len(keys) // 2],
+        "model-00002-of-00002.safetensors": keys[len(keys) // 2 :],
+    }
+    for name, part in files.items():
+        mx.save_safetensors(str(folder / name), {k: ckpt[k] for k in part})
+    index = {k: name for name, part in files.items() for k in part}
+    (folder / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": index})
+    )
+    return folder, ref
+
+
+def test_a_checkpoint_packed_per_module_loads_by_its_tensors(checkpoint):
+    folder, ref = checkpoint
+    loaded, _ = utils.load_model(folder)
+    want, got = flat(ref), flat(loaded)
+    assert set(got) == set(want)
+    assert differing(got, want) == []
+    layer = loaded.model.layers[1]
+    found = {
+        "table": layer.ple.ple_embedding.ngram_embedding[0],
+        "experts": layer.mlp.switch_mlp.down_proj,
+        "head": loaded.lm_head,
+        "shared expert": layer.mlp.shared_expert.up_proj,
+        "embedding": loaded.model.embed_tokens,
+        "block inject": layer.mlp_hyper_connection.input_mix_weight_down,
+    }
+    assert {k: (m.bits, m.group_size) for k, m in found.items()} == {
+        "table": (4, 32),
+        "experts": (4, 64),
+        "head": (6, 64),
+        "shared expert": (8, 128),
+        "embedding": (8, 64),
+        "block inject": (8, 64),
+    }
+    assert type(layer.mlp.gate) is nn.Linear
+    x = mx.array([PROMPT])
+    assert mx.array_equal(loaded(x), ref(x))
