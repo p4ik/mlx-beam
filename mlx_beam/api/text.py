@@ -235,8 +235,9 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             if thinking:
                 transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
             if thinking and label_end:
-                # The budget reads no label of such a family (Gemma 4's
-                # channel): a call ends the block from the label too.
+                # A call ends the block from the label too (Gemma 4's channel):
+                # true while every family whose label the budget reads calls
+                # through the label.
                 transitions["label"].append((tokenizer.tool_call_start, "tool"))
         transitions["tool"] = (
             [(tokenizer.tool_call_end, "normal")] if tokenizer.tool_call_end else []
@@ -656,7 +657,9 @@ class TextAssembler:
                     # it, label and opener included - unless the label turns
                     # out a tool call, which is parsed, not shown.
                     opened = self._think_start if self._prev != "label" else ""
-                    shown = (self._take_lead() or opened) + text
+                    opened = self._take_lead() or opened
+                    shown = opened + text
+                    self._opener_shown |= bool(opened)
                 delta.content = held + shown
                 if self._prev != "label":
                     self._label = ""
@@ -712,6 +715,9 @@ class TextAssembler:
                     delta.reasoning = before
                 elif not (self._prev == "label" and self._route):
                     delta.content = before  # a routed label is no text
+                # A block the prompt opened and the call ends at once was
+                # never shown: its opener does not come out later.
+                self._lead = ""
                 self._tool_text += after
             else:
                 self._tool_text += clean
