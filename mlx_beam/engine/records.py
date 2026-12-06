@@ -116,11 +116,12 @@ class TensorIndex:
     def __init__(self, folder: str | os.PathLike, pattern: str = "model*.safetensors"):
         self.folder = Path(folder)
         self.tensors: dict[str, Tensor] = {}
-        # path -> (device, inode, size): the file the index read.
-        self.files: dict[Path, tuple[int, int, int]] = {}
+        # path -> (device, inode, size, modification time): the file the
+        # index read.
+        self.files: dict[Path, tuple[int, int, int, int]] = {}
         for path in sorted(self.folder.glob(pattern)):
             st = path.stat()
-            self.files[path] = (st.st_dev, st.st_ino, st.st_size)
+            self.files[path] = _identity(st)
             header, start = _header(path, st.st_size)
             for name, entry in header.items():
                 if name == "__metadata__":
@@ -136,6 +137,10 @@ class TensorIndex:
 
     def __getitem__(self, name: str) -> Tensor:
         return self.tensors[name]
+
+
+def _identity(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def _tensor(name: str, entry, path: Path, start: int, size: int) -> Tensor:
@@ -158,9 +163,11 @@ def _tensor(name: str, entry, path: Path, start: int, size: int) -> Tensor:
 
 class RecordReader:
     """Reads records by `os.preadv` from the files of one index. A file is
-    opened on its first read and checked to be the one the index read; each
-    wave checks that no file it reads changed its size. `close` gives the
-    descriptors back; a read after it opens the files again."""
+    opened on its first read and checked to be the one the index read
+    (device, inode, size, modification time); each wave checks before and
+    after its reads that no file it reads changed its size or modification
+    time. `close` gives the descriptors back; a read after it opens the
+    files again."""
 
     def __init__(self, index: TensorIndex):
         self.files = dict(index.files)
@@ -180,12 +187,20 @@ class RecordReader:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         except OSError as e:
             raise ReadError(f"{path.name}: cannot open ({e})") from e
-        st = os.fstat(fd)
-        if (st.st_dev, st.st_ino, st.st_size) != self.files[path]:
+        if _identity(os.fstat(fd)) != self.files[path]:
             os.close(fd)
             raise ReadError(f"{path.name} is not the file the index read")
         self._fds[path] = fd
         return fd
+
+    def _unchanged(self, paths) -> None:
+        for path in paths:
+            st = os.fstat(self._fd(path))
+            _, _, size, mtime = self.files[path]
+            if st.st_size != size:
+                raise ReadError(f"{path.name} changed its size since the index read it")
+            if st.st_mtime_ns != mtime:
+                raise ReadError(f"{path.name} was modified since the index read it")
 
     def read(self, parts: Sequence[tuple[RecordSource, np.ndarray, np.ndarray]]) -> int:
         """For each (source, record numbers, out): the records, ascending and
@@ -212,9 +227,8 @@ class RecordReader:
             for a, b in zip(first, last, strict=True):
                 runs.append((src.path, src.offset + int(idx[a]) * src.stride, k, a, b))
         runs.sort(key=lambda r: (str(r[0]), r[1]))
-        for path in {r[0] for r in runs}:
-            if os.fstat(self._fd(path)).st_size != self.files[path][2]:
-                raise ReadError(f"{path.name} changed its size since the index read it")
+        paths = sorted({r[0] for r in runs})
+        self._unchanged(paths)
         for path, offset, k, a, b in runs:
             view = memoryview(parts[k][2][a:b]).cast("B")
             try:
@@ -225,6 +239,9 @@ class RecordReader:
                 raise ReadError(
                     f"{path.name}: short read at {offset}, {got} of {len(view)} bytes"
                 )
+        # Again after the reads: a write during the wave changes the
+        # modification time.
+        self._unchanged(paths)
         return len(runs)
 
     def close(self) -> None:
