@@ -195,6 +195,7 @@ def test_the_patch_weight_in_either_layout_gives_one_tower(tmp_path):
         stride=(2, 16, 16),
     ).reshape(24, -1)
     mine = a.model.patch_embed(pixels)
+    # float32 on both sides; 2026-12-06, Mac mini M4 Pro: at most 4.8e-7.
     np.testing.assert_allclose(np.array(mine), conv.numpy(), atol=1e-4)
 
 
@@ -309,10 +310,10 @@ def body_with(image: Image, text="what is it?", **fields):
     return {"messages": [{"role": "user", "content": content}], **fields}
 
 
-def _two_shots(surface: str, big: Image, small: Image) -> dict:
-    """An assistant turn calls c1, then c2; the client sends c2's result
-    (BIG, the big image) before c1's (SMALL, the small one)."""
-    results = (("c2", "BIG", big), ("c1", "SMALL", small))
+def _shots(surface: str, results) -> dict:
+    """An assistant turn calls c1, c2, ... in turn; the client sends the
+    `results` ((call id, label, image), ...) in the order given."""
+    ids = sorted(c for c, _, _ in results)
     if surface == "chat":
         calls = [
             {
@@ -320,11 +321,11 @@ def _two_shots(surface: str, big: Image, small: Image) -> dict:
                 "type": "function",
                 "function": {"name": "shot", "arguments": "{}"},
             }
-            for c in ("c1", "c2")
+            for c in ids
         ]
         return {
             "messages": [
-                {"role": "user", "content": "take two shots"},
+                {"role": "user", "content": "take the shots"},
                 {"role": "assistant", "content": None, "tool_calls": calls},
                 *(
                     {
@@ -344,12 +345,12 @@ def _two_shots(surface: str, big: Image, small: Image) -> dict:
         return {
             "max_tokens": 4,
             "messages": [
-                {"role": "user", "content": "take two shots"},
+                {"role": "user", "content": "take the shots"},
                 {
                     "role": "assistant",
                     "content": [
                         {"type": "tool_use", "id": c, "name": "shot", "input": {}}
-                        for c in ("c1", "c2")
+                        for c in ids
                     ],
                 },
                 {
@@ -376,7 +377,7 @@ def _two_shots(surface: str, big: Image, small: Image) -> dict:
         }
     return {
         "input": [
-            {"type": "message", "role": "user", "content": "take two shots"},
+            {"type": "message", "role": "user", "content": "take the shots"},
             *(
                 {
                     "type": "function_call",
@@ -384,7 +385,7 @@ def _two_shots(surface: str, big: Image, small: Image) -> dict:
                     "name": "shot",
                     "arguments": "{}",
                 }
-                for c in ("c1", "c2")
+                for c in ids
             ),
             *(
                 {
@@ -408,29 +409,68 @@ SURFACES = {
 }
 
 
+# The bfloat16 tower can round an image's features differently when other
+# images share its call.
+# 2026-12-06, Mac mini M4 Pro: at most 0.0049 (features up to 1.1); 0.80
+# between the two images of one size.
+FEATURES_ATOL = 1.6e-2
+
+
+@pytest.fixture(scope="module")
+def shot_images(model, folder, tok):
+    """SMALL and OTHER of one size, BIG another; each image's features
+    encoded alone by a frontend of its own."""
+    images = {
+        "SMALL": png(300, 300, 2),
+        "BIG": png(640, 480, 1),
+        "OTHER": png(300, 300, 3),
+    }
+    ref = provider.load(model, folder, CONFIG, tok)
+    alone = {
+        img.digest: ref.build(user(None), [img], {}).spans[0].features
+        for img in images.values()
+    }
+    return images, alone
+
+
 @pytest.mark.parametrize("surface", list(SURFACES))
 def test_images_in_tool_results_sent_out_of_call_order_stay_with_their_results(
-    front, tok, surface
+    model, folder, tok, shot_images, surface
 ):
     """The format puts tool results into the order of their calls; each
     image goes with its result: pixels, grid, features, span and
-    positions in the order the pads are written."""
-    big, small = png(640, 480, 1), png(300, 300, 2)
+    positions in the order the pads are written - with the feature cache
+    cold, warm, and holding one of the images."""
+    images, alone = shot_images
+    small, big, other = images["SMALL"], images["BIG"], images["OTHER"]
+    apart = mx.abs(alone[small.digest] - alone[other.digest]).max().item()
+    assert apart > 10 * FEATURES_ATOL
+    sent = (("c3", "OTHER", other), ("c2", "BIG", big), ("c1", "SMALL", small))
     parse, api = SURFACES[surface]
-    req = parse(_two_shots(surface, big, small), "m", vision=True)
-    gen = api.to_generation_request(tok, req, frontend=front)
-    assert [(s.end - s.start, s.digest) for s in gen.spans] == [
-        (81, small.digest),
-        (300, big.digest),
-    ]
-    for s, label in zip(gen.spans, ("SMALL", "BIG"), strict=True):
-        assert tok.decode(gen.tokens[: s.start]).endswith(f"{label}<|vision_start|>")
-        own = front.cache.get((s.digest, front.family))
-        assert own is not None and mx.array_equal(s.features, own.features)
-    pos, delta = qwen3_vl.positions(
-        gen.tokens, TRIPLE[1], [(1, 18, 18), (1, 30, 40)], 2
-    )
-    assert np.array_equal(np.array(gen.positions), pos) and gen.rope_delta == delta
+    cold = provider.load(model, folder, CONFIG, tok)
+    partial = provider.load(model, folder, CONFIG, tok)
+    partial.build(user(None), [big], {})
+    for front in (cold, cold, partial):
+        req = parse(_shots(surface, sent), "m", vision=True)
+        gen = api.to_generation_request(tok, req, frontend=front)
+        assert [(s.end - s.start, s.digest) for s in gen.spans] == [
+            (81, small.digest),
+            (300, big.digest),
+            (81, other.digest),
+        ]
+        for s, label in zip(gen.spans, ("SMALL", "BIG", "OTHER"), strict=True):
+            before = tok.decode(gen.tokens[: s.start])
+            assert before.endswith(f"{label}<|vision_start|>")
+            np.testing.assert_allclose(
+                np.array(s.features.astype(mx.float32)),
+                np.array(alone[s.digest].astype(mx.float32)),
+                atol=FEATURES_ATOL,
+                rtol=0,
+            )
+        grids = [(1, 18, 18), (1, 30, 40), (1, 18, 18)]
+        pos, delta = qwen3_vl.positions(gen.tokens, TRIPLE[1], grids, 2)
+        assert np.array_equal(np.array(gen.positions), pos)
+        assert gen.rope_delta == delta
 
 
 def test_an_image_request_decodes_as_the_whole_forward(model, front, tok):
@@ -446,6 +486,8 @@ def test_an_image_request_decodes_as_the_whole_forward(model, front, tok):
         model, gen.tokens, list(gen.spans), np.array(gen.positions), gen.rope_delta, 5
     )
     assert [e.token for e in events] == want
+    # The engine's chunks against whole forwards, float32.
+    # 2026-12-06, Mac mini M4 Pro: equal (0.0).
     np.testing.assert_allclose([e.logprob for e in events], want_lp, atol=1e-4)
 
 
