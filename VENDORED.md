@@ -724,10 +724,14 @@ so `position_ids` may hold the positions of those tokens first;
 `positions_before` on the trunk says how many, and the engine's prefill
 hands them. A call that starts inside a block without them is refused. With
 `rope_offset` every token, the first token of each key block included,
-sits at its index plus the row's shift, with a cache or without; the
-engine refuses a prompt whose last tokens do not. `mrope` on the trunk
-says whether its rope parameters name the interleaved MRoPE section that
-explicit positions need; without it the engine takes no image positions.
+sits at its index (the cache's offset, 0 without a cache) plus the row's
+shift, as long as that sum is 0 or more: mlx's fast RoPE kernel rotates a
+position below 0 wrongly (mlx 0.32.5). In the engine's decode the sum is
+at least the prompt's largest position plus one; the engine refuses a
+prompt whose last tokens do not sit at their index plus the shift.
+`mrope` on the trunk says whether its rope parameters name the
+interleaved MRoPE section that explicit positions need; without it the
+engine takes no image positions.
 `image_placeholder_ids` on the trunk asks the prefill for the image
 placeholder's own id at an image's positions: the n-gram layer hashes the
 ids it is given, as the reference implementations do. Upstream's image

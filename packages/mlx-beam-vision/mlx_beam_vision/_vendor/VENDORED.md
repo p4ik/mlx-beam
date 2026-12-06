@@ -96,9 +96,12 @@ below.
   4.5e-7. The compiled function is traced once per input shape and
   request thread (MLX keeps its compile cache per thread).
 - mlx-vlm #2897: the type check takes `qwen4`, `qwen4_vision`,
-  `qwen4_moe` and `qwen4_moe_vision`. Nothing routes such a checkpoint to
-  the tower yet: `families.FAMILIES` has no Qwen4 entry, so it is refused
-  as before. Test: `test_the_tower_takes_the_vision_type_names_of_qwen4`.
+  `qwen4_moe` and `qwen4_moe_vision`. `families.FAMILIES` routes a
+  `qwen4_moe` checkpoint to this tower (family `qwen3_vl`, its prompt
+  rendered by the engine's own format); a `qwen4` checkpoint has no entry,
+  so no frontend claims it. Tests:
+  `test_the_tower_takes_the_vision_type_names_of_qwen4`,
+  `test_the_family_routes_qwen4_moe_to_the_qwen3_vl_tower`.
 - mlx-vlm #2414: `rotate_half` comes from `rope_utils.py`; same
   arithmetic.
 
