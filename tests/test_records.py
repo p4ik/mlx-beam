@@ -238,6 +238,26 @@ def test_a_file_rewritten_in_place_is_an_error(tmp_path, first_read, said):
     assert records.stats.read_errors == 1
 
 
+def test_a_file_written_during_a_wave_is_an_error(tmp_path, monkeypatch):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 21))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    stamp = path.stat()
+    real = os.preadv
+
+    def writing(fd, buffers, offset):
+        got = real(fd, buffers, offset)
+        with path.open("r+b") as f:
+            f.seek(-16, os.SEEK_END)
+            f.write(bytes(16))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+        return got
+
+    monkeypatch.setattr(os, "preadv", writing)
+    with pytest.raises(ReadError, match="was modified since the index read it"):
+        records.read(np.array([0, 3]))
+    assert records.stats.read_errors == 1
+
+
 def test_a_file_replaced_after_the_index_is_refused(tmp_path):
     path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 11))])
     records, _ = table(TensorIndex(tmp_path), ["w"])
