@@ -1147,8 +1147,9 @@ def client_answer(
     thinking=True,
     reasoning_field="reasoning",
 ) -> dict:
-    """What chat (with the bytes of its logprobs) or messages gives for the
-    engine's `events` under the client's stop strings."""
+    """What chat (with its logprobs: their bytes and the tokens listed) or
+    messages gives for the engine's `events` under the client's stop
+    strings."""
     if surface == "chat":
         body = {"messages": USER, "stream": stream, "logprobs": True}
         body.update({"stop": stop} if stop else {})
@@ -1170,6 +1171,7 @@ def client_answer(
                 "calls": [c["function"]["name"] for c in calls],
                 "end": out[-1]["finish_reason"],
                 "logprobs": bytes(b for e in entries for b in e["bytes"]),
+                "listed": [e["token"] for e in entries],
             }
         choice = responder.complete(iter(events), 0)["choices"][0]
         message = choice["message"]
@@ -1180,6 +1182,7 @@ def client_answer(
             "calls": [c["function"]["name"] for c in message.get("tool_calls", [])],
             "end": choice["finish_reason"],
             "logprobs": bytes(b for e in entries for b in e["bytes"]),
+            "listed": [e["token"] for e in entries],
         }
     weather = TOOLS[0]["function"]
     body = {"messages": USER, "max_tokens": 64}
@@ -1220,10 +1223,18 @@ def client_answer(
 def stopped_answer(tok, surface, stream, ids, stop, tools) -> dict:
     """What chat or messages gives for the generated `ids` (the prompt
     opened the block) under the client's stop strings."""
-    events = engine_events(tok, ids, stop)
-    got = client_answer(tok, surface, stream, events, stop, tools)
-    got.pop("logprobs", None)
-    return got
+    return client_answer(
+        tok, surface, stream, engine_events(tok, ids, stop), stop, tools
+    )
+
+
+def chat_logprobs(tok, surface, content: str) -> dict:
+    """What chat lists for a `content` that ends at a token's edge: the
+    tokens of the content (`plain`) and no other; nothing for messages."""
+    if surface != "chat":
+        return {}
+    listed = [tok.decode([t]) for t in plain(tok, content)]
+    return {"logprobs": content.encode(), "listed": listed}
 
 
 def piece(tok, text: str) -> int:
@@ -1296,6 +1307,7 @@ def test_a_stop_string_matches_the_text_across_a_marker_s_control_token(
         "content": content,
         "calls": [],
         "end": "stop" if surface == "chat" else ("stop_sequence", stop[0]),
+        **chat_logprobs(tok, surface, content),
     }
 
 
@@ -1404,12 +1416,12 @@ def test_a_stop_id_that_is_a_marker_ends_the_answer_unread(
     events = engine_events(tok, ids, stop)
     assert events[-1] == TokenEvent(THINK_END, -0.1, "stop")
     got = client_answer(tok, surface, stream, events, stop, True)
-    got.pop("logprobs", None)
     assert got == {
         "reasoning": "plan",
         "content": "",
         "calls": [],
         "end": "stop" if surface == "chat" else ("end_turn", None),
+        **chat_logprobs(tok, surface, ""),
     }
 
 
@@ -1455,6 +1467,130 @@ def test_a_marker_a_stop_string_covers_in_part_is_cut_as_the_client_sees_it(
     whole = client_text(tok, where, None)
     assert stop[0] in whole
     assert client_text(tok, where, stop) == whole[: whole.index(stop[0])]
+
+
+# The first byte of a two-byte character: a token alone forms no character.
+CUT = TOKENS.index("é".encode()[:1])
+HELLO = ["plan", THINK_END, "Hello world"]
+
+
+def chat_ids(tok, parts) -> list[int]:
+    return [
+        p
+        for part in parts
+        for p in (plain(tok, part) if isinstance(part, str) else [part])
+    ]
+
+
+# Ids, stop string, tools, reasoning field; the content and the tokens that
+# logprobs.content lists: each token whose text shows, in part or whole.
+LISTED = [
+    ("token-partly-before", HELLO, ["lo"], True, "reasoning", "Hel", ["H", "e", "ll"]),
+    (
+        "text-and-stop-in-one-token",
+        HELLO,
+        ["w"],
+        True,
+        "reasoning",
+        "Hello ",
+        ["H", "e", "ll", "o", " w"],
+    ),
+    (
+        "call-marker-as-text",
+        ["plan", THINK_END, "Hello ", TOOL_CALL, "x y"],
+        ["call>x"],
+        False,
+        "reasoning",
+        "Hello <tool_",
+        ["H", "e", "ll", "o", " ", "<tool_call>"],
+    ),
+    (
+        "end-marker-as-text",
+        ["plan", THINK_END, "Yes please"],
+        ["k>Yes"],
+        True,
+        "none",
+        "<think>plan</thin",
+        ["p", "l", "a", "n", "</think>"],
+    ),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    "name, parts, stop, tools, field, content, listed",
+    LISTED,
+    ids=[c[0] for c in LISTED],
+)
+def test_logprobs_list_each_token_whose_text_shows_before_a_stop_string(
+    tok, stream, name, parts, stop, tools, field, content, listed
+):
+    events = engine_events(tok, chat_ids(tok, parts), stop)
+    got = client_answer(tok, "chat", stream, events, stop, tools, reasoning_field=field)
+    assert (got["content"], got["listed"], got["end"]) == (content, listed, "stop")
+
+
+# Ids, thinking, end; the content and the tokens logprobs.content lists.
+UNFORMED = [
+    ("eos", ["plan", THINK_END, "Hi", CUT], True, "eos", "Hi�", ["H", "i", "�"]),
+    ("length", ["plan", THINK_END, "Hi", CUT], True, "length", "Hi�", ["H", "i", "�"]),
+    (
+        "before-a-marker",
+        ["Hi", CUT, THINK_END, "Yes"],
+        False,
+        "eos",
+        "Hi�Yes",
+        ["H", "i", "�", "Y", "es"],
+    ),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    "name, parts, thinking, end, content, listed",
+    UNFORMED,
+    ids=[c[0] for c in UNFORMED],
+)
+def test_bytes_that_form_no_character_are_listed_as_without_a_stop_string(
+    tok, stream, name, parts, thinking, end, content, listed
+):
+    events = engine_events(tok, chat_ids(tok, parts), None, end)
+    got = client_answer(tok, "chat", stream, events, ["zz"], True, thinking)
+    assert got == client_answer(tok, "chat", stream, events, None, True, thinking)
+    assert (got["content"], got["listed"]) == (content, listed)
+
+
+def completion(tok, events, stop, stream=False) -> tuple[str, list[str]]:
+    """The completions endpoint's text and the tokens its logprobs list,
+    after a raw prompt that opened the block."""
+    body = {"prompt": [*plain(tok, "Question"), THINK], "logprobs": 0, "stream": stream}
+    body.update({"stop": stop} if stop else {})
+    req = completions.parse_completion_request(body, "m")
+    prompt = completions.to_generation_request(tok, req).tokens
+    responder = completions.CompletionResponder(tok, req, prompt)
+    if stream:
+        out = responder.stream(iter(events), 0)
+        choices = [c["choices"][0] for c in out if c["choices"]]
+    else:
+        choices = responder.complete(iter(events), 0)["choices"]
+    listed = [t for c in choices for t in c["logprobs"]["tokens"]]
+    return "".join(c["text"] for c in choices), listed
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    "stop, text, listed",
+    [
+        (["k>c"], "a b</thin", ["a", " ", "b", "</think>", "c"]),
+        (["zz"], "a b</think>c", ["a", " ", "b", "</think>", "c", "<|im_end|>"]),
+    ],
+    ids=["completes", "never-completes"],
+)
+def test_the_completions_endpoint_lists_every_token_a_stop_string_held(
+    tok, stream, stop, text, listed
+):
+    events = engine_events(tok, chat_ids(tok, ["a b", THINK_END, "c"]), stop)
+    assert completion(tok, events, stop, stream) == (text, listed)
 
 
 class _MarkerWrittenOtherwise:
@@ -1561,8 +1697,13 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
         ("null", {"oneOf": [{"type": "integer"}, {"const": None}]}, None),
         ("null", {"anyOf": [{"type": "string"}, {"const": None}]}, None),
         (" null\n", {"type": ["integer", "null"]}, None),
-        # JSON's null is the lower-case word alone.
+        # JSON's null is the lower-case word alone, in JSON's white space.
         ("NULL", {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "NULL"),
+        ("\fnull", {"type": ["integer", "null"]}, "\fnull"),
+        ("null\u00a0", {"type": ["integer", "null"]}, "null\u00a0"),
+        ("true", {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "true"),
+        ("true", {"oneOf": [{"type": "integer"}]}, "true"),
+        ("false", {"enum": [1, 2]}, "false"),
         ("null", {"oneOf": [{"type": "string"}, {"type": "null"}]}, None),
         ("null", {"enum": ["a", None]}, None),
         ("null", {"type": "string"}, "null"),
