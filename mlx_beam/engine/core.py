@@ -607,8 +607,8 @@ class Engine:
                 else None
             ),
             "counters": counters,
-            # Prefill calls that admitted nobody so a starved long prompt got
-            # its full slice (VENDORED.md, scheduler); 0 means never needed.
+            # Guarded prefill calls that ran (VENDORED.md, scheduler); a guarded
+            # call the valve held back is not counted.
             "prefill_starved_calls": gen.starved_calls if gen is not None else 0,
             "prefill_valve": {
                 **self.prefill_valve.describe(),

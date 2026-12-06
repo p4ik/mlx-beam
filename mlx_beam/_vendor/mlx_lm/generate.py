@@ -1757,10 +1757,12 @@ class BatchGenerator:
         self._currently_processing = []
         self._prefill_turn = False
         self._last_prefill_s = 0.0
-        # Prefill calls in a row that newcomers held far below the slice
-        # while a row had a whole slice to go; at two, one call admits
-        # nobody so that row gets its full width. Counted for /health.
+        # Prefill calls in a row that left rows short (VENDORED.md,
+        # scheduler (4)); at two, one call admits nobody. The streak is
+        # about the rows of its first call and ends with them.
         self._starved = 0
+        self._starved_rows = set()
+        # The guarded calls that ran, for /health.
         self.starved_calls = 0
         # Rounds the prefill valve held back for memory.
         self.stalled_calls = 0
@@ -2068,20 +2070,28 @@ class BatchGenerator:
             self._last_prefill_s = 0.0
             return prompt_responses, generation_responses
 
+        here = set(self._prompt_batch.uids)
+        if self._parked is not None:
+            here.update(self._parked.uids)
+        if self._starved_rows.isdisjoint(here):
+            # The rows the streak was about are gone, finished or cancelled.
+            self._starved = 0
+
         # Check if we have sequences and add them to the prompt batch
         n = min(
             self.prefill_batch_size - len(self._prompt_batch),
             self.completion_batch_size - len(self._generation_batch),
             len(self._unprocessed_sequences),
         )
-        if n > 0 and self._starved >= 2 and self._currently_processing:
+        guarded = n > 0 and self._starved >= 2 and bool(self._currently_processing)
+        if guarded:
             # Starvation guard: the rows already here get this call alone.
-            self.starved_calls += 1
             n = 0
         if n > 0 and (self._parked is not None or self.block_stall is not None):
             # Rows wait for an image block to fit: a newcomer would push
             # them behind itself again, for as long as newcomers arrive.
             n = 0
+        waiting = len(self._currently_processing)
         if n > 0:
             self._prompt_batch.extend(self._make_batch(n))
 
@@ -2115,6 +2125,10 @@ class BatchGenerator:
                 # Hand the finished prompt over now; its first token comes
                 # at the top of the next call, not behind another prefill
                 # step of the others or of a row brought back from waiting.
+                if 0 < waiting <= split[0]:
+                    # Only newcomers ready on arrival went over, and the rows
+                    # that were here got no call: that counts for the guard.
+                    self._went_short(self._prompt_batch.uids[:waiting])
                 return prompt_responses, generation_responses
 
         # From the queries that bring a waiting row back to the round's
@@ -2122,9 +2136,9 @@ class BatchGenerator:
         # (VENDORED.md, parking).
         valve = self.prefill_valve
         with contextlib.nullcontext() if valve is None else valve.round():
-            return self._prefill_round(prompt_responses, generation_responses)
+            return self._prefill_round(prompt_responses, generation_responses, guarded)
 
-    def _prefill_round(self, prompt_responses, generation_responses):
+    def _prefill_round(self, prompt_responses, generation_responses, guarded=False):
         # Rows waiting for their image block to fit come back once nothing
         # else prefills: the prompt batch is empty, or holds only the row
         # the last round's block stall left there (VENDORED.md, parking).
@@ -2174,7 +2188,8 @@ class BatchGenerator:
             width = min(width, max(1, allowed // rows))
         full = min(self.prefill_step_size, self.prefill_slice)
         if max(remaining) >= full and width < full // 4:
-            self._starved += 1
+            uids = self._prompt_batch.uids
+            self._went_short(u for u, r in zip(uids, remaining) if r >= full)
         else:
             self._starved = 0
         if widths is not None:
@@ -2230,11 +2245,21 @@ class BatchGenerator:
         self._counters.prompt_time += toc - tic
         self._last_prefill_s = toc - tic
         self.stall_streak = 0
+        if guarded:
+            # Counted when the guarded call ran, for /health.
+            self.starved_calls += 1
         if self.prefill_valve is not None:
             # The padded width is what the call cost.
             self.prefill_valve.observe(width * len(prompts))
 
         return prompt_responses, generation_responses
+
+    def _went_short(self, uids):
+        """Counts a call in which the rows `uids` went short; a streak is
+        about the rows of its first call."""
+        if not self._starved:
+            self._starved_rows = set(uids)
+        self._starved += 1
 
     def _stalled(self, prompt_responses, generation_responses):
         self.stalled_calls += 1

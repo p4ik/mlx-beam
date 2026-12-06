@@ -108,15 +108,60 @@ buffers until the caller evaluates it, and every further step would copy
 the whole batch KV instead of writing in place. (4) The width rule has a
 starvation guard: when a row with a whole slice to go was held under a
 quarter slice by newcomers in two prefill calls in a row, the next call
-admits nobody, so that row gets its full width once; measured on a
-600-token prompt under one 8-token newcomer per call, 91 calls to the first
-token instead of 295, and a newcomer waits at most one call more
-(`test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill`). The
-count of such calls is `starved_calls`, reported by the engine's health as
-`prefill_starved_calls`. (5) While rows wait for their image block to fit
-(`parking` below), or the last round was a block stall, no newcomer is
-admitted: a newcomer would push the waiting rows behind itself again, for
-as long as newcomers arrive. Alone, a prompt sees
+admits nobody. A call that admits newcomers and hands only them over (a
+prompt restored whole from the prompt cache is ready on arrival) runs no
+prefill round; it counts the same way for the rows that were there
+before, whatever they have left. Without that count, one such newcomer
+per call held a waiting prefill at no progress for as long as they
+arrived, and with deferred quantization the waiting rows' cache kept
+every one of them alive behind a lazy concatenation. A call that hands
+over a row whose own prefill ended does not count: it returns before the
+round with or without newcomers. The count is about the rows that went
+short in its first call and ends when none of them prefills or waits for
+its block any more, so a cancelled row takes it along, also when a row
+admitted after it still prefills
+(`test_a_cancelled_prefill_takes_its_starvation_count_along`,
+`test_a_cancelled_prefill_does_not_pass_its_count_to_a_newer_one`). The
+guarded call runs the rows that are there at their common width: a short
+row among them sets it, and an image block is never cut (`block width`
+below). Measured with one decode step per prefill call, waits in prefill
+calls from a newcomer's arrival to its first token, the same at prompt
+concurrency 2, 3, 4 and 8 (2026-12-06, M4 Pro 64 GB, mlx 0.32.5; counted
+in prefill calls, longer decode bursts give the same numbers): a
+600-token prompt under one 8-token newcomer per call has its first token
+at call 94 instead of 308 without the guard, and a newcomer waits at most
+4 prefill calls instead of 3 while the long prompt prefills (5 beside its
+last, narrow slice either way)
+(`test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill`); a
+200-token prompt under one ready newcomer per call has it at call 21
+instead of none in 400, and a ready newcomer waits at most 2 prefill calls
+instead of 1
+(`test_rows_ready_on_arrival_cannot_starve_a_prefill`). With both kinds in
+turn at prompt concurrency 3 or more (two 8-token newcomers and a ready
+one, or a ready one and an 8-token one), a ready row's handover counts
+while a short newcomer still waits for its round: the guarded call then
+runs at the short row's width, and the call after it hands that row over
+and runs nothing. A ready newcomer then waits up to 3 prefill calls
+instead of 1; the longest wait of a short one stays as without the guard
+(up to 7 and 4), and the long prompt gets a call in every third prefill
+call (`test_mixed_newcomers_keep_the_long_prompt_going_at_a_bounded_cost`).
+Measured on a 3B model with 40 layers and 8-bit KV, five clients that repeat one
+short prompt against an empty store (2026-12-06, M4 Pro 64 GB, mlx
+0.32.5): without the count, active memory grew by 36 MiB/s, about 400
+Metal buffers per request, and the worker died at Metal's limit of
+499000 buffers after 1240 requests and 105 s; with it, no death in a
+60-s window of 1742 requests, active memory 57.0 MiB above its start, and
+on a 24B model with 40 layers no death in 3901 requests, active memory
+70.7 MiB above its start
+(`test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it`).
+The guarded calls that ran are `starved_calls`, reported by the engine's
+health as `prefill_starved_calls`; a guarded call the valve holds back is
+not counted (`test_a_guarded_call_the_valve_holds_back_is_not_counted`),
+and a row keeps its count while it waits for its block
+(`test_a_parked_row_keeps_its_starvation_count`). (5) While rows wait for
+their image block to fit (`parking` below), or the last round was a block
+stall, no newcomer is admitted: a newcomer would push the waiting rows
+behind itself again, for as long as newcomers arrive. Alone, a prompt sees
 upstream's chunking at slice width; greedy output is byte-identical
 (`test_prefill_slice_keeps_output`, and the greedy replay against an unpatched
 worker on the 27B). (6) `on_step` is called with the responses of each
