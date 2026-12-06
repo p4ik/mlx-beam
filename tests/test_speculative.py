@@ -113,6 +113,8 @@ class OracleProposer:
         self.asked = []
         # uid -> the last token of the row's prompt.
         self.born = {}
+        # uid -> how many `propose` calls came before the row's prompt ended.
+        self.born_at = {}
         self.row_plans = {}
         # (position, scripted, committed): where the engine left the script.
         self.diverged = []
@@ -162,6 +164,7 @@ class OracleProposer:
         if hidden is None:  # the prompt's last token, not the script's
             last = int(token.item())
             self.born[uid] = last
+            self.born_at[uid] = len(self.asked)
             if self._waiting.get(last):
                 self._script[uid] = self._waiting[last].pop(0)
         else:
@@ -296,8 +299,11 @@ def test_health_reports_cycles_by_width():
         assert reg["cost_ms"] == {"plain": {}, "cycle": {}}
         assert len(reg["acceptance_by_position"]) == 3
         assert reg["reason"] == {} and reg["parked"] == {} and h["reason"] is None
-        oracle.start(plain_transcript(model, [3, 7, 11], 12))
-        collect(engine.submit(GenerationRequest([3, 7, 11], max_tokens=12)))
+        # No prefix of a or b: a stored prefix would let one row start to
+        # decode before the other, and run to its end alone on a fast step.
+        alone = [2, 6, 4]
+        oracle.start(plain_transcript(model, alone, 12))
+        collect(engine.submit(GenerationRequest(alone, max_tokens=12)))
         reg = engine.health()["speculative"]["regulator"]
         # One plain step measured first, then cycles at the cap.
         assert set(reg["cost_ms"]["plain"]) == {1} and reg["cost_ms"]["cycle"][1]
@@ -308,12 +314,13 @@ def test_health_reports_cycles_by_width():
         for stream in submit_together(engine, requests):
             collect(stream)
         h = engine.health()["speculative"]
+        # The rows stepped together, or the costs below have no width 2.
+        assert h["by_width"][2]["cycles"] > widths[2]["cycles"]
         reg = h["regulator"]
         # Two rows: their own plain step and their own cycles.
         assert set(reg["cost_ms"]["plain"]) == {1, 2}
         assert reg["cost_ms"]["cycle"][2] and reg["rate"][2][0] is not None
         assert reg["parked"] == {1: False, 2: False}
-        assert h["by_width"][2]["cycles"] > widths[2]["cycles"]
         assert h["by_width"][2]["parked"] is False
         assert h["by_width"][2]["reason"] is None
 
@@ -474,23 +481,30 @@ def test_a_row_finishing_inside_a_batched_block_leaves_the_others_running():
 
 
 def test_a_row_joining_a_speculating_batch_gets_its_own_cycles():
+    """The longer prompt is still in prefill while the shorter row decodes;
+    it joins a row that already speculates."""
     model = tiny_qwen35()
     a, b = [3, 7, 11, 13], [5, 9, 13, 17, 21]
     ta, tb = plain_transcript(model, a, 48), plain_transcript(model, b, 12)
     oracle = OracleProposer(lambda call: [3, 1, 0, 2][call % 4])
-    engine = run_speculative(model, oracle)
+    # One decode step beside each prefill call: the join comes at the same
+    # step whatever a step costs against a prefill on this machine.
+    engine = run_speculative(model, oracle, decode_share=0)
     with engine:
         oracle.start({a[-1]: [ta], b[-1]: [tb]})
         before = engine.speculator.describe()
-        sa = engine.submit(GenerationRequest(a, max_tokens=48))
-        first = [sa.next_event().token for _ in range(3)]
-        sb = engine.submit(GenerationRequest(b, max_tokens=12))
-        ob = collect(sb)
-        oa = first + collect(sa)
+        sa, sb = submit_together(
+            engine,
+            [GenerationRequest(a, max_tokens=48), GenerationRequest(b, max_tokens=12)],
+        )
+        oa, ob = collect(sa), collect(sb)
         spec = engine.speculator.describe()
         assert engine.alive
-    # The newcomer was asked for drafts while the first row was running.
-    assert oracle.asked.count(oracle.uid_of(b[-1])) > 0
+    ua, ub = oracle.uid_of(a[-1]), oracle.uid_of(b[-1])
+    # The first row drafted before the newcomer's prompt was done, the
+    # newcomer beside it after.
+    assert oracle.asked[: oracle.born_at[ub]].count(ua) > 0
+    assert oracle.asked.count(ub) > 0
     assert spec["by_width"][2]["cycles"] > before["by_width"][2]["cycles"]
     assert (oa, ob) == (ta, tb)
     assert_entry_holds_exactly(model, engine, b, ob)
