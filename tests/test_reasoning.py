@@ -342,6 +342,20 @@ def test_request_aliases_override_the_server_template_args(server, body, expecte
     assert req.template_kwargs["enable_thinking"] is None
 
 
+@pytest.mark.parametrize("word", ["none", "off", "false", False])
+def test_responses_effort_none_clears_a_server_effort_word_as_chat_does(word):
+    from mlx_beam.api.defaults import RequestDefaults
+
+    d = RequestDefaults.resolve(
+        flags={"chat_template_args": {"reasoning_effort": "low"}}
+    )
+    r = responses.parse_responses_request(
+        {"input": "w1", "reasoning": {"effort": word}}, "m", d
+    )
+    c = chat.parse_chat_request({"messages": MSGS, "reasoning_effort": word}, "m", d)
+    assert r.chat.template_kwargs == c.template_kwargs == {"enable_thinking": False}
+
+
 def test_responses_take_the_prompt_cap_and_the_reserve():
     from mlx_beam.api.defaults import RequestDefaults
 

@@ -219,6 +219,36 @@ def _no_vocab(data):
     del data["model"]["vocab"]
 
 
+def _no_merges(data):
+    data["model"]["merges"] = []
+
+
+def _merge_left_out(data):
+    del data["model"]["merges"][7]
+
+
+def _merges_swapped(data):
+    listed = data["model"]["merges"]
+    listed[3], listed[4] = listed[4], listed[3]
+
+
+def _merge_of_other_parts(data):
+    # Another split of the same token: the rank algorithm never forms it.
+    listed = data["model"]["merges"]
+    i, (a, b) = next(
+        (i, m) for i, m in enumerate(listed) if len(m[0]) > 1 or len(m[1]) > 1
+    )
+    listed[i] = [a[:-1], a[-1] + b] if len(a) > 1 else [a + b[0], b[1:]]
+
+
+def _merge_three_parts(data):
+    data["model"]["merges"][0] = " ".join(["a", "b", "c"])
+
+
+def _no_merge_list(data):
+    del data["model"]["merges"]
+
+
 def _other_added_tokens(data):
     data["added_tokens"][2]["content"] = "<|eot|>"
 
@@ -242,6 +272,12 @@ def _other_added_tokens(data):
         (_outside_alphabet, "its vocab is not in the byte-level alphabet"),
         (_vocab_gap, "the ranks are not 0 to n-1, each once"),
         (_no_vocab, "its model has no vocab"),
+        (_no_merges, "its merges are not the ones the rank algorithm forms"),
+        (_merge_left_out, "its merges are not the ones the rank algorithm forms"),
+        (_merges_swapped, "its merges are not the ones the rank algorithm forms"),
+        (_merge_of_other_parts, "its merges are not the ones the rank algorithm forms"),
+        (_merge_three_parts, "its merges are not a list of pairs"),
+        (_no_merge_list, "its merges are not a list of pairs"),
     ],
     ids=lambda value: getattr(value, "__name__", None),
 )
@@ -395,3 +431,42 @@ def test_tokenizer_json_text_is_read_as_utf8(tmp_path):
     assert "Ġ".encode() in raw
     assert json.loads(raw)["model"]["vocab"]
     assert vocabulary.read(folder).tokens == TOKENS
+
+
+def test_merges_may_be_written_as_text(tmp_path):
+    def as_text(data):
+        data["model"]["merges"] = [" ".join(m) for m in data["model"]["merges"]]
+
+    folder = stub.write_checkpoint(
+        tmp_path,
+        TOKENS,
+        with_tiktoken_model=False,
+        with_tokenizer_json=True,
+        json_edit=as_text,
+    )
+    assert vocabulary.read(folder).tokens == TOKENS
+
+
+def test_the_tokenizers_library_reads_the_test_file_as_the_engine_does(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    folder = stub.write_checkpoint(
+        tmp_path, TOKENS, with_tiktoken_model=False, with_tokenizer_json=True
+    )
+    data = json.loads((folder / "tokenizer.json").read_text(encoding="utf-8"))
+    native = tokenizer.load(folder)
+    # The library reads a control token's text in any text: none here.
+    texts = [t for t in stub.CORPUS.split(" ") + [stub.CORPUS] if "<" not in t]
+    texts += [" abcd\n\n", "🫠", "abcdx aaaaa", ""]
+    library = tokenizers.Tokenizer.from_str(json.dumps(data))
+    for text in texts:
+        assert library.encode(text, add_special_tokens=False).ids == native.encode(
+            text, allow_special_tokens=False
+        ), text
+    # Without the merges the library splits other pieces: the merges carry it.
+    data["model"]["merges"] = []
+    library = tokenizers.Tokenizer.from_str(json.dumps(data))
+    assert any(
+        library.encode(text, add_special_tokens=False).ids
+        != native.encode(text, allow_special_tokens=False)
+        for text in texts
+    )

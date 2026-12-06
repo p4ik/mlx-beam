@@ -6,6 +6,7 @@ on a tiny model with a small vocabulary in the checkpoint's file format."""
 
 import copy
 import json
+import os
 import socket
 import sys
 import threading
@@ -19,7 +20,11 @@ from mlx_beam._vendor.mlx_lm import tokenizer_utils, utils
 from mlx_beam.api import chat, messages, responses, roles
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
-from mlx_beam.api.reasoning import effort_capability, renderer_reasoning_keys
+from mlx_beam.api.reasoning import (
+    effort_capability,
+    is_effort_rejection,
+    renderer_reasoning_keys,
+)
 from mlx_beam.api.text import TextAssembler
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
@@ -35,6 +40,12 @@ FIXTURE = json.loads(
         encoding="utf-8"
     )
 )
+# Folders with the real vocabulary for the id tests (os.pathsep between).
+CHECKPOINTS = [
+    folder
+    for folder in os.environ.get("MLX_BEAM_QWEN4_CHECKPOINT", "").split(os.pathsep)
+    if folder
+]
 TOKENS = stub.rank_table()
 CONTROL = stub.controls(len(TOKENS))
 IM_END, END_OF_TEXT = CONTROL["<|im_end|>"], CONTROL["<|endoftext|>"]
@@ -352,22 +363,83 @@ def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, 
     assert all(text in str(refused.value) for text in named)
 
 
-def test_a_server_default_word_meets_the_same_rule(tok):
+def test_a_server_default_yields_to_what_the_request_says(tok):
     low = RequestDefaults(chat_template_args={"reasoning_effort": "low"})
     assert effort_of(tok, request(tok, low)) == "low"
     assert effort_of(tok, request(tok, low, reasoning_effort="xhigh")) == "xhigh"
     assert effort_of(tok, request(tok, low, reasoning_effort="off")) == "off"
-    with pytest.raises(
-        ApiError, match="enable_thinking: false and reasoning_effort: low"
-    ):
-        request(tok, low, enable_thinking=False)
+    assert effort_of(tok, request(tok, low, enable_thinking=True)) == "low"
+    assert effort_of(tok, request(tok, low, enable_thinking=False)) == "off"
+    explicit = {"chat_template_kwargs": {"enable_thinking": False}}
+    assert effort_of(tok, request(tok, low, **explicit)) == "off"
     off = RequestDefaults(chat_template_args={"reasoning_effort": "off"})
     assert effort_of(tok, request(tok, off)) == "off"
     assert effort_of(tok, request(tok, off, reasoning_effort="low")) == "low"
-    # A server default that switched thinking off yields to a request's word.
+    # The server's off yields to a switch that is on: the format's default.
+    assert effort_of(tok, request(tok, off, enable_thinking=True)) == "high"
     switched = RequestDefaults(chat_template_args={"enable_thinking": False})
     assert effort_of(tok, request(tok, switched)) == "off"
     assert effort_of(tok, request(tok, switched, reasoning_effort="low")) == "low"
+    # A word in chat_template_kwargs is read as the same word at the top.
+    explicit = {"chat_template_kwargs": {"reasoning_effort": "low"}}
+    assert effort_of(tok, request(tok, switched, **explicit)) == "low"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"reasoning_effort": "low"},
+        {"chat_template_kwargs": {"reasoning_effort": "low"}},
+    ],
+)
+def test_a_word_of_the_request_lifts_a_server_budget_of_zero(tok, fields):
+    no_room = RequestDefaults(max_reasoning_tokens=0)
+    assert effort_of(tok, request(tok, no_room)) == "off"
+    generation = request(tok, no_room, **fields)
+    assert effort_of(tok, generation) == "low"
+    assert generation.tokens[-1] == THINK
+    assert generation.reasoning.max_tokens is None
+
+
+def on_surface(tok, surface, defaults, **fields):
+    """The request on one of the three surfaces, rendered with `defaults`."""
+    if surface == "chat":
+        req = chat.parse_chat_request({"messages": USER, **fields}, "m", defaults)
+    elif surface == "responses":
+        body = {"input": USER[0]["content"], **fields}
+        req = responses.parse_responses_request(body, "m", defaults).chat
+    else:
+        body = {"messages": USER, "max_tokens": 8, **fields}
+        req = messages.parse_messages_request(body, "m", defaults).chat
+    return chat.to_generation_request(tok, req, defaults)
+
+
+LOW = {"reasoning_effort": "low"}
+OFF = {"reasoning_effort": "off"}
+
+
+@pytest.mark.parametrize(
+    "surface, server, fields, effort",
+    [
+        ("responses", LOW, {"reasoning": {"effort": "none"}}, "off"),
+        ("responses", LOW, {"reasoning": {"effort": "off"}}, "off"),
+        ("responses", LOW, {"reasoning": {"effort": "false"}}, "off"),
+        ("responses", LOW, {"reasoning": {"effort": False}}, "off"),
+        ("responses", LOW, {"enable_thinking": False}, "off"),
+        ("responses", OFF, {"enable_thinking": True}, "high"),
+        ("messages", LOW, {"thinking": {"type": "disabled"}}, "off"),
+        ("messages", OFF, {"thinking": {"type": "enabled"}}, "high"),
+        ("chat", LOW, {"enable_thinking": False}, "off"),
+        ("chat", OFF, {"enable_thinking": True}, "high"),
+    ],
+)
+def test_a_server_default_yields_to_the_request_on_every_surface(
+    tok, surface, server, fields, effort
+):
+    defaults = RequestDefaults(chat_template_args=server)
+    generation = on_surface(tok, surface, defaults, **fields)
+    assert effort_of(tok, generation) == effort
+    assert (generation.tokens[-2:] == [THINK, THINK_END]) == (effort == "off")
 
 
 def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
@@ -386,7 +458,6 @@ def test_no_room_to_think_drops_the_word_with_the_switch(tok):
 
 
 def test_the_other_surfaces_name_their_own_fields(tok):
-    low = RequestDefaults(chat_template_args={"reasoning_effort": "low"})
     body = {"model": "m", "input": "hi", "reasoning": {"effort": "low"}}
     req = responses.parse_responses_request(body, "m").chat
     assert effort_of(tok, chat.to_generation_request(tok, req)) == "low"
@@ -399,6 +470,7 @@ def test_the_other_surfaces_name_their_own_fields(tok):
         ApiError, match="enable_thinking: true and reasoning.effort: none"
     ):
         chat.to_generation_request(tok, req.chat)
+    low = RequestDefaults(chat_template_args={"reasoning_effort": "low"})
     body = {
         "model": "m",
         "max_tokens": 8,
@@ -410,9 +482,6 @@ def test_the_other_surfaces_name_their_own_fields(tok):
     req = messages.parse_messages_request(off, "m").chat
     generation = chat.to_generation_request(tok, req)
     assert generation.tokens[-2:] == [THINK, THINK_END]
-    req = messages.parse_messages_request(off, "m", low).chat
-    with pytest.raises(ApiError, match="thinking: false and reasoning_effort: low"):
-        chat.to_generation_request(tok, req, low)
 
 
 def test_a_template_argument_the_format_does_not_know_is_left_out(tok, caplog):
@@ -474,6 +543,64 @@ def test_a_past_tool_call_and_its_result_render_as_the_format_writes_them(tok):
     assert generation.tokens.count(CONTROL["<tool_call>"]) == 2
 
 
+PARTS = [{"type": "text", "text": "Die "}, {"type": "text", "text": "Würde"}]
+
+
+def test_text_parts_reach_the_format_one_by_one_on_every_surface(tok):
+    conversation = [{"role": "user", "content": PARTS}]
+    want = reference_ids(tok, conversation, enable_thinking=True)
+    # The boundary splits a merge here: one joined text gives other ids.
+    joined = [{"role": "user", "content": "Die Würde"}]
+    assert want != reference_ids(tok, joined, enable_thinking=True)
+    assert request(tok, messages=conversation).tokens == want
+    body = {"messages": conversation, "max_tokens": 8}
+    req = messages.parse_messages_request(body, "m").chat
+    assert chat.to_generation_request(tok, req).tokens == want
+    parts = [{"type": "input_text", "text": part["text"]} for part in PARTS]
+    item = {"type": "message", "role": "user", "content": parts}
+    req = responses.parse_responses_request({"input": [item]}, "m").chat
+    assert chat.to_generation_request(tok, req).tokens == want
+    # A template gets the text joined, as before.
+    req = chat.parse_chat_request({"messages": conversation}, "m")
+    assert req.messages[0]["content"] == "Die Würde"
+
+
+def test_a_system_text_and_a_tool_result_in_parts_keep_their_boundaries(tok):
+    system = [{"type": "text", "text": "Sie "}, {"type": "text", "text": "zu achten"}]
+    result = [{"type": "text", "text": "zu "}, {"type": "text", "text": "schützen"}]
+    use = {"type": "tool_use", "id": "t1", "name": "f", "input": {"a": "x"}}
+    back = {"type": "tool_result", "tool_use_id": "t1", "content": result}
+    body = {
+        "system": system,
+        "messages": [
+            {"role": "user", "content": "abcd"},
+            {"role": "assistant", "content": [use]},
+            {"role": "user", "content": [back]},
+        ],
+        "max_tokens": 8,
+    }
+    call_ = {
+        "id": "t1",
+        "type": "function",
+        "function": {"name": "f", "arguments": {"a": "x"}},
+    }
+
+    def ids(system, result):
+        conversation = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "abcd"},
+            {"role": "assistant", "content": "", "tool_calls": [call_]},
+            {"role": "tool", "tool_call_id": "t1", "content": result},
+        ]
+        return reference_ids(tok, conversation, enable_thinking=True)
+
+    want = ids(system, result)
+    assert want != ids("Sie zu achten", result)
+    assert want != ids(system, "zu schützen")
+    req = messages.parse_messages_request(body, "m").chat
+    assert chat.to_generation_request(tok, req).tokens == want
+
+
 def test_every_reference_conversation_the_api_takes_renders_the_format_s_ids(tok):
     equal, refused = [], []
     for case in FIXTURE["chat"]:
@@ -501,6 +628,40 @@ def test_every_reference_conversation_the_api_takes_renders_the_format_s_ids(tok
         equal.append(case["name"])
     # The refused ones are forms the API's own schema does not take: a tool
     # without its wrapper, content that is no text, an image.
+    assert (len(equal), len(refused)) == (107, 40)
+
+
+@pytest.fixture(
+    scope="module",
+    params=CHECKPOINTS or [None],
+    ids=lambda folder: Path(folder).name if folder else "none",
+)
+def real(request):
+    if request.param is None:
+        pytest.skip("MLX_BEAM_QWEN4_CHECKPOINT names no checkpoint folder")
+    return serving.load_wrapper(request.param)
+
+
+def test_real_vocabulary_the_api_renders_the_reference_ids(real):
+    texts = FIXTURE["texts"]
+    equal, refused = [], []
+    for case in FIXTURE["chat"]:
+        controls = dict(case.get("kwargs", {}))
+        if "segments" not in case or not controls.pop("add_generation_prompt", False):
+            continue
+        body = {"messages": case["messages"], "chat_template_kwargs": controls}
+        if case.get("tools") is not None:
+            body["tools"] = case["tools"]
+        try:
+            generation = request(real, **body)
+        except ApiError:
+            refused.append(case["name"])
+            continue
+        assert generation.tokens == [
+            i for text, _ in case["segments"] for i in texts[text][2]
+        ], case["name"]
+        equal.append(case["name"])
+    assert "calls/result-parts" in equal
     assert (len(equal), len(refused)) == (107, 40)
 
 
@@ -549,10 +710,6 @@ def answer(tok, ids) -> dict:
 
 
 WEATHER = {"name": "get_weather", "arguments": {"city": "Köln", "days": 3}}
-CALL_TEXT = (
-    "<tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n</parameter>\n"
-    "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
-)
 # Where the API's contract is not the reference parser's, by case: what the
 # API answers, and why.
 OWN_CONTRACT = {
@@ -574,14 +731,6 @@ OWN_CONTRACT = {
         "content": "<tool_call>\n<function=get_weather>\n"
         "<parameter=city>Köln</parameter>\n</tool_call>"
     },
-    # The parser reads `\n` line ends only: a call written with `\r\n` is text.
-    "call-crlf": {"content": CALL_TEXT.replace("\n", "\r\n"), "tool_calls": []},
-    # A call inside the block is a call, and the block ends with it.
-    "call-in-think": {
-        "reasoning_content": "",
-        "content": "Antwort",
-        "tool_calls": [WEATHER],
-    },
     # The markers are matched in the text: written out as plain characters
     # they open a call too, as in the family's own detector for serving.
     "call-text-markup-as-data": {
@@ -593,6 +742,9 @@ OWN_CONTRACT = {
 
 @pytest.mark.parametrize(
     "case",
+    # As the reference: a call written with `\r\n` (call-crlf), and a call
+    # inside the think block, which is reasoning (call-in-think) - the
+    # family's parser reads the block first, and the budget reads it so too.
     # The case that names one parameter twice has its own test below.
     [case for case in FIXTURE["parse"] if case["name"] != "call-value-typing"],
     ids=lambda case: case["name"],
@@ -609,7 +761,8 @@ def test_an_answer_splits_as_the_reference_parser_or_by_the_api_s_own_rule(tok, 
 def test_a_call_s_values_take_the_types_of_the_tool_s_schema(tok):
     case = next(c for c in FIXTURE["parse"] if c["name"] == "call-value-typing")
     ids = case_ids(tok, case)
-    # A parameter given twice is no call: the text goes back as it is.
+    # A parameter given twice is no call: the text goes back as it is. The
+    # reference keeps the last value; the parser drops no value in silence.
     twice = answer(tok, ids)
     assert twice["tool_calls"] == [] and twice["content"].startswith("<tool_call>")
     text = tok.decode(ids).replace("<parameter=a>\nzweimal\n</parameter>\n", "")
@@ -628,6 +781,28 @@ def test_a_call_s_values_take_the_types_of_the_tool_s_schema(tok):
             },
         }
     ]
+
+
+def test_a_call_written_with_crlf_keeps_the_line_ends_of_its_values(tok):
+    text = (
+        "<tool_call>\r\n<function=f>\r\n<parameter=e>\r\nline1\r\nline2\r\n"
+        "</parameter>\r\n<parameter=d>\r\n007\r\n</parameter>\r\n</function>\r\n"
+        "</tool_call>"
+    )
+    got = answer(tok, [THINK, THINK_END, *tok.encode(text), IM_END])
+    assert got["tool_calls"] == [
+        {"name": "f", "arguments": {"e": "line1\r\nline2", "d": "007"}}
+    ]
+    assert got["content"] == ""
+
+
+def test_a_call_inside_the_block_is_reasoning_for_the_budget_too(tok):
+    case = next(c for c in FIXTURE["parse"] if c["name"] == "call-in-think")
+    assert answer(tok, case_ids(tok, case))["tool_calls"] == []
+    # The budget leaves the block at the tool opener only where the text
+    # does: here at its end marker, so it counts the call as reasoning.
+    prompt = reference_ids(tok, USER, enable_thinking=True)
+    assert chat.reasoning_limits(tok, prompt, None, tools=True).tool_start == ()
 
 
 def test_request_defaults_come_from_the_checkpoint_s_generation_config(folder):
@@ -721,12 +896,56 @@ def test_responses_and_messages_render_through_the_same_format(server, tok):
     )
 
 
-def test_an_image_part_is_refused_with_the_place_that_says_why(server):
+def test_an_image_part_is_refused_with_the_family_s_reason(server):
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
     body = {"messages": [{"role": "user", "content": [image]}], "max_tokens": 4}
     status, _, raw = call(server, "POST", "/v1/chat/completions", body)
     assert status == 400
-    assert "/health.vision says why" in json.loads(raw)["error"]["message"]
+    message = json.loads(raw)["error"]["message"]
+    # The checkpoint has a tower: the reason is the family, not the extra.
+    assert "Qwen4 MoE" in message and "not built yet" in message
+    assert "extra" not in message
+    source = {"type": "base64", "media_type": "image/png", "data": "AA=="}
+    block = {"type": "image", "source": source}
+    body = {"messages": [{"role": "user", "content": [block]}], "max_tokens": 4}
+    status, _, raw = call(server, "POST", "/v1/messages", body)
+    assert status == 400 and "not built yet" in raw.decode()
+    _, _, raw = call(server, "GET", "/health")
+    assert "not built yet" in json.loads(raw)["vision"]["refused"]
+
+
+def test_health_reads_the_format_and_its_vocabulary_from_the_tokenizer(server, tok):
+    # Constructed without a template source: the loaded tokenizer is the evidence.
+    served = Served(server.served.engine, tok, "tiny-qwen4")
+    health = served.health()
+    assert health["template"]["source"] == "qwen4"
+    assert health["template"]["vocabulary"] == "tiktoken.model"
+    assert health["api"]["chat_template"] == "qwen4"
+
+
+def test_the_format_declares_its_effort_word_and_reasoning_keys(folder, monkeypatch):
+    import inspect
+
+    def no_source(obj):
+        raise OSError("no source")
+
+    # The format's capabilities hold without its source files.
+    monkeypatch.setattr(inspect, "getsource", no_source)
+    fresh = serving.load_wrapper(folder)
+    assert effort_capability(fresh).describe()["levels"] == ["low", "high", "xhigh"]
+    assert renderer_reasoning_keys(fresh) == ("reasoning_content",)
+
+
+def test_the_format_s_conflict_error_is_no_rejected_word():
+    conflict = ValueError(
+        "conflict thinking settings: enable_thinking=True reasoning_effort='off' "
+    )
+    assert not is_effort_rejection(conflict)
+    word = ValueError(
+        "unsupported reasoning_effort value: 'medium', expected one of "
+        "('xhigh', 'high', 'low', 'off')"
+    )
+    assert is_effort_rejection(word)
 
 
 def serve_arguments(model, *extra):
@@ -766,6 +985,31 @@ def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
     assert fetched == [("org/model", ["config.json"])]
 
 
+@pytest.mark.parametrize(
+    "pair",
+    [
+        {"enable_thinking": False, "reasoning_effort": "low"},
+        {"enable_thinking": True, "reasoning_effort": "off"},
+    ],
+)
+def test_server_arguments_that_contradict_each_other_stop_the_start(
+    folder, monkeypatch, caplog, pair
+):
+    import mlx_beam.server as server_module
+
+    loaded, served = [], []
+    load = utils.load
+    monkeypatch.setattr(
+        utils, "load", lambda *a, **k: loaded.append(1) or load(*a, **k)
+    )
+    monkeypatch.setattr(server_module, "serve", lambda s, host, port: served.append(s))
+    arguments = serve_arguments(folder, "--chat-template-args", json.dumps(pair))
+    with caplog.at_level("ERROR"):
+        assert cli.main(arguments) == 3
+    assert not loaded and not served
+    assert "--chat-template-args" in caplog.text and "contradict" in caplog.text
+
+
 def test_a_start_with_remote_code_allowed_runs_none_of_it(folder, monkeypatch, caplog):
     import mlx_beam.server as server_module
 
@@ -787,7 +1031,7 @@ def test_a_start_with_remote_code_allowed_runs_none_of_it(folder, monkeypatch, c
     assert health["capabilities"]["tools"] and health["capabilities"]["thinking"]
     # Text only: no frontend, whether or not a vision package is installed.
     assert health["capabilities"]["vision"] is False
-    assert health["vision"] is None or "text only" in health["vision"]["refused"]
+    assert "text only" in health["vision"]["refused"]
     described = health["api"]["defaults"]
     assert described["temperature"] == {
         "value": 1.0,

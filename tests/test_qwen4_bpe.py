@@ -138,8 +138,10 @@ def test_ids_outside_the_vocabulary_raise():
 
 def test_a_lone_surrogate_is_replaced_as_the_reference_does():
     assert _plain("a\ud83eb") == _plain("a�b")
-    # A pair written as two escapes is the character.
-    assert _plain("🫠") == _plain("🫠")
+    # A pair written as two surrogates is the character.
+    assert _plain("🫠") == _plain("🫠") != _plain("��")
+    encoding = stub.tiktoken_encoding(stub.TINY)
+    assert encoding.encode_ordinary("🫠") == _plain("🫠")
 
 
 def test_contraction_suffixes_fold_case_as_the_reference_does():

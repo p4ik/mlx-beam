@@ -124,15 +124,50 @@ def tiktoken_model(tokens: list[bytes]) -> bytes:
     )
 
 
+def merges(tokens: list[bytes]) -> list[tuple[bytes, bytes]]:
+    """For each token by rank, the two parts the rank algorithm leaves of its
+    bytes: the merge list the family's own tokenizer.json carries."""
+    ranks = {token: rank for rank, token in enumerate(tokens)}
+    out = []
+    for token in tokens:
+        parts = [token[i : i + 1] for i in range(len(token))]
+        while len(parts) > 2:
+            pairs = [
+                (ranks[parts[i] + parts[i + 1]], i)
+                for i in range(len(parts) - 1)
+                if parts[i] + parts[i + 1] in ranks
+            ]
+            if not pairs:
+                break
+            i = min(pairs)[1]
+            parts[i : i + 2] = [parts[i] + parts[i + 1]]
+        if len(parts) == 2:
+            out.append((parts[0], parts[1]))
+    return out
+
+
 def tokenizer_json(tokens: list[bytes]) -> dict:
+    """A file the `tokenizers` library loads as it is."""
     alphabet = bytes_to_unicode()
     first = len(tokens)
+
+    def written(token: bytes) -> str:
+        return "".join(alphabet[b] for b in token)
+
     return {
         "version": "1.0",
         "truncation": None,
         "padding": None,
         "added_tokens": [
-            {"id": i, "content": name, "special": True}
+            {
+                "id": i,
+                "content": name,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
             for i, name in enumerate(NAMED_CONTROLS, first)
         ],
         "normalizer": None,
@@ -154,7 +189,12 @@ def tokenizer_json(tokens: list[bytes]) -> dict:
             ],
         },
         "post_processor": None,
-        "decoder": {"type": "ByteLevel"},
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": False,
+            "use_regex": False,
+        },
         "model": {
             "type": "BPE",
             "dropout": None,
@@ -164,11 +204,8 @@ def tokenizer_json(tokens: list[bytes]) -> dict:
             "fuse_unk": False,
             "byte_fallback": False,
             "ignore_merges": True,
-            "vocab": {
-                "".join(alphabet[b] for b in token): rank
-                for rank, token in enumerate(tokens)
-            },
-            "merges": [],
+            "vocab": {written(token): rank for rank, token in enumerate(tokens)},
+            "merges": [[written(a), written(b)] for a, b in merges(tokens)],
         },
     }
 
