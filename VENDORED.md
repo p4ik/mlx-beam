@@ -737,11 +737,13 @@ changed.
 
 `quantized_verifier.py`, three commits:
 
-- mlx-vlm #2528: the 4- and 5-bit block kernels add up the input row in
-  float32 (`load_vector_exact`, `load_quantized_vector`: each element is
-  promoted before the sum), as MLX's own single-row kernel does. The old
-  text added in the input's 16-bit type and promoted the sum, which
-  rounds differently. Measured on a 512-to-64 layer, blocks of 2 to 12
+- mlx-vlm #2528: the kernels add up the input row in float32 (each
+  element is promoted before the sum), as MLX's own single-row kernel
+  does: the block kernels at 4 and 5 bit (`load_vector_exact`; the 8-bit
+  path added in float32 before) and the expert-layer kernel at 2 to 6 bit
+  (`load_quantized_vector`, which the engine does not call). The old text
+  added in the input's 16-bit type and promoted the sum, which rounds
+  differently. Measured on a 512-to-64 layer, blocks of 2 to 12
   rows against single-row calls of the same layer (2026-12-06, M4 Pro,
   mlx 0.32.5, Metal; group 32 and 64, float16 and bfloat16): with the old
   text 195 464 of 414 720 output elements differ, all of them at 4 and 5
@@ -753,7 +755,9 @@ changed.
   engine: a model with 4- or 5-bit layers failed the warm-up check under
   `--exact-verify kernels` from mlx 0.32.4 on and ran the plain block
   verify (`/health.speculative.exact` said so); the kernel is no longer
-  the reason. Tests: `tests/test_vendor_mlx_vlm.py`
+  the reason. On a 4-bit Qwen3.5 9B with its bundled draft head the
+  engine now keeps the kernels, bit-equal at warm-up, where it fell back
+  under the old pin (2026-12-06, M4 Pro, mlx 0.32.5). Tests: `tests/test_vendor_mlx_vlm.py`
   (`test_the_block_kernel_gives_the_bytes_of_single_row_calls`,
   `test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal`).
 - mlx-vlm #2696: `supports_quantization` takes
@@ -763,7 +767,10 @@ changed.
   is exactly `nn.QuantizedLinear`, so no other layer reaches the kernels.
 - mlx-vlm #2697: `exact_quantized_linear` sends a block to a batch kernel
   in `models/quantized.py`, imported inside the function. That file is
-  not vendored and the engine does not call the function
+  not vendored, so here `exact_quantized_linear` and the two functions
+  that call it, `decode_quantized_linear` and `decode_quantized_argmax`,
+  raise `ModuleNotFoundError` for a block of an affine layer (one row
+  still works). The engine calls none of them
   (`optimized_affine_linear`, `_exact_time_batch` and
   `supports_quantization` are what it takes, and none of them leads
   there). `test_the_engine_reaches_no_function_that_needs_a_file_the_tree_lacks`

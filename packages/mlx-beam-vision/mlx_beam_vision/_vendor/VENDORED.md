@@ -80,11 +80,19 @@ below.
   interpolation, so the old code was wrong for such a checkpoint; a float
   table gives the same values as before. Test:
   `test_a_packed_position_table_keeps_its_fractional_weights`.
-- mlx-vlm #2822: the rotary function is compiled and the patch embedding
-  is a matrix product over the convolution's weight (stride equals
-  kernel). Same result up to rounding: float32 features differ by at most
-  4.5e-7 on the tiny tower, bfloat16 features are bit-equal. The compiled
-  function is traced once per input shape.
+- mlx-vlm #2822: the patch embedding is a matrix product over the
+  convolution's weight (stride equals kernel), and the rotary function is
+  compiled. The matrix product rounds otherwise than the convolution, in
+  float32 and in bfloat16: at the width of Qwen3.5's tower (hidden 1152,
+  patch 16, random weights, four layers; 2026-12-06, M4 Pro, mlx 0.32.5,
+  Metal) one patch-embedding output in 7 000 to 10 000 moves by one
+  bfloat16 step, and most features differ after the four layers, by at
+  most 0.05 in bfloat16 and 1.8e-5 in float32 on features up to 6. The
+  old patch embedding put back into the new tower gives the old bytes in
+  both types, and the rotary function gives the same bytes compiled and
+  plain, so the patch embedding is the whole difference. On a tiny tower
+  (hidden 32) bfloat16 stayed bit-equal and float32 moved by at most
+  4.5e-7. The compiled function is traced once per input shape.
 - mlx-vlm #2897: the type check takes `qwen4`, `qwen4_vision`,
   `qwen4_moe` and `qwen4_moe_vision`. Nothing routes such a checkpoint to
   the tower yet: `families.FAMILIES` has no Qwen4 entry, so it is refused
@@ -103,7 +111,11 @@ against transformers' class with the same weights. Also #2414.
 
 `pixtral/vision.py`, `gemma4/vision.py`, `granite4_vision/vision.py`:
 #2414 only - `rotate_half` and `check_array_shape` are imported instead of
-defined in the file; same code.
+defined in the file. `rotate_half` is the same code. The shared
+`check_array_shape` adds a branch for 3-dimensional arrays, where the
+towers' own copies returned False; both towers call it on the
+4-dimensional weight of the patch convolution only, so the result is the
+same.
 
 `gemma4/config.py`: helpers for a per-layer attention config of the text
 model and one new `TextConfig` field. `families/gemma4.py` takes
