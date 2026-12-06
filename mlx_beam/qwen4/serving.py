@@ -6,7 +6,6 @@ and the close a reasoning budget forces."""
 from __future__ import annotations
 
 import os
-import re
 from functools import partial
 
 from mlx_beam.qwen4 import vocabulary
@@ -19,13 +18,6 @@ LOADER_KEY = "native_loader"
 IMAGES_REFUSED = (
     "the tower and the processor of the Qwen4 MoE family are not built yet; "
     "the checkpoint is served as text only"
-)
-
-# A line end of the call's markup written as \r\n, as the family's parser
-# reads it; a line end inside a value is the value's own.
-_MARKUP_CRLF = re.compile(
-    r"(<function=[^>\r\n]*>|<parameter=[^>\r\n]*>|</parameter>|</function>)\r\n"
-    r"|\r\n(?=</?parameter[=>]|</?function[=>])"
 )
 
 # Content parts whose placeholder a processor must expand to the features'
@@ -44,8 +36,8 @@ _OUTPUT_ARGUMENTS = (
 
 
 class ServedTokenizer(Qwen4Tokenizer):
-    """The tokenizer as the API calls it: text only, and silent about a
-    template argument the format does not know."""
+    """The tokenizer as the API calls it: text parts only, and the template
+    arguments the format reads."""
 
     # What the format reads, for the API: no template text to search.
     effort_kwarg = "reasoning_effort"
@@ -96,9 +88,41 @@ def parse_tool_call(text: str, tools=None):
     as LF first."""
     from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder
 
-    return qwen3_coder.parse_tool_call(
-        _MARKUP_CRLF.sub(lambda m: (m.group(1) or "") + "\n", text), tools
-    )
+    return qwen3_coder.parse_tool_call(_markup_lf(text), tools)
+
+
+def _markup_lf(text: str) -> str:
+    """`text` with each `\\r\\n` of the call's markup as `\\n`: at the call's
+    end, after a parameter's name and before its end tag. The places are
+    found as qwen3_coder finds them, so a value keeps every character, a
+    literal end tag and its line ends included."""
+    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder as parser
+
+    if text.endswith("</function>\r\n"):
+        text = text[:-2] + "\n"
+    call = parser._function_regex.search(text)
+    if call is None:
+        return text
+    body = call.group(1)
+    starts = [m.end() for m in parser._parameter_start.finditer(body)]
+    out = [body[: starts[0]] if starts else body]
+    for i, start in enumerate(starts):
+        stop = starts[i + 1] - len("<parameter=") if i + 1 < len(starts) else None
+        chunk = body[start:stop]
+        # The parameter ends at the last end tag before the next one starts.
+        close = chunk.rfind(parser._parameter_end)
+        name = parser._name_regex.match(chunk)
+        if close >= 0 and name is not None and name.end() <= close:
+            value = chunk[name.end() : close]
+            if value.startswith("\r\n"):
+                value = value[1:]
+            if value.endswith("\r\n"):
+                value = value[:-2] + "\n"
+            chunk = chunk[: name.end()] + value + chunk[close:]
+        if i:
+            out.append("<parameter=")
+        out.append(chunk)
+    return text[: call.start(1)] + "".join(out) + text[call.end(1) :]
 
 
 def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
