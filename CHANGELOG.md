@@ -450,8 +450,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A draft head or another file that a checkpoint names beside its weights
   was downloaded from the newest revision of the repository, not from the
   revision of the weights: when the repository changed during the
-  download, the start did not find the file, and `--draft-model bundled`
-  failed. These files now come from the revision of the weights.
+  download, the start could fail, because these files and the weights
+  were in two snapshot folders. These files now come from the revision of
+  the weights.
 
 ## [0.1.0a12] - 2026-11-05
 
