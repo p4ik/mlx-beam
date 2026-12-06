@@ -385,16 +385,17 @@ class ToolCallParser:
         actions: list[str] = []
         try:
             calls = self._read(text)
-        except (ValueError, TypeError, KeyError, json.JSONDecodeError) as e:
+        except (ValueError, TypeError, KeyError, OverflowError) as e:
             # TypeError: a literal the parser evaluated (a set, bytes) that
-            # JSON cannot carry; KeyError: a call without arguments.
+            # JSON cannot carry; KeyError: a call without arguments;
+            # OverflowError: an infinite number read as an integer.
             mended = repair.repair_json_text(text) if closed and self._json else text
             if mended == text:
                 logger.warning("tool call not parseable (%s): %r", e, text[:200])
                 return None
             try:
                 calls = self._read(mended)
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as e2:
+            except (ValueError, TypeError, KeyError, OverflowError) as e2:
                 logger.warning("tool call not parseable (%s): %r", e2, text[:200])
                 return None
             actions.append("json repaired")
@@ -440,9 +441,10 @@ class ToolCallParser:
                 else f"call_{uuid.uuid4().hex[:24]}"
             )
             try:
-                tc["arguments"] = json.dumps(args, ensure_ascii=False)
-            except TypeError as e:
-                # A literal the parser evaluated (a set, bytes) JSON cannot carry.
+                tc["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as e:
+                # A literal the parser evaluated (a set, bytes) or a number
+                # (NaN, infinity) JSON cannot carry.
                 logger.warning("tool call not parseable (%s): %r", e, text[:200])
                 return None
             item = {"id": tc_id, "type": "function", "function": tc}
