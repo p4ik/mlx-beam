@@ -42,7 +42,9 @@ class Qwen4ExpModel(nn.Module):
         self.first_linear = args.layer_types.index("linear_attention")
         # A key block can start this many tokens before a call's first token.
         self.positions_before = args.indexer_compress_ratio - 1
-        self._mrope = mrope_section_of(args.rope_parameters) is not None
+        # Explicit positions need an interleaved MRoPE section; the engine
+        # reads this before it takes an image.
+        self.mrope = mrope_section_of(args.rope_parameters) is not None
 
     def __call__(
         self,
@@ -78,7 +80,7 @@ class Qwen4ExpModel(nn.Module):
     def _positions(self, ids, cache, position_ids, rope_offset) -> Positions | None:
         if position_ids is None:
             return None if rope_offset is None else Positions(shift=rope_offset)
-        if not self._mrope:
+        if not self.mrope:
             raise ValueError(
                 "this model has no interleaved MRoPE layout; explicit "
                 "positions cannot be applied"

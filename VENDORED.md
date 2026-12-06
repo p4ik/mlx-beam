@@ -725,7 +725,9 @@ so `position_ids` may hold the positions of those tokens first;
 hands them. A call that starts inside a block without them is refused. With
 `rope_offset` every token, the first token of each key block included,
 sits at its index plus the row's shift, with a cache or without; the
-engine refuses a prompt whose last tokens do not.
+engine refuses a prompt whose last tokens do not. `mrope` on the trunk
+says whether its rope parameters name the interleaved MRoPE section that
+explicit positions need; without it the engine takes no image positions.
 `image_placeholder_ids` on the trunk asks the prefill for the image
 placeholder's own id at an image's positions: the n-gram layer hashes the
 ids it is given, as the reference implementations do. Upstream's image
