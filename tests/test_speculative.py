@@ -539,7 +539,13 @@ def test_a_row_finishing_inside_a_batched_block_leaves_the_others_running():
 
 def test_a_row_joining_a_speculating_batch_gets_its_own_cycles():
     """The longer prompt is still in prefill while the shorter row decodes;
-    it joins a row that already speculates."""
+    it joins a row that already speculates. Each row is held to its own
+    plain transcript alone: no plain run has this batch's history (one row
+    alone, then two in blocks), and none is needed - the two best
+    candidates at any position of either transcript lie at least 0.016
+    apart in log probability, and the width check finds a block and single
+    steps at most 6.6e-7 apart in a logit (2026-12-06, M4 Pro 64 GB):
+    rounding cannot change a token here."""
     model = tiny_qwen35()
     a, b = [3, 7, 11, 13], [5, 9, 13, 17, 21]
     ta, tb = plain_transcript(model, a, 48), plain_transcript(model, b, 12)
