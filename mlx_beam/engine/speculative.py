@@ -24,7 +24,9 @@ quantized matmul from two rows on, the multi-query attention; the warm-up
 width check in /health says whether this machine rounds the same). The two
 exact modes close that gap: `positions` runs one forward per token and is
 exact by construction, `kernels` runs the block through per-row kernels and
-keeps them only where its own check finds them bit-equal (exact.py).
+keeps them only where its own check finds them bit-equal (exact.py). A
+model whose block forward is farther from single steps than a rounding
+(`block_refused`) is served by position only.
 
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
@@ -55,13 +57,30 @@ from mlx_beam._vendor.mlx_lm.generate import (
 )
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
+from mlx_beam._vendor.mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
 from mlx_beam.engine.exact import exact_forward
+from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, takes_tokens, trunk
 from mlx_beam.engine.regulator import Regulator
 
 
 class RollbackUnsupported(RuntimeError):
     """A cache layer the verify path cannot take back."""
+
+
+def block_refused(model) -> str | None:
+    """Why the block verify is not served for this model, or None: its
+    forward over a block gives other logits than single steps beyond a tie,
+    so a verified block could commit other tokens than plain decoding."""
+    if isinstance(text_model(model).inner, Qwen4ExpModel):
+        # Width check on Qwen4-35B-A3B-oQ4e-mtp: logits 1.055 apart at width 2,
+        # 0.8125 at width 4, argmax not equal (2026-12-06, M4 Pro 64 GB).
+        return (
+            "a Qwen4 MoE trunk's forward over a block of tokens is not the "
+            "forward of single steps (the warm-up's width check: logits up to "
+            "1.05 apart at one row, with another argmax)"
+        )
+    return None
 
 
 class Speculator:
@@ -97,6 +116,9 @@ class Speculator:
         # rejected draft - exact by construction, plain decoding's cost, the
         # reference the other two are measured against.
         self.mode = "block"
+        # Why the engine does not serve the block verify for this model
+        # (`block_refused`); None where it does.
+        self.block_refused: str | None = None
         # The warm-up's width check: the block forward against single
         # forwards from the same state, logits compared bit for bit;
         # `rows` holds it per row count (1, and 2 where a batch can form).
@@ -224,6 +246,7 @@ class Speculator:
             "max_depth": self.max_width,
             "cap": reg["cap"],
             "mode": self.mode,
+            "block_refused": self.block_refused,
             "exact": self.exact,
             "cycles": self.cycles,
             "plain_steps": self.plain_steps,

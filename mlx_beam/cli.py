@@ -1082,31 +1082,36 @@ def serve(args) -> int:
         except (StartupError, OSError) as e:
             log.error("--prompt-cache-dir %s: %s", args.prompt_cache_dir, e)
             return 3
-    engine = Engine(
-        model,
-        model_key=args.model,
-        kv_policy=policy,
-        decode_concurrency=args.decode_concurrency,
-        prompt_concurrency=args.prompt_concurrency,
-        prefill_step_size=args.prefill_step_size,
-        prefill_slice=args.prefill_slice,
-        decode_share=args.decode_share,
-        prompt_cache_size=args.prompt_cache_size,
-        prompt_cache_bytes=args.prompt_cache_bytes or None,
-        max_context=args.max_context,
-        max_prompt_tokens=args.max_prompt_tokens,
-        max_queued=args.max_queued,
-        proposer=proposer,
-        # `auto` on every other family is the block verify.
-        exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
-        speculative_off=plain,
-        max_draft_tokens=args.max_draft_tokens,
-        prompt_cache_dir=args.prompt_cache_dir or None,
-        prompt_cache_save_seconds=args.prompt_cache_save_seconds,
-        prompt_cache_disk_bytes=args.prompt_cache_disk_bytes,
-        cache_identity=identity,
-        streamed=streamed or None,
-    )
+    try:
+        engine = Engine(
+            model,
+            model_key=args.model,
+            kv_policy=policy,
+            decode_concurrency=args.decode_concurrency,
+            prompt_concurrency=args.prompt_concurrency,
+            prefill_step_size=args.prefill_step_size,
+            prefill_slice=args.prefill_slice,
+            decode_share=args.decode_share,
+            prompt_cache_size=args.prompt_cache_size,
+            prompt_cache_bytes=args.prompt_cache_bytes or None,
+            max_context=args.max_context,
+            max_prompt_tokens=args.max_prompt_tokens,
+            max_queued=args.max_queued,
+            proposer=proposer,
+            # `auto` on every other family is the block verify.
+            exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
+            speculative_off=plain,
+            max_draft_tokens=args.max_draft_tokens,
+            prompt_cache_dir=args.prompt_cache_dir or None,
+            prompt_cache_save_seconds=args.prompt_cache_save_seconds,
+            prompt_cache_disk_bytes=args.prompt_cache_disk_bytes,
+            cache_identity=identity,
+            streamed=streamed or None,
+        )
+    except ValueError as e:
+        # A verify mode the model is not served with.
+        log.error("%s", e)
+        return 3
     if args.lookup and proposer is not None:
         # A prompt of zeros the warm-up's lookup rows find their copy in.
         engine.warmup_tokens = [0] * (args.min_lookup_match + 1)
