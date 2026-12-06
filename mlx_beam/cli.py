@@ -168,7 +168,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "force at the budget (default: unbounded); 0 switches reasoning off "
         "for requests that do not ask for it - a request that switches "
         "thinking on (enable_thinking, an effort word, thinking.type enabled) "
-        "is bound by its room alone",
+        "is bound by its room alone; a model that cannot switch its reasoning "
+        "off refuses a budget below its smallest block",
     )
     limits.add_argument(
         "--min-response-tokens",
@@ -176,7 +177,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         default=0,
         help="tokens kept for the answer after the think block when the client "
         "sends no min_response_tokens; the reasoning budget is cut to leave "
-        "them, and a request whose context cannot hold them is a 400",
+        "them, and a request whose context cannot hold them is a 400 - as is "
+        "one they leave no reasoning block, on a model that cannot switch "
+        "its reasoning off",
     )
     sampling = p.add_argument_group(
         "sampling defaults",
