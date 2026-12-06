@@ -293,8 +293,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         default=3,
         help="cap on the drafts verified per cycle and row; the regulator "
         "picks each cycle's depth below it from the acceptance and the cycle "
-        "cost it measures per batch width (default: 3, the depth with the best "
-        "gain measured on a 27B)",
+        "cost it measures per batch width (default: 3)",
     )
     cache = p.add_argument_group("prompt cache")
     cache.add_argument(

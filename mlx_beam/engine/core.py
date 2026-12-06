@@ -210,9 +210,9 @@ class Engine:
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
-            # The cap; the regulator picks each cycle's depth below it from
-            # measured acceptance and cost (three held the best gain for one
-            # row on a 27B: 2.1x, p1..p3 0.87/0.79/0.74; 2026-09-19, M4 Pro).
+            # The cap: three held the best gain for one row on a 27B (2.1x,
+            # p1..p3 0.87/0.79/0.74; 2026-09-19, M4 Pro); the estimate of
+            # 2026-12-06 has depth 4 ahead, not run end to end.
             proposer.depth = max_draft_tokens
             self.speculator = Speculator(
                 proposer, proposer.depth, self._may_speculate, self._spec_coupling.get
