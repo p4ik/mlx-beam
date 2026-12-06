@@ -33,8 +33,8 @@ from mlx_beam.engine.records import (
 ROW_SHARDS = "row shards"
 PER_HEAD = "head tables"
 
-# config.json's model_type of the families whose checkpoints carry the table.
-FAMILIES = ("qwen4_moe",)
+# The loader's model packages whose models carry the table.
+PACKAGES = ("qwen4_exp",)
 
 # Scales and biases as stored: the dtype the bytes are read as, and the
 # MLX dtype they are reinterpreted to (bfloat16 never passes float32).
@@ -302,14 +302,16 @@ def _name(dtype) -> str:
 
 
 def check_family(model_path: str | Path) -> None:
-    """ValueError unless config.json names a family with an n-gram table.
-    It reads config.json alone, so it can run before the weights are there."""
+    """ValueError unless the loader builds the model in `model_path` from a
+    package with an n-gram table; config.json is all it reads."""
+    from mlx_beam._vendor.mlx_lm.utils import model_package
+
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except (OSError, ValueError) as e:
         raise ValueError(f"--stream-ngram-table: config.json: {e}") from None
     kind = config.get("model_type") if isinstance(config, dict) else None
-    if kind not in FAMILIES:
+    if not isinstance(kind, str) or model_package(config) not in PACKAGES:
         named = f"a {kind} checkpoint" if kind else "a checkpoint without a model_type"
         raise ValueError(
             f"--stream-ngram-table: {named} has no n-gram table to stream "
