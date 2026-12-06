@@ -274,7 +274,8 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     Starts from what the model asks for (hybrids bring their own layout via
     ``make_cache``) and swaps only plain ``KVCache`` entries the model can
     serve quantized (``kv_exceptions``); bits on an excepted layer are an
-    error here, at start, not a dead worker at the first decode step.
+    error here, at start, not a dead worker at the first decode step, and
+    so are bits that no layer of the model takes.
     """
     caches = make_prompt_cache(model)
     excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
@@ -284,6 +285,9 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
         if policy.bits_for(i) is not None and type(c) is KVCache
     ]
     refused = [i for i in quantized if i in excepted]
+    if not quantized:
+        # No layer takes the bits: the policy would hold in name only.
+        refused = [i for i in excepted if policy.bits_for(i) is not None]
     if refused:
         reasons = sorted({excepted[i] for i in refused})
         raise ValueError(
