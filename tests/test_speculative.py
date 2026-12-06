@@ -744,7 +744,10 @@ def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatc
     a, b, requests = two_rows()
     ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
     oracle = OracleProposer(lambda call: 3)
-    engine = run_speculative(model, oracle, exact_verify="kernels")
+    # No batch of three can form: two rows are all the check has to cover.
+    engine = run_speculative(
+        model, oracle, exact_verify="kernels", decode_concurrency=2
+    )
     with engine:
         start = engine.speculator.describe()
         oracle.start({a[-1]: [ta], b[-1]: [tb]})
@@ -762,6 +765,42 @@ def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatc
         assert cycles_at(spec, 2) == 0 and spec["by_width"][2]["plain_steps"] > 0
         assert "two rows" in spec["exact"]["reason"]
         assert "two rows" in spec["by_width"][2]["reason"]
+
+
+def test_kernels_mode_cycles_only_at_the_widths_its_check_covered(monkeypatch):
+    """The warm-up checks the kernels at one and two rows: a batch of three
+    decodes plainly under `kernels`, with the reason in health, as a batch
+    of two does where its check fails."""
+    from mlx_beam.engine import core
+
+    real = core.width_check
+
+    def passing(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs.get("exact"):
+            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
+        return result
+
+    monkeypatch.setattr(core, "width_check", passing)
+    model = tiny_qwen35()
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(
+        model, oracle, exact_verify="kernels", prompt_concurrency=3
+    )
+    with engine:
+        start = engine.speculator.describe()
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        spec = engine.speculator.describe()
+    assert start["mode"] == "kernels" and set(start["exact"]["rows"]) == {1, 2}
+    three = spec["by_width"][3]
+    assert three["cycles"] == 0 and three["plain_steps"] > 0
+    assert "not checked at 3 rows" in three["reason"]
+    assert "3 rows or more" in start["exact"]["reason"]
+    assert outs == truth
 
 
 def budget_that_arms(model, prompt, n):
