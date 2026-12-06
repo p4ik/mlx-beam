@@ -209,11 +209,34 @@ def schema_type(schema) -> str | None:
     return None
 
 
+def admits_null(schema) -> bool:
+    """Whether a parameter's schema takes null: `null` among its types, in
+    a branch of `anyOf` or `oneOf`, or in its `enum`."""
+    if not isinstance(schema, dict):
+        return False
+    named = schema.get("type")
+    if named == "null" or (isinstance(named, list) and "null" in named):
+        return True
+    if isinstance(schema.get("enum"), list) and None in schema["enum"]:
+        return True
+    branches = [schema.get(union) for union in ("anyOf", "oneOf")]
+    return any(
+        admits_null(branch)
+        for union in branches
+        if isinstance(union, list)
+        for branch in union
+    )
+
+
 def decode_value(raw: str, schema=None):
-    """A parameter's text as the family's serving parser types it: a string
-    keeps the text (`null` too); another type takes the text's JSON value
-    when it is of that type, else the text; no type takes any JSON value.
-    An integer keeps every digit, and a word that is no boolean stays text."""
+    """A parameter's text as the family's serving parser types it: `null`
+    is None where the schema admits null; a string keeps the text (`null`
+    too where it does not); another type takes the text's JSON value when
+    it is of that type, else the text; no type takes any JSON value. An
+    integer keeps every digit, and a word that is no boolean stays text."""
+    # The format writes a None argument as null, a nullable string's too.
+    if raw.strip(" \t\r\n") == "null" and admits_null(schema):
+        return None
     kind = schema_type(schema)
     if kind == "string":
         return raw
