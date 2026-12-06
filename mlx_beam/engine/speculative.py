@@ -68,18 +68,21 @@ class RollbackUnsupported(RuntimeError):
     """A cache layer the verify path cannot take back."""
 
 
+# Not this server's measurement (that is `exact`): on Qwen4-35B-A3B-oQ4e-mtp the
+# width check gave 1.055 at a block of 2, argmax not equal (2026-12-06, M4 Pro 64 GB).
+QWEN4_BLOCK_RULE = (
+    "family rule: a Qwen4 MoE trunk's forward over a block of tokens is not "
+    "the forward of single steps (Qwen4-35B-A3B oQ4e, 2026-12-06, M4 Pro 64 GB: "
+    "a block of two tokens gave logits 1.05 apart, with another argmax, and "
+    "the block verify committed tokens 0.375 to 1.5 below plain decoding's best)"
+)
+
+
 def block_refused(model) -> str | None:
-    """Why the block verify is not served for this model, or None: its
-    forward over a block gives other logits than single steps beyond a tie,
-    so a verified block could commit other tokens than plain decoding."""
+    """Why the block verify is not served for this model, or None: a
+    verified block could commit other tokens than plain decoding."""
     if isinstance(text_model(model).inner, Qwen4ExpModel):
-        # Width check on Qwen4-35B-A3B-oQ4e-mtp: logits 1.055 apart at width 2,
-        # 0.8125 at width 4, argmax not equal (2026-12-06, M4 Pro 64 GB).
-        return (
-            "a Qwen4 MoE trunk's forward over a block of tokens is not the "
-            "forward of single steps (the warm-up's width check: logits up to "
-            "1.05 apart at one row, with another argmax)"
-        )
+        return QWEN4_BLOCK_RULE
     return None
 
 
@@ -603,6 +606,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def __init__(self, model, *args, **kwargs):
         self._inner, self._lm_head, _ = trunk(model)
+        # Read here, not from the speculator: one set up outside the engine
+        # meets the model's rule too (`_cycle`).
+        self._block_refused = block_refused(model)
         # The post-norm hidden state of every row at the position that
         # produced `_next_tokens`; what the proposer drafts from.
         self._hidden_slot: mx.array | None = None
@@ -892,6 +898,10 @@ class SpeculativeGenerationBatch(GenerationBatch):
         when nobody drafted - then no proposer saw its row's pair, and a
         plain step delivers it."""
         spec = self.speculator
+        if spec.mode != "positions" and self._block_refused:
+            raise RuntimeError(
+                f"the block verify is not served for this model: {self._block_refused}"
+            )
         uids = self.uids
         rows = range(len(uids))
         y = self._next_tokens  # (B,), sampled, not yet in the caches
