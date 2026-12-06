@@ -1,14 +1,5 @@
-"""Weights read from the checkpoint's safetensors files while the model runs.
-
-A header index says where each tensor's data lies. A record source is a
-tensor read as fixed-stride records along its first axis: the rows of a
-table, or the experts of a stacked expert tensor. A group is several
-sources read for the same records, and `Records` lays groups end to end,
-so one index addresses a table split into shards. Every read of `Records`
-is one wave: each record once, sorted by file and offset, neighbours
-merged into one read. There is no cache of its own: the page cache is the
-cache.
-"""
+"""Fixed-stride records of a checkpoint's safetensors tensors, read while the
+model runs: the rows of a table, or the experts of a stacked expert tensor."""
 
 from __future__ import annotations
 
@@ -108,10 +99,8 @@ def _header(path: Path, size: int) -> tuple[dict, int]:
 
 
 class TensorIndex:
-    """Every tensor of the safetensors files that match `pattern` in
-    `folder`, read from their headers: a header's key order and the order
-    of the data say nothing about each other. A name in two files is
-    refused, since which one a loader takes is not defined."""
+    """Every tensor of the safetensors files matching `pattern` in `folder`,
+    where its header places it; ValueError for a name in two files."""
 
     def __init__(self, folder: str | os.PathLike, pattern: str = "model*.safetensors"):
         self.folder = Path(folder)
@@ -169,12 +158,11 @@ def _tensor(name: str, entry, path: Path, start: int, size: int) -> Tensor:
 
 
 class RecordReader:
-    """Reads records by `os.preadv` from the files of one index. A file is
-    opened on its first read and checked to be the one the index read
-    (device, inode, size, modification time); each wave checks before and
-    after its reads that no file it reads changed its size or modification
-    time. `close` gives the descriptors back; a read after it opens the
-    files again."""
+    """Reads records from the files of one index. ReadError, before a byte
+    of it is read, for a file that is not the one the index read (device,
+    inode, size, modification time) or has changed since; ReadError too for
+    one that changes during a wave. `close` gives the descriptors back; a
+    later read opens them again."""
 
     def __init__(self, index: TensorIndex):
         self.files = dict(index.files)
@@ -272,11 +260,8 @@ class ReadStats:
 
 class Records:
     """Groups laid end to end: record `i` is record `i - start` of the
-    group whose range holds it. One read is one wave over all groups.
-
-    The counters are written only by the thread that reads (the engine's
-    worker, which alone runs the model) and published as one frozen value
-    per wave, so another thread reads them in one load, never half a wave."""
+    group whose range holds it. `stats` is written only by the thread that
+    reads, one frozen value per wave: another thread reads it whole."""
 
     def __init__(self, reader: RecordReader, groups: Sequence[RecordGroup]):
         if not groups:
@@ -302,7 +287,8 @@ class Records:
 
     def read(self, rows: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
         """(one array of the distinct rows per source of a group, in
-        ascending row order; for each entry of `rows` its place in them)."""
+        ascending row order; for each entry of `rows` its place in them).
+        Each distinct row is read once."""
         rows = np.asarray(rows, dtype=np.int64).reshape(-1)
         stats = self.stats
         try:

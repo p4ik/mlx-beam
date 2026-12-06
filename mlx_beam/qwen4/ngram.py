@@ -1,13 +1,5 @@
-"""The n-gram table of a Qwen4 MoE checkpoint read from its files per
-forward instead of held in memory.
-
-The model's n-gram embedding hashes the tokens at hand into one row per
-hash head and joins the heads' rows. Here the hashing stays the model's
-own code; each head's table is replaced by a stand-in that hands its rows
-back, and one level up the rows of all heads are read in one wave and
-dequantized with the call the resident `nn.QuantizedEmbedding` makes, so
-the result is the resident table's, bit for bit.
-"""
+"""The n-gram table of a Qwen4 MoE checkpoint read from its files on each
+forward, with the same bits as the table held in memory."""
 
 from __future__ import annotations
 
@@ -95,8 +87,8 @@ def _floats(raw: np.ndarray, layout: str, dtype) -> mx.array:
 
 
 class StreamedNGramEmbedding(nn.Module):
-    """The model's n-gram embedding with its tables on disk. Holds no array
-    of the table, so nothing that walks the model can make it resident."""
+    """The model's n-gram embedding, its tables read from the checkpoint's
+    files."""
 
     def __init__(self, resident: nn.Module, table: NGramTable):
         super().__init__()
@@ -223,9 +215,8 @@ def _check_scale(index: TensorIndex, reader: RecordReader, name: str) -> None:
 
 
 def _check_heads(ple_embedding, layer, index, groups, layout, qmap) -> dict:
-    """The packing every check agrees on, or ValueError naming the first
-    that does not: the modules the loader built, the tensors' shapes and
-    dtypes in the headers, and the checkpoint's quantization map."""
+    """The packing the loaded modules, the headers and the quantization map
+    agree on; ValueError naming the first disagreement."""
     heads, sizes = ple_embedding.ngram_embedding, ple_embedding.head_vocab_sizes
     if layout == PER_HEAD and len(groups) != len(heads):
         raise ValueError(
