@@ -149,10 +149,10 @@ Measured on a 3B model with 40 layers and 8-bit KV, five clients that repeat one
 short prompt against an empty store (2026-12-06, M4 Pro 64 GB, mlx
 0.32.5): without the count, active memory grew by 36 MiB/s, about 400
 Metal buffers per request, and the worker died at Metal's limit of
-499000 buffers after 1240 requests and 105 s; with it (commit a9925a3),
-no death in a 60-s window of 1637 requests, active memory 89.8 MiB above
-its start, and on a 24B model with 40 layers no death in 3872 requests,
-active memory 139.4 MiB above its start
+499000 buffers after 1240 requests and 105 s; with it, no death in a
+60-s window of 1742 requests, active memory 57.0 MiB above its start, and
+on a 24B model with 40 layers no death in 3901 requests, active memory
+70.7 MiB above its start
 (`test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it`).
 The guarded calls that ran are `starved_calls`, reported by the engine's
 health as `prefill_starved_calls`; a guarded call the valve holds back is
