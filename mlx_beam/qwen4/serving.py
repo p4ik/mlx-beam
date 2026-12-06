@@ -319,7 +319,9 @@ def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
         tool_call_start=qwen3_coder.tool_call_start,
         tool_call_end=qwen3_coder.tool_call_end,
     )
-    wrapper._tool_parser_type = "qwen3_coder"
+    # The parser that runs is `parse_tool_call` above; the name is no JSON
+    # dialect, so the text repair stays off as for qwen3_coder.
+    wrapper._tool_parser_type = "qwen4"
     # The format writes no line break around the end marker.
     wrapper._think_close_tokens = tuple(wrapper.think_end_tokens)
     return wrapper
