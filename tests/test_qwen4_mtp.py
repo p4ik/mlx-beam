@@ -23,7 +23,6 @@ from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
 from mlx_beam.engine.proposer import (
     HIDDEN_NORM_ENV,
-    HYPER_HEAD_NORMS,
     BundledHeadProposer,
     HyperConnectionHead,
     check_head,
@@ -57,6 +56,13 @@ def trunk_model(seed=0):
     return tiny(MOE, seed)
 
 
+def norm_names(head) -> set:
+    """The head's RMSNorm weights, found by their module: the nine a
+    checkpoint stores as `w` for a `1 + w` scale."""
+    norm = type(head.hyper_connection_mixer.hc_norm)
+    return {f"{path}.weight" for path, m in head.named_modules() if isinstance(m, norm)}
+
+
 def new_head(model, hidden_norm="global", seed=7):
     """A head of the trunk's classes with random weights, its norms away
     from 1 and unequal: a shift left out or done twice shows."""
@@ -71,8 +77,10 @@ def new_head(model, hidden_norm="global", seed=7):
         type(mixer.hc_norm),
         hidden_norm,
     )
+    norms = norm_names(head)
+    assert len(norms) == 9
     params = {
-        k: 1 + 0.2 * mx.random.normal(v.shape) if k in HYPER_HEAD_NORMS else v
+        k: 1 + 0.2 * mx.random.normal(v.shape) if k in norms else v
         for k, v in tree_flatten(head.parameters())
     }
     head.update(tree_unflatten(list(params.items())))
@@ -97,7 +105,8 @@ def as_head_checkpoint(head, rank) -> dict:
     """The head under the checkpoint's names: `mtp.` first, the norms stored
     as `w` for `1 + w`, the block inject of each hyper-connection of the
     layer apart from its mix down."""
-    out = {k: v - 1 if k in HYPER_HEAD_NORMS else v for k, v in flat(head).items()}
+    norms = norm_names(head)
+    out = {k: v - 1 if k in norms else v for k, v in flat(head).items()}
     for hc in ("attn_hyper_connection", "mlp_hyper_connection"):
         p = f"layers.0.{hc}."
         for name in ("weight", "scales", "biases"):
