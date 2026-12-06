@@ -28,16 +28,14 @@ keeps them only where its own check finds them bit-equal (exact.py).
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
 regulator measures the plain step and the cycle per batch width and parks a
-width that loses (estimated from measured parts on a 27B at 5 bit, M4 Pro
-64 GB, 2026-12-06, at the best depth of 1 to 4: at 2048 tokens of context
-2.60x for one row at depth 4, 1.93x for two at depth 3, 1.45x for three and
-1.41x for four at depth 1; at 32768 tokens 2.02x at depth 4, 1.58x at
-depth 2, 1.33x and 1.25x at depth 1). `positions` verifies one row at a
-time: a batch decodes plainly under it. Logits processors run per row and
-verify position over the context that position would have seen in a plain
-step; a thinking budget only while its state cannot change within the cycle
-(`ThinkingBudget.stable_for`) - such a row gets no drafts and commits its
-one token inside the block, so no request is refused for it.
+width that loses. `positions` verifies one row at a time: a batch decodes
+plainly under it. `kernels` cycles a batch only at two rows, where its
+warm-up check held; a wider batch decodes plainly. Logits processors run
+per row and verify position over the context that position would have seen
+in a plain step; a thinking budget only while its state cannot change
+within the cycle (`ThinkingBudget.stable_for`) - such a row gets no drafts
+and commits its one token inside the block, so no request is refused for
+it.
 """
 
 from __future__ import annotations
