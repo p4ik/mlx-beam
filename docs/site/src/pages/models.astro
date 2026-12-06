@@ -150,7 +150,7 @@ families.sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base"
           <p>
             <code>--lookup</code> drafts copies from a request's own context for every family whose text model the
             verify path reads and whose recurrent layers, where it has them, the verify can take back (Qwen3.5 and
-            Granite 4 here). A model whose recurrent layers it cannot take back speculates on request, see
+            Granite 4 here). A model whose recurrent layers it cannot take back speculates only under the positions verify, see
             <code>--exact-verify</code> on the configuration page. The Draft head column is about
             <code>--draft-model</code>.
           </p>

@@ -154,7 +154,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   m tokens 2m of them, up to `--max-lookup-tokens` (default 16, at most 32)
   whatever depth the regulator picks for a draft head. It needs no draft
   head and serves any model the verify path serves; one whose recurrent
-  layers cannot take a verify block back it serves on request, under
+  layers cannot take a verify block back it serves only under
   `--exact-verify positions` (see `--exact-verify` under Changed). Beside
   `--draft-model bundled` the lookup goes first and the
   head drafts where it finds nothing; the head's history stays whole
