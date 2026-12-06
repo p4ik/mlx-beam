@@ -436,6 +436,9 @@ def test_a_park_ends_with_the_plain_step_and_the_heads_price_measured_again():
         reg.observe_cycle(2, 16, [16, 0], 0.3, [False, False], ["lookup", None])
         reg.tick(2)
     assert reg.choose(2) == (0, True)
+    # /health reads the width between the park's end and its plain step.
+    health = reg.describe()
+    assert health["rate"][2][0] is None and 2 not in health["cost_ms"]["plain"]
     reg.observe_plain(2, 0.2)
     assert reg.plain_cost[2] == 0.2
     k, plain = reg.choose(2)
