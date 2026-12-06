@@ -6,12 +6,15 @@ files."""
 
 import copy
 import errno
+import fnmatch
+import glob
 import json
 import os
 import re
 import shutil
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -176,15 +179,17 @@ def test_the_streamed_table_gives_the_resident_bits(checkpoints, layout, device)
 def test_the_table_is_never_resident(tmp_path):
     """A table four times the backbone: loading lazily, swapping and then
     evaluating everything the engine evaluates leaves the backbone alone in
-    memory."""
+    memory, and the peak shows the table was not evaluated on the way."""
     config = copy.deepcopy(MOE)
     config["text_config"]["ngram_vocab_size_base"] = 50_000
     folder = write_checkpoint(tmp_path, ngram.ROW_SHARDS, config)
     mx.clear_cache()
+    mx.reset_peak_memory()
     before = mx.get_active_memory()
     model, stream = streamed(folder)
     materialize(model)
     grown = mx.get_active_memory() - before
+    peak = mx.get_peak_memory() - before
     held = sum(v.nbytes for _, v in tree_flatten(model.parameters()))
     table = stream.describe()["bytes"]
     assert table > 4 * held
@@ -197,7 +202,9 @@ def test_the_table_is_never_resident(tmp_path):
         len(constants),
         sum(a.nbytes for a in constants),
     )
-    assert grown < held + table // 4, (grown, held, table)
+    # 2026-12-06, Mac mini M4 Pro, 64 GB: over the 1.80 MB backbone, active
+    # +0.11 MB and peak +0.41 MB; the table evaluated on the way: peak +14.6 MB.
+    assert grown <= peak < held + table // 4, (grown, peak, held, table)
     stream.close()
 
 
@@ -358,6 +365,36 @@ def test_row_shards_of_unequal_length_are_refused(checkpoints, tmp_path):
     assert "the row shards differ in length" in refusal(model, folder)
 
 
+def test_two_names_for_one_part_of_the_table_are_refused(
+    checkpoints, tmp_path, monkeypatch
+):
+    """`shard_0` and `shards.0` both name shard 0. The loader keeps the one of
+    the file it reads last, in the order the file system lists the files; the
+    index reads the files sorted."""
+    original = checkpoints[ngram.ROW_SHARDS]
+    folder = shutil.copytree(original, tmp_path / "ck")
+    tensors = {}
+    for path in sorted(folder.glob("model*.safetensors")):
+        tensors |= mx.load(str(path))
+    other = {
+        f"{SHARDS}shard_0.{part}": tensors[f"{SHARDS}shards.1.{part}"]
+        for part in ("weight", "scales", "biases")
+    }
+    mx.save_safetensors(str(folder / "model-00003-of-00003.safetensors"), other)
+    listed = glob.glob
+    monkeypatch.setattr(
+        utils, "glob", SimpleNamespace(glob=lambda p: sorted(listed(p), reverse=True))
+    )
+    # Listed in reverse, the loader reads the original shard 0 last.
+    resident = [utils.load_model(f)[0] for f in (original, folder)]
+    heads = [m.model.layers[1].ple.ple_embedding.ngram_embedding for m in resident]
+    for a, b in zip(*heads, strict=True):
+        for part in ("weight", "scales", "biases"):
+            assert same_bits(a[part], b[part])
+    model, _ = utils.load_model(folder, lazy=True)
+    assert "name the same part of the n-gram table" in refusal(model, folder)
+
+
 def test_a_model_without_an_n_gram_table_is_refused(checkpoints):
     model = classes.tiny("flint")
     with pytest.raises(ValueError, match="has no n-gram table to stream"):
@@ -498,18 +535,23 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
 
 
 def test_a_repo_id_is_resolved_once_for_the_whole_start(tmp_path, monkeypatch):
-    """A remote that moves gives each resolution another snapshot: the
-    renderer, the weights and the streamed table come from one of them."""
+    """A remote that moves gives each resolution another snapshot, with the
+    files that call asked for: the renderer, the weights and the streamed
+    table come from the one download of the weights."""
     from mlx_beam import renderer
 
     folder = served_checkpoint(tmp_path / "ck")
     snapshots, used = [], []
 
-    def resolve(repo, *a, **k):
-        link = tmp_path / f"snapshot-{len(snapshots)}"
-        link.symlink_to(folder, target_is_directory=True)
-        snapshots.append(link)
-        return str(link)
+    def resolve(repo, *a, allow_patterns=None, **k):
+        snapshot = tmp_path / f"snapshot-{len(snapshots)}"
+        for f in folder.rglob("*"):
+            name = f.relative_to(folder).as_posix()
+            if f.is_file() and any(fnmatch.fnmatch(name, p) for p in allow_patterns):
+                (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+                (snapshot / name).symlink_to(f)
+        snapshots.append((snapshot, allow_patterns))
+        return str(snapshot)
 
     def noting(name, real):
         def call(first, *a, **k):
@@ -532,10 +574,14 @@ def test_a_repo_id_is_resolved_once_for_the_whole_start(tmp_path, monkeypatch):
     monkeypatch.setattr(ngram, "stream_tables", stream)
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", "tiny-org/qwen4-ngram", "--port", free_port()]
-    with pytest.raises(Past):
+    # A load from a snapshot without the weights fails; the folders say which.
+    with pytest.raises((Past, FileNotFoundError)) as ended:
         cli.main([*argv, "--stream-ngram-table"])
-    assert [name for name, _ in used] == ["render", "load", "stream"]
-    assert len({path for _, path in used}) == 1, [(n, p.name) for n, p in used]
+    (full,) = [s for s, asked in snapshots if asked == utils.DEFAULT_ALLOW_PATTERNS]
+    assert [(name, path.name) for name, path in used] == [
+        (name, full.name) for name in ("render", "load", "stream")
+    ]
+    assert ended.type is Past
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
