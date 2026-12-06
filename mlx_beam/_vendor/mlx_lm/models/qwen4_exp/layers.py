@@ -170,6 +170,24 @@ class GatedDeltaNet(nn.Module):
         q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
 
         state = cache[1] if cache is not None else None
+        if getattr(cache, "stash", None) is not None:
+            # A speculative verify: keep what redoing the recurrence over an
+            # accepted prefix needs (VENDORED.md, recurrent stash).
+            cache.stash.update(
+                kind="gated_delta",
+                conv_input=conv_input,
+                n_keep=self.conv_kernel_size - 1,
+                state=state,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                mask=mask,
+                use_kernel=not self.training,
+            )
         out, state = gated_delta_update(
             q,
             k,
@@ -656,6 +674,10 @@ class NGramEmbedding(nn.Module):
         history = mx.concatenate([prev, ids], axis=1)
         if cache is not None:
             cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+            if getattr(cache, "stash", None) is not None:
+                # A speculative verify: the window's input, so the slot can be
+                # put back to an accepted prefix (VENDORED.md, recurrent stash).
+                cache.stash.setdefault("windows", {})[3] = history ^ eos
 
         tokens = self._ngram_tokens(history.astype(mx.int64))
 
@@ -748,6 +770,9 @@ class PLELayer(nn.Module):
         full = mx.concatenate([state, x], axis=1)
         if cache is not None:
             cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
+            if getattr(cache, "stash", None) is not None:
+                # As the n-gram context above (VENDORED.md, recurrent stash).
+                cache.stash.setdefault("windows", {})[2] = full
         return nn.silu(self.conv1d(full))
 
 

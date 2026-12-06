@@ -554,6 +554,20 @@ whole block keeps the forward's state. Tests:
 `test_recurrent_rollback_rows_with_different_keeps`,
 `test_mamba2_rollback_rows_with_different_keeps`,
 `test_rollback_on_metal_rows_with_different_keeps`.
+`models/qwen4_exp/layers.py`, `GatedDeltaNet.__call__`, keeps the same
+stash; it adds its fields to the stash's dict instead of replacing it,
+because in the layer with the n-gram embedding two more slots share the
+cache and stash first: `NGramEmbedding.__call__` (slot 3, the last tokens,
+XOR the stop id as the slot holds them) and `PLELayer._short_conv` (slot 2,
+the short conv's window) put the input their slot keeps the last rows of
+under `windows`, by slot. The rollback sets each such slot to a slice of
+that input, per row where rows keep different counts
+(`speculative._rollback_windows`). Tests: `tests/test_qwen4_mtp.py`
+(`test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward`,
+`test_the_n_gram_layer_rolls_back_all_four_slots_on_metal`,
+`test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal`, and
+the block verify in `test_committed_tokens_equal_plain_greedy_at_one_row`
+and `..._at_two_rows`).
 
 `rotating merge` - `models/cache.py`, `BatchRotatingKVCache.merge`: a cache
 trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`
