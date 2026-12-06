@@ -31,8 +31,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   measures the plain step and the cycle cost per batch width and parks a
   width that loses; the warm-up runs a two-row cycle so the first measured
   cycle of a batch does not pay for the block's first shapes.
-  `/health.speculative.by_width` reports cycles, acceptance and the park
-  state per width, `regulator` its costs, rates, depth and park state per
+  `/health.speculative.by_width` reports cycles, drafted and accepted
+  counts and the park state per width, `regulator` its costs, rates, depth and park state per
   width, `exact.rows` the width check at one and two rows.
   `--exact-verify positions` still verifies one row at a time (a batch
   decodes plainly under it), and `--exact-verify kernels` cycles a batch
@@ -270,8 +270,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `acceptance` and `tokens_per_cycle` came out too high, and the regulator
   counted those drafts as saved, also where it judges whether a cycle
   lost, and took a refused draft after the last token as a verdict on its
-  position. Only the drafts a request commits count now, and the position
-  after its last token gets no verdict.
+  position. Only the drafts a request commits count as accepted now, and
+  the regulator takes no verdict on the position after its last token; a
+  draft verified after a request's end still counts as drafted.
 
 ## [0.1.0a12] - 2026-11-05
 

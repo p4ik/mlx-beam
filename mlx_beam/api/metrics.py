@@ -168,13 +168,13 @@ def render(health: dict, model: str) -> str:
         metric(
             "mlx_beam_speculative_drafted_total",
             "counter",
-            "Draft tokens verified.",
+            "Draft tokens verified, also those after a request's end.",
             spec.get("drafted"),
         )
         metric(
             "mlx_beam_speculative_accepted_total",
             "counter",
-            "Draft tokens accepted.",
+            "Draft tokens accepted and committed.",
             spec.get("accepted"),
         )
         metric(

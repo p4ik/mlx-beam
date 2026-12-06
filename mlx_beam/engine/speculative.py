@@ -34,8 +34,7 @@ warm-up check held; a wider batch decodes plainly. Logits processors run
 per row and verify position over the context that position would have seen
 in a plain step; a thinking budget only while its state cannot change
 within the cycle (`ThinkingBudget.stable_for`) - such a row gets no drafts
-and commits its one token inside the block, so no request is refused for
-it.
+and commits its one token inside the block.
 """
 
 from __future__ import annotations
@@ -120,7 +119,7 @@ class Speculator:
             if checked is None:
                 return f"the exact kernels were not checked at {rows} rows"
             if not checked["block_equals_positions"]:
-                return "the exact kernels are not bit-equal at two rows on this machine"
+                return f"the exact kernels are not bit-equal at {rows} rows on this machine"
         return None
 
     def _width(self, width: int) -> dict:

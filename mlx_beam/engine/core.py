@@ -1323,8 +1323,8 @@ class Engine:
                 "the exact kernels were checked at 1 and 2 rows; a batch of 3 "
                 "rows or more decodes plainly"
             )
-        # Both rows prefill in one call, whatever the prompt concurrency:
-        # they meet at the first step, not after a share of wall time.
+        # Both rows prefill in one call, whatever the prompt concurrency, so
+        # they meet at the first step.
         prefill_batch_size = gen.prefill_batch_size
         gen.prefill_batch_size = max(prefill_batch_size, 2)
         try:

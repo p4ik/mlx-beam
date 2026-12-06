@@ -69,7 +69,8 @@ class Regulator:
         # state. A width appears at its first step.
         self.plain_cost: dict[int, float] = {}
         self.cycle_cost: dict[tuple[int, int], float] = {}
-        # (width, depth) whose only sample is its first cycle.
+        # (width, depth) whose only sample is its first cycle; the second
+        # replaces it (one cold sample: placeholder).
         self._cold: set[tuple[int, int]] = set()
         self.depth: dict[int, int] = {}
         self.depth_last = cap
