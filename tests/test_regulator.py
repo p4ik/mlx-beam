@@ -4,6 +4,7 @@ it."""
 
 import pytest
 
+from mlx_beam.api.metrics import render
 from mlx_beam.engine import GenerationRequest
 from mlx_beam.engine.regulator import (
     COOLDOWN_MAX,
@@ -107,7 +108,12 @@ def test_costs_and_park_are_per_width():
     assert reg.losses[4] == 0 and not reg.parked[4]
     lose(reg, 4, 3, 3.6, PARK_AFTER)
     assert reg.parked[4] and not reg.parked[1] and not reg.parked[2]
-    assert reg.choose(4) == 0 and reg.choose(1) >= 1
+    # The park and every step of the parked width count as depth 0 chosen
+    # last; a cycle of another width in between is its own depth.
+    assert reg.depth_last == 0
+    assert reg.choose(1) >= 1 and reg.depth_last >= 1
+    assert reg.choose(4) == 0 and reg.depth_last == 0
+    assert reg.choose(1) >= 1
     described = reg.describe()
     assert described["parked"] == {1: False, 2: False, 4: True}
     assert described["cooldown_left"] == {1: 0, 2: 0, 4: COOLDOWN_MIN}
@@ -230,6 +236,11 @@ def test_engine_parks_a_width_and_keeps_cycling_alone():
         assert two["parked"] and two["cooldown_left"] > 0
         assert "plain steps" in two["reason"] and "batch width 2" in h["reason"]
         assert h["parked"]
+        # The parked width ended on plain steps: the depth chosen last is 0,
+        # in health and in the gauge.
+        assert h["depth"] == 0
+        gauge = 'mlx_beam_speculative_depth{model="m"} 0'
+        assert gauge in render(engine.health(), "m").splitlines()
         # A depth-3 cycle alone costs less than a plain step here: no loss.
         oracle.start(solo)
         alone = h["by_width"][1]["cycles"]
