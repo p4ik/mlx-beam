@@ -45,7 +45,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     `--trust-remote-code` neither (the flag is reported as without effect):
     the vocabulary is read from the checkpoint's `tiktoken.model`, else
     from its `tokenizer.json` when that file's merges are the ones the
-    rank algorithm forms from its vocabulary, and the encoder and the
+    rank algorithm forms from its vocabulary and its other settings are
+    the family's. A vocabulary that does not name the control tokens the
+    format writes stops the load. The encoder and the
     chat format are part of the engine, compared with the output of the
     family's reference encoder on its real vocabulary. A conversation is
     encoded part by part, each text part of a message on its own, so the
@@ -65,15 +67,20 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     budget of 0 included. A server default from `--chat-template-args`
     yields to the request's own switch or word; a request that switches
     thinking off and names a level, or switches it on and says `off`, is
-    a 400 that names both fields, and such a pair in
-    `--chat-template-args` stops the start. A reasoning budget closes the
-    block with `</think>` alone, as the format writes it.
+    a 400 that names both fields, and so is one that sends its switch or
+    its word both at the top and in `chat_template_kwargs` with two
+    different values. In `--chat-template-args` such a pair, an unknown
+    effort word or a switch that is not a boolean stops the start. A
+    reasoning budget closes the block with `</think>` alone, as the
+    format writes it.
   - Tool calls are read by the `qwen3_coder` parser, values typed by the
-    tool's schema, also with `\r\n` line ends. A call written inside the
-    think block is reasoning, for the answer and for the reasoning budget,
-    as the family's own parser reads it. A call that names a parameter
-    twice goes back as text (the family's parser keeps the last value).
-    An answer that ends at either of the two stop ids is complete.
+    tool's schema, also with `\r\n` line ends in the call's markup; a
+    value keeps its own line ends and any end tag written in it. A call
+    written inside the think block is reasoning, for the answer and for
+    the reasoning budget, as the family's own parser reads it. A call that
+    names a parameter twice goes back as text (the family's parser keeps
+    the last value). An answer that ends at either of the two stop ids is
+    complete.
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
     and `--draft-model bundled` (the head's form is not built). An image
     is a 400 that names the family's reason, and `/health.vision.refused`
@@ -374,9 +381,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   caches (`deepseek_v32`, for example): the buffers inside such a layer
   were not cut to the entry's own tokens. They are cut now.
 - `/v1/responses` with `reasoning.effort` `none`, `off` or `false` kept
-  an effort word from `--chat-template-args` beside the switch that was
-  off; the template got both. It drops that word now, as
-  `/v1/chat/completions` does.
+  the effort settings of `--chat-template-args` (`reasoning_effort`,
+  `reasoning_strength`, `thinking_budget`): the template got them beside
+  the switch that was off, or beside the request's own
+  `enable_thinking: true`. They are dropped now, as
+  `/v1/chat/completions` drops them.
 
 ## [0.1.0a12] - 2026-11-05
 
