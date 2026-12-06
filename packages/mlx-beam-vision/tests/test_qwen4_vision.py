@@ -27,7 +27,7 @@ from mlx_beam_vision.frontend import load_image_processor
 from mlx_beam import cli, modalities, renderer
 from mlx_beam._vendor.mlx_lm import tokenizer_utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
-from mlx_beam.api import chat
+from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
 from mlx_beam.engine import Engine
 from mlx_beam.modalities import Image
@@ -306,6 +306,130 @@ def body_with(image: Image, text="what is it?", **fields):
     part = {"type": "image_url", "image_url": {"url": data_url(image)}}
     content = [{"type": "text", "text": text}, part]
     return {"messages": [{"role": "user", "content": content}], **fields}
+
+
+def _two_shots(surface: str, big: Image, small: Image) -> dict:
+    """An assistant turn calls c1, then c2; the client sends c2's result
+    (BIG, the big image) before c1's (SMALL, the small one)."""
+    results = (("c2", "BIG", big), ("c1", "SMALL", small))
+    if surface == "chat":
+        calls = [
+            {
+                "id": c,
+                "type": "function",
+                "function": {"name": "shot", "arguments": "{}"},
+            }
+            for c in ("c1", "c2")
+        ]
+        return {
+            "messages": [
+                {"role": "user", "content": "take two shots"},
+                {"role": "assistant", "content": None, "tool_calls": calls},
+                *(
+                    {
+                        "role": "tool",
+                        "tool_call_id": c,
+                        "content": [
+                            {"type": "text", "text": label},
+                            {"type": "image_url", "image_url": {"url": data_url(img)}},
+                        ],
+                    }
+                    for c, label, img in results
+                ),
+            ]
+        }
+    if surface == "messages":
+        source = {"type": "base64", "media_type": "image/png"}
+        return {
+            "max_tokens": 4,
+            "messages": [
+                {"role": "user", "content": "take two shots"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": c, "name": "shot", "input": {}}
+                        for c in ("c1", "c2")
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": c,
+                            "content": [
+                                {"type": "text", "text": label},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        **source,
+                                        "data": base64.b64encode(img.data).decode(),
+                                    },
+                                },
+                            ],
+                        }
+                        for c, label, img in results
+                    ],
+                },
+            ],
+        }
+    return {
+        "input": [
+            {"type": "message", "role": "user", "content": "take two shots"},
+            *(
+                {
+                    "type": "function_call",
+                    "call_id": c,
+                    "name": "shot",
+                    "arguments": "{}",
+                }
+                for c in ("c1", "c2")
+            ),
+            *(
+                {
+                    "type": "function_call_output",
+                    "call_id": c,
+                    "output": [
+                        {"type": "input_text", "text": label},
+                        {"type": "input_image", "image_url": data_url(img)},
+                    ],
+                }
+                for c, label, img in results
+            ),
+        ]
+    }
+
+
+SURFACES = {
+    "chat": (chat.parse_chat_request, chat),
+    "messages": (messages.parse_messages_request, messages),
+    "responses": (responses.parse_responses_request, responses),
+}
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+def test_images_in_tool_results_sent_out_of_call_order_stay_with_their_results(
+    front, tok, surface
+):
+    """The format puts tool results into the order of their calls; each
+    image goes with its result: pixels, grid, features, span and
+    positions in the order the pads are written."""
+    big, small = png(640, 480, 1), png(300, 300, 2)
+    parse, api = SURFACES[surface]
+    req = parse(_two_shots(surface, big, small), "m", vision=True)
+    gen = api.to_generation_request(tok, req, frontend=front)
+    assert [(s.end - s.start, s.digest) for s in gen.spans] == [
+        (81, small.digest),
+        (300, big.digest),
+    ]
+    for s, label in zip(gen.spans, ("SMALL", "BIG"), strict=True):
+        assert tok.decode(gen.tokens[: s.start]).endswith(f"{label}<|vision_start|>")
+        own = front.cache.get((s.digest, front.family))
+        assert own is not None and mx.array_equal(s.features, own.features)
+    pos, delta = qwen3_vl.positions(
+        gen.tokens, TRIPLE[1], [(1, 18, 18), (1, 30, 40)], 2
+    )
+    assert np.array_equal(np.array(gen.positions), pos) and gen.rope_delta == delta
 
 
 def test_an_image_request_decodes_as_the_whole_forward(model, front, tok):
