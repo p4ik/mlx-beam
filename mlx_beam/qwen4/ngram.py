@@ -288,6 +288,12 @@ def _check_heads(ple_embedding, layer, index, groups, layout, qmap) -> dict:
                 f"{w.name}: the quantization map says {entry}, the tensors and "
                 f"the loaded table {bits} bits in groups of {group}"
             )
+    # The loader takes every shard to be as long as the first one.
+    lengths = {index[parts["weight"]].shape[0] for parts in groups.values()}
+    if layout == ROW_SHARDS and len(lengths) > 1:
+        raise ValueError(
+            f"layer {layer}: the row shards differ in length ({sorted(lengths)} rows)"
+        )
     return {"dims": dims, "bits": bits, "group_size": group, "scales": _name(dtype)}
 
 
