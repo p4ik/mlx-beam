@@ -238,6 +238,50 @@ def test_a_file_rewritten_in_place_is_an_error(tmp_path, first_read, said):
     assert records.stats.read_errors == 1
 
 
+def test_a_file_changed_before_a_wave_is_not_read(tmp_path, monkeypatch):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 22))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    records.read(np.array([0]))
+    stamp = path.stat()
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+    offsets = []
+    real = os.preadv
+    monkeypatch.setattr(
+        os, "preadv", lambda fd, b, off: offsets.append(off) or real(fd, b, off)
+    )
+    with pytest.raises(ReadError, match="was modified since the index read it"):
+        records.read(np.array([1, 3]))
+    assert offsets == [] and records.stats.read_errors == 1
+
+
+@pytest.mark.parametrize("first_read", [False, True], ids=["at the open", "in a wave"])
+def test_a_file_that_cannot_be_statted_is_a_read_error(
+    tmp_path, monkeypatch, first_read
+):
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 23))])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    if first_read:
+        records.read(np.array([0]))
+    asked = []
+
+    def failing(fd):
+        asked.append(fd)
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fstat", failing)
+        with pytest.raises((ReadError, OSError)) as raised:
+            records.read(np.array([1]))
+    assert type(raised.value) is ReadError, raised.value
+    assert records.stats.read_errors == 1
+    # A descriptor opened for the check goes back at once, one opened
+    # before it with the others.
+    assert reader.open_files == (1 if first_read else 0)
+    reader.close()
+    with pytest.raises(OSError):
+        os.fstat(asked[0])
+
+
 def test_a_file_written_during_a_wave_is_an_error(tmp_path, monkeypatch):
     path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 21))])
     records, _ = table(TensorIndex(tmp_path), ["w"])

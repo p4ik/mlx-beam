@@ -217,6 +217,17 @@ def test_a_table_kept_out_of_the_parameters_stops_the_swap(checkpoints, monkeypa
         ngram.stream_tables(model, folder)
 
 
+def test_a_table_kept_elsewhere_in_the_model_stops_the_swap(checkpoints):
+    """The engine's walk starts at the model: an old head kept on another
+    module is evaluated with it."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    model, _ = utils.load_model(folder, lazy=True)
+    ple = model.model.layers[1].ple
+    ple.__dict__["old_heads"] = list(ple.ple_embedding.ngram_embedding)
+    with pytest.raises(ValueError, match="the n-gram table is still held: 12 arrays"):
+        ngram.stream_tables(model, folder)
+
+
 def refusal(model, folder) -> str:
     """What stream_tables says when it refuses; the model keeps its tables."""
     with pytest.raises(ValueError) as refused:
@@ -322,6 +333,28 @@ def test_a_table_layout_the_reader_does_not_know_is_refused(
     folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
     rewrite(folder, edit)
     assert re.search(said, refusal(model, folder))
+
+
+def test_row_shards_of_unequal_length_are_refused(checkpoints, tmp_path):
+    """The loader reads every shard with the first one's length and leaves
+    the rows past it out; read end to end, they would move every later row."""
+    original = checkpoints[ngram.ROW_SHARDS]
+    folder = shutil.copytree(original, tmp_path / "ck")
+
+    def longer(tensors):
+        for part in ("weight", "scales", "biases"):
+            k = f"{SHARDS}shards.3.{part}"
+            tensors[k] = mx.concatenate([tensors[k], tensors[k][:1]])
+        return tensors
+
+    rewrite(folder, longer)
+    resident = [utils.load_model(f)[0] for f in (original, folder)]
+    heads = [m.model.layers[1].ple.ple_embedding.ngram_embedding for m in resident]
+    for a, b in zip(*heads, strict=True):
+        for part in ("weight", "scales", "biases"):
+            assert same_bits(a[part], b[part])
+    model, _ = utils.load_model(folder, lazy=True)
+    assert "the row shards differ in length" in refusal(model, folder)
 
 
 def test_a_model_without_an_n_gram_table_is_refused(checkpoints):
@@ -461,6 +494,76 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     argv = ["serve", "--model", str(folder), "--port", free_port()]
     assert cli.main([*argv, "--stream-ngram-table"]) == 3
     assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
+
+
+def test_a_repo_id_is_resolved_once_for_the_whole_start(tmp_path, monkeypatch):
+    """A remote that moves gives each resolution another snapshot: the
+    renderer, the weights and the streamed table come from one of them."""
+    from mlx_beam import renderer
+
+    folder = served_checkpoint(tmp_path / "ck")
+    snapshots, used = [], []
+
+    def resolve(repo, *a, **k):
+        link = tmp_path / f"snapshot-{len(snapshots)}"
+        link.symlink_to(folder, target_is_directory=True)
+        snapshots.append(link)
+        return str(link)
+
+    def noting(name, real):
+        def call(first, *a, **k):
+            used.append((name, Path(first)))
+            return real(first, *a, **k)
+
+        return call
+
+    def stream(model, path):
+        used.append(("stream", Path(path)))
+        return real_stream(model, path)
+
+    def past(*a, **k):
+        raise Past
+
+    real_stream = ngram.stream_tables
+    monkeypatch.setattr(utils, "snapshot_download", resolve)
+    monkeypatch.setattr(utils, "load_model", noting("load", utils.load_model))
+    monkeypatch.setattr(renderer, "choose", noting("render", renderer.choose))
+    monkeypatch.setattr(ngram, "stream_tables", stream)
+    monkeypatch.setattr(modalities, "load_frontend", past)
+    argv = ["serve", "--model", "tiny-org/qwen4-ngram", "--port", free_port()]
+    with pytest.raises(Past):
+        cli.main([*argv, "--stream-ngram-table"])
+    assert [name for name, _ in used] == ["render", "load", "stream"]
+    assert len({path for _, path in used}) == 1, [(n, p.name) for n, p in used]
+
+
+def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
+    """config.json may name the package itself, `qwen4_exp`: the loader
+    builds the same model from it, with the same table."""
+    from tests import qwen4_stub as stub
+    from tests.test_qwen4_serving import END_OF_TEXT, IM_END, TOKENS, write_format_files
+
+    folder = write_format_files(tmp_path / "ck", model_type="qwen4_exp")
+    stub.write_checkpoint(folder, TOKENS, with_tokenizer_json=True)
+    (folder / "chat_template.jinja").write_text("{{ messages }}")
+    config = copy.deepcopy(MOE)
+    config["model_type"] = "qwen4_exp"
+    config["eos_token_id"] = [IM_END, END_OF_TEXT]
+    config["text_config"]["vocab_size"] = len(TOKENS) + stub.CONTROL_SLOTS
+    config["text_config"]["eos_token_id"] = IM_END
+    write_checkpoint(folder, ngram.ROW_SHARDS, config)
+    started = {}
+
+    def past(model, *a, **k):
+        started["model"] = model
+        raise Past
+
+    monkeypatch.setattr(modalities, "load_frontend", past)
+    argv = ["serve", "--model", str(folder), "--port", free_port()]
+    with pytest.raises(Past):
+        cli.main([*argv, "--stream-ngram-table"])
+    table = started["model"].model.layers[1].ple.ple_embedding
+    assert type(table) is ngram.StreamedNGramEmbedding
 
 
 def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
