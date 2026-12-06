@@ -43,6 +43,7 @@ from tests.test_speculative import (
     run_speculative,
     stash_of_rows,
     submit_together,
+    tiny_qwen35,
     tokens_of,
 )
 
@@ -63,7 +64,7 @@ def norm_names(head) -> set:
     return {f"{path}.weight" for path, m in head.named_modules() if isinstance(m, norm)}
 
 
-def new_head(model, hidden_norm="global", seed=7):
+def new_head(model, hidden_norm="per_stream", seed=7):
     """A head of the trunk's classes with random weights, its norms away
     from 1 and unequal: a shift left out or done twice shows."""
     inner, args = model.model, model.args.text
@@ -199,7 +200,7 @@ def head_only(folder, ckpt: dict, manifest_form=None):
     return folder
 
 
-def head_checkpoint_tensors(model, hidden_norm="global"):
+def head_checkpoint_tensors(model, hidden_norm="per_stream"):
     head = packed(new_head(model, hidden_norm), class_predicate=head_packing)
     return as_head_checkpoint(head, TEXT["hc_lowrank"])
 
@@ -240,7 +241,7 @@ def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):
     # Fourteen modules at 8/64 once the two block injects are merged.
     assert info["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
     assert info["unpacked"] == ["layers.0.mlp.gate"]
-    assert info["hidden_norm"] == "global" and info["prequantized"]
+    assert info["hidden_norm"] == "per_stream" and info["prequantized"]
     got, want = flat(head), flat(packed_head)
     assert set(got) == set(want)
     assert [k for k, v in want.items() if not mx.array_equal(got[k], v)] == []
@@ -275,13 +276,13 @@ def test_the_hidden_norm_is_switched_by_the_environment(tmp_path, monkeypatch):
     model = trunk_model()
     folder = head_only(tmp_path, head_checkpoint_tensors(model))
     head, info = load_bundled_head(model, folder)
+    assert info["hidden_norm"] == "per_stream"
+    assert head.pre_fc_norm_hidden.group_size == TEXT["hidden_size"]
+    monkeypatch.setenv(HIDDEN_NORM_ENV, "global")
+    head, info = load_bundled_head(model, folder)
     assert (
         info["hidden_norm"] == "global" and head.pre_fc_norm_hidden.group_size is None
     )
-    monkeypatch.setenv(HIDDEN_NORM_ENV, "per_stream")
-    head, info = load_bundled_head(model, folder)
-    assert info["hidden_norm"] == "per_stream"
-    assert head.pre_fc_norm_hidden.group_size == TEXT["hidden_size"]
     monkeypatch.setenv(HIDDEN_NORM_ENV, "both")
     with pytest.raises(ValueError, match=HIDDEN_NORM_ENV):
         load_bundled_head(model, folder)
@@ -335,7 +336,7 @@ def test_the_trunk_hands_out_the_streams_and_its_head_gives_the_model_s_logits()
     assert image_capabilities(model)["input_embeddings"]
 
 
-def proposer_of(model, hidden_norm="global"):
+def proposer_of(model, hidden_norm="per_stream"):
     head = new_head(model, hidden_norm)
     return BundledHeadProposer(model, head, 3, {"kind": "mtp", "form": "qwen4_mtp"})
 
@@ -479,6 +480,34 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
     assert h["mode"] == mode and h["cycles"] >= 8
     assert h["proposer"]["form"] == "qwen4_mtp"
     assert h["proposer"]["rows_with_history"] == 0
+
+
+# -- the block verify is not served for the family ---------------------------
+
+
+@pytest.mark.parametrize("exact_verify", ["off", "kernels"])
+def test_a_draft_proposer_is_refused_without_the_verify_by_position(exact_verify):
+    """On the real checkpoint the family's forward over a block gives other
+    logits than single steps, beyond a tie: the engine refuses the block
+    verify for any proposer and names the flag that serves the family."""
+    model = trunk_model()
+    for proposer in (OracleProposer(lambda call: 1), proposer_of(model)):
+        with pytest.raises(ValueError, match="--exact-verify positions") as refused:
+            Engine(model, proposer=proposer, exact_verify=exact_verify)
+        assert "single steps" in str(refused.value)
+
+
+def test_health_says_why_the_block_verify_is_off():
+    """The verify by position serves the family and /health says why the
+    block verify does not; a family whose block verify holds says nothing."""
+    model = trunk_model()
+    with Engine(model, proposer=proposer_of(model), exact_verify="positions") as engine:
+        h = engine.health()["speculative"]
+    assert h["mode"] == "positions" and h["cycles"] >= 1
+    assert "single steps" in (h.get("block_refused") or "")
+    with run_speculative(tiny_qwen35(), OracleProposer(lambda call: 1)) as other:
+        h = other.health()["speculative"]
+    assert h["mode"] == "block" and "block_refused" in h and h["block_refused"] is None
 
 
 # -- the rollback of the trunk's caches, on the Metal kernels -----------------
@@ -858,13 +887,57 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
     )
     args.draft_model = "bundled"
     proposer = proposer_from_args(args, loaded, folder, log)
-    with Engine(loaded, proposer=proposer) as engine:
+    with Engine(loaded, proposer=proposer, exact_verify="positions") as engine:
         h = engine.health()["speculative"]
-    assert h["mode"] == "block" and h["cycles"] >= 1
+    assert h["mode"] == "positions" and h["cycles"] >= 1
     p = h["proposer"]
-    assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "global"
+    assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "per_stream"
     assert p["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
     assert p["unpacked"] == ["layers.0.mlp.gate"] and p["history_window"] is None
+    assert "single steps" in (h.get("block_refused") or "")
+
+
+def test_a_start_without_the_verify_by_position_is_exit_3(
+    tmp_path, monkeypatch, caplog
+):
+    """The server's start with a draft proposer: exit 3 and the reason in
+    the log under the default verify and `kernels`; `positions` goes on to
+    the engine's warm-up."""
+    import socket
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+    from mlx_beam import cli, modalities
+    from tests.test_families import MUSE
+
+    class Started(Exception):
+        """The start reached the engine's warm-up."""
+
+    def started(self, *args, **kwargs):
+        raise Started
+
+    model = trunk_model()
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    monkeypatch.setattr(utils, "load", lambda *a, **k: (model, MUSE))
+    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
+    monkeypatch.setattr(
+        cli, "proposer_from_args", lambda *a: OracleProposer(lambda call: 1)
+    )
+    monkeypatch.setattr(Engine, "start", started)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+
+    def start(*flags):
+        argv = ["serve", "--model", str(tmp_path), "--port", port]
+        try:
+            return cli.main([*argv, "--draft-model", "bundled", *flags])
+        except Started:
+            return "started"
+
+    assert start() == 3
+    assert "needs --exact-verify positions" in caplog.text
+    assert start("--exact-verify", "kernels") == 3
+    assert start("--exact-verify", "positions") == "started"
 
 
 def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
