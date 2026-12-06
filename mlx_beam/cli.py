@@ -134,7 +134,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         default={},
         metavar="JSON",
         help="handed to every template render, e.g. '{\"enable_thinking\": false}'; "
-        "a request's chat_template_kwargs override it",
+        "a request's chat_template_kwargs override it. For the Qwen4 MoE format, "
+        "where the effort word off is the switch, a request's own switch or effort "
+        "word overrides either; a switch and a word that contradict each other, an "
+        "unknown effort word or a switch that is not a boolean stop the start",
     )
     limits = p.add_argument_group(
         "token limits", "every value counts tokens; each one counts a different set"
@@ -770,6 +773,17 @@ def default_flags(args) -> dict:
     }
 
 
+def format_file(model: str) -> Path:
+    """Where the model's config.json is: the folder, or for a repo id the
+    snapshot with that one file fetched."""
+    path = Path(model)
+    if path.exists():
+        return path
+    from mlx_beam._vendor.mlx_lm import utils
+
+    return Path(utils.snapshot_download(model, allow_patterns=["config.json"]))
+
+
 def probe_port(host: str, port: int) -> None:
     """Bind and release the listening socket once, before the load: an
     occupied port or a bad host fails in a second, not after the weights."""
@@ -836,25 +850,47 @@ def serve(args) -> int:
                 "in the Host header; name the machine with --allowed-hosts"
             )
     log.info("loading %s", args.model)
-    # The files come first (a download when the model is a repo id): the
-    # renderer is a tokenizer argument, so it is decided before the load.
-    rendering = renderer.choose(_download(args.model), template)
+    try:
+        # config.json names the format: a flag the format refuses stops the
+        # start before the weights of a repo id are fetched.
+        renderer.check_flags(format_file(args.model), template, args.chat_template_args)
+        # The files come first (a download when the model is a repo id): the
+        # renderer is a tokenizer argument, so it is decided before the load.
+        rendering = renderer.choose(_download(args.model), template)
+    except ValueError as e:
+        log.error("%s", e)
+        return 3
     if rendering.note:
         log.info("template: %s", rendering.note)
+    trust_remote_code = args.trust_remote_code
+    if rendering.name == renderer.QWEN4 and trust_remote_code:
+        # The family's format and model are the engine's own code.
+        log.info(
+            "--trust-remote-code has no effect on this checkpoint: its "
+            "format is built in and none of its code runs"
+        )
+        trust_remote_code = False
     # Handed to the tokenizer at load: the tool markers, the reasoning
     # switch and a `<think>` the vocabulary lacks are read from the template
     # that will actually render. Custom tokenizer code needs the same
     # consent the model's does.
     tokenizer_config = {"chat_template": template} if template else {}
     tokenizer_config.update(rendering.tokenizer_kwargs)
-    if args.trust_remote_code:
+    if trust_remote_code:
         tokenizer_config["trust_remote_code"] = True
     model, tokenizer = load(
         args.model,
         tokenizer_config=tokenizer_config,
-        trust_remote_code=args.trust_remote_code,
+        trust_remote_code=trust_remote_code,
     )
     template_source = "flag" if template else "model"
+    if rendering.name == renderer.QWEN4:
+        log.info(
+            "template: the Qwen4 format is built in, vocabulary from %s; "
+            "tool calls parsed by %s",
+            tokenizer.vocabulary_source,
+            tokenizer.tool_parser_type,
+        )
     if rendering.name == renderer.MISTRAL_COMMON:
         template_source = renderer.MISTRAL_COMMON
         parser = renderer.install_tool_parser(tokenizer)
@@ -895,7 +931,7 @@ def serve(args) -> int:
         model_path,
         json.loads((model_path / "config.json").read_text()),
         tokenizer,
-        trust_remote_code=args.trust_remote_code,
+        trust_remote_code=trust_remote_code,
     )
     if frontend is not None and template_source in ("flag", "default"):
         # The flag's template renders image requests too, not only text.

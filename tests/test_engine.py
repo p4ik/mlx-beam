@@ -934,6 +934,7 @@ def test_health_reports_the_persistent_store(tmp_path):
         "save_skipped_no_space",
         "save_skipped_over_cap",
         "save_skipped_unsupported",
+        "unsupported_classes",
         "last_save",
         "disk_cap_bytes",
         "budget_wait_ms",
@@ -949,11 +950,9 @@ def test_health_reports_the_persistent_store(tmp_path):
     assert isinstance(h["loading"], bool)
     assert h["last_save"] is None or isinstance(h["last_save"], str)
     assert h["namespace"] is None or isinstance(h["namespace"], str)
-    counters = {
-        k: v
-        for k, v in h.items()
-        if k not in ("dir", "namespace", "loading", "last_save", "skipped")
-    }
+    words = ("dir", "namespace", "loading", "last_save", "skipped")
+    counters = {k: v for k, v in h.items() if k not in (*words, "unsupported_classes")}
+    assert h["unsupported_classes"] == []
     assert all(
         isinstance(v, int) and not isinstance(v, bool) for v in counters.values()
     )

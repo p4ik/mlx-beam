@@ -681,6 +681,37 @@ that carry ids; the id is taken over as written, an empty one is none.
 Upstream's header regex knows no `[CALL_ID]`, so such a call failed to parse
 as a whole and came back as text. Test: `test_the_mistral_parser_reads_a_call_id`.
 
+`Qwen4 MoE ahead of upstream` - `utils.py`, `MODEL_REMAPPING`;
+`models/qwen4_exp/checkpoint.py`, `sanitize`, `_dequant_fp8` and
+`_EXPERT_RE`; `models/qwen4_exp/config.py`, `TextArgs.__post_init__`: the
+whole diff of mlx-lm #2140 to these three files, at its head `7b35ab5`
+(open on 2026-12-06; the pin has the model package, not the family). The
+`model_type` `qwen4_moe` loads as the package `qwen4_exp`; `sanitize`
+multiplies the n-gram table's own scale tensor
+(`ngram_embedding.weight_scale`) into the table and drops the key, stacks
+experts stored one by one, dequantizes FP8 weights with 128 x 128 block
+scales and FP8 table rows, and drops a tower under `model.vision_tower.`;
+a config that names its QSA layers `indexed_attention` reads as
+`full_attention`. Without it a converted Qwen4 MoE checkpoint is refused
+by name, and with the name alone the strict load stops at the scale key.
+The files equal the pull request's, so the entry goes when the pin passes
+its merge. Tests: `tests/test_qwen4_moe.py` (upstream's layout test with
+the table scale, one test for each other part of the diff, and
+`test_a_checkpoint_packed_per_module_loads_by_its_tensors`).
+
+`native loader` - `tokenizer_utils.py`, `load`: a key `native_loader` in the
+tokenizer arguments names a callable `(model_path, eos_token_ids=...)` that
+returns the finished `TokenizerWrapper`. The key is taken out before
+anything else is read; with it, `AutoTokenizer.from_pretrained` is not
+called and no argument is passed on, `trust_remote_code` included. Upstream
+loads every tokenizer through `AutoTokenizer`; a Qwen4 MoE checkpoint
+ships its tokenizer and prompt format as Python (`auto_map`), which this
+tree never runs - `mlx_beam/qwen4` reads the vocabulary files and encodes
+itself, and `mlx_beam.renderer.choose` hands its loader in under the key.
+Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
+(`test_no_code_of_the_checkpoint_runs_at_load`,
+`test_a_start_with_remote_code_allowed_runs_none_of_it`).
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`

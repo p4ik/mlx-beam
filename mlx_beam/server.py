@@ -35,6 +35,8 @@ from mlx_beam.engine import (
     QueueFull,
     reset_peak_memory,
 )
+from mlx_beam.qwen4.serving import IMAGES_REFUSED
+from mlx_beam.renderer import QWEN4, is_qwen4
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +85,11 @@ class Served:
         self.allowed_origins = check_allowed_origins(allowed_origins)
         # Who may call: the key policy and the Host names, from the bind.
         self.access = access or Access.local()
-        # "model", "flag" or "default": where the chat template came from.
+        # "model", "flag" or "default": where the chat template came from;
+        # the renderer's name when it has no template (mistral-common, qwen4),
+        # for the engine's own format read from the loaded tokenizer.
+        if is_qwen4(tokenizer):
+            chat_template_source = QWEN4
         self.chat_template_source = chat_template_source
         # The modality frontend a separate package loaded for this
         # checkpoint (mlx-beam-vision), or None: text only.
@@ -91,6 +97,11 @@ class Served:
         # Why a provider that claimed this checkpoint was not taken (its
         # needs the text model does not meet); health carries it.
         self.vision_refused = vision_refused
+        # A family whose tower is not built: its 400 and health say so, with
+        # the vision package installed or not.
+        self.images_refused = (
+            IMAGES_REFUSED if frontend is None and is_qwen4(tokenizer) else None
+        )
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
@@ -196,8 +207,8 @@ class Served:
         # refusal names what the provider needed and the model lacks.
         if self.frontend is not None:
             h["vision"] = self.frontend.describe()
-        elif self.vision_refused:
-            h["vision"] = {"refused": self.vision_refused}
+        elif self.vision_refused or self.images_refused:
+            h["vision"] = {"refused": self.vision_refused or self.images_refused}
         else:
             h["vision"] = None
         # Which streaming detokenizer the loader picked, as evidence that a
@@ -210,6 +221,9 @@ class Served:
             "roles": roles.describe(self.tokenizer),
             "detokenizer": None if detokenizer is None else type(detokenizer).__name__,
         }
+        if is_qwen4(self.tokenizer):
+            # The file the vocabulary was read from: tiktoken.model or tokenizer.json.
+            h["template"]["vocabulary"] = self.tokenizer.vocabulary_source
         h["api"] = {
             "reasoning_field": self.reasoning_field,
             "defaults": self.defaults.describe(),
@@ -667,6 +681,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.images_refused,
         )
         gen_request = chat.to_generation_request(
             tok,
@@ -704,6 +719,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.images_refused,
         )
         gen_request = messages.to_generation_request(
             tok,
@@ -727,6 +743,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.images_refused,
         )
         self._send_json(
             200,
@@ -741,6 +758,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.model_name,
             self.served.defaults,
             vision=self.served.frontend is not None,
+            images_refused=self.served.images_refused,
         )
         gen_request = responses.to_generation_request(
             tok,

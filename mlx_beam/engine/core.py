@@ -672,6 +672,9 @@ class Engine:
             "save_skipped_no_space": 0,
             "save_skipped_over_cap": 0,
             "save_skipped_unsupported": 0,
+            # Cache classes of this model the format does not carry, from
+            # the warm-up's cache: not empty means no entry is written.
+            "unsupported_classes": [],
             "last_save": None,
             "disk_cap_bytes": self.prompt_cache_disk_bytes,
             "budget_wait_ms": 0,
@@ -687,7 +690,11 @@ class Engine:
     def _persist_health(self) -> dict | None:
         if self._persist is None:
             return None
-        return {**self._persist, "skipped": dict(self._persist["skipped"])}
+        return {
+            **self._persist,
+            "skipped": dict(self._persist["skipped"]),
+            "unsupported_classes": list(self._persist["unsupported_classes"]),
+        }
 
     # -- the store on disk ------------------------------------------------
 
@@ -1212,6 +1219,16 @@ class Engine:
                 break
         self._forget_row(uid)
         self._applied_caches = describe_caches(cache)
+        if self._persist is not None:
+            classes = persist.unsupported(for_store(cache))
+            self._persist["unsupported_classes"] = classes
+            if classes:
+                logger.warning(
+                    "prompt cache: nothing of this model is written to %s, its "
+                    "cache classes are not carried: %s",
+                    self.prompt_cache_dir,
+                    ", ".join(classes),
+                )
         if self.speculator is not None or self.image_capabilities["position_ids"]:
             # The trunk's head must give the model's own logits: a family
             # whose post-processing it does not compose is refused here.

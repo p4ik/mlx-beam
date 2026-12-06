@@ -38,6 +38,61 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   decodes plainly under it), and `--exact-verify kernels` cycles a batch
   only at two rows, where its width check held too (a wider batch decodes
   plainly, with the reason in `/health`).
+- Qwen4 MoE checkpoints (`model_type` `qwen4_moe`, for example
+  Qwen4-35B-A3B and its MLX conversions) are served as text.
+  - The family ships its tokenizer and its prompt format as Python inside
+    the checkpoint. mlx-beam never runs that code, with
+    `--trust-remote-code` neither (the flag is reported as without effect):
+    the vocabulary is read from the checkpoint's `tiktoken.model`, else
+    from its `tokenizer.json` when that file's merges are the ones the
+    rank algorithm forms from its vocabulary and its other settings are
+    the family's. A vocabulary that does not name the control tokens the
+    format writes stops the load. The encoder and the
+    chat format are part of the engine, compared with the output of the
+    family's reference encoder on its real vocabulary. A conversation is
+    encoded part by part, each text part of a message on its own, so the
+    text of a message never becomes a control token. `/v1/completions`
+    reads the text of a control token in a raw prompt as that token.
+    `/health.template` says `source: qwen4` and the file the vocabulary
+    came from. `--chat-template` is refused at start, for a repository id
+    before its weights are fetched.
+  - The model loads through mlx-lm's `qwen4_exp` package with the changes
+    of mlx-lm #2140: the family name, the checkpoint layouts of the
+    original and of the conversions, the n-gram table's scale, FP8
+    weights. A checkpoint packed per module is read by its tensors.
+  - Thinking: `reasoning_effort` reaches the format as `low`, `high` or
+    `xhigh` (another word as the nearest of them); `off`, `none` or
+    `enable_thinking: false` switch the block off. A word in
+    `chat_template_kwargs` is read as the same word at the top, a server
+    budget of 0 included. A server default from `--chat-template-args`
+    yields to the request's own switch or word; a request that switches
+    thinking off and names a level, or switches it on and says `off`, is
+    a 400 that names both fields, and so is one that sends its switch or
+    its word both at the top and in `chat_template_kwargs` with two
+    different values. In `--chat-template-args` such a pair, an unknown
+    effort word or a switch that is not a boolean stops the start. A
+    reasoning budget closes the block with `</think>` alone, as the
+    format writes it.
+  - Tool calls are read by the `qwen3_coder` parser, values typed by the
+    tool's schema, also with `\r\n` line ends in the call's markup; a
+    value keeps its own line ends and any end tag written in it. A call
+    written inside the think block is reasoning, for the answer and for
+    the reasoning budget, as the family's own parser reads it. A call that
+    names a parameter twice goes back as text (the family's parser keeps
+    the last value). An answer that ends at either of the two stop ids is
+    complete.
+  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
+    and `--draft-model bundled` (the head's form is not built). An image
+    is a 400 that names the family's reason, and `/health.vision.refused`
+    says it, with `mlx-beam[vision]` installed or not; neither the
+    checkpoint's processor nor its tokenizer is loaded.
+    `--prompt-cache-dir` writes nothing of this model.
+  - Checked on tiny random-weight models and a small vocabulary in the
+    checkpoint's file formats.
+- `/health.prompt_cache.persistent.unsupported_classes` names the cache
+  classes of the loaded model that `--prompt-cache-dir` does not write.
+  When there is one, the start logs a warning; until now only the save at
+  stop counted what it had skipped.
 
 ### Changed
 - `/health.speculative` reports per batch width, which changes the form of
@@ -317,6 +372,20 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   calls that only handed finished prompts over to decoding
   (`--prompt-concurrency` 3 or more) and calls the prefill valve held back
   for memory. It now counts the guarded calls that ran.
+- `--kv-bits` on a model none of whose layers takes a quantized KV cache
+  (a recurrent model, or one that keeps a pair of caches per attention
+  layer) started and applied the bits to no layer. The start now stops
+  with the sentence the other KV refusals use, naming the layers and why.
+- A system entry of the prompt cache held the key buffers of the whole
+  conversation it was cut from when a layer of the model keeps several
+  caches (`deepseek_v32`, for example): the buffers inside such a layer
+  were not cut to the entry's own tokens. They are cut now.
+- `/v1/responses` with `reasoning.effort` `none`, `off` or `false` kept
+  the effort settings of `--chat-template-args` (`reasoning_effort`,
+  `reasoning_strength`, `thinking_budget`): the template got them beside
+  the switch that was off, or beside the request's own
+  `enable_thinking: true`. They are dropped now, as
+  `/v1/chat/completions` drops them.
 
 ## [0.1.0a12] - 2026-11-05
 
