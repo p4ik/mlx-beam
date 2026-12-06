@@ -20,6 +20,7 @@ from mlx_beam.engine.core import InvalidRequest
 from mlx_beam.engine.priming import image_capabilities, positions_before
 from mlx_beam.engine.request import ImageSpan
 from tests.test_qwen4_moe import MOE
+from tests.test_speculative import FixedDraftProposer
 
 # Eight rotary frequencies: time, height, width in turn.
 CONFIG = copy.deepcopy(MOE)
@@ -417,6 +418,35 @@ def test_decode_steps_and_a_verify_block_write_the_keys_of_a_prefill_at_their_po
         assert mx.allclose(
             indexer.values[..., rows, :], indexer_ref.values[..., rows, :], atol=1e-4
         ), "indexer block keys"
+
+
+def test_an_image_row_decodes_plainly_beside_a_proposer_a_text_row_drafts():
+    """A draft head's positions for an image row of this trunk are not
+    proven: the row is never asked for drafts, a text row is, and the
+    health says so."""
+    model = tiny()
+    s = span(model)
+    want, _ = greedy(model, PROMPT, [s], POSITIONS, DELTA, 6)
+    # Right drafts: a row that may draft would cycle on them.
+    proposer = FixedDraftProposer(want[1:4])
+    engine = Engine(
+        model, proposer=proposer, max_draft_tokens=3, exact_verify="positions"
+    )
+    engine.speculator.regulator.fixed = 3
+    with engine:
+        before = engine.speculator.describe()
+        image = engine.submit(_request(model, PROMPT, POSITIONS, DELTA, s))
+        got = [e.token for e in image]
+        after_image = engine.speculator.describe()
+        list(engine.submit(GenerationRequest(list(range(20, 45)), max_tokens=6)))
+        after_text = engine.speculator.describe()
+        health = engine.health()["speculative"]
+    assert got == want
+    assert after_image["cycles"] == before["cycles"]
+    assert after_image["drafted"] == before["drafted"]
+    assert after_text["cycles"] > after_image["cycles"]
+    assert health["image_rows"]["draft"] is False
+    assert "not proven" in health["image_rows"]["reason"]
 
 
 def test_an_image_too_near_the_prompt_end_is_refused():
