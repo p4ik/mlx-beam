@@ -125,6 +125,17 @@ def close_cost(limits: ReasoningLimits) -> int:
     return head_end + len(limits.close)
 
 
+def entry_cost(limits: ReasoningLimits) -> int:
+    """What a block costs before its first free token."""
+    return 0
+
+
+def min_block(limits: ReasoningLimits) -> int:
+    """The smallest budget that admits a block: entry, one free token, the
+    counted part of the close."""
+    return 0
+
+
 def _means_reasoning(limits: ReasoningLimits, label: tuple[int, ...]) -> bool:
     verdict = limits.label_means_reasoning
     if verdict is not None:
