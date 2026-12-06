@@ -19,11 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import mlx.core as mx  # noqa: E402
 
+from mlx_beam import renderer  # noqa: E402
 from mlx_beam._vendor.mlx_lm.models.cache import (  # noqa: E402
     KVCache,
     make_prompt_cache,
 )
-from mlx_beam._vendor.mlx_lm.utils import load  # noqa: E402
+from mlx_beam._vendor.mlx_lm.utils import _download, load  # noqa: E402
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy  # noqa: E402
 
 
@@ -45,7 +46,17 @@ def main():
     ap.add_argument("--trust-remote-code", action="store_true")
     args = ap.parse_args()
 
-    model, tokenizer = load(args.model, trust_remote_code=args.trust_remote_code)
+    # A format the engine carries is loaded as the server loads it: by the
+    # engine's own code, whatever the flag says.
+    folder = _download(args.model)
+    native = renderer.native_format(folder) is not None
+    model, tokenizer = load(
+        args.model,
+        tokenizer_config=(
+            dict(renderer.choose(folder).tokenizer_kwargs) if native else {}
+        ),
+        trust_remote_code=args.trust_remote_code and not native,
+    )
     prompt = tokenizer.apply_chat_template(
         [{"role": "user", "content": args.prompt}], add_generation_prompt=True
     )

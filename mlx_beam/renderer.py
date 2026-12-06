@@ -1,7 +1,8 @@
 """Which renderer turns a request's messages into the prompt: the
-checkpoint's Jinja chat template through the tokenizer, or mistral-common
+checkpoint's Jinja chat template through the tokenizer, mistral-common
 for a checkpoint that ships `tekken.json` instead of a template (every
-official Mistral release). Decided from the files before the model
+official Mistral release), or the engine's own encoder for a family whose
+format has no template (Qwen4). Decided from the files before the model
 loads, since the choice is a tokenizer argument."""
 
 from __future__ import annotations
@@ -15,8 +16,16 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from mlx_beam.qwen4 import serving
+from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
+
 JINJA = "jinja"
 MISTRAL_COMMON = "mistral-common"
+QWEN4 = "qwen4"
+
+# config.json's model_type of the checkpoints whose prompt format is the
+# engine's own: the format is Python in the checkpoint, which never runs.
+NATIVE_FORMATS = {"qwen4_moe": QWEN4}
 
 # What mistral-common's tool-call marker is called in every tekken
 # vocabulary; its presence is what makes the checkpoint tool-capable.
@@ -31,7 +40,8 @@ _BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
 @dataclass
 class Renderer:
     name: str
-    # Handed to the tokenizer at load (transformers' `mistral_format`).
+    # Handed to the tokenizer at load (transformers' `mistral_format`, the
+    # loader of a format of the engine's own).
     tokenizer_kwargs: dict = field(default_factory=dict)
     note: str | None = None
 
@@ -57,13 +67,42 @@ def ships_template(model_path: Path) -> bool:
     return False
 
 
+def native_format(model_path: Path) -> str | None:
+    """The engine's own format this checkpoint is served with, by the
+    model type in its config.json; None for every other checkpoint."""
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    return NATIVE_FORMATS.get(config.get("model_type"))
+
+
+def check_flags(model_path: Path, template_flag: str | None = None) -> None:
+    """`ValueError` for a flag the checkpoint's format cannot take. It
+    reads config.json alone, so it can run before the weights are there."""
+    name = native_format(model_path)
+    if name is not None and template_flag is not None:
+        raise ValueError(
+            "--chat-template cannot replace the prompt format of this "
+            f"checkpoint: the {name} format is built into mlx-beam and has no "
+            "template, and its token ids do not come from a rendered text"
+        )
+
+
 def choose(model_path: Path, template_flag: str | None = None) -> Renderer:
-    """The renderer for this checkpoint. A template given on the command
-    line always renders (and keeps the tokenizer on the Jinja path, since
-    mistral-common takes no template). Otherwise a tekken checkpoint
-    renders through mistral-common - also when a conversion added a Jinja
-    template beside it, since the template is a reconstruction and the
-    tokenizer the original."""
+    """The renderer for this checkpoint. A family with a format of the
+    engine's own gets it, and refuses a template (`check_flags`). For the
+    others a template given on the command line always renders (and keeps
+    the tokenizer on the Jinja path, since mistral-common takes no
+    template). Otherwise a tekken checkpoint renders through
+    mistral-common - also when a conversion added a Jinja template beside
+    it, since the template is a reconstruction and the tokenizer the
+    original."""
+    check_flags(model_path, template_flag)
+    if native_format(model_path) == QWEN4:
+        return Renderer(QWEN4, {serving.LOADER_KEY: serving.load_wrapper})
     if template_flag is not None or not ships_tekken(model_path):
         return Renderer(JINJA, {"mistral_format": False})
     note = None
@@ -104,6 +143,11 @@ def is_mistral_common(tokenizer) -> bool:
     the vision package reads too). Its validator sets the id format."""
     inner = getattr(tokenizer, "_tokenizer", tokenizer)
     return type(inner).__name__ == "MistralCommonBackend"
+
+
+def is_qwen4(tokenizer) -> bool:
+    """Whether the prompt renders through the engine's Qwen4 encoder."""
+    return isinstance(getattr(tokenizer, "_tokenizer", tokenizer), Qwen4Tokenizer)
 
 
 def mistral_tool_call_id() -> str:

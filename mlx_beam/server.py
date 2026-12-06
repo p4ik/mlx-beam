@@ -83,7 +83,8 @@ class Served:
         self.allowed_origins = check_allowed_origins(allowed_origins)
         # Who may call: the key policy and the Host names, from the bind.
         self.access = access or Access.local()
-        # "model", "flag" or "default": where the chat template came from.
+        # "model", "flag" or "default": where the chat template came from;
+        # the renderer's name when it has no template (mistral-common, qwen4).
         self.chat_template_source = chat_template_source
         # The modality frontend a separate package loaded for this
         # checkpoint (mlx-beam-vision), or None: text only.
