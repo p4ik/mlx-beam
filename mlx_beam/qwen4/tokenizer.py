@@ -20,7 +20,7 @@ class Qwen4Tokenizer:
     the format's scaffold only, never from a message's text.
     """
 
-    # No Jinja template: the format is `apply_chat_template` below.
+    # The engine's tokenizer wrapper reads this attribute at construction.
     chat_template = None
     bos_token = bos_token_id = None
     unk_token = unk_token_id = None
@@ -33,7 +33,7 @@ class Qwen4Tokenizer:
         self.eos_token_id = self._controls[vocab.eos_token]
         self.pad_token = vocab.pad_token
         self.pad_token_id = self._controls.get(vocab.pad_token)
-        # Where the tokenizer loader reads a model's settings from.
+        # transformers' field: mlx-lm's loader reads the parser and template type here.
         self.init_kwargs = dict(vocab.config)
         self._vocab: dict[str, int] | None = None
         self._pieces: list[str] | None = None
