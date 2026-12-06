@@ -467,14 +467,15 @@ class ToolCallParser:
 @dataclass
 class _Part:
     """Text a stop string may begin: a token's, or a marker's (`stand_in`).
-    `owners` are booked once all of it is out; `out` counts what is,
-    `shown` says whether that went to the content."""
+    `owners` are booked once all of it is out, `out` counts what is, `shown`
+    whether it went to the content; `fragment`: it opens with a cut U+FFFD."""
 
     text: str
     stand_in: str | None
     owners: list[TokenEvent] = field(default_factory=list)
     out: int = 0
     shown: bool = False
+    fragment: bool = False
 
 
 @dataclass
@@ -671,7 +672,7 @@ class TextAssembler:
             if last and current is not None:
                 clean, before, after = self._flush(clean, before, after, markers)
         else:
-            if event.forced and self._fragment:
+            if event.forced and self._fragment and unit.parts is None:
                 clean = clean.replace("\ufffd", "", 1)
                 before = before.replace("\ufffd", "", 1)
                 self._fragment = False
@@ -1054,8 +1055,12 @@ class TextAssembler:
         held = [_Part(text, char) for text, char in parts if text]
         owners, self._waiting = [*self._waiting, event], []
         if held:
-            # Bytes the detokenizer held for earlier tokens come first.
-            held[0].owners += owners[:-1]
+            held[0].fragment = (
+                event.forced and self._fragment and held[0].text.startswith("\ufffd")
+            )
+            # Bytes the detokenizer held for earlier tokens come first; those
+            # of a cut character go with the forced token, as `_book` has it.
+            (held[-1] if held[0].fragment else held[0]).owners += owners[:-1]
             held[-1].owners.append(event)
             self._unreleased += held
         else:
@@ -1087,7 +1092,11 @@ class TextAssembler:
             taken = min(n, len(part.text) - part.out)
             n -= taken
             if part.stand_in is None:
-                units[-1].segment += part.text[part.out : part.out + taken]
+                text = part.text[part.out : part.out + taken]
+                if part.fragment and not part.out:
+                    # A cut character the forced close flushed is no text.
+                    text, self._fragment = text[1:], False
+                units[-1].segment += text
                 units[-1].parts.append(part)
             part.out += taken
             if part.out == len(part.text):
