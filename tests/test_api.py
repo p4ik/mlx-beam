@@ -715,9 +715,7 @@ def test_a_stray_end_marker_after_a_call_is_shown_when_the_opener_was():
         ),
     ],
 )
-def test_a_channels_end_marker_after_a_call_is_shown_when_the_opener_was(
-    ids, content
-):
+def test_a_channels_end_marker_after_a_call_is_shown_when_the_opener_was(ids, content):
     """The channel's opener goes out with its label: the end marker the
     model writes after a call that ended the block balances it too."""
     tok = ChannelStubTokenizer()
