@@ -180,9 +180,10 @@ def checkpoint(tmp_path_factory):
     return folder, packed_head, float_head
 
 
-def head_only(folder, ckpt: dict, manifest_form=None):
+def head_only(folder, ckpt: dict, manifest_form=None, **said):
     """A folder with the head alone in `mtp/weights.safetensors`, named by
-    `mtp_file`, or by a package manifest with `manifest_form`."""
+    `mtp_file`, or by a package manifest with `manifest_form` and what else
+    the manifest `said` of it."""
     from mlx_beam.package import sha256_of
 
     (folder / "mtp").mkdir(parents=True)
@@ -193,7 +194,7 @@ def head_only(folder, ckpt: dict, manifest_form=None):
         (folder / "extras").mkdir()
         config["extras"] = {"manifest": "extras/manifest.json"}
         entry = {"file": "mtp/weights.safetensors", "sha256": sha256_of(file)}
-        entry["form"] = manifest_form
+        entry.update(form=manifest_form, **said)
         (folder / "extras" / "manifest.json").write_text(
             json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
         )
@@ -243,6 +244,8 @@ def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):
     assert info["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
     assert info["unpacked"] == ["layers.0.mlp.gate"]
     assert info["hidden_norm"] == "per_stream" and info["prequantized"]
+    # In eval mode the attention reads the picked keys past the budget.
+    assert not head.training
     got, want = flat(head), flat(packed_head)
     assert set(got) == set(want)
     assert [k for k, v in want.items() if not mx.array_equal(got[k], v)] == []
@@ -271,6 +274,30 @@ def test_a_stray_tensor_or_a_missing_one_stops_the_load(tmp_path):
     missing = {k: v for k, v in ckpt.items() if k != "mtp.pre_fc_norm_hidden.weight"}
     with pytest.raises(ValueError, match="pre_fc_norm_hidden"):
         load_bundled_head(model, head_only(tmp_path / "missing", missing))
+
+
+def test_norms_a_manifest_says_are_folded_are_taken_as_they_are(tmp_path):
+    """`norm_convention: mlx` says the norms are stored as `1 + w` already:
+    the module holds them unshifted."""
+    head = packed(new_head(trunk_model()), class_predicate=head_packing)
+    norms = {f"mtp.{k}" for k in norm_names(head)}
+    ckpt = as_head_checkpoint(head, TEXT["hc_lowrank"])
+    folded = {k: v + 1 if k in norms else v for k, v in ckpt.items()}
+    folder = head_only(tmp_path, folded, "qwen4_mtp", norm_convention="mlx")
+    loaded, info = load_bundled_head(trunk_model(), folder)
+    assert info["norms_shifted"] is False
+    got, want = flat(loaded), flat(head)
+    assert [k for k, v in want.items() if not mx.array_equal(got[k], v)] == []
+
+
+def test_a_packing_the_pack_states_must_be_every_module_s(tmp_path):
+    """The head is packed module by module; bits and a group size the pack
+    states for all of it that some module does not have stop the load."""
+    model = trunk_model()
+    ckpt = head_checkpoint_tensors(model)
+    folder = head_only(tmp_path, ckpt, "qwen4_mtp", bits=8, group_size=64)
+    with pytest.raises(ValueError, match="the checkpoint says"):
+        load_bundled_head(model, folder)
 
 
 def test_the_hidden_norm_is_switched_by_the_environment(tmp_path, monkeypatch):
@@ -757,6 +784,37 @@ def test_a_chained_draft_that_held_keeps_its_entry():
     assert offsets(cache) == [8, 8]
     hs, ts = proposer._pending[7]
     assert ts == drafts.tolist()[2:] and mx.array_equal(hs[0], confirmed[:, 2:])
+
+
+def test_drafts_two_and_three_read_the_head_s_own_streams():
+    """A chained draft feeds the head the streams of its own call before:
+    the drafts equal that chain written out, which on these inputs parts
+    from a chain fed the trunk's streams again at draft two or three."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    head, embed = proposer.head, model.model.embed_tokens
+
+    def chain(hidden, token, own: bool) -> list[int]:
+        cache = head.make_cache()
+        out = head(hidden, token[None], embed, cache)
+        drafts = []
+        while True:
+            logits = model.lm_head(head.hyper_connection_mixer(out))[:, -1, :]
+            draft = mx.argmax(logits, axis=-1)
+            drafts.append(draft.item())
+            if len(drafts) == 3:
+                return drafts
+            out = head(out if own else hidden, draft[None], embed, cache)
+
+    parted = 0
+    for seed in range(8):
+        mx.random.seed(100 + seed)
+        hidden = 3 * mx.random.normal((1, 1, WIDTH))
+        token = mx.random.randint(3, 64, (1,)).astype(mx.uint32)
+        own = chain(hidden, token, own=True)
+        assert proposer.propose(seed, hidden, token).tolist() == own
+        parted += own[1:] != chain(hidden, token, own=False)[1:]
+    assert parted >= 4
 
 
 def test_the_drafts_read_the_head_s_own_mixer():

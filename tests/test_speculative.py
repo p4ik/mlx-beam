@@ -2521,7 +2521,9 @@ def test_mamba2_rollback_rows_with_different_keeps(keep, masked, monkeypatch):
 STASH_NAMES = {"hidden_states": "hidden"}
 
 
-@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next", "granitemoehybrid"])
+@pytest.mark.parametrize(
+    "family", ["qwen3_5", "qwen3_next", "granitemoehybrid", "qwen4_exp"]
+)
 def test_the_stash_holds_every_argument_the_forward_gave_the_recurrence(
     family, monkeypatch
 ):
@@ -2529,11 +2531,18 @@ def test_the_stash_holds_every_argument_the_forward_gave_the_recurrence(
     must hold each argument of that call, under the name the replay reads."""
     import inspect
 
-    from mlx_beam._vendor.mlx_lm.models import granitemoehybrid
+    from mlx_beam._vendor.mlx_lm.models import granitemoehybrid, qwen4_exp
+    from tests.test_layout import QWEN4_EXP
 
     if family == "granitemoehybrid":
         layer, width = mamba2_layer(), 64
         module, name = granitemoehybrid.layers, "ssm_update"
+    elif family == "qwen4_exp":
+        args = qwen4_exp.config.TextArgs.from_dict(QWEN4_EXP["text_config"])
+        layer, width = qwen4_exp.layers.GatedDeltaNet(args), args.hidden_size
+        layer.eval()
+        mx.eval(layer.parameters())
+        module, name = qwen4_exp.layers, "gated_delta_update"
     else:
         layer, width = gdn_layer(family, 32, mx.float32), 32
         module = (qwen3_5 if family == "qwen3_5" else qwen3_next).layers
