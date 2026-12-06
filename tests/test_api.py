@@ -1708,6 +1708,7 @@ def test_a_stop_word_inside_a_tool_call_keeps_the_text_before_it():
         # Its first character came with an earlier token.
         ("\n\n", ["Paragraph\n", "\n", "rest"], "Paragraph", True),
         ("###", ["a #", "#", "#"], "a ", True),
+        ("  ", [" ", " \nb"], "", True),
         # A held character counts once.
         ("aab", ["xa", "b", "c"], "xabc", False),
         ("  x", ["a ", "x"], "a x", False),
