@@ -109,24 +109,34 @@ the whole batch KV instead of writing in place. (4) The width rule has a
 starvation guard: when a row with a whole slice to go was held under a
 quarter slice by newcomers in two prefill calls in a row, the next call
 admits nobody, so that row gets its full width once; measured on a
-600-token prompt under one 8-token newcomer per call, 91 calls to the first
-token instead of 295, and a newcomer waits at most one call more
+600-token prompt under one 8-token newcomer per call (2026-12-06, M4 Pro
+64 GB, mlx 0.32.5), 89 to 92 calls to the first token at prompt concurrency
+2, 3, 4 and 8 instead of 295 without the guard, and a newcomer waits at
+most one call more, 8 instead of 7
 (`test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill`). A call
-that admits a newcomer and only hands finished prompts over runs no prefill
-round; for the rows that still prefill it counts the same way, whatever
-they have left. One row per call that is ready on arrival (a prompt
-restored whole from the prompt cache) otherwise held a waiting prefill at
-no progress for as long as such rows arrived, and with deferred
+that admits newcomers and hands only them over (a prompt restored whole
+from the prompt cache is ready on arrival) runs no prefill round; it
+counts the same way for the rows that were there before, whatever they
+have left. Without that count, one such newcomer per call held a waiting
+prefill at no progress for as long as they arrived, and with deferred
 quantization the waiting rows' cache kept every one of them alive behind
-a lazy concatenation. Measured on a 3B model with 40 layers and 8-bit KV,
-five clients that repeat one short prompt against an empty store
-(2026-12-06, M4 Pro 64 GB, mlx 0.32.5): active memory grew by 36 MiB/s,
-about 400 Metal buffers per request, and the worker died at Metal's limit
-of 499000 buffers after 1240 requests and 105 s; with the count active
-memory stays level and the load answers 1659 requests in 60 s
-(`test_rows_ready_on_arrival_cannot_starve_a_prefill`,
-`test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it`). The
-count of such calls is `starved_calls`, reported by the engine's health as
+a lazy concatenation. A call that hands over a row whose own prefill
+ended does not count: it returns before the round with or without
+newcomers. Measured on a 200-token prompt under one ready newcomer per
+call (same date and machine): its first token at call 18 instead of none
+in 400, and a ready newcomer waits at most 4 calls instead of 3
+(`test_rows_ready_on_arrival_cannot_starve_a_prefill`). Measured on a 3B
+model with 40 layers and 8-bit KV, five clients that repeat one short
+prompt against an empty store (2026-12-06, M4 Pro 64 GB, mlx 0.32.5):
+active memory grew by 36 MiB/s, about 400 Metal buffers per request, and
+the worker died at Metal's limit of 499000 buffers after 1240 requests and
+105 s; with the count active memory stays level and the load answers 1659
+requests in 60 s
+(`test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it`).
+The count ends when no row prefills or waits for its block, so a cancelled
+row takes it along
+(`test_a_cancelled_prefill_takes_its_starvation_count_along`). The guarded
+calls that ran are `starved_calls`, reported by the engine's health as
 `prefill_starved_calls`. (5) While rows wait for their image block to fit
 (`parking` below), or the last round was a block stall, no newcomer is
 admitted: a newcomer would push the waiting rows behind itself again, for
