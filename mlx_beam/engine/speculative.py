@@ -145,6 +145,8 @@ class Speculator:
         parked = [w for w, p in reg["parked"].items() if p]
         return {
             "proposer": self.proposer.describe(),
+            # The regulator's last choice: a chosen cycle that did not run,
+            # or a batch the mode holds back, leaves it.
             "depth": reg["depth_last"],
             "max_depth": self.depth,
             "mode": self.mode,

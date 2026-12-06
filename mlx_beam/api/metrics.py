@@ -180,8 +180,9 @@ def render(health: dict, model: str) -> str:
         metric(
             "mlx_beam_speculative_depth",
             "gauge",
-            "Draft depth the regulator chose last, at whatever batch width (0: a "
-            "plain step, as for every step of a parked width).",
+            "Draft depth the regulator chose last, at whatever batch width (0 "
+            "where it chose a plain step, as on every step of a parked width; a "
+            "cycle that did not run and a held-back batch leave it).",
             spec.get("depth"),
         )
         metric(

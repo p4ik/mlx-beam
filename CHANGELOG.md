@@ -51,8 +51,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   cooldown in plain steps of its own, also while rows of another width
   cycle; `reason` names the width (`batch width 2: ...`), `by_width` holds
   the state of each. `depth` at the top and the gauge
-  `mlx_beam_speculative_depth` are the depth chosen last at whatever
-  width: 0 for a plain step and for every step of a parked width.
+  `mlx_beam_speculative_depth` are the depth the regulator chose last, at
+  whatever width: 0 where it chose a plain step, as on every step of a
+  parked width; a chosen cycle that did not run (no row could draft) and
+  the plain steps of a batch that `--exact-verify` holds back leave it as
+  it was.
   `mlx_beam_speculative_parked` follows the top `parked`.
   `tokens_per_cycle` counts per row of a cycle.
 - The repository carries Claude Code project settings

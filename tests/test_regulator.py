@@ -249,3 +249,32 @@ def test_engine_parks_a_width_and_keeps_cycling_alone():
     assert h["by_width"][1]["cycles"] > alone
     assert h["regulator"]["parked"] == {1: False, 2: True}
     assert (oa, ob, out) == (ta, tb, solo)
+
+
+def test_plain_steps_the_regulator_did_not_choose_leave_the_depth():
+    """The depth in health is the regulator's last choice: a chosen cycle
+    that did not run (nobody drafted) and a batch the exact mode holds back
+    step plainly and leave it, in health and in the gauge."""
+    model = tiny_qwen35()
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle, exact_verify="positions")
+    with engine:
+        start = engine.health()["speculative"]
+        oracle.start([])  # unscripted: every propose drafts nothing
+        collect(engine.submit(GenerationRequest([2, 6, 4], max_tokens=12)))
+        alone = engine.health()["speculative"]
+        requests = [
+            GenerationRequest(p, max_tokens=12)
+            for p in ([3, 7, 11, 13], [5, 9, 13, 17])
+        ]
+        for stream in submit_together(engine, requests):
+            collect(stream)
+        pair = engine.health()["speculative"]
+        gauge = render(engine.health(), "m").splitlines()
+    assert alone["cycles"] == start["cycles"]
+    assert alone["plain_steps"] > start["plain_steps"]
+    assert alone["depth"] == alone["regulator"]["depth"][1] >= 1
+    two = pair["by_width"][2]
+    assert two["cycles"] == 0 and two["plain_steps"] > 0
+    assert pair["depth"] == alone["depth"]
+    assert f'mlx_beam_speculative_depth{{model="m"}} {alone["depth"]}' in gauge

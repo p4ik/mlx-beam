@@ -143,7 +143,7 @@ class Regulator:
     def skipped(self, width: int) -> None:
         """The chosen cycle did not run (no row was eligible, or nobody
         drafted): the choice does not count as a cycle for the probe and
-        plain cadence."""
+        plain cadence, and stays the depth chosen last."""
         if self._cycles[width] > 0:
             self._cycles[width] -= 1
 
