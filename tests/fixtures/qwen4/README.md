@@ -16,9 +16,9 @@ outputs in the form below.
 | `texts` | Every distinct segment of the chat cases: `[text, allow_special, ids]`. `allow_special` true means scaffold (control tokens are read), false means data. |
 | `tags` | The reference's name for where a segment comes from. |
 | `chat` | A conversation with its keywords, and either `segments` (pairs of an index into `texts` and one into `tags`) or the `error` the reference raises (`type`, `message`). A case's ids are the ids of its segments, joined. |
-| `plain` | A text with its ids as data (`data`) and with control tokens read (`special`, left out where it equals `data`). |
+| `plain` | A text with its ids as data (`data`) and with control tokens read (`special`, left out where it equals `data`). The cases named `token/...` have `special` only. |
 | `decode` | Ids with their text and each id's bytes (hex). |
-| `parse` | Model output as parts (`s` scaffold, `d` data) with its `ids` and the `result` of the reference's response parser. |
+| `parse` | Model output as parts (`s` scaffold text, `d` data text, `id` one id) with its `ids` and the `result` of the reference's response parser. |
 
 The vocabulary is not here. The tests that compare ids run where
 `MLX_BEAM_QWEN4_CHECKPOINT` names a checkpoint folder; the others need the

@@ -222,6 +222,18 @@ def test_tables_are_the_classes_of_tiktoken(name):
     assert set(map(ord, kept)) == _members(CLASSES[name])
 
 
+def test_ids_worked_out_by_hand_are_tiktoken_s():
+    reference = stub.tiktoken_encoding(stub.TINY)
+    texts = ["abcd", " abcd", "abcdx", "abc", "xab", "1abcd", "abcd abcd", "abcd\nabcd"]
+    texts += ["a" * n for n in range(1, 18)] + ["🫠", "ab<think>abcd", "<think> abcd"]
+
+    for text in texts:
+        assert _plain(text) == reference.encode(text, disallowed_special=()), text
+        assert TINY.encode(text, allow_special=True) == reference.encode(
+            text, allowed_special="all"
+        ), text
+
+
 def test_engine_gives_the_ids_of_tiktoken():
     tokens = stub.rank_table()
     reference = stub.tiktoken_encoding(tokens)

@@ -288,7 +288,11 @@ def test_the_engine_s_wrapper_takes_the_object(tiny):
     assert wrapper.think_end_id == _id(tiny, "</think>")
 
 
-@pytest.fixture(scope="module", params=CHECKPOINTS or [None])
+@pytest.fixture(
+    scope="module",
+    params=CHECKPOINTS or [None],
+    ids=lambda folder: Path(folder).name if folder else "none",
+)
 def real(request):
     if request.param is None:
         pytest.skip("MLX_BEAM_QWEN4_CHECKPOINT names no checkpoint folder")
@@ -319,12 +323,13 @@ def test_real_vocabulary_gives_the_reference_ids_of_every_chat_case(real):
 
 def test_real_vocabulary_gives_the_reference_ids_of_plain_text(real):
     for case in FIXTURE["plain"]:
-        data = real.encode(case["text"], allow_special_tokens=False)
-        assert data == case["data"], case["name"]
-        assert real.encode(case["text"]) == case.get("special", case["data"]), case[
-            "name"
-        ]
-        assert real.decode(data) == case["text"], case["name"]
+        name, text = case["name"], case["text"]
+        # A case that only names a control token has no ids as data.
+        if "data" in case:
+            data = real.encode(text, allow_special_tokens=False)
+            assert data == case["data"], name
+            assert real.decode(data) == text, name
+        assert real.encode(text) == case.get("special", case.get("data")), name
 
 
 def test_real_vocabulary_decodes_as_the_reference(real):
@@ -337,8 +342,11 @@ def test_real_vocabulary_gives_the_ids_of_the_response_cases(real):
     for case in FIXTURE["parse"]:
         ids = []
         for part in case["parts"]:
-            ((kind, text),) = part.items()
-            ids += real.tokenize_segment(text, allow_special=kind == "s")
+            ((kind, value),) = part.items()
+            if kind == "id":
+                ids.append(value)
+            else:
+                ids += real.tokenize_segment(value, allow_special=kind == "s")
         assert ids == case["ids"], case["name"]
 
 
