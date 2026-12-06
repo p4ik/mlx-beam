@@ -120,10 +120,10 @@ no progress for as long as such rows arrived, and with deferred
 quantization the waiting rows' cache kept every one of them alive behind
 a lazy concatenation. Measured on a 3B model with 40 layers and 8-bit KV,
 five clients that repeat one short prompt against an empty store
-(2026-12-06, M4 Pro 64 GB, mlx 0.32.5): active memory grew by 31 MiB/s,
+(2026-12-06, M4 Pro 64 GB, mlx 0.32.5): active memory grew by 36 MiB/s,
 about 400 Metal buffers per request, and the worker died at Metal's limit
-of 499000 buffers after 1240 requests; with the count it stays at 56 MiB,
-and the load runs at 26 requests/s instead of 12
+of 499000 buffers after 1240 requests and 105 s; with the count active
+memory stays level and the load answers 1659 requests in 60 s
 (`test_rows_ready_on_arrival_cannot_starve_a_prefill`,
 `test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it`). The
 count of such calls is `starved_calls`, reported by the engine's health as
