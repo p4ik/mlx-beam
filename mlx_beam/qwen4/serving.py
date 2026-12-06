@@ -5,6 +5,7 @@ and the close a reasoning budget forces."""
 
 from __future__ import annotations
 
+import json
 import os
 from functools import partial
 
@@ -142,11 +143,97 @@ def _refuse_media(conversation, allowed: tuple[str, ...], why: str) -> None:
 
 
 def parse_tool_call(text: str, tools=None):
-    """qwen3_coder's reading of one call, the markup's CRLF line ends read
-    as LF first."""
-    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder
+    """One call: qwen3_coder's reading of the markup, its CRLF line ends
+    read as LF first, and each value typed by `decode_value`. A parameter
+    named twice, or one a closed schema rules out, raises `ValueError`."""
+    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder as parser
 
-    return qwen3_coder.parse_tool_call(_markup_lf(text), tools)
+    found = parser._function_regex.findall(_markup_lf(text))
+    if not found:
+        raise ValueError("No function provided.")
+    head = parser._name_regex.match(found[0])
+    if head is None:
+        raise ValueError("No function name provided.")
+    name = head.group(1)
+    schemas = parser._get_arguments_config(name, tools)
+    schemas = schemas if isinstance(schemas, dict) else {}
+    closed = parser._closed_parameters(name, tools)
+    arguments = {}
+    for chunk in parser._parameter_bodies(found[0][head.end() :]):
+        match = parser._name_regex.match(chunk)
+        if match is None:
+            continue
+        key = match.group(1)
+        if key in arguments:
+            raise ValueError(f"Parameter {key!r} given twice.")
+        if closed is not None and key not in closed:
+            raise ValueError(f"Parameter {key!r} is not in the schema.")
+        value = chunk[match.end() :]
+        value = value[1:] if value.startswith("\n") else value
+        value = value[:-1] if value.endswith("\n") else value
+        arguments[key] = decode_value(value, schemas.get(key))
+    return {"name": name, "arguments": arguments}
+
+
+def schema_type(schema) -> str | None:
+    """The JSON type a parameter's schema names, inferred as the family's
+    serving parser infers it; None when it names none."""
+    if not isinstance(schema, dict):
+        return None
+    named = schema.get("type")
+    if isinstance(named, str):
+        return named.lower()
+    if isinstance(named, list):
+        return next((str(t).lower() for t in named if t != "null"), "null")
+    for union in ("anyOf", "oneOf"):
+        if isinstance(schema.get(union), list):
+            kinds = [schema_type(branch) for branch in schema[union]]
+            return next((k for k in kinds if k and k != "null"), None)
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    if isinstance(schema.get("enum"), list):
+        values = [v for v in schema["enum"] if v is not None]
+        if not values:
+            return "null"
+        if all(isinstance(v, str) for v in values):
+            return "string"
+        if all(isinstance(v, bool) for v in values):
+            return "boolean"
+        if not any(isinstance(v, bool) for v in values):
+            if all(isinstance(v, int) for v in values):
+                return "integer"
+            if all(isinstance(v, (int, float)) for v in values):
+                return "number"
+    return None
+
+
+def decode_value(raw: str, schema=None):
+    """A parameter's text as the family's serving parser types it: a string
+    keeps the text (`null` too); another type takes the text's JSON value
+    when it is of that type, else the text; no type takes any JSON value.
+    An integer keeps every digit, and a word that is no boolean stays text."""
+    kind = schema_type(schema)
+    if kind == "string":
+        return raw
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return raw
+    if kind is None:
+        return value
+    if kind == "integer" and isinstance(value, float) and value.is_integer():
+        return int(value)
+    fits = {
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+        "null": value is None,
+    }
+    return value if fits.get(kind, True) else raw
 
 
 def _markup_lf(text: str) -> str:

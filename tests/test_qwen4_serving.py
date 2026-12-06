@@ -1151,6 +1151,34 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
     assert got["content"] == "<tool_call>" + markup + "</tool_call>"
 
 
+@pytest.mark.parametrize(
+    "raw, schema, value",
+    [
+        ("null", {"type": ["string", "null"]}, "null"),
+        ("null", {"type": ["integer", "null"]}, "null"),
+        ("null", {"type": "null"}, None),
+        ("3", {"anyOf": [{"type": "null"}, {"type": "string"}]}, "3"),
+        ("3.0", {"type": "integer"}, 3),
+        ("3.5", {"type": "integer"}, "3.5"),
+        ("2", {"type": "number"}, 2),
+        ("true", {"type": "number"}, "true"),
+        ("True", {"type": "boolean"}, "True"),
+        ('{"a": 1}', {"properties": {}}, {"a": 1}),
+        ("[1]", {"type": "object"}, "[1]"),
+        ("[1]", {"items": {}}, [1]),
+        ("b", {"enum": ["a", "b"]}, "b"),
+        ("2", {"enum": [1, 2]}, 2),
+        ("1", {"enum": [True, False]}, "1"),
+        ('"x"', None, "x"),
+        ("x", None, "x"),
+        ("007", {"type": "str"}, "007"),
+    ],
+)
+def test_the_schema_forms_a_value_is_typed_by(raw, schema, value):
+    decoded = serving.decode_value(raw, schema)
+    assert decoded == value and type(decoded) is type(value)
+
+
 def test_request_defaults_come_from_the_checkpoint_s_generation_config(folder):
     defaults = RequestDefaults.resolve(folder)
     described = defaults.describe()
