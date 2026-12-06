@@ -281,18 +281,23 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the answer's reserve when it left the request's limit no room. Such a
   request is now refused with a 400, as `enable_thinking: false` is on
   this family; a server default of 1 or 2, which no switch lifts, is
-  refused at start. The error names every cause and a change for
-  each, under the name the surface reads first (`max_completion_tokens`,
-  and `max_reasoning_tokens` on chat and Responses); a request with the
-  changes made is served. When the context is what leaves no room, its
-  code is `context_length_exceeded`. On a server with
+  refused at start unless the template opens the block itself. The error
+  names every cause and a change for each, under the name the surface
+  reads first (`max_completion_tokens`, and `max_reasoning_tokens` on
+  chat and Responses); a request with the changes made is served. When
+  the context is what leaves no room, also a context too short for the
+  reserve alone, its code is `context_length_exceeded`; a server context
+  in which no prompt leaves that room is named with the server's
+  `--max-context` and `--min-response-tokens`. The refusal of thinking
+  off names the same bound, at 3 or more. On a server with
   `--min-response-tokens 512`, a request to Muse that sets no
   `min_response_tokens` of its own needs a limit of at least 520.
-- Muse's answer got one token less than its reserve (since 0.1.0a12):
-  the opener ` to` of a reasoning block counts as neither reasoning nor
-  answer and was not set aside, so under a reserve every budget was one
-  token too large. The reserve now begins after the opener and the
-  close's tail, in the request's check and the engine's admission alike.
+- Muse's answer could get one token less than its reserve (since
+  0.1.0a12): the opener ` to` of a reasoning block counts as neither
+  reasoning nor answer and was not set aside, so under a reserve, a
+  budget the reserve set was one token too large. The reserve now begins
+  after the opener and the close's tail, in the request's check and the
+  engine's admission alike.
 
 ## [0.1.0a12] - 2026-11-05
 
