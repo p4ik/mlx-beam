@@ -607,10 +607,13 @@ def test_the_head_digest_follows_the_files_without_reading_them(
     assert second["head_digest"] != first["head_digest"]
 
 
-def test_the_vision_identity_names_the_towers_pin(tmp_path):
+def test_the_vision_identity_names_the_towers_pin(monkeypatch, tmp_path):
     """The package version of an editable checkout stays when the vendored
     tower code moves; an image entry must not outlive that move."""
+    import tests
     from mlx_beam.cli import cache_identity
+
+    monkeypatch.setattr(tests, "__version__", "0.1", raising=False)
 
     class Frontend:
         processor = SimpleNamespace(image_processor=SimpleNamespace(to_dict=dict))
