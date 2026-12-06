@@ -377,6 +377,48 @@ def test_a_verify_block_after_an_image_trims_back_to_its_accepted_tokens():
     )
 
 
+def test_decode_steps_and_a_verify_block_write_the_keys_of_a_prefill_at_their_positions():
+    """After an image prompt, single decode steps and a verify block with the
+    rope offset write the key rows a prefill of the same tokens writes with
+    explicit positions (index plus delta): the attention's keys and the
+    indexer's block keys, each at its block's first token."""
+    model = tiny()
+    h = embedded(model, PROMPT, [span(model)])
+    tail = list(range(40, 48))
+    n, m = len(PROMPT), len(PROMPT) + len(tail)
+    pos, delta = positions(START, ROWS, COLS, m - END)
+    assert delta == DELTA
+
+    def primed():
+        cache = make_prompt_cache(model)
+        model(
+            mx.array([PROMPT]),
+            cache=cache,
+            input_embeddings=h,
+            position_ids=mx.array(POSITIONS)[:, None],
+        )
+        return cache
+
+    decoded, prefilled = primed(), primed()
+    shift = mx.array([DELTA])
+    for t in tail[:4]:
+        model(mx.array([[t]]), cache=decoded, rope_offset=shift)
+    model(mx.array([tail[4:]]), cache=decoded, rope_offset=shift)
+    model(mx.array([tail]), cache=prefilled, position_ids=window(n, m, pos=pos))
+    for d, p in zip(decoded, prefilled, strict=True):
+        if isinstance(d, ArraysCache):
+            continue
+        (attention, indexer), (attention_ref, indexer_ref) = d.caches, p.caches
+        assert attention.offset == indexer.offset == m
+        rows = slice(n, m)
+        assert mx.allclose(
+            attention.keys[..., rows, :], attention_ref.keys[..., rows, :], atol=1e-4
+        ), "attention keys"
+        assert mx.allclose(
+            indexer.values[..., rows, :], indexer_ref.values[..., rows, :], atol=1e-4
+        ), "indexer block keys"
+
+
 def test_an_image_too_near_the_prompt_end_is_refused():
     """The decode reads the key block of the prompt's last tokens at their
     index plus the delta: an image among the last four is refused, not
