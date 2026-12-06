@@ -41,6 +41,22 @@ def qwen_pixels(grid):
     return np.random.RandomState(n).randn(n, 3 * 2 * 14 * 14).astype(np.float32)
 
 
+def test_the_frontend_names_the_commit_the_vendor_tool_compares_with():
+    """/health.vision and the identity of a stored image entry carry the
+    pin of the tower code, the one `tools/vendor.toml` holds."""
+    import tomllib
+
+    from mlx_beam_vision.frontend import VisionFrontend
+
+    root = Path(__file__).resolve().parents[3]
+    parts = tomllib.loads((root / "tools" / "vendor.toml").read_text())["parts"]
+    assert vendored.UPSTREAM_COMMIT == parts["mlx-vlm-vision"]["commit"]
+    assert vendored.UPSTREAM_VERSION == parts["mlx-vlm-vision"]["version"]
+    tower = qwen3_vl.Tower(QWEN, None, dtype=mx.float32)
+    described = VisionFrontend(None, tower, "qwen3_vl", renderer=object()).describe()
+    assert described["vendored"] == {"mlx_vlm": vendored.UPSTREAM_COMMIT}
+
+
 def test_the_vendored_towers_import_only_mlx_numpy_and_their_own_tree():
     """A tower file that reaches for a module the tree does not carry fails
     only when its family loads: no installed mlx-vlm answers, and Pillow is

@@ -13,7 +13,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   newest first) and reads it back once it is ready. An entry is taken only
   for the same model files, KV layout, format, MLX version, mlx-beam
   version and vendored mlx-lm commit (an image entry also needs the same
-  vision packages and processor settings); anything partial, damaged or
+  vision packages, vendored tower commit and processor settings);
+  anything partial, damaged or
   from another configuration is a miss and is removed. A second process
   on the same configuration is refused at start. The directory is capped by
   `--prompt-cache-disk-bytes` (default 100 GB): when a save would exceed
@@ -121,6 +122,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`). A Qwen4 checkpoint
     still gets no image frontend: the vision package has no family for
     it.
+  - `/health.vision.vendored` names the upstream commit of the tower
+    code.
 - Two tests keep their token ids inside the vocabulary of their tiny
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU

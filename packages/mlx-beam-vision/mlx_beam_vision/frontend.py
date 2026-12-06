@@ -16,6 +16,7 @@ from pathlib import Path
 import mlx.core as mx
 from jinja2.exceptions import TemplateError
 from mlx_beam_vision import families
+from mlx_beam_vision._vendor import mlx_vlm as vendored
 from mlx_beam_vision.cache import FeatureCache
 
 from mlx_beam.engine.request import ImageSpan
@@ -431,6 +432,8 @@ class VisionFrontend:
             "provider": self.name,
             "family": self.family,
             "tower": self.tower.describe(),
+            # The upstream commit of the tower code: features can change with it.
+            "vendored": {"mlx_vlm": vendored.UPSTREAM_COMMIT},
             # The checkpoint's own, or built from the model when it ships no
             # preprocessor_config.json - then with where each setting came from.
             "processor": self.processor_info,

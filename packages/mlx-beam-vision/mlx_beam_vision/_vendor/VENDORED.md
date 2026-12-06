@@ -29,7 +29,9 @@ language model is mlx-beam's.
 
 `tools/vendor_diff.py` in the repository root compares these files against
 upstream at the pin (`tools/vendor.toml`, part `mlx-vlm-vision`).
-`mlx_vlm/__init__.py` names the pin (`UPSTREAM_COMMIT`).
+`mlx_vlm/__init__.py` names the pin (`UPSTREAM_COMMIT`); the frontend
+reports it in `/health.vision.vendored`, and an image entry of the
+persistent prompt cache is continued only by a build with the same one.
 The files import mlx, numpy and each other, nothing else
 (`tests/test_vendored_towers.py`,
 `test_the_vendored_towers_import_only_mlx_numpy_and_their_own_tree`).

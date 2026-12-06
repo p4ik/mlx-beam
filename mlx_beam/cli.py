@@ -622,7 +622,8 @@ def cache_identity(model_path: Path, frontend, proposer) -> dict:
     """What a stored entry must match beyond its tokens: the model's files
     (hashed config and index, every weight file by path, size and mtime -
     no reading), the mlx and mlx-beam versions, the vendored mlx-lm commit,
-    the vision frontend's preprocessing and the draft head's digest."""
+    the vision frontend's preprocessing and vendored tower commit, and the
+    draft head's digest."""
     import importlib
 
     import mlx.core as mx
@@ -665,6 +666,8 @@ def cache_identity(model_path: Path, frontend, proposer) -> dict:
         identity["vision"] = {
             "provider": described.get("provider"),
             "family": described.get("family"),
+            # An editable checkout keeps its version over a moved tower pin.
+            "vendored": described.get("vendored"),
             "processor": described.get("processor"),
             "preprocessor_config": digest("preprocessor_config.json"),
             "processor_config": digest("processor_config.json"),
