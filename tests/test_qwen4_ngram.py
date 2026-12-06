@@ -416,7 +416,11 @@ def test_the_flag_on_a_model_without_the_table_stops_the_start(
         asked.append(k.get("lazy"))
         return classes.tiny("flint"), MUSE
 
+    def past(*a, **k):
+        raise Past
+
     monkeypatch.setattr(utils, "load", load)
+    monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", str(tmp_path), "--port", free_port()]
     assert cli.main([*argv, "--stream-ngram-table"]) == 3
     assert asked == [True]
