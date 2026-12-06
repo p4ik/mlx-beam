@@ -46,13 +46,26 @@ def image_capabilities(model) -> dict[str, bool]:
     multimodal positions, Qwen's MRoPE) and `block_mask` (an image's
     tokens attending both ways within their block, Gemma 4's encoder-free
     models - the trunk takes `block_ids`). Read from the signature, not
-    the config: a text model that lacks one cannot serve that frontend,
-    and the engine refuses the request before the worker sees it."""
+    the config, and for `position_ids` from the layout the trunk states
+    (`mrope_layout`): a text model that lacks one cannot serve that
+    frontend, and the engine refuses the request before the worker sees it."""
     try:
         inner, _, _ = trunk(model)
     except ValueError:
         return {name: False for name in IMAGE_NEEDS}
-    return {name: _inner_takes(inner, kw) for name, kw in IMAGE_NEEDS.items()}
+    can = {name: _inner_takes(inner, kw) for name, kw in IMAGE_NEEDS.items()}
+    can["position_ids"] = can["position_ids"] and mrope_layout(model) is not False
+    return can
+
+
+def mrope_layout(model) -> bool | None:
+    """Whether the trunk has the interleaved MRoPE layout that explicit
+    positions need, as it states it (`mrope`); None when it does not say."""
+    try:
+        inner, _, _ = trunk(model)
+    except ValueError:
+        return None
+    return getattr(inner, "mrope", None)
 
 
 def positions_before(model) -> int:
