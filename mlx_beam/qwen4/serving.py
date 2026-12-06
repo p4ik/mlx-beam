@@ -210,12 +210,14 @@ def schema_type(schema) -> str | None:
 
 
 def admits_null(schema) -> bool:
-    """Whether a parameter's schema takes null: `null` among its types, in
-    a branch of `anyOf` or `oneOf`, or in its `enum`."""
+    """Whether a parameter's schema takes null: `null` among its types, as
+    its `const`, in its `enum`, or in a branch of `anyOf` or `oneOf`."""
     if not isinstance(schema, dict):
         return False
     named = schema.get("type")
     if named == "null" or (isinstance(named, list) and "null" in named):
+        return True
+    if "const" in schema and schema["const"] is None:
         return True
     if isinstance(schema.get("enum"), list) and None in schema["enum"]:
         return True
