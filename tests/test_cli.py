@@ -403,6 +403,35 @@ def test_a_download_makes_a_second_pass_for_the_package_files(tmp_path, monkeypa
     ]
 
 
+def test_the_second_pass_asks_for_the_commit_of_the_first(tmp_path, monkeypatch):
+    """The Hub cache names a snapshot folder after its commit: a branch that
+    moves between the two passes cannot put the package files in another
+    snapshot than the weights. A local folder is not downloaded."""
+    import json
+
+    from mlx_beam._vendor.mlx_lm import utils
+
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    snapshot = tmp_path / "snapshots" / commit
+    calls = []
+
+    def fake(repo, revision=None, allow_patterns=None):
+        calls.append((repo, revision, list(allow_patterns)))
+        snapshot.mkdir(parents=True, exist_ok=True)
+        config = {"mtp_file": "mtp/weights.safetensors"}
+        (snapshot / "config.json").write_text(json.dumps(config))
+        return str(snapshot)
+
+    monkeypatch.setattr(utils, "snapshot_download", fake)
+    assert utils._download("org/model", revision="main") == snapshot
+    assert calls == [
+        ("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS),
+        ("org/model", commit, ["mtp/weights.safetensors"]),
+    ]
+    assert utils._download(str(snapshot)) == snapshot
+    assert len(calls) == 2
+
+
 def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
     """A typo in the template path, a draft flag that is not 'bundled', a
     default out of range, an occupied port: every one of them is exit 3
