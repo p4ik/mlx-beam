@@ -849,8 +849,8 @@ def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatc
         assert "reason" not in spec["exact"]
     else:
         assert cycles_at(spec, 2) == 0 and spec["by_width"][2]["plain_steps"] > 0
-        assert "two rows" in spec["exact"]["reason"]
-        assert "two rows" in spec["by_width"][2]["reason"]
+        assert "at 2 rows" in spec["exact"]["reason"]
+        assert "at 2 rows" in spec["by_width"][2]["reason"]
 
 
 def test_kernels_mode_cycles_only_at_the_widths_its_check_covered(monkeypatch):
