@@ -455,7 +455,10 @@ def test_auto_starts_this_family_without_speculation(
     engine = serve_until_started(monkeypatch, folder, loaded, *flags)
     if verify == "off":
         assert engine == 3
-        assert "--exact-verify positions takes nothing back" in caplog.text
+        assert (
+            "the positions verify (--exact-verify positions) takes nothing back"
+            in caplog.text
+        )
         return
     assert isinstance(engine, Engine), engine
     try:

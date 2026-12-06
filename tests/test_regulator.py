@@ -11,6 +11,7 @@ from mlx_beam.engine import GenerationRequest
 from mlx_beam.engine.regulator import (
     COOLDOWN_MAX,
     COOLDOWN_MIN,
+    EMA,
     HEAD_SHARE,
     PARK_AFTER,
     PLAIN_EVERY,
@@ -460,6 +461,62 @@ def test_a_plain_step_that_grows_dear_during_a_park_is_the_price_after_it():
         [1],
     )
     assert parks[shift] == 1 and parks[-1] == 1
+
+
+def test_a_head_alone_keeps_the_plain_price_it_measured_in_a_park():
+    """The head alone measures every parked step plain: the park ends with
+    that price, its dearer last step smoothed in, and the next step is a
+    cycle, not a plain step."""
+    reg = Regulator(1)
+    for _ in range(4 * COOLDOWN_MIN):
+        k, plain = reg.choose(1)
+        if plain or k == 0:
+            last = reg.parked[1] and reg.cooldown[1] == 1
+            reg.observe_plain(1, 0.2 if last else 0.1)
+        else:
+            reg.observe_cycle(1, k, [0], 0.25, [True])
+        if reg.parks[1] and not reg.parked[1]:
+            break
+    assert reg.parks[1] == 1 and not reg.parked[1]
+    assert reg.plain_cost.get(1) == pytest.approx(0.1 + EMA * (0.2 - 0.1))
+    assert reg.choose(1) == (1, False)
+
+
+def test_one_plain_step_early_in_a_park_keeps_the_old_plain_price():
+    """Beside a copy, the lookup finds nothing once, at the park's first
+    step: that plain step was measured in the park, so the park ends with
+    the old plain price, that step smoothed in, and no plain step first;
+    the head's own price is due all the same."""
+    reg = Regulator(1)
+    beside_a_copy(reg, 2, 2 * PARK_AFTER, 0.1, lambda step, k: 0.22, 0.3, [1])
+    assert reg.parked[2]
+    assert reg.choose(2) == (0, False)
+    reg.observe_plain(2, 0.12)
+    while reg.parked[2]:
+        assert reg.choose(2) == (0, False)
+        reg.observe_cycle(2, 16, [16, 0], 0.3, [False, False], ["lookup", None])
+        reg.tick(2)
+    assert reg.plain_cost.get(2) == pytest.approx(0.1 + EMA * (0.12 - 0.1))
+    k, plain = reg.choose(2)
+    assert k == 1 and not plain and reg.price_due(2, k)
+
+
+def test_a_missed_price_is_due_again_after_price_every_steps():
+    """A cycle alone in which the head drafted nothing at k booked no price:
+    the copies do not wait on it for the next PRICE_EVERY - 1 steps of the
+    width, and then it is asked for again."""
+    reg = Regulator(1)
+    assert reg.choose(2) == (0, True)
+    reg.observe_plain(2, 0.1)
+    reg.observe_cycle(2, 16, [16, 1], 0.3, [False, False], ["lookup", "mtp"], [16, 1])
+    k, plain = reg.choose(2)
+    assert k == 1 and not plain and reg.price_due(2, k)
+    reg.price_missed(2, k)
+    for _ in range(PRICE_EVERY - 1):
+        reg.choose(2)
+        assert not reg.price_due(2, k)
+    reg.choose(2)
+    assert reg.price_due(2, k)
 
 
 def test_beside_a_copy_at_three_depths_the_head_runs_alone_rarely():
