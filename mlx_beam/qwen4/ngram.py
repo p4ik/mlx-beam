@@ -19,8 +19,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten
 
+from mlx_beam.engine.arrays import reachable
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.records import (
     ReadStats,
@@ -32,6 +32,9 @@ from mlx_beam.engine.records import (
 
 ROW_SHARDS = "row shards"
 PER_HEAD = "head tables"
+
+# config.json's model_type of the families whose checkpoints carry the table.
+FAMILIES = ("qwen4_moe",)
 
 # Scales and biases as stored: the dtype the bytes are read as, and the
 # MLX dtype they are reinterpreted to (bfloat16 never passes float32).
@@ -115,7 +118,10 @@ class NGramStream:
         self.tables = tables
         self.layout = layout
         self.groups = groups
-        self.resident_parameters = 0
+        # What the engine's evaluation walk reaches under the streamed
+        # embeddings, counted at the swap: the hash's constants alone.
+        self.held_arrays = 0
+        self.held_bytes = 0
 
     def describe(self) -> dict:
         total = ReadStats()
@@ -135,7 +141,8 @@ class NGramStream:
             "files": len(files),
             "rows": sum(t.records.count for t in self.tables.values()),
             "bytes": sum(t.records.nbytes for t in self.tables.values()),
-            "resident_parameters": self.resident_parameters,
+            "held_arrays": self.held_arrays,
+            "held_bytes": self.held_bytes,
             "open_files": self.reader.open_files,
             **asdict(total),
         }
@@ -288,6 +295,22 @@ def _name(dtype) -> str:
     return next(k for k, (_, d) in _FLOATS.items() if d == dtype)
 
 
+def check_family(model_path: str | Path) -> None:
+    """ValueError unless config.json names a family with an n-gram table.
+    It reads config.json alone, so it can run before the weights are there."""
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"--stream-ngram-table: config.json: {e}") from None
+    kind = config.get("model_type") if isinstance(config, dict) else None
+    if kind not in FAMILIES:
+        named = f"a {kind} checkpoint" if kind else "a checkpoint without a model_type"
+        raise ValueError(
+            f"--stream-ngram-table: {named} has no n-gram table to stream "
+            "(a Qwen4 MoE checkpoint has one)"
+        )
+
+
 def stream_tables(model, model_path: str | Path) -> NGramStream:
     """Replace each n-gram table of a lazily loaded Qwen4 MoE `model` by
     reads from the files in `model_path`. Call it before anything of the
@@ -338,8 +361,20 @@ def stream_tables(model, model_path: str | Path) -> NGramStream:
     reader.close()
     layout = layouts.pop() if len(layouts) == 1 else "mixed"
     stream = NGramStream(reader, tables, layout, groups_total)
-    left = [k for k, _ in tree_flatten(model.parameters()) if ".ngram_embedding." in k]
-    stream.resident_parameters = len(left)
-    if left:
-        raise ValueError(f"the n-gram table is still among the parameters: {left[0]}")
+    # The engine evaluates every array this walk reaches, private
+    # attributes included: anything but the hash's constants is the table.
+    held = reachable(*(ple.ple_embedding for ple in ples.values()))
+    hashing = {
+        id(getattr(ple.ple_embedding._hash, name, None))
+        for ple in ples.values()
+        for name in ("_mults", "_sizes", "_offsets")
+    }
+    kept = [a for a in held if id(a) not in hashing]
+    stream.held_arrays = len(held)
+    stream.held_bytes = sum(a.nbytes for a in held)
+    if kept:
+        raise ValueError(
+            f"the n-gram table is still held: {len(kept)} arrays, "
+            f"{sum(a.nbytes for a in kept)} bytes beside the hash's constants"
+        )
     return stream

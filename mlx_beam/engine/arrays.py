@@ -40,7 +40,15 @@ def _foreign(obj) -> bool:
 
 
 def materialize(*roots) -> int:
-    """Evaluate every mx.array reachable from `roots`; the count evaluated.
+    """Evaluate every mx.array reachable from `roots`; the count evaluated."""
+    arrays = reachable(*roots)
+    if arrays:
+        mx.eval(*arrays)
+    return len(arrays)
+
+
+def reachable(*roots) -> list[mx.array]:
+    """Every mx.array reachable from `roots`, none evaluated.
 
     Reachable: the entries of a dict (an nn.Module is one) and its instance
     attributes, a plain object's instance attributes, the elements of lists
@@ -70,6 +78,4 @@ def materialize(*roots) -> int:
             stack.extend(vars(obj).values())
         except TypeError:
             pass  # no __dict__: a lock, a generator, a builtin value
-    if arrays:
-        mx.eval(*arrays)
-    return len(arrays)
+    return arrays

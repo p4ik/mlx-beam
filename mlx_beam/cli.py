@@ -866,9 +866,14 @@ def serve(args) -> int:
             )
     log.info("loading %s", args.model)
     try:
-        # config.json names the format: a flag the format refuses stops the
-        # start before the weights of a repo id are fetched.
-        renderer.check_flags(format_file(args.model), template, args.chat_template_args)
+        # config.json names the format and the family: a flag either refuses
+        # stops the start before the weights of a repo id are fetched.
+        config_folder = format_file(args.model)
+        renderer.check_flags(config_folder, template, args.chat_template_args)
+        if args.stream_ngram_table:
+            from mlx_beam.qwen4 import ngram
+
+            ngram.check_family(config_folder)
         # The files come first (a download when the model is a repo id): the
         # renderer is a tokenizer argument, so it is decided before the load.
         rendering = renderer.choose(_download(args.model), template)
@@ -908,7 +913,6 @@ def serve(args) -> int:
         import mlx.core as mx
 
         from mlx_beam.engine.records import ReadError
-        from mlx_beam.qwen4 import ngram
 
         try:
             streamed["ngram_table"] = ngram.stream_tables(model, model_path)
