@@ -188,7 +188,12 @@ def tokenizer_json(tokens: list[bytes]) -> dict:
                 },
             ],
         },
-        "post_processor": None,
+        "post_processor": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": False,
+            "use_regex": False,
+        },
         "decoder": {
             "type": "ByteLevel",
             "add_prefix_space": False,

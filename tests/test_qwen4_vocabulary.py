@@ -253,6 +253,65 @@ def _other_added_tokens(data):
     data["added_tokens"][2]["content"] = "<|eot|>"
 
 
+def _lstrip(data):
+    data["added_tokens"][1]["lstrip"] = True
+
+
+def _rstrip(data):
+    data["added_tokens"][2]["rstrip"] = True
+
+
+def _normalized(data):
+    data["added_tokens"][14]["normalized"] = True
+
+
+def _single_word(data):
+    data["added_tokens"][24]["single_word"] = True
+
+
+def _flag_left_out(data):
+    del data["added_tokens"][0]["normalized"]
+
+
+def _other_decoder(data):
+    data["decoder"] = {"type": "Metaspace", "replacement": "▁", "split": True}
+
+
+def _no_decoder(data):
+    data["decoder"] = None
+
+
+def _adding_post_processor(data):
+    data["post_processor"] = {
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+        ],
+        "pair": [{"Sequence": {"id": "A", "type_id": 0}}],
+        "special_tokens": {
+            "<|endoftext|>": {
+                "id": "<|endoftext|>",
+                "ids": [FIRST],
+                "tokens": ["<|endoftext|>"],
+            }
+        },
+    }
+
+
+def _no_post_processor(data):
+    data["post_processor"] = None
+
+
+def _truncation(data):
+    data["truncation"] = {
+        "direction": "Right",
+        "max_length": 8,
+        "strategy": "LongestFirst",
+        "stride": 0,
+    }
+
+
 @pytest.mark.parametrize(
     "edit,reason",
     [
@@ -278,6 +337,25 @@ def _other_added_tokens(data):
         (_merge_of_other_parts, "its merges are not the ones the rank algorithm forms"),
         (_merge_three_parts, "its merges are not a list of pairs"),
         (_no_merge_list, "its merges are not a list of pairs"),
+        (_lstrip, "its added_tokens set lstrip, rstrip, normalized or single_word"),
+        (_rstrip, "its added_tokens set lstrip, rstrip, normalized or single_word"),
+        (_normalized, "its added_tokens set lstrip, rstrip, normalized or single_word"),
+        (
+            _single_word,
+            "its added_tokens set lstrip, rstrip, normalized or single_word",
+        ),
+        (
+            _flag_left_out,
+            "its added_tokens set lstrip, rstrip, normalized or single_word",
+        ),
+        (_other_decoder, "its decoder is not the family's ByteLevel decoder"),
+        (_no_decoder, "its decoder is not the family's ByteLevel decoder"),
+        (
+            _adding_post_processor,
+            "its post_processor is not the family's ByteLevel one",
+        ),
+        (_no_post_processor, "its post_processor is not the family's ByteLevel one"),
+        (_truncation, "it truncates or pads"),
     ],
     ids=lambda value: getattr(value, "__name__", None),
 )
@@ -324,6 +402,50 @@ def test_added_tokens_must_be_the_config_s_control_tokens(tmp_path):
     assert "its control tokens are not the added_tokens of tokenizer.json" in str(
         stopped.value
     )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ],
+)
+@pytest.mark.parametrize("source", ["tiktoken.model", "tokenizer.json"])
+def test_a_vocabulary_without_a_marker_the_format_writes_stops(
+    tmp_path, source, marker
+):
+    config = _config(eos_token="<|endoftext|>")
+    config["added_tokens_decoder"] = {
+        key: value
+        for key, value in config["added_tokens_decoder"].items()
+        if value["content"] != marker
+    }
+
+    def without(data):
+        data["added_tokens"] = [
+            t for t in data["added_tokens"] if t["content"] != marker
+        ]
+
+    folder = stub.write_checkpoint(
+        tmp_path,
+        TOKENS,
+        with_tiktoken_model=source == "tiktoken.model",
+        with_tokenizer_json=source == "tokenizer.json",
+        config=config,
+        json_edit=without,
+    )
+
+    with pytest.raises(vocabulary.VocabularyError) as stopped:
+        vocabulary.read(folder)
+
+    message = str(stopped.value)
+    assert message.startswith("tokenizer_config.json is not usable: ")
+    assert f"the control tokens the chat format writes: {marker}" in message
 
 
 def _config(**changes) -> dict:

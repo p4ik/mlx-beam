@@ -363,6 +363,76 @@ def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, 
     assert all(text in str(refused.value) for text in named)
 
 
+@pytest.mark.parametrize(
+    "fields, named",
+    [
+        (
+            {
+                "reasoning_effort": "off",
+                "chat_template_kwargs": {"reasoning_effort": "low"},
+            },
+            ("chat_template_kwargs.reasoning_effort: low", "reasoning_effort: off"),
+        ),
+        (
+            {
+                "reasoning_effort": "low",
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+            },
+            ("chat_template_kwargs.reasoning_effort: off", "reasoning_effort: low"),
+        ),
+        (
+            {
+                "reasoning": {"effort": "high"},
+                "chat_template_kwargs": {"reasoning_effort": "xhigh"},
+            },
+            ("chat_template_kwargs.reasoning_effort: xhigh", "reasoning.effort: high"),
+        ),
+        (
+            {
+                "enable_thinking": False,
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+            ("chat_template_kwargs.enable_thinking: true", "enable_thinking: false"),
+        ),
+    ],
+)
+def test_one_setting_sent_under_two_names_that_disagree_is_a_400(tok, fields, named):
+    with pytest.raises(ApiError) as refused:
+        request(tok, **fields)
+    assert refused.value.status == 400
+    assert all(text in str(refused.value) for text in named)
+
+
+@pytest.mark.parametrize(
+    "fields, effort",
+    [
+        (
+            {
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+            },
+            "off",
+        ),
+        (
+            {
+                "reasoning_effort": "ultra",
+                "chat_template_kwargs": {"reasoning_effort": "max"},
+            },
+            "xhigh",
+        ),
+        (
+            {
+                "enable_thinking": True,
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "high",
+        ),
+    ],
+)
+def test_one_setting_sent_under_two_names_that_agree_runs(tok, fields, effort):
+    assert effort_of(tok, request(tok, **fields)) == effort
+
+
 def test_a_server_default_yields_to_what_the_request_says(tok):
     low = RequestDefaults(chat_template_args={"reasoning_effort": "low"})
     assert effort_of(tok, request(tok, low)) == "low"
@@ -440,6 +510,30 @@ def test_a_server_default_yields_to_the_request_on_every_surface(
     generation = on_surface(tok, surface, defaults, **fields)
     assert effort_of(tok, generation) == effort
     assert (generation.tokens[-2:] == [THINK, THINK_END]) == (effort == "off")
+
+
+@pytest.mark.parametrize(
+    "surface, server, fields",
+    [
+        ("chat", {"reasoning_effort": "bogus"}, {}),
+        ("chat", {"reasoning_effort": "bogus"}, {"enable_thinking": True}),
+        ("responses", {"reasoning_effort": "bogus"}, {}),
+        ("responses", {"reasoning_effort": "bogus"}, {"enable_thinking": True}),
+        ("messages", {"reasoning_effort": "bogus"}, {}),
+        ("messages", {"reasoning_effort": "bogus"}, {"thinking": {"type": "enabled"}}),
+        ("chat", {"enable_thinking": "false"}, {}),
+        ("chat", {"enable_thinking": False, "reasoning_effort": "low"}, {}),
+    ],
+)
+def test_server_arguments_the_start_refuses_are_the_server_s_error(
+    tok, surface, server, fields
+):
+    # Only a caller that builds the defaults itself gets past the start.
+    defaults = RequestDefaults(chat_template_args=server)
+    with pytest.raises(ApiError) as failed:
+        on_surface(tok, surface, defaults, **fields)
+    assert (failed.value.status, failed.value.type) == (500, "server_error")
+    assert failed.value.message.startswith("--chat-template-args: ")
 
 
 def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
@@ -796,6 +890,18 @@ def test_a_call_written_with_crlf_keeps_the_line_ends_of_its_values(tok):
     assert got["content"] == ""
 
 
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_a_value_with_a_literal_end_tag_keeps_its_own_line_ends(tok, line_end):
+    value = "a\r\n</parameter>\r\nb"
+    n = line_end
+    text = (
+        f"<tool_call>{n}<function=f>{n}<parameter=e>{n}{value}{n}</parameter>{n}"
+        f"<parameter=d>{n}007{n}</parameter>{n}</function>{n}</tool_call>"
+    )
+    got = answer(tok, [THINK, THINK_END, *tok.encode(text), IM_END])
+    assert got["tool_calls"] == [{"name": "f", "arguments": {"e": value, "d": "007"}}]
+
+
 def test_a_call_inside_the_block_is_reasoning_for_the_budget_too(tok):
     case = next(c for c in FIXTURE["parse"] if c["name"] == "call-in-think")
     assert answer(tok, case_ids(tok, case))["tool_calls"] == []
@@ -987,14 +1093,29 @@ def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
 
 
 @pytest.mark.parametrize(
-    "pair",
+    "args, said",
     [
-        {"enable_thinking": False, "reasoning_effort": "low"},
-        {"enable_thinking": True, "reasoning_effort": "off"},
+        ({"enable_thinking": False, "reasoning_effort": "low"}, "contradict"),
+        ({"enable_thinking": True, "reasoning_effort": "off"}, "contradict"),
+        ({"reasoning_effort": "bogus"}, "unknown reasoning_effort 'bogus'"),
+        ({"reasoning_effort": 3}, "unknown reasoning_effort 3"),
+        (
+            {"enable_thinking": True, "reasoning_effort": "bogus"},
+            "unknown reasoning_effort 'bogus'",
+        ),
+        ({"enable_thinking": "false"}, "enable_thinking must be true or false"),
+    ],
+    ids=[
+        "off-and-level",
+        "on-and-off",
+        "unknown-word",
+        "word-of-another-type",
+        "unknown-word-beside-a-switch",
+        "switch-of-another-type",
     ],
 )
-def test_server_arguments_that_contradict_each_other_stop_the_start(
-    folder, monkeypatch, caplog, pair
+def test_server_arguments_the_format_cannot_take_stop_the_start(
+    folder, monkeypatch, caplog, args, said
 ):
     import mlx_beam.server as server_module
 
@@ -1004,11 +1125,11 @@ def test_server_arguments_that_contradict_each_other_stop_the_start(
         utils, "load", lambda *a, **k: loaded.append(1) or load(*a, **k)
     )
     monkeypatch.setattr(server_module, "serve", lambda s, host, port: served.append(s))
-    arguments = serve_arguments(folder, "--chat-template-args", json.dumps(pair))
+    arguments = serve_arguments(folder, "--chat-template-args", json.dumps(args))
     with caplog.at_level("ERROR"):
         assert cli.main(arguments) == 3
     assert not loaded and not served
-    assert "--chat-template-args" in caplog.text and "contradict" in caplog.text
+    assert "--chat-template-args: " in caplog.text and said in caplog.text
 
 
 def test_a_start_with_remote_code_allowed_runs_none_of_it(folder, monkeypatch, caplog):
