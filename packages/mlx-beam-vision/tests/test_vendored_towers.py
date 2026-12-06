@@ -57,6 +57,41 @@ def test_the_frontend_names_the_commit_the_vendor_tool_compares_with():
     assert described["vendored"] == {"mlx_vlm": vendored.UPSTREAM_COMMIT}
 
 
+def test_only_a_tower_built_of_vendored_files_names_their_commit(tmp_path):
+    """/health.vision.vendored and the identity of a stored image entry say
+    what the loaded tower runs: Gemma 4's encoder-free embedder is this
+    package's own code, so no mlx-vlm commit stands for it."""
+    from types import SimpleNamespace
+
+    from mlx_beam_vision.families import gemma4_unified
+    from mlx_beam_vision.frontend import VisionFrontend
+
+    from mlx_beam.cli import cache_identity
+
+    unified = {
+        "model_type": "gemma4_unified",
+        "vision_config": {
+            "model_patch_size": 4,
+            "mm_embed_dim": 32,
+            "mm_posemb_size": 8,
+        },
+        "text_config": {"hidden_size": 12},
+    }
+    towers = {
+        "qwen3_vl": qwen3_vl.Tower(QWEN, None, dtype=mx.float32),
+        "gemma4_unified": gemma4_unified.Tower(unified, None, dtype=mx.float32),
+    }
+    processor = SimpleNamespace(image_processor=SimpleNamespace(to_dict=dict))
+    (tmp_path / "config.json").write_text("{}")
+    reported = {}
+    for family, tower in towers.items():
+        front = VisionFrontend(processor, tower, family)
+        identity = cache_identity(tmp_path, front, None)["vision"]
+        reported[family] = (front.describe()["vendored"], identity["vendored"])
+    pin = {"mlx_vlm": vendored.UPSTREAM_COMMIT}
+    assert reported == {"qwen3_vl": (pin, pin), "gemma4_unified": ({}, {})}
+
+
 def test_the_vendored_towers_import_only_mlx_numpy_and_their_own_tree():
     """A tower file that reaches for a module the tree does not carry fails
     only when its family loads: no installed mlx-vlm answers, and Pillow is
@@ -110,9 +145,9 @@ def test_the_tower_takes_the_vision_type_names_of_qwen4():
 
 
 def test_a_packed_position_table_keeps_its_fractional_weights(tmp_path):
-    """A conversion can pack the tower's position table. A patch that lies
-    between four rows of the table reads all four by their weights, as
-    with the same rows in floating point - not only a row it hits."""
+    """A conversion can pack the tower's position table. A patch between
+    rows of the table mixes the rows around it by their weights, as with
+    the same rows in floating point."""
     mx.random.seed(2)
     source = qwen3_vl.Tower(QWEN, None, dtype=mx.float32)
     nn.quantize(
@@ -142,11 +177,12 @@ def test_a_packed_position_table_keeps_its_fractional_weights(tmp_path):
         table.weight, table.scales, table.biases, table.group_size, table.bits
     )
     plain.model.load_weights(list(floats.items()), strict=True)
-    # Six columns over the 8 x 8 table: no patch sits on a row of it.
-    grid = (1, 2, 6)
+    # Six rows and columns over the 8 x 8 table: inner patches fall between rows on both axes.
+    grid = (1, 6, 6)
     pv, grids = mx.array(qwen_pixels(grid)), mx.array([grid])
     want = plain.encode(pv, grids)[0].features
-    assert mx.allclose(packed.encode(pv, grids)[0].features, want, atol=1e-5)
+    # atol 1e-5: measured 0 on Metal and CPU (2026-12-06, M4 Pro, mlx 0.32.5).
+    assert mx.allclose(packed.encode(pv, grids)[0].features, want, rtol=0, atol=1e-5)
 
 
 def test_muse_glimmer_reads_its_position_table_as_the_reference_does():
@@ -196,6 +232,7 @@ def test_muse_glimmer_reads_its_position_table_as_the_reference_does():
         with torch.no_grad():
             want = theirs(torch.tensor(pixels), grid_thw=torch.tensor([grid])).numpy()
         got = np.array(ours(mx.array(pixels), [grid]))
-        if not np.allclose(got, want, atol=1e-5):
+        # atol 1e-5: 3.3e-6 on Metal, 7.2e-7 on CPU (2026-12-06, M4 Pro, mlx 0.32.5).
+        if not np.allclose(got, want, rtol=0, atol=1e-5):
             differing.append(grid)
     assert differing == []

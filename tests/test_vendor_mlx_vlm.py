@@ -122,14 +122,29 @@ def test_the_block_kernel_gives_the_bytes_of_single_row_calls(dtype, bits):
 
 @pytest.mark.exactness
 @pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
-def test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal():
+def test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal(monkeypatch):
     """The engine's subclass inside `exact_forward()`: the block takes the
-    kernel (not the per-position fallback) and equals the single rows."""
+    kernel and equals the single rows. The per-position fallback gives the
+    same rows by construction, so the test watches which path ran."""
     layer = packed_linear(mx.bfloat16, 4, 64)
     layer.__class__ = exact.ExactQuantizedLinear
     x = block_input(mx.bfloat16, 4, 0, 1.0)
-    assert quantized_verifier._can_optimized_affine_linear(layer, x)
     rows = mx.concatenate([layer(x[:, t : t + 1]) for t in range(4)], axis=1)
+    kernel, fallback = [], []
+    real_kernel, real_fallback = exact.optimized_affine_linear, exact._exact_time_batch
+
+    def through_kernel(linear, block):
+        kernel.append(real_kernel(linear, block))
+        return kernel[-1]
+
+    def per_position(linear, block):
+        fallback.append(block.shape)
+        return real_fallback(linear, block)
+
+    monkeypatch.setattr(exact, "optimized_affine_linear", through_kernel)
+    monkeypatch.setattr(exact, "_exact_time_batch", per_position)
     with exact.exact_forward():
         block = layer(x)
+    assert fallback == []
+    assert len(kernel) == 1 and kernel[0] is block
     assert mx.array_equal(block, rows).item()
