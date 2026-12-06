@@ -114,11 +114,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     before its end is refused: the decode reads those tokens at their
     index plus the delta.
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache).
-    The bundled draft head has a form the engine does not build yet: with
-    `--draft-model bundled` the start is refused, or the server starts
-    without speculative decoding. The family speculates on request, see
-    `--exact-verify` under Changed.
     `--prompt-cache-dir` writes nothing of this model.
+  - Speculative decoding: the bundled draft head has a form the engine
+    does not build yet, so with `--draft-model bundled` the start is
+    refused, or the server starts without speculative decoding. Whether
+    the family speculates with `--lookup` depends on `--exact-verify`
+    (see under Changed).
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
     reads the rows of its tokens in one pass, from the row shards the
@@ -247,8 +248,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     `deepseek_v41` is refused when the engine starts: its cache has no
     batched form. `prism_hadamard_qwen35` is in the tree and was not run.
     Beyond text decode these types are not checked. On `olmo_hybrid` and
-    `qwen4_exp` the block verify of speculative decoding is not served,
-    because their gated delta layers do not record what a rollback reads.
+    `qwen4_exp` the block verify of speculative decoding is refused at
+    start, because their gated delta layers do not record what a rollback
+    reads.
   - Gated delta models (`qwen3_5`, `qwen3_5_moe`, `qwen3_next`): the
     logits are not bit-identical to those under the old pin. mlx-lm #1896
     scales the epsilon of the query and key normalisation; on tiny

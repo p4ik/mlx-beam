@@ -1317,9 +1317,8 @@ class Engine:
             # without a proposer (its rows carry the rope delta).
             check_head(self.model, list(self.warmup_tokens))
         if self.speculator is not None:
-            # A verify cycle through the model with the configured KV layout
-            # for each kind of drafter: a head or a cache layer the path
-            # cannot carry fails here, not on the first client request.
+            # A verify cycle per kind of drafter at the configured KV layout, so a
+            # head or cache layer the path cannot carry fails at start, not later.
             spec = self.speculator
             if spec.regulator.applies_to is not None:
                 self._warmup_cycle(gen, copies=False)
@@ -1518,7 +1517,8 @@ class Engine:
                 # Only a block verify takes drafts back; such a model serves
                 # under `positions`.
                 raise RollbackUnsupported(
-                    f"{e}; --exact-verify positions takes nothing back"
+                    f"{e}; the positions verify (--exact-verify positions) "
+                    "takes nothing back"
                 ) from None
             if self._persist is not None:
                 lock_fd = self._lock_namespace()

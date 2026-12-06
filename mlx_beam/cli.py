@@ -303,9 +303,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "keeps them only if the warm-up finds them bit-equal and the model has "
         "no sparse attention path they do not reach, else falls back to what "
         "'auto' does and says so - where 'auto' starts without speculative "
-        "decoding, it does so at once (in a batch they run only at a width "
-        "the warm-up checked, where the check also held; a wider batch, or "
-        "one where it failed, decodes plainly); 'positions' feeds "
+        "decoding, it does so at once (in a batch they run only at a number "
+        "of rows the warm-up checked, where the check also held; a wider "
+        "batch, or one where it failed, decodes plainly); 'positions' feeds "
         "one token per forward and stops at the first rejected draft - exact "
         "by construction at plain decoding's cost, the reference for the other "
         "two, one row at a time (a batch decodes plainly)",
@@ -834,10 +834,8 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
-# Model packages, by the loader's own mapping (`model_type` qwen4_moe and
-# qwen4_exp alike), that `auto` and `kernels` start without speculative
-# decoding: their recurrent layers take no verify block back
-# (RollbackUnsupported on tiny models, 2026-12-06, M4 Pro).
+# Packages, by the loader's mapping (qwen4_moe too), whose recurrent layers take
+# no verify block back (RollbackUnsupported on tiny models, 2026-12-06, M4 Pro).
 POSITIONS_VERIFY_ONLY = ("qwen4_exp",)
 
 

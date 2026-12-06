@@ -351,9 +351,8 @@ class Regulator:
         if not any(sources[i] == self.applies_to for i in mine):
             return
         drafted = lengths or [k] * len(sources)
-        # Where rows copy beside the head, only its own price at its depth:
-        # the block that ran is not the head's, an estimate is no verdict,
-        # and its rare cycles alone would leave a smoothed cost stale.
+        # Beside copies, only the head's own price at its depth: the block is not
+        # the head's, an estimate is no verdict, a cost smoothed over rare cycles lags.
         cost = (
             self._price(width, max(drafted[i] for i in mine))
             if self._mixed[width]
