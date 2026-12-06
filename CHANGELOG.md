@@ -178,8 +178,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   and takes one row to its first cycle for the lookup and one for the
   head; without a head `--max-draft-tokens` sizes nothing. Its copies all
   hold, so it also takes a rejected draft back under the verify that will
-  serve: a model whose recurrent layers cannot is refused at start, and
-  the refusal names `--exact-verify positions`.
+  serve, whatever was drafted, at one row and at two: a model whose
+  recurrent layers cannot is refused at start, and the refusal names
+  `--exact-verify positions`.
   `/health.speculative.proposer` reports both proposers, what each drafted
   and what held, `cap` the head's cap (`null` without a head, here and
   under `regulator`), `depth` 0 without a head and `max_depth` the widest
@@ -355,14 +356,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   provider was refused, on chat completions, Messages (with
   `count_tokens`) and Responses; on chat completions and Responses its
   code is `unsupported` (it was `extra_not_installed`).
-- A model whose recurrent layers cannot take a verify block back (in
-  v0.1.0a12 `jamba`, `lfm2`, `kimi_linear`) passed the start with a
-  proposer of the caller's own whose warm-up drafts all held - the
-  warm-up took nothing back - and the worker ended at the first rejected
-  draft. The start now takes a rejected draft back under the verify that
-  will serve, whatever was drafted, at one row and at two, and refuses
-  such a model unless `--exact-verify positions`. No bundled head exists
-  for these families, so `beam serve` could not reach it.
 - A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
   parser `muse_spark` failed at load: the tree had no parser of that name
   (mlx-lm 0.32.2 and later write the name into a conversion). It loads,
