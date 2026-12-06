@@ -1576,10 +1576,15 @@ def test_a_context_short_of_the_reserve_names_the_room_of_a_block():
         assert f"shorten the prompt to leave {ROOM} tokens in the context" in str(err)
         assert _served(surface, fields, err, RESERVE, context, TEXT) == ways
     fields = {"max_completion_tokens": 4000}
-    req = _request("chat", fields, RESERVE, TEXT)
-    context = len(chat.build_prompt(HARMONY, req)) + 300
-    with pytest.raises(ContextTooLong, match="the answer needs 512"):
-        _generation(HARMONY, "chat", fields, RESERVE, context, TEXT)
+
+    class Masked(StubTokenizer):
+        thinking_switch = None
+
+    for tok, text in ((HARMONY, TEXT), (Masked(), "w1")):
+        req = _request("chat", fields, RESERVE, text)
+        context = len(chat.build_prompt(tok, req)) + 300
+        with pytest.raises(ContextTooLong, match="the answer needs 512"):
+            _generation(tok, "chat", fields, RESERVE, context, text)
 
 
 def test_a_server_context_that_cannot_hold_the_room_names_its_flags():
