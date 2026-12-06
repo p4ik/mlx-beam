@@ -703,11 +703,16 @@ tiles - fp16 stops resolving the sum past a few thousand tokens. Tests:
 
 ## mlx-vlm
 
-Upstream: [mlx-vlm](https://github.com/Blaizzy/mlx-vlm), MIT, at commit
-`1ecf1ecd` - the commit tagged `v0.7.1`, the same files the PyPI wheel 0.7.1
-carries (`tools/vendor.toml`, parts `mlx-vlm` and `mlx-vlm-vision`). A
-commit pin rather than the wheel so the vendor clock can say how far
-upstream moved on exactly these files. Two files only,
+| | |
+|---|---|
+| Upstream | https://github.com/Neywa-Labs/mlx-vlm (the repository's former address, `Blaizzy/mlx-vlm`, redirects there) |
+| Commit | `d3effe6db7dbb16747529738b985709da36b864f` (2026-12-04), the commit tagged `v0.8.3`; both parts of `tools/vendor.toml`, `mlx-vlm` and `mlx-vlm-vision`, pin it |
+| License | MIT, `mlx_beam/_vendor/mlx_vlm/LICENSE` (upstream's file, the same text at `v0.7.1` and `v0.8.3`) |
+| Taken | `models/quantized_verifier.py`, `models/exact_speculative_verify.py` here; the towers of the vision package are listed in `packages/mlx-beam-vision/mlx_beam_vision/_vendor/VENDORED.md` |
+| Left out | everything else: the models, the processors, the server, and the two kernel files beside the verifier (below) |
+
+A commit pin rather than the wheel so the vendor clock can say how far
+upstream moved on exactly these files. Two files,
 `mlx_beam/_vendor/mlx_vlm/`:
 
 - `quantized_verifier.py` (`models/quantized_verifier.py` upstream): Metal
@@ -721,8 +726,54 @@ upstream moved on exactly these files. Two files only,
 ### Local changes
 
 `switch import` - `quantized_verifier.py` imports `QuantizedSwitchLinear`
-from the vendored mlx-lm (`layers/moe.py`) instead of mlx-vlm's own module;
-the class is the same one mlx-lm serves. Nothing else changed.
+from the vendored mlx-lm (`layers/moe.py`) instead of mlx-vlm's own module
+(`models/switch_layers.py`, not vendored). The file uses the name for type
+checks, so a model's expert layer - which is mlx-lm's class here - is
+recognised. The engine does not call the functions that take such a
+layer; it projects an expert layer per position itself. Nothing else
+changed.
+
+### What changed upstream from v0.7.1 to v0.8.3
+
+`quantized_verifier.py`, three commits:
+
+- mlx-vlm #2528: the 4- and 5-bit block kernels add up the input row in
+  float32 (`load_vector_exact`, `load_quantized_vector`: each element is
+  promoted before the sum), as MLX's own single-row kernel does. The old
+  text added in the input's 16-bit type and promoted the sum, which
+  rounds differently. Measured on a 512-to-64 layer, blocks of 2 to 12
+  rows against single-row calls of the same layer (2026-12-06, M4 Pro,
+  mlx 0.32.5, Metal; group 32 and 64, float16 and bfloat16): with the old
+  text 195 464 of 414 720 output elements differ, all of them at 4 and 5
+  bit and none at 8 bit; with the new text none differs. For the engine:
+  a model with 4- or 5-bit layers failed the warm-up check under
+  `--exact-verify kernels` on such an MLX and ran the plain block verify
+  (`/health.speculative.exact` said so); the kernel is no longer the
+  reason. Tests: `tests/test_vendor_mlx_vlm.py`
+  (`test_the_block_kernel_gives_the_bytes_of_single_row_calls`,
+  `test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal`).
+- mlx-vlm #2696: `supports_quantization` takes
+  `nn.QuantizedAllToShardedLinear` beside `nn.QuantizedLinear`, and the
+  module imports `mlx.nn.layers.distributed.sum_gradients` (present from
+  the mlx floor on). The engine swaps its subclass in only where the type
+  is exactly `nn.QuantizedLinear`, so no other layer reaches the kernels.
+- mlx-vlm #2697: `exact_quantized_linear` sends a block to a batch kernel
+  in `models/quantized.py`, imported inside the function. That file is
+  not vendored and the engine does not call the function
+  (`optimized_affine_linear`, `_exact_time_batch` and
+  `supports_quantization` are what it takes, and none of them leads
+  there). `test_the_engine_reaches_no_function_that_needs_a_file_the_tree_lacks`
+  holds both halves: which function imports outside the tree, and that
+  the engine's three do not reach it.
+
+`exact_speculative_verify.py`: unchanged.
+
+Not taken, beside the verifier upstream: `models/quantized.py` (the batch
+kernel above, for 2 to 8 sequences of 2 to 8 rows each; the engine keeps
+to the block kernel and the per-position fallback) and
+`models/masked_quantized.py` (masked kernels for expert layers, imported
+by upstream's `switch_layers.py` and two of its models, not by the
+verifier).
 
 ### Where it is used
 
@@ -737,5 +788,8 @@ The engine measures at warm-up whether that is bit-equal to single forwards
 (`speculative.width_check`) and keeps the block verify otherwise, saying so
 in `/health.speculative.exact`. Tests: `tests/test_speculative.py`
 (`test_exact_install_…`, `test_width_check_…`), the `kernels` mode of
-`tests/test_model_classes.py`. The Metal kernels themselves run on Apple
-silicon only; the CPU suite exercises the fallback path.
+`tests/test_model_classes.py`; the tiny models of those tests do not reach
+the Metal block kernel (unquantized, or not 512 wide), which
+`tests/test_vendor_mlx_vlm.py` runs on a layer of its own. The Metal
+kernels themselves run on Apple silicon only; the CPU suite exercises the
+fallback path.

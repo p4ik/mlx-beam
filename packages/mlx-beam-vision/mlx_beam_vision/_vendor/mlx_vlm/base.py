@@ -1,6 +1,6 @@
-# Copyright © 2024 Apple Inc. and the mlx-vlm contributors. MIT License.
+# From mlx-vlm, MIT License (the LICENSE beside this file).
 #
-# The two pieces the vendored towers import from mlx_vlm/models/base.py,
+# The three pieces the vendored towers import from mlx_vlm/models/base.py,
 # copied verbatim; the rest of that module (processors, features) stays out.
 
 import inspect
@@ -25,6 +25,29 @@ class BaseModelConfig:
 
     def to_dict(self):
         return {k: v for k, v in self.__dict__.items() if v is not None}
+
+
+def check_array_shape(arr):
+    shape = arr.shape
+
+    # Check if the shape has 4 dimensions
+    if len(shape) == 4:
+        out_channels, kH, KW, _ = shape
+        # Check if out_channels is the largest, and kH and KW are the same
+        if (out_channels >= kH) and (out_channels >= KW) and (kH == KW):
+            return True
+        else:
+            return False
+    # Check if the shape has 3 dimensions
+    elif len(shape) == 3:
+        _, kW, out_channels = shape
+        # Check if out_channels is the largest
+        if kW >= out_channels:
+            return True
+        else:
+            return False
+    else:
+        return False
 
 
 def ensure_fused_sdpa(q, k, v, scale, mask=None):

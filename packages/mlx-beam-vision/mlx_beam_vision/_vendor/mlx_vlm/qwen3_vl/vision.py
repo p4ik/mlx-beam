@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..base import ensure_fused_sdpa
+from ..rope_utils import rotate_half
 from .config import VisionConfig
 
 
@@ -26,13 +27,7 @@ def check_array_shape(arr):
         return False
 
 
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return mx.concatenate([-x2, x1], axis=-1)
-
-
+@mx.compile
 def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
     orig_dtype = tensor.dtype
 
@@ -90,17 +85,9 @@ class PatchEmbed(nn.Module):
         )
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
-        hidden_states = hidden_states.reshape(
-            -1,
-            self.in_channels,
-            self.temporal_patch_size,
-            self.patch_size,
-            self.patch_size,
-        ).moveaxis(1, 4)
-
-        hidden_states = self.proj(hidden_states)
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        return hidden_states
+        # stride == kernel, so the Conv3d is a matmul over the flattened patch.
+        weight = self.proj.weight.moveaxis(4, 1).reshape(self.hidden_size, -1)
+        return hidden_states.reshape(-1, weight.shape[1]) @ weight.T + self.proj.bias
 
 
 class PatchMerger(nn.Module):
@@ -208,6 +195,10 @@ class VisionModel(nn.Module):
             "qwen3_5_moe_vision",
             "qwen4_exp",
             "qwen4_exp_vision",
+            "qwen4",
+            "qwen4_vision",
+            "qwen4_moe",
+            "qwen4_moe_vision",
         ]:
             raise ValueError(f"Unsupported model type: {self.model_type}")
 
@@ -344,9 +335,12 @@ class VisionModel(nn.Module):
                 weight_list[i].extend(weights[i].tolist())
 
         idx_tensor = mx.array(idx_list, dtype=mx.int32)
-        weight_tensor = mx.array(weight_list, dtype=self.pos_embed.weight.dtype)
-
-        pos_embeds = self.pos_embed(idx_tensor) * weight_tensor[:, :, None]
+        # Weight the rows in the dtype they come back in, not in pos_embed.weight.dtype:
+        # a quantized pos_embed is an nn.QuantizedEmbedding whose weight is the packed
+        # uint32 array, and casting the fractional weights to it truncates them to 0.
+        pos_embeds = self.pos_embed(idx_tensor)
+        weight_tensor = mx.array(weight_list, dtype=pos_embeds.dtype)
+        pos_embeds = pos_embeds * weight_tensor[:, :, None]
         patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
 
         split_sizes = [int(h * w) for t, h, w in grid_thw_list]
