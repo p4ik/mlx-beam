@@ -94,6 +94,11 @@ def marker_stand_ins(tokenizer) -> dict[str, str]:
     return {text: chr(0xDC80 + i) for i, text in enumerate(texts)}
 
 
+# With marker stand-ins, a client's stop strings are matched on the text as
+# written (TextAssembler); a match reaches the automaton as this character.
+STOPPED = "\udcff"
+
+
 def stop_sequence_ids(tokenizer, stop_words: list[str] | None) -> list[tuple]:
     """EOS ids plus the encoded stop words, for the engine's stop matcher."""
     seqs = [(t,) for t in tokenizer.eos_token_ids]
@@ -263,11 +268,11 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
                 transitions.setdefault("frame", []).append((w, "normal"))
     stand_in = marker_stand_ins(tokenizer)
     if stand_in:
-        # Before the stop words: a client's stop string stays text.
         transitions = {
             state: [(stand_in.get(w, w), to) for w, to in edges]
             for state, edges in transitions.items()
         }
+        stop_words = [STOPPED] if stop_words else []
     for state in set(transitions) | {"normal"}:
         for w in stop_words or []:
             transitions.setdefault(state, []).append((w, None))
@@ -483,6 +488,14 @@ class TextAssembler:
         markers = getattr(tokenizer, "marker_tokens", None) or {}
         self._stand_in = {token: stand_in[text] for token, text in markers.items()}
         self._marker_text = {char: text for text, char in stand_in.items()}
+        # A stop string may begin, end or lie inside a marker's text: with
+        # stand-ins it is matched apart, on the text as written.
+        self._stops = None
+        if stand_in and stop_words:
+            stops = TextStateMachine({"text": [(w, None) for w in stop_words]})
+            self._stops = stops.make_state("text")
+        # Text the stop match holds, as (text, stand-in of a marker or None).
+        self._unreleased: list[tuple[str, str | None]] = []
         start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._prev = self._state[0]
@@ -569,13 +582,13 @@ class TextAssembler:
             # sees the whole word and cuts there - held back as a prefix,
             # its start would otherwise come out as text. What the
             # detokenizer and the automaton still hold is text - a marker
-            # that never completed is what the model said. A marker token
-            # here ends a client's stop string and stays text for it.
+            # that never completed is what the model said.
             if event.token not in self._eos:
                 self._detok.add_token(event.token)
             self._detok.finalize()
-            segment = self._detok.last_segment
-            self._tail = self._tail[-self._tail_len() :] + segment
+            written = self._detok.last_segment
+            self._tail = self._tail[-self._tail_len() :] + written
+            segment = self._for_automaton(event.token, written, end=True)
             clean, before, after, markers, current = self._step(segment)
             if current is not None:
                 clean, before, after = self._flush(clean, before, after, markers)
@@ -589,8 +602,10 @@ class TextAssembler:
             self._detok.add_token(event.token)
             if event.finish_reason == "length":
                 self._detok.finalize()
-            segment = self._as_marker(event.token, self._detok.last_segment)
-            self._tail = self._tail[-self._tail_len() :] + segment
+            written = self._detok.last_segment
+            self._tail = self._tail[-self._tail_len() :] + written
+            end = event.finish_reason is not None
+            segment = self._for_automaton(event.token, written, end=end)
             clean, before, after, markers, current = self._step(segment)
             if event.forced and self._fragment:
                 clean = clean.replace("\ufffd", "", 1)
@@ -955,18 +970,52 @@ class TextAssembler:
         """The segment as the model wrote it: text and markers in order."""
         return "".join(text for text, _, _ in self._pieces)
 
-    def _as_marker(self, token: int, segment: str) -> str:
-        """The segment with a marker's control token as the stand-in the
-        automaton matches (`marker_stand_ins`); any other segment as it is."""
+    def _for_automaton(self, token: int, written: str, end: bool) -> str:
+        """What the token's text `written` gives the automaton: a marker's
+        control token as its stand-in (`marker_stand_ins`). With stand-ins,
+        the client's stop strings are matched here on the text as written:
+        what may begin one is held, and a match is `STOPPED`, a marker it
+        covers in part gone whole. `end`: the last token, nothing is held."""
+        parts = [(written, None)]
         stand_in = self._stand_in.get(token)
-        if stand_in is None:
-            return segment
-        text = self._marker_text[stand_in]
-        # The token's text ends the segment; bytes of a cut character the
-        # detokenizer held come out before it.
-        if not segment.endswith(text):
-            return segment
-        return segment[: len(segment) - len(text)] + stand_in
+        if stand_in is not None:
+            marker = self._marker_text[stand_in]
+            # Bytes of a cut character the detokenizer held come out before it.
+            if not written.endswith(marker):
+                raise RuntimeError(
+                    f"the control token {token} decoded as {written!r}, "
+                    f"which does not end in {marker!r}"
+                )
+            parts = [(written[: len(written) - len(marker)], None), (marker, stand_in)]
+        if self._stops is None:
+            return "".join(char or text for text, char in parts)
+        self._unreleased += [part for part in parts if part[0]]
+        self._stops, pieces, state = TextStateMachine.step_pieces(self._stops, written)
+        out = self._release(sum(len(t) for t, kind, _ in pieces if kind == "text"))
+        if state is None:
+            self._unreleased = []
+            return out + STOPPED
+        if end:
+            self._stops, held, _ = TextStateMachine.flush(self._stops)
+            out += self._release(len(held))
+        return out
+
+    def _release(self, n: int) -> str:
+        """The first `n` characters the stop match held, for the automaton:
+        a marker as its stand-in once all of its text is out."""
+        out = []
+        while n:
+            text, char = self._unreleased[0]
+            taken = min(n, len(text))
+            n -= taken
+            if char is None:
+                out.append(text[:taken])
+            if taken < len(text):
+                self._unreleased[0] = (text[taken:], char)
+            else:
+                out.append(char or "")
+                self._unreleased.pop(0)
+        return "".join(out)
 
     def _spelled(self, text: str) -> str:
         """`text` with each stand-in as the marker's own text."""
