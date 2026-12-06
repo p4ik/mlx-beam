@@ -822,7 +822,7 @@ def serve(args) -> int:
     import logging
 
     from mlx_beam import modalities, renderer
-    from mlx_beam._vendor.mlx_lm.utils import _download, hf_repo_to_path, load
+    from mlx_beam._vendor.mlx_lm.utils import _download, load
     from mlx_beam.api.access import Access, check_allowed_origins
     from mlx_beam.api.chat import check_default_budget
     from mlx_beam.api.defaults import RequestDefaults
@@ -874,9 +874,10 @@ def serve(args) -> int:
             from mlx_beam.qwen4 import ngram
 
             ngram.check_family(config_folder)
-        # The files come first (a download when the model is a repo id): the
-        # renderer is a tokenizer argument, so it is decided before the load.
-        rendering = renderer.choose(_download(args.model), template)
+        # The files come first, resolved once: the renderer is a tokenizer
+        # argument, and a repo id resolved again could name another revision.
+        model_path = _download(args.model)
+        rendering = renderer.choose(model_path, template)
     except ValueError as e:
         log.error("%s", e)
         return 3
@@ -898,12 +899,9 @@ def serve(args) -> int:
     tokenizer_config.update(rendering.tokenizer_kwargs)
     if trust_remote_code:
         tokenizer_config["trust_remote_code"] = True
-    model_path = (
-        Path(args.model) if Path(args.model).exists() else hf_repo_to_path(args.model)
-    )
     # Lazy, so the table is replaced before anything of it is read.
     model, tokenizer = load(
-        args.model,
+        str(model_path),
         tokenizer_config=tokenizer_config,
         trust_remote_code=trust_remote_code,
         lazy=args.stream_ngram_table,
