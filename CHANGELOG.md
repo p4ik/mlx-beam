@@ -90,7 +90,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     call. The reasoning budget and the answer end a block at the same
     token. A client's stop string is matched on the text as written: it may
     begin, end or lie inside a marker's control token or run across one,
-    and no part of it shows; a marker it covers in part is cut whole.
+    and no part of it shows. Of a marker it covers in part, the part before
+    it stays where the client sees that marker as text (on the completions
+    endpoint, or a call marker in a request without tools); a marker that
+    is a boundary goes whole. Text held back for a stop string that does
+    not complete comes out as it would without one, its logprobs too.
   - Tool calls are read in the `qwen3_coder` markup by the family's own
     parser (`/health.tools.parser` says `qwen4`), also with `\r\n` line
     ends; a value keeps its own line ends and any end tag written in it.
@@ -402,10 +406,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `Infinity` in them, which is no JSON; for an integer or number
   parameter of the `qwen3_coder` markup the parser's error ended the
   request. Such a call goes back as text.
-- A client's stop string whose first characters came with an earlier
-  token let them into the answer (`\n\n` as two line breaks left one
-  behind), and a stop string could end the answer where the text did not
-  hold it: the text held back for it was matched twice.
+- A client's stop string whose start repeats (`\n\n`, `###`, `  x`) and
+  came over several tokens could leave part of itself in the answer
+  (`\n\n` as two line breaks left one behind), or all of itself and the
+  next character, and could end the answer where the text did not hold
+  it: the text held back for it was matched twice.
 - A conversation with a past tool call was refused with "the chat
   template rejected the messages" for a checkpoint rendered by mlx-lm's
   DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
