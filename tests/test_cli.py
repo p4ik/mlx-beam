@@ -432,6 +432,75 @@ def test_the_second_pass_asks_for_the_commit_of_the_first(tmp_path, monkeypatch)
     assert len(calls) == 2
 
 
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+NAMED = ["mtp/weights.safetensors", "optiq/optiq_vision.safetensors"]
+
+
+def named_checkpoint(folder, calls, present):
+    """A stand-in for `snapshot_download` that fills `folder` with a
+    checkpoint naming `NAMED`; of those, only `present` is in the folder."""
+
+    def fake(repo, revision=None, allow_patterns=None):
+        calls.append((repo, revision, list(allow_patterns)))
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "config.json").write_text(json.dumps({"mtp_file": NAMED[0]}))
+        index = {"weight_map": {"a": "model.safetensors", "b": NAMED[1]}}
+        (folder / "model.safetensors.index.json").write_text(json.dumps(index))
+        for name in present:
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(b"x")
+        return str(folder)
+
+    return fake
+
+
+def test_a_complete_snapshot_makes_no_second_pass(tmp_path, monkeypatch):
+    """A file in the folder of a commit is the file of that commit."""
+    from mlx_beam._vendor.mlx_lm import utils
+
+    snapshot = tmp_path / "snapshots" / COMMIT
+    calls = []
+    fake = named_checkpoint(snapshot, calls, present=NAMED)
+    monkeypatch.setattr(utils, "snapshot_download", fake)
+    assert utils._download("org/model", revision="main") == snapshot
+    assert calls == [("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS)]
+
+
+def test_a_missing_file_comes_from_the_commit_of_the_first_pass(tmp_path, monkeypatch):
+    from mlx_beam._vendor.mlx_lm import utils
+
+    snapshot = tmp_path / "snapshots" / COMMIT
+    calls = []
+    fake = named_checkpoint(snapshot, calls, present=NAMED[:1])
+    monkeypatch.setattr(utils, "snapshot_download", fake)
+    assert utils._download("org/model", revision="main") == snapshot
+    assert calls == [
+        ("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS),
+        ("org/model", COMMIT, NAMED[1:]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "parent, name", [("cache", COMMIT), ("snapshots", COMMIT + "0")]
+)
+def test_a_folder_not_named_after_a_commit_keeps_the_revision(
+    tmp_path, monkeypatch, parent, name
+):
+    """Only the Hub cache's `snapshots/<40 hex>` names a commit. Elsewhere a
+    file in the folder can be of another revision: all named files are asked."""
+    from mlx_beam._vendor.mlx_lm import utils
+
+    folder = tmp_path / parent / name
+    calls = []
+    fake = named_checkpoint(folder, calls, present=NAMED[:1])
+    monkeypatch.setattr(utils, "snapshot_download", fake)
+    assert utils._download("org/model", revision="main") == folder
+    assert calls == [
+        ("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS),
+        ("org/model", "main", NAMED),
+    ]
+
+
 def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
     """A typo in the template path, a draft flag that is not 'bundled', a
     default out of range, an occupied port: every one of them is exit 3
