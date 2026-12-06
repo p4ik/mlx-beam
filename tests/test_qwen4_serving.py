@@ -1593,6 +1593,47 @@ def test_the_completions_endpoint_lists_every_token_a_stop_string_held(
     assert completion(tok, events, stop, stream) == (text, listed)
 
 
+def forced_close_events(tok, stop) -> list[TokenEvent]:
+    """The reasoning budget closes the block after the first byte of a
+    character; a call marker is text inside the block."""
+    ids = chat_ids(tok, ["plan", TOOL_CALL, "ab", CUT, THINK_END, "Yes"])
+    events = engine_events(tok, ids, stop)
+    events[ids.index(THINK_END)] = TokenEvent(THINK_END, -0.1, forced=True)
+    return events
+
+
+@pytest.mark.parametrize(
+    "stop", [["<tool_call>abQ"], ["</think>Q"]], ids=["call-marker", "end-marker"]
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("field", ["reasoning", "none"], ids=["split", "unsplit"])
+def test_a_forced_close_that_cuts_a_character_is_the_same_under_a_held_stop_string(
+    tok, field, stream, stop
+):
+    events = forced_close_events(tok, stop)
+    got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
+    assert got == client_answer(
+        tok, "chat", stream, events, None, True, reasoning_field=field
+    )
+    if field == "none":
+        assert got["content"] == "<think>plan<tool_call>ab</think>Yes"
+    else:
+        assert (got["reasoning"], got["content"]) == ("plan<tool_call>ab", "Yes")
+
+
+@pytest.mark.parametrize(
+    "stop", [["<tool_call>abQ"], ["</think>Q"]], ids=["call-marker", "end-marker"]
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_a_forced_close_on_the_completions_endpoint_is_the_same_under_a_held_stop_string(
+    tok, stream, stop
+):
+    events = forced_close_events(tok, stop)
+    got = completion(tok, events, stop, stream)
+    assert got == completion(tok, events, None, stream)
+    assert got[0] == "plan<tool_call>ab</think>Yes"
+
+
 class _MarkerWrittenOtherwise:
     """A detokenizer whose text for the end marker's control token does
     not end in the marker."""
