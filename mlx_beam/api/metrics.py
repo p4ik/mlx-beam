@@ -100,7 +100,7 @@ def render(health: dict, model: str) -> str:
     metric(
         "mlx_beam_prefill_starved_calls_total",
         "counter",
-        "Prefill calls that admitted nobody so a starved prompt got its full slice.",
+        "Guarded prefill calls that ran (no newcomer admitted beside waiting prompts).",
         health.get("prefill_starved_calls"),
     )
     memory = health.get("memory") or {}

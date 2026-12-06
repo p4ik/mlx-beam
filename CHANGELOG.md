@@ -305,14 +305,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   each of them allocated, and under sustained load the worker died with
   `[metal::malloc] Resource limit (499000) exceeded.` After two such
   turns the next one admits nobody, and the waiting request gets its
-  call; `/health` counts these calls in `prefill_starved_calls`. While a
-  request waits for its prefill, every third request served whole from
-  the prompt cache now waits one prefill call (at most `--prefill-slice`
-  tokens) longer for its first token.
-- With `--prompt-concurrency` 3 or more, `prefill_starved_calls` also
-  counted calls that only handed finished prompts over to decoding and ran
-  no prefill; it now counts the calls that gave the waiting prompts their
-  call.
+  call; `/health` counts these calls in `prefill_starved_calls`. The
+  requests that arrive meanwhile pay for it: when they come one at a time
+  and all from the prompt cache, every third waits one prefill call longer
+  for its first token (a call takes at most `--prefill-slice` tokens of
+  text, or runs to the end of an image block). With `--prompt-concurrency`
+  3 or more and short prompts among them, one can wait more than one
+  prefill call longer, and a call that admits nobody can run at a short
+  prompt's width or hand prompts over without a prefill.
+- `prefill_starved_calls` also counted guarded calls that ran no prefill:
+  calls that only handed finished prompts over to decoding
+  (`--prompt-concurrency` 3 or more) and calls the prefill valve held back
+  for memory. It now counts the guarded calls that ran.
 
 ## [0.1.0a12] - 2026-11-05
 
