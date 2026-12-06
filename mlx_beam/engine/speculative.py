@@ -770,13 +770,12 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 for i in rows
             ]
             mx.eval(*sampled)
-            accepted, responses, finishes = [], [], []
+            accepted, rejected, responses, finishes = [], [], [], []
             for i in rows:
                 sampled_l = sampled[i].tolist()
                 m = 0
                 while m < len(drafts[i]) and sampled_l[m] == drafts[i][m]:
                     m += 1
-                accepted.append(m)
                 # Tokens the caller sees this cycle: y and the accepted
                 # drafts, in order, each cut short by the row's own limits.
                 emitted: list[tuple[int, mx.array]] = [(y_l[i], lp_y[i])]
@@ -784,9 +783,11 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 out, finish = self._emit(i, emitted)
                 responses.append(out)
                 finishes.append(finish)
-            # All of a row's drafts held: no position was refused; else
-            # draft m was.
-            rejected = [m < len(d) for m, d in zip(accepted, drafts, strict=True)]
+                # A row its limit ended counts the drafts it committed; the
+                # draft after its last token is no refusal, the row never
+                # got there.
+                accepted.append(len(out) - 1)
+                rejected.append(finish is None and m < len(drafts[i]))
             spec.count_cycle(len(uids), sum(map(len, drafts)), sum(accepted))
             self._rollback([len(r) for r in responses], total)
         finally:

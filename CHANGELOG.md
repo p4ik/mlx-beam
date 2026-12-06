@@ -263,6 +263,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the kernels is still measured at start: a 4-bit 9B checkpoint with a
   bundled draft head keeps them now, bit-equal, where it fell back to the
   plain block verify before (2026-12-06, M4 Pro, mlx 0.32.5).
+- A request that ended on its stop or length limit inside a verify block
+  counted the drafts the target accepted after its last token, which it
+  never committed (`/health.speculative` since 0.1.0a4, the depth
+  regulator since 0.1.0a5; in 0.1.0a12 for a request alone): `accepted`,
+  `acceptance` and `tokens_per_cycle` came out too high, and the regulator
+  counted those drafts as saved, also where it judges whether a cycle
+  lost, and took a refused draft after the last token as a verdict on its
+  position. Only the drafts a request commits count now, and the position
+  after its last token gets no verdict.
 
 ## [0.1.0a12] - 2026-11-05
 
