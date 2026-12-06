@@ -181,14 +181,16 @@ def render(health: dict, model: str) -> str:
             "mlx_beam_speculative_depth",
             "gauge",
             "Draft depth the regulator chose last, at whatever batch width (0 "
-            "where it chose a plain step, as on every step of a parked width; a "
-            "cycle that did not run and a held-back batch leave it).",
+            "where it chose none: a plain step, as on every step of a parked "
+            "width, or a cycle only a lookup drafted; a cycle that did not run "
+            "and a held-back batch leave it).",
             spec.get("depth"),
         )
         metric(
             "mlx_beam_speculative_parked",
             "gauge",
-            "1 while the proposer is parked at any batch width.",
+            "1 while the proposer the regulator picks a depth for (the draft "
+            "head) is parked at any batch width; a lookup beside it drafts on.",
             spec.get("parked"),
         )
         for i, p in enumerate(

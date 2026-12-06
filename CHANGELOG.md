@@ -143,23 +143,26 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   When there is one, the start logs a warning; until now only the save at
   stop counted what it had skipped.
 - `--lookup` drafts from the request's own context: when its last
-  `--min-lookup-match` tokens (default 3, at least 2) occurred before - in
-  the prompt, the part the prompt cache covered included, or in what the
+  `--min-lookup-match` tokens (default 3, from 2 to 16) occurred before -
+  in the prompt, the part the prompt cache covered included, or in what the
   row wrote since - the tokens that followed them are proposed, a match of
-  m tokens 2m of them, up to `--max-lookup-tokens` (default 16) whatever
-  depth the regulator picks for a draft head. It needs no draft head and
-  serves any model the verify path serves. Beside `--draft-model bundled`
-  the lookup goes first and the head drafts where it finds nothing; the
-  head's history stays whole either way, and the regulator's acceptance
-  table, losses and park are the head's alone: a parked head leaves the
-  lookup drafting. A row whose long copies fail is cut to 8 drafts, a row
-  whose copies keep failing drafts nothing; both probe again. A copy
-  longer than the depth a row was asked for runs as far as the row's
-  logits processors hold still, under `--exact-verify positions` or
-  `kernels` no wider than the warm-up checked; the warm-up checks up to
-  the lookup's cap and runs a cycle for the lookup and one for the head.
+  m tokens 2m of them, up to `--max-lookup-tokens` (default 16, at most 32)
+  whatever depth the regulator picks for a draft head. It needs no draft
+  head and serves any model the verify path serves. Beside
+  `--draft-model bundled` the lookup goes first and the head drafts where
+  it finds nothing; the head's history stays whole either way, and the
+  regulator's acceptance table, losses and park are the head's alone: a
+  parked head leaves the lookup drafting, and those cycles count the park
+  down too. A row whose long copies fail is cut to 8 drafts, a row whose
+  copies keep failing drafts nothing; both probe again. A copy longer than
+  the depth a row was asked for runs as far as the row's logits processors
+  hold still, under `--exact-verify positions` or `kernels` no wider than
+  the warm-up checked; what the lookup counts as drafted, and what its
+  gate judges, is the part that ran. The warm-up checks up to the lookup's
+  cap and runs a cycle for the lookup and one for the head.
   `/health.speculative.proposer` reports both proposers, what each drafted
-  and what held, `cap` the head's cap and `max_depth` the widest block;
+  and what held, `cap` the head's cap (`null` without a head, here and
+  under `regulator`) and `max_depth` the widest block;
   `regulator.applies_to` names what the regulator judges (`null` for a
   lookup alone, with `rate` and `acceptance_by_position` `null`), and
   `regulator.sources` the cycles each kind drafted in, per batch width.
@@ -174,15 +177,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   widths that are not parked, so read its values), and `cost_ms.cycle` and
   `rate` are keyed by width, then depth. `parked` at the top is true while
   any width is parked, and stays true until that width has run its
-  cooldown in plain steps of its own, also while rows of another width
-  cycle; `reason` names the width (`batch width 2: ...`), `by_width` holds
-  the state of each. `depth` at the top and the gauge
+  cooldown in steps of its own - plain steps, and the cycles a lookup
+  drafts while the draft head is parked - also while rows of another
+  width cycle; `reason` names the width (`batch width 2: ...`), `by_width`
+  holds the state of each. `depth` at the top and the gauge
   `mlx_beam_speculative_depth` are the depth the regulator chose last, at
-  whatever width: 0 where it chose a plain step, as on every step of a
-  parked width; a chosen cycle that did not run (no row could draft) and
-  the plain steps of a batch that `--exact-verify` holds back leave it as
-  it was.
-  `mlx_beam_speculative_parked` follows the top `parked`.
+  whatever width: 0 where it chose none - a plain step, as on every step
+  of a parked width, or a cycle only a lookup drafted (every cycle with
+  `--lookup` alone); a chosen cycle that did not run (no row could draft)
+  and the plain steps of a batch that `--exact-verify` holds back leave it
+  as it was.
+  `mlx_beam_speculative_parked` follows the top `parked`: it is the draft
+  head that parks, a lookup beside it drafts on.
   `tokens_per_cycle` counts per row of a cycle.
 - The repository carries Claude Code project settings
   (`.claude/settings.json`) that switch off the attribution lines and
@@ -297,7 +303,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   backend it could end the test process with a segmentation fault.
 - The engine no longer sets a proposer's `depth` to `max_draft_tokens`: a
   proposer keeps its own, and the cycle asks the draft head for the depth
-  the regulator picks below the cap, as before.
+  the regulator picks below the cap, as before. The engine reads a
+  proposer's `kind` (the protocol asks for one): a proposer with no kind
+  for the regulator to pick a depth for and no `free_depth` to draft on
+  its own is refused when the engine is built, with its name - no cycle
+  would ask it.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the

@@ -321,16 +321,19 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     spec.add_argument(
         "--max-lookup-tokens",
         type=_positive_int,
+        # Placeholder: a cycle of 16 drafts cost 289 ms, of 15 164 ms, a plain
+        # step 86 ms (27B 5-bit, greedy, 2026-12-06, M4 Pro 64 GB).
         default=16,
         help="most drafts a lookup hands out per cycle and row, whatever depth "
-        "the regulator picks for the head; a row whose long copies fail is cut "
-        "to 8 and probes again (default: 16)",
+        "the regulator picks for the head, at most 32; a row whose long copies "
+        "fail is cut to 8 and probes again (default: 16)",
     )
     spec.add_argument(
         "--min-lookup-match",
         type=int,
+        # Placeholder: mlx-dspark's minimum.
         default=3,
-        help="tokens that must match before the lookup drafts, at least 2 "
+        help="tokens that must match before the lookup drafts, from 2 to 16 "
         "(default: 3)",
     )
     cache = p.add_argument_group("prompt cache")
@@ -811,9 +814,14 @@ def check_speculative_flags(args) -> None:
             "supported at this stage; an external drafter comes with a later "
             "release"
         )
-    # One token matches almost anywhere; two is the least that copies.
-    if args.min_lookup_match < 2:
-        raise StartupError("--min-lookup-match must be at least 2")
+    # One token matches almost anywhere, two is the least that copies; every
+    # width check prefills the warm-up's min_match + 1 tokens (placeholder).
+    if not 2 <= args.min_lookup_match <= 16:
+        raise StartupError("--min-lookup-match must be from 2 to 16")
+    # The kernels warm-up checks every width up to the cap + 1, about
+    # 1.5 (cap + 3)(cap + 4) forwards: 570 at 16, 1 890 at 32 (placeholder).
+    if args.max_lookup_tokens > 32:
+        raise StartupError("--max-lookup-tokens must be at most 32")
 
 
 def default_flags(args) -> dict:

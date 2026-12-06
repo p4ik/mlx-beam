@@ -59,7 +59,8 @@ class Proposer(Protocol):
         drafts up to its own `depth` whatever `depth` it is asked, 0
         included: the cycle verifies a longer draft only as far as the
         row's processors hold still and, under an exact mode, the warm-up
-        checked. An empty array means: nothing to draft, decode this step
+        checked, and tells a proposer that has `cut(uid, n)` the n that
+        run. An empty array means: nothing to draft, decode this step
         plainly - and the pair (hidden, token) was not consumed: the cycle
         delivers it through `follow`."""
 

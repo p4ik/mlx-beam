@@ -120,7 +120,8 @@ class LookupGate:
                 row.parked = False
                 self.lifted += 1
             return
-        if probe == "scale" and 2 * accepted >= drafted:
+        # A probe the cycle cut to the base tested no long copy.
+        if probe == "scale" and drafted > GATE_BASE and 2 * accepted >= drafted:
             row.unscaled = False
             row.long_misses = 0
             self.lifted += 1
@@ -171,6 +172,7 @@ class LookupProposer:
     regulated = None
     free_depth = True
 
+    # The CLI's defaults for --min-lookup-match and --max-lookup-tokens (placeholder).
     def __init__(self, min_match: int = 3, depth: int = 16):
         if min_match < 1 or depth < 1:
             raise ValueError("min_match and depth must be at least 1")
@@ -255,6 +257,14 @@ class LookupProposer:
         self._extend(row, [y])
         return mx.array(draft, dtype=mx.uint32)
 
+    def cut(self, uid: int, n: int) -> None:
+        """The cycle verifies only the first `n` of the row's draft: those
+        count as drafted, and the gate judges them."""
+        drafted = self._drafted.get(uid)
+        if drafted is not None and n < drafted:
+            self.drafted -= drafted - n
+            self._drafted[uid] = n
+
     def commit(self, uid: int, hidden, tokens: list[int]) -> None:
         drafted = self._drafted.pop(uid, None)
         if drafted is not None:
@@ -313,7 +323,8 @@ class ChainedProposer:
         # The regulator picks the head's depth.
         self.regulated = second.kind
         self._takes_tokens = (takes_tokens(first), takes_tokens(second))
-        self._source: dict[int, Any] = {}
+        # uid -> the part that drafted the proposal in flight, and its length
+        self._source: dict[int, tuple[Any, int]] = {}
         self._pair: dict[int, tuple] = {}
         # Rows the lookup sits out (the warm-up's head row).
         self._skip: set[int] = set()
@@ -326,7 +337,7 @@ class ChainedProposer:
 
     def source_of(self, uid: int) -> str | None:
         """The kind of the part that drafted the row's last proposal."""
-        part = self._source.get(uid)
+        part, _ = self._source.get(uid, (None, 0))
         return None if part is None else part.kind
 
     def skip_lookup(self, uid: int) -> None:
@@ -341,14 +352,23 @@ class ChainedProposer:
         for part in parts:
             drafts = part.propose(uid, hidden, token, choose, depth)
             if drafts.shape[0]:
-                self._source[uid] = part
+                self._source[uid] = (part, drafts.shape[0])
                 self._pair[uid] = (hidden, token)
                 self.drafted_by[part.kind] += drafts.shape[0]
                 return drafts
         return _empty()
 
+    def cut(self, uid: int, n: int) -> None:
+        part, drafted = self._source.get(uid, (None, 0))
+        if part is None or n >= drafted:
+            return
+        self._source[uid] = (part, n)
+        self.drafted_by[part.kind] -= drafted - n
+        if hasattr(part, "cut"):
+            part.cut(uid, n)
+
     def commit(self, uid: int, hidden, tokens: list[int]) -> None:
-        part = self._source.pop(uid, None)
+        part, _ = self._source.pop(uid, (None, 0))
         pair = self._pair.pop(uid, None)
         if part is not None:
             self.accepted_by[part.kind] += len(tokens)

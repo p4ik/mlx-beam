@@ -296,7 +296,7 @@ class Regulator:
         widths = sorted(set(plain) | set(depth))
         regulated = self.applies_to is not None
         return {
-            "cap": self.cap,
+            "cap": self.cap if regulated else None,
             "applies_to": self.applies_to,
             "depth_last": self.depth_last,
             "depth": {w: depth.get(w, self.cap) for w in widths},

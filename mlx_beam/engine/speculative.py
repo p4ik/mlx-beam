@@ -122,8 +122,16 @@ class Speculator:
         # A part that drafts on its own depth (a lookup) is asked where the
         # regulator picks depth 0 without a measured plain step.
         self.free = bool(getattr(proposer, "free_depth", False))
-        # The widest block a cycle verifies and the warm-up checks.
-        self.max_width = max(self.cap, getattr(proposer, "depth", 0) or 0)
+        if self.regulator.applies_to is None and not self.free:
+            raise ValueError(
+                f"proposer {type(proposer).__name__} has no kind for the "
+                "regulator to pick a depth for and does not draft on its own "
+                "depth (free_depth): no cycle would ask it"
+            )
+        # The widest block a cycle verifies and the warm-up checks; the cap
+        # is the regulated part's, none without one.
+        cap = self.cap if self.regulator.applies_to is not None else 0
+        self.max_width = max(cap, getattr(proposer, "depth", 0) or 0)
         self.begin_takes_tokens = takes_tokens(proposer)
 
     def source(self, uid: int) -> str | None:
@@ -175,9 +183,10 @@ class Speculator:
             # The regulator's last choice: a chosen cycle that did not run,
             # or a batch the mode holds back, leaves it.
             "depth": reg["depth_last"],
-            # The widest block, a lookup's copies included; the head's cap.
+            # The widest block, a lookup's copies included; the head's cap,
+            # None without a head.
             "max_depth": self.max_width,
-            "cap": self.cap,
+            "cap": reg["cap"],
             "mode": self.mode,
             "exact": self.exact,
             "cycles": self.cycles,
@@ -754,10 +763,17 @@ class SpeculativeGenerationBatch(GenerationBatch):
         mx.eval(y, *[d for d in proposals if d is not None])
         y_l = y.tolist()
         drafts = [d.tolist() if d is not None and d.ndim else [] for d in proposals]
-        drafts = [
+        cleared = [
             self._cleared(uid, d, max(k, 1))
             for uid, d in zip(uids, drafts, strict=True)
         ]
+        # A proposer that counts and judges its drafts is told what runs.
+        cut = getattr(spec.proposer, "cut", None)
+        if cut is not None:
+            for uid, d, c in zip(uids, drafts, cleared, strict=True):
+                if len(c) < len(d):
+                    cut(uid, len(c))
+        drafts = cleared
         sources = [
             spec.source(uid) if d else None for uid, d in zip(uids, drafts, strict=True)
         ]
