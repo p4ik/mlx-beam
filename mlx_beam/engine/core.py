@@ -81,10 +81,8 @@ STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
 
 # An image row of a trunk that reads positions ahead of a call (Qwen4's key
-# blocks) decodes without drafts until a head's positions for it are proven.
-IMAGE_ROWS_PLAIN = (
-    "a draft head's positions for an image row of this model are not proven"
-)
+# blocks) takes drafts from no proposer until a verify cycle over it is proven.
+IMAGE_ROWS_PLAIN = "speculative decoding of an image row of this model is not proven"
 
 
 class EngineDead(RuntimeError):

@@ -469,9 +469,9 @@ def test_decode_steps_and_a_verify_block_write_the_keys_of_a_prefill_at_their_po
 
 
 def test_an_image_row_decodes_plainly_beside_a_proposer_a_text_row_drafts():
-    """A draft head's positions for an image row of this trunk are not
-    proven: the row is never asked for drafts, a text row is, and the
-    health says so."""
+    """Speculative decoding of an image row of this trunk is not proven:
+    the row is never asked for drafts, a text row is, and the health says
+    so."""
     model = tiny()
     s = span(model)
     want, _ = greedy(model, PROMPT, [s], POSITIONS, DELTA, 6)

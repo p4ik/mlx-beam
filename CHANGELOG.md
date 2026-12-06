@@ -102,8 +102,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     The format puts tool results into the order of their calls; an image
     in a tool result moves with its result, also when a client sends the
     results in another order. With speculative decoding an image row of
-    this family decodes without drafts (a draft head's positions for it
-    are not proven), and `/health.speculative.image_rows` says so.
+    this family decodes without drafts, whatever the proposer (a verify
+    cycle over such a row is not proven), and
+    `/health.speculative.image_rows` says so.
     Video and audio parts are a 400. `/health.vision` names the tower
     family `qwen3_vl`, `positions: mrope`, the vendored commit and the
     processor (`source: transformers`, its class and backend). A
