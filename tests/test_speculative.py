@@ -631,6 +631,30 @@ def test_a_draft_longer_than_asked_is_cut_where_a_budget_could_arm():
     assert (spec["drafted"] - before["drafted"]) % 8 == 3
 
 
+@pytest.mark.parametrize("room,blocks", [(8, {3}), (9, {8})])
+def test_a_longer_draft_is_cleared_for_every_position_of_its_block(room, blocks):
+    """Eight drafts and the token before them are nine positions: a row whose
+    processors hold still for nine runs them all, one that holds still for
+    eight only (a budget that arms at the ninth) the three asked for."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    truth = plain_transcript(model, prompt, n)
+    proposer = UncappedDraftProposer(truth[1:9])
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        spec = engine.speculator
+        spec.regulator.fixed = 3
+        cleared = spec.eligible
+        spec.eligible = lambda uid, tokens: tokens <= room and cleared(uid, tokens)
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
+        ran = spec.describe()["regulator"]["cost_ms"]["cycle"][1]
+    assert out == truth
+    # The depths of the blocks that ran.
+    assert set(ran) == blocks
+
+
 @pytest.mark.parametrize("settings", [{}, {"prompt_concurrency": 1}])
 def test_warm_up_runs_a_two_row_cycle_then_resets(settings):
     """A batch can form (also where prompts prefill one at a time): the
