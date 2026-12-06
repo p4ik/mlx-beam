@@ -11,6 +11,7 @@ from mlx_beam.engine.regulator import (
     COOLDOWN_MIN,
     HEAD_SHARE,
     PARK_AFTER,
+    PLAIN_EVERY,
     PROBE_EVERY,
     Regulator,
 )
@@ -50,23 +51,23 @@ def test_expected_tokens_and_rates_follow_the_chain():
     # Unmeasured depth: the plain step plus its head calls.
     reg.cycle_cost.pop((1, 2))
     assert reg.cost(1, 2) == pytest.approx(1 + 2 * HEAD_SHARE)
-    assert reg.choose(1) == 3
+    assert reg.choose(1) == (3, False)
     # A chain that dies at the first position still adds a little at
     # depth 3 for cheap head calls; a dear depth 3 makes the shallow
     # cycle best.
     reg.acceptance = [0.2, 0.9, 0.9]
-    assert reg.choose(1) == 3
+    assert reg.choose(1) == (3, False)
     reg.cycle_cost.update({(1, 2): 1.5, (1, 3): 1.6})
-    assert reg.choose(1) == 1
+    assert reg.choose(1) == (1, False)
 
 
 def test_nothing_measured_takes_a_plain_step_then_the_cap():
     reg = Regulator(3)
     assert reg.cost(1, 1) is None and reg.rate(1, 1) is None
     # The price every cycle is held against comes first, then the cap.
-    assert reg.choose(1) == 0
+    assert reg.choose(1) == (0, True)
     reg.observe_plain(1, 0.010)
-    assert reg.choose(1) == 3
+    assert reg.choose(1) == (3, False)
     reg.observe_cycle(1, 3, [2], 0.012, [True])
     assert reg.plain_cost == {1: 0.010} and reg.cycle_cost == {(1, 3): 0.012}
     # First observation sets a position, later ones smooth it; the chain
@@ -99,9 +100,9 @@ def test_costs_and_park_are_per_width():
     assert reg.rate(4, 0) == pytest.approx(4 / 1.3)
     assert reg.rate(4, 3) == pytest.approx(4 * 3.124 / 3.6)
     # A width never stepped has no price: a plain step first, then the cap.
-    assert reg.cost(2, 3) is None and reg.choose(2) == 0
+    assert reg.cost(2, 3) is None and reg.choose(2) == (0, True)
     reg.observe_plain(2, 0.010)
-    assert reg.choose(2) == 3
+    assert reg.choose(2) == (3, False)
     # Sixteen tokens in 3.6 against four in 1.3: a win, the count starts again.
     lose(reg, 4, 3, 3.6, PARK_AFTER - 1)
     reg.observe_cycle(4, 3, [3, 3, 3, 3], 3.6, [False] * 4)
@@ -111,9 +112,9 @@ def test_costs_and_park_are_per_width():
     # The park and every step of the parked width count as depth 0 chosen
     # last; a cycle of another width in between is its own depth.
     assert reg.depth_last == 0
-    assert reg.choose(1) >= 1 and reg.depth_last >= 1
-    assert reg.choose(4) == 0 and reg.depth_last == 0
-    assert reg.choose(1) >= 1
+    assert reg.choose(1)[0] >= 1 and reg.depth_last >= 1
+    assert reg.choose(4) == (0, False) and reg.depth_last == 0
+    assert reg.choose(1)[0] >= 1
     described = reg.describe()
     assert described["parked"] == {1: False, 2: False, 4: True}
     assert described["cooldown_left"] == {1: 0, 2: 0, 4: COOLDOWN_MIN}
@@ -146,12 +147,12 @@ def test_losses_park_and_the_cooldown_doubles_until_a_win():
     lose(reg, 1, 3, 1.2, PARK_AFTER - 1)  # one token in 1.2 steps' time
     assert not reg.parked[1] and reg.losses[1] == PARK_AFTER - 1
     lose(reg, 1, 3, 1.2)
-    assert reg.parked[1] and reg.choose(1) == 0 and reg.parks[1] == 1
+    assert reg.parked[1] and reg.choose(1) == (0, False) and reg.parks[1] == 1
     assert reg.describe()["cooldown_left"][1] == COOLDOWN_MIN
     for _ in range(COOLDOWN_MIN):
         reg.observe_plain(1, 1.0)
     # Back in business - at the depth the lowered acceptance now favours.
-    assert not reg.parked[1] and reg.choose(1) >= 1
+    assert not reg.parked[1] and reg.choose(1)[0] >= 1
     lose(reg, 1, 3, 1.2, PARK_AFTER)
     assert reg.parked[1] and reg.cooldown[1] == 2 * COOLDOWN_MIN
     for _ in range(2 * COOLDOWN_MIN):
@@ -170,15 +171,57 @@ def test_losses_park_and_the_cooldown_doubles_until_a_win():
 
 def test_a_neighbour_is_probed_now_and_then():
     reg = loaded(costs={1: 1.06, 2: 1.12, 3: 1.18})
-    depths = [reg.choose(1) for _ in range(2 * PROBE_EVERY)]
+    depths = [reg.choose(1)[0] for _ in range(2 * PROBE_EVERY)]
     assert depths.count(3) == 2 * PROBE_EVERY - 2 and 2 in depths
+
+
+def test_lookup_rows_feed_the_cost_but_not_the_acceptance():
+    """Rows a lookup drafted: the cycle's cost is measured at the block that
+    ran, the acceptance table and the losses stay the head's - the lookup
+    has a gate of its own. A cycle the regulator did not choose counts a
+    park down, and a 0 from `choose` says whether it is a measured plain
+    step or a park."""
+    reg = loaded(costs={3: 1.2}, width=2)
+    reg.observe_cycle(2, 3, [0, 0], 1.2, [True, True], sources=["lookup", "mtp"])
+    assert reg._seen == [1, 0, 0] and reg.losses[2] == 0
+    reg.observe_cycle(2, 3, [0, 0], 1.2, [True, True], sources=["mtp", None])
+    assert reg._seen == [2, 0, 0] and reg.losses[2] == 1
+    table = list(reg.acceptance)
+    reg.measure = True
+    reg.observe_cycle(1, 8, [5], 0.02, [True], sources=["lookup"])
+    assert reg.cycle_cost[(1, 8)] == 0.02 and reg.acceptance == table
+    assert reg.tokens_saved == 5
+    assert reg.describe().get("sources") == {
+        1: {"lookup": 1},
+        2: {"lookup": 1, "mtp": 2},
+    }
+    reg.parked[1], reg.cooldown[1] = True, 2
+    reg.tick(1)
+    assert reg.parked[1] and reg.cooldown[1] == 1
+    reg.tick(1)
+    assert not reg.parked[1]
+    reg = Regulator(3)
+    assert reg.choose(1) == (0, True)  # nothing measured: a plain step to measure
+    reg.observe_plain(1, 1.0)
+    assert reg.choose(1) == (3, False)
+    reg.parked[1] = True
+    assert reg.choose(1) == (0, False)
+    reg.parked[1] = False
+    chosen = [reg.choose(1) for _ in range(PLAIN_EVERY)]
+    assert chosen.count((0, True)) == 1 and (0, False) not in chosen
+    # Without a head there is no depth to pick, and no acceptance to report.
+    reg.applies_to = None
+    assert reg.choose(1) == (0, False)
+    described = reg.describe()
+    assert described.get("applies_to", "mtp") is None
+    assert described["rate"] is None and described["acceptance_by_position"] is None
 
 
 def test_fixed_depth_neither_regulates_nor_parks():
     reg = loaded(costs={3: 1.2})
     reg.fixed = 2
     for _ in range(2 * PARK_AFTER):
-        assert reg.choose(1) == 2
+        assert reg.choose(1) == (2, False)
         lose(reg, 1, 2, 1.2)
     assert not reg.parked[1]
 

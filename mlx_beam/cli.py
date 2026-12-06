@@ -308,6 +308,11 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "picks each cycle's depth below it from the acceptance and the cycle "
         "cost it measures per batch width (default: 3)",
     )
+    spec.add_argument("--lookup", action="store_true", help="not built yet")
+    spec.add_argument(
+        "--max-lookup-tokens", type=_positive_int, default=16, help="not built yet"
+    )
+    spec.add_argument("--min-lookup-match", type=int, default=3, help="not built yet")
     cache = p.add_argument_group("prompt cache")
     cache.add_argument(
         "--prompt-cache-size",

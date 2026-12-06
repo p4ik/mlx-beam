@@ -75,6 +75,7 @@ class Speculator:
         self.proposer = proposer
         # The cap; the regulator picks the depth of each cycle below it.
         self.depth = depth
+        self.cap = self.max_width = depth
         self.regulator = Regulator(depth)
         # eligible(uid, tokens_this_cycle): no logits processor whose state
         # could change within the cycle.
@@ -150,6 +151,7 @@ class Speculator:
             # or a batch the mode holds back, leaves it.
             "depth": reg["depth_last"],
             "max_depth": self.depth,
+            "cap": self.cap,
             "mode": self.mode,
             "exact": self.exact,
             "cycles": self.cycles,
@@ -541,7 +543,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
             return super().next()
         spec = self.speculator
         width = len(self.uids)
-        k = spec.regulator.choose(width)
+        k, _ = spec.regulator.choose(width)
         if k == 0:
             return self._plain(width)
         # A row whose processors could change state within the cycle is not

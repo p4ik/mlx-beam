@@ -115,7 +115,14 @@ class Regulator:
         self.depth[width] = self.depth_last = k
         return k
 
-    def choose(self, width: int) -> int:
+    def choose(self, width: int) -> tuple[int, bool]:
+        k = self._choose(width)
+        return k, k == 0
+
+    def tick(self, width: int) -> None:
+        pass
+
+    def _choose(self, width: int) -> int:
         """The depth for the next cycle of `width` rows: 0 while the width
         is parked, else the depth with the best expected rate - with a probe
         of a neighbour now and then so its cost does not go stale, and a
@@ -183,6 +190,7 @@ class Regulator:
         accepted: list[int],
         seconds: float,
         rejected: list[bool],
+        sources: list[str | None] | None = None,
     ) -> None:
         """A cycle of `width` rows over a block of k drafts took `seconds`;
         row i committed `accepted[i]` drafts, and `rejected[i]` says the

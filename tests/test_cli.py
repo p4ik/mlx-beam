@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -574,6 +575,55 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     assert start("2") == 3
     assert "request defaults: max_reasoning_tokens from flag is 2" in caplog.text
     assert start("0") == "past" and start("3") == "past"
+
+
+def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
+    """--lookup alone drafts copies, beside --draft-model bundled it goes
+    first; a match under two tokens is refused before the load, a cap of 0
+    by argparse, and a lookup flag without --lookup is a hint."""
+    import logging
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+    from mlx_beam.cli import proposer_from_args
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
+    from tests.test_speculative import synthetic_head_checkpoint, tiny_qwen35
+
+    model = tiny_qwen35()
+    path = synthetic_head_checkpoint(tmp_path, model, "beam")
+    log = logging.getLogger("beam-test")
+    alone = proposer_from_args(
+        serve_args("--lookup", "--min-lookup-match", "4"), model, path, log
+    )
+    assert isinstance(alone, LookupProposer)
+    assert (alone.min_match, alone.depth) == (4, 16)
+    both = proposer_from_args(
+        serve_args("--lookup", "--draft-model", "bundled", "--max-lookup-tokens", "12"),
+        model,
+        path,
+        log,
+    )
+    assert isinstance(both, ChainedProposer)
+    assert both.first.depth == 12 and both.second.kind == "mtp"
+    assert both.second.depth == 3
+    with caplog.at_level(logging.INFO, logger="beam-test"):
+        quiet = proposer_from_args(
+            serve_args("--max-lookup-tokens", "8"), model, path, log
+        )
+    assert quiet is None and "no effect without --lookup" in caplog.text
+
+    def no_load(*args, **kwargs):
+        raise AssertionError("the model was loaded")
+
+    monkeypatch.setattr(utils, "_download", no_load)
+    monkeypatch.setattr(utils, "load", no_load)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = str(s.getsockname()[1])
+    refused = ["serve", "--model", "x", "--host", "127.0.0.1", "--port", port]
+    assert main([*refused, "--lookup", "--min-lookup-match", "1"]) == 3
+    with pytest.raises(SystemExit) as exc:
+        main(["serve", "--model", "x", "--max-lookup-tokens", "0"])
+    assert exc.value.code == 2
 
 
 def test_a_flag_beats_the_kv_config_file(tmp_path):

@@ -67,7 +67,13 @@ class Proposer(Protocol):
         None names the last primed position, whose pair the prefill left
         open (the prompt's last token, fed by the first decode step)."""
 
-    def begin(self, uid: int, prompt_len: int, snapshot: list | None) -> None:
+    def begin(
+        self,
+        uid: int,
+        prompt_len: int,
+        snapshot: list | None,
+        tokens: list[int] | None = None,
+    ) -> None:
         """A row starts: its prompt length (for a proposer that bounds its
         history) and the history to resume from, if the prefix store had one
         at the position the prefill starts."""
@@ -624,7 +630,7 @@ class BundledHeadProposer:
         moved = moved.reshape(rotated.shape)
         return (kept_k, moved) if _mla(attn) else (moved, kept_v)
 
-    def begin(self, uid, prompt_len, snapshot):
+    def begin(self, uid, prompt_len, snapshot, tokens=None):
         self.drop(uid)
         self._prompt_len[uid] = prompt_len
         if snapshot is not None:
