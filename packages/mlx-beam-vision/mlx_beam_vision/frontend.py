@@ -39,6 +39,14 @@ def mistral_common_backend(tokenizer):
     return None
 
 
+def native_encoder(tokenizer):
+    """The engine's own encoder behind its tokenizer (Qwen4's format), or
+    None: it writes an image part as one placeholder triple, so no
+    processor or tokenizer of the checkpoint is loaded for it."""
+    inner = getattr(tokenizer, "_tokenizer", tokenizer)
+    return inner if callable(getattr(inner, "encode_with_images", None)) else None
+
+
 # The largest image decoded, in pixels. The tower runs in the request's
 # thread, outside the engine's prefill valve, and PIL's own guard starts
 # at ~89 MP; Qwen's processors take up to ~16.7 MP. Decided 2026-09-25;
@@ -172,6 +180,87 @@ def _image_parts(messages) -> int:
     )
 
 
+class NativePrompt:
+    """The prompt of a family whose format the engine encodes itself
+    (Qwen4): the engine's encoder writes one vision-start, image-pad and
+    vision-end per image part, the image processor transformers ships for
+    the checkpoint's preprocessor_config.json prepares the pixels, and each
+    pad becomes as many as the image has tokens (grid / merge^2)."""
+
+    def __init__(self, tokenizer, image_processor, config: dict):
+        self.tokenizer = tokenizer
+        self.encoder = native_encoder(tokenizer)
+        self.image_processor = image_processor
+        self.triple = tuple(
+            int(config[k])
+            for k in ("vision_start_token_id", "image_token_id", "vision_end_token_id")
+        )
+        image = [{"role": "user", "content": [{"type": "image"}]}]
+        written = self.encoder.encode_with_images(image, add_generation_prompt=False)
+        if not _holds(written, self.triple):
+            raise ValueError(
+                f"the format writes an image as other ids than config.json's "
+                f"vision start, image and vision end ({list(self.triple)})"
+            )
+
+    def render(self, messages, images: Sequence[Image], template_kwargs: dict):
+        """(ids with every pad expanded, the processor's arrays, where the
+        generation prompt begins)."""
+        import numpy as np
+
+        # The thinking switch the engine's wrapper gives a text prompt.
+        kwargs = {"enable_thinking": getattr(self.tokenizer, "has_thinking", None)}
+        kwargs.update(template_kwargs)
+        with _client_stage("renderer"):
+            ids = self.encoder.encode_with_images(
+                messages, add_generation_prompt=True, **kwargs
+            )
+            head = self.encoder.encode_with_images(
+                messages, add_generation_prompt=False, **kwargs
+            )
+        with _client_stage("processor"):
+            pil = open_images(images)
+            if pil:
+                processed = dict(self.image_processor(pil, return_tensors="np"))
+            else:
+                processed = {
+                    "pixel_values": np.zeros((0, 0), np.float32),
+                    "image_grid_thw": np.zeros((0, 3), np.int64),
+                }
+        with _engine_stage("prompt's placeholders"):
+            if ids[: len(head)] != head:
+                raise RuntimeError("the generation prompt does not follow the turns")
+            grids = [tuple(int(v) for v in g) for g in processed["image_grid_thw"]]
+            expanded = self.expand(ids, grids)
+        # Every image is in the turns, ahead of the generation prompt.
+        return expanded, processed, len(head) + len(expanded) - len(ids)
+
+    def expand(self, ids: list[int], grids) -> list[int]:
+        """Each image's one pad as its token count, in image order; the pads
+        must be the images', each inside its triple."""
+        start, pad, end = self.triple
+        at = [i for i, t in enumerate(ids) if t == pad]
+        if len(at) != len(grids) or not all(
+            0 < i < len(ids) - 1 and ids[i - 1] == start and ids[i + 1] == end
+            for i in at
+        ):
+            raise RuntimeError(
+                f"the format wrote {len(at)} image placeholders for {len(grids)} "
+                "images, or one outside its vision start and end"
+            )
+        merge = self.image_processor.merge_size
+        out, done = [], 0
+        for i, (t, h, w) in zip(at, grids, strict=True):
+            out += ids[done:i] + [pad] * (int(t) * int(h) * int(w) // merge**2)
+            done = i + 1
+        return out + ids[done:]
+
+
+def _holds(ids: list[int], part: tuple[int, ...]) -> bool:
+    n = len(part)
+    return any(tuple(ids[i : i + n]) == part for i in range(len(ids) - n + 1))
+
+
 class VisionFrontend:
     """`processor` is the checkpoint's transformers processor (its
     `apply_chat_template` and `__call__`), `tower` a family's Tower.
@@ -188,6 +277,7 @@ class VisionFrontend:
         cache_bytes: int = 512 << 20,
         processor_info: dict | None = None,
         renderer=None,
+        native: NativePrompt | None = None,
     ):
         self.processor = processor
         self.tower = tower
@@ -198,6 +288,7 @@ class VisionFrontend:
         # MistralCommonBackend, handed in as `renderer`) turns the messages
         # with their images into ids and pixel values in one call.
         self.renderer = renderer
+        self.native = native
         self.processor_info = processor_info or (
             {"source": MISTRAL_COMMON, "class": type(renderer).__name__}
             if renderer is not None
@@ -207,6 +298,14 @@ class VisionFrontend:
         self.chat_template: str | None = None
         self.images_encoded = 0
         self._count = threading.Lock()
+
+    @property
+    def image_processor(self):
+        """The object that prepares the pixels, whose settings key the
+        prompt cache; None for mistral-common."""
+        if self.native is not None:
+            return self.native.image_processor
+        return getattr(self.processor, "image_processor", None)
 
     @property
     def needs(self) -> tuple[str, ...]:
@@ -243,6 +342,12 @@ class VisionFrontend:
         if self.renderer is not None:
             ids, processed = self._render_mistral_common(messages, images, kwargs)
             assistant_start = len(ids)
+        elif self.native is not None:
+            if self.chat_template is not None:
+                raise RuntimeError("the engine's own format renders no template")
+            ids, processed, assistant_start = self.native.render(
+                messages, images, kwargs
+            )
         else:
             if self.chat_template is not None:
                 kwargs["chat_template"] = self.chat_template
@@ -455,7 +560,9 @@ class VisionFrontend:
             # preprocessor_config.json - then with where each setting came from.
             "processor": self.processor_info,
             "chat_template": (
-                "server" if self.chat_template is not None else "processor"
+                "server"
+                if self.chat_template is not None
+                else "engine" if self.native is not None else "processor"
             ),
             # How the text model places image tokens: three axes (Qwen's
             # MRoPE, the frontend hands the positions in) or one per token.
@@ -519,6 +626,42 @@ def load_processor(
             "preprocessor_config.json, so images cannot be prepared"
         )
     return build_processor(model_path, config, trust_remote_code)
+
+
+def load_image_processor(model_path: Path, tower) -> tuple[object, dict]:
+    """The image processor transformers ships for the class the checkpoint's
+    preprocessor_config.json names, and where it came from. Never the
+    checkpoint's own code, whatever the server allows: the file's
+    `auto_map` names a processor class only the checkpoint's Python
+    defines. Its patch, merge and temporal sizes must be the tower's."""
+    from transformers import AutoImageProcessor
+
+    if not (model_path / "preprocessor_config.json").is_file():
+        raise ValueError(
+            "the checkpoint ships no preprocessor_config.json, so images cannot "
+            "be prepared"
+        )
+    processor = AutoImageProcessor.from_pretrained(
+        str(model_path), trust_remote_code=False
+    )
+    config = tower.config
+    for name, want in (
+        ("patch_size", config.patch_size),
+        ("temporal_patch_size", config.temporal_patch_size),
+        ("merge_size", config.spatial_merge_size),
+    ):
+        if getattr(processor, name, None) != want:
+            raise ValueError(
+                f"{type(processor).__name__} has {name} "
+                f"{getattr(processor, name, None)}, the tower {want}"
+            )
+    return processor, {
+        "source": "transformers",
+        "class": type(processor).__name__,
+        "backend": getattr(processor, "backend", None),
+        "config": "preprocessor_config.json",
+        "prompt": "engine",
+    }
 
 
 def _processor_file(model_path: Path) -> dict | None:
