@@ -1758,8 +1758,9 @@ class BatchGenerator:
         self._prefill_turn = False
         self._last_prefill_s = 0.0
         # Prefill calls in a row that newcomers held far below the slice
-        # while a row had a whole slice to go; at two, one call admits
-        # nobody so that row gets its full width. Counted for /health.
+        # while a row had a whole slice to go, or took whole for a
+        # handover; at two, one call admits nobody so that row gets its
+        # full width. Counted for /health.
         self._starved = 0
         self.starved_calls = 0
         # Rounds the prefill valve held back for memory.
@@ -2115,6 +2116,10 @@ class BatchGenerator:
                 # Hand the finished prompt over now; its first token comes
                 # at the top of the next call, not behind another prefill
                 # step of the others or of a row brought back from waiting.
+                if n > 0 and self._currently_processing:
+                    # The rows that still prefill got no call beside the
+                    # newcomers: that counts for the starvation guard.
+                    self._starved += 1
                 return prompt_responses, generation_responses
 
         # From the queries that bring a waiting row back to the round's

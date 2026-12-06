@@ -298,6 +298,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   budget the reserve set was one token too large. The reserve now begins
   after the opener and the close's tail, in the request's check and the
   engine's admission alike.
+- A request that needed a prefill got no prefill call for as long as
+  requests arrived whose whole prompt came from the prompt cache: every
+  prefill turn handed one of those to decoding and returned. With
+  `--kv-bits` the waiting request's cache also kept the restored prefix of
+  each of them allocated, and under sustained load the worker died with
+  `[metal::malloc] Resource limit (499000) exceeded.` After two such
+  turns the next one admits nobody, and the waiting request gets its
+  call; `/health` counts these calls in `prefill_starved_calls`.
 
 ## [0.1.0a12] - 2026-11-05
 
