@@ -106,6 +106,9 @@ class ChatRequest:
     # switched it off, None when it said nothing. A server budget of 0
     # does not bind a True.
     thinking_requested: bool | None = None
+    # The request's own effort word as sent, when it meant off (none, off):
+    # parsing drops it, and beside a switch that is on it contradicts.
+    effort_off: str | None = None
 
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
@@ -401,7 +404,16 @@ def parse_chat_request(
         template_kwargs=template_kwargs,
         images=images or [],
         thinking_requested=requested_thinking(switch, level),
+        effort_off=off_word(aliases, level),
     )
+
+
+def off_word(aliases: dict, level: str | None) -> str | None:
+    """The effort word as the request sent it, when it switched thinking
+    off; None for a level or no word."""
+    if level is not None or "reasoning_effort" not in aliases:
+        return None
+    return str(aliases["reasoning_effort"]).lower()
 
 
 def parse_thinking(
@@ -475,6 +487,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             effort_capability(tokenizer),
             "thinking" if req.surface == "messages" else "enable_thinking",
             effort_field(req.surface),
+            said_off=req.effort_off,
         )
     kwargs = dict(req.template_kwargs)
     if req.tools:

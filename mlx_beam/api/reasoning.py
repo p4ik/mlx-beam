@@ -202,6 +202,7 @@ def settle_effort_switch(
     cap: EffortCapability,
     switch_field: str = "enable_thinking",
     effort_field: str = "reasoning_effort",
+    said_off: str | None = None,
 ) -> None:
     """For a format whose effort word `off` is its switch, and in which any
     other word contradicts a switch that is off (Qwen4): the template
@@ -209,8 +210,15 @@ def settle_effort_switch(
     the format takes. A word that means off becomes `enable_thinking`
     false; another word becomes the level the format accepts for it.
     `level` is the request's own word, `requested` what the request said
-    about thinking. A request that says both ways at once is a 400 that
-    names both fields: nothing runs at another level than the one asked."""
+    about thinking, `said_off` its own word when that word meant off. A
+    request that says both ways at once is a 400 that names both fields:
+    nothing runs at another level than the one asked."""
+    if said_off is not None and requested is True:
+        raise ApiError(
+            f"{switch_field}: true and {effort_field}: {said_off} contradict "
+            "each other; send one of them",
+            param=effort_field,
+        )
     word = kwargs.get("reasoning_effort")
     if word is not None:
         named = normalise_effort(word, effort_field)

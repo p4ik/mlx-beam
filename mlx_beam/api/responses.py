@@ -23,6 +23,7 @@ from mlx_beam.api.chat import (
     _number,
     completion_details,
     effort_field,
+    off_word,
     parse_sampling,
     parse_thinking,
     requested_thinking,
@@ -282,6 +283,7 @@ def parse_responses_request(
         images=images or [],
         surface="responses",
         thinking_requested=requested_thinking(thinking, level),
+        effort_off=off_word(aliases, level),
     )
     return ResponsesRequest(
         chat=chat,
