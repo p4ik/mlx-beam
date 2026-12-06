@@ -1323,21 +1323,29 @@ class Engine:
                 "the exact kernels were checked at 1 and 2 rows; a batch of 3 "
                 "rows or more decodes plainly"
             )
-        # Both rows in one insert: with a prompt concurrency of 1 they still
-        # prefill one after the other, so the first row gets room to wait
-        # (how much is a placeholder).
-        uids = gen.insert(
-            [list(self.warmup_tokens)] * 2,
-            max_tokens=[16 * (spec.depth + 2)] * 2,
-            caches=[make_request_cache(self.model, self.kv_policy) for _ in range(2)],
-        )
-        for uid in uids:
-            self._spec_coupling[uid] = None
-        live = set(uids)
-        while live and not spec.by_width.get(2, {}).get("cycles"):
-            _, generated = gen.next()
-            live -= {r.uid for r in generated if r.finish_reason}
-        gen.remove(list(live))
+        # Both rows prefill in one call, whatever the prompt concurrency:
+        # they meet at the first step, not after a share of wall time.
+        prefill_batch_size = gen.prefill_batch_size
+        gen.prefill_batch_size = max(prefill_batch_size, 2)
+        try:
+            # Room for the plain step a new width takes first and a cycle
+            # after it (how much is a placeholder).
+            uids = gen.insert(
+                [list(self.warmup_tokens)] * 2,
+                max_tokens=[16 * (spec.depth + 2)] * 2,
+                caches=[
+                    make_request_cache(self.model, self.kv_policy) for _ in range(2)
+                ],
+            )
+            for uid in uids:
+                self._spec_coupling[uid] = None
+            live = set(uids)
+            while live and not spec.by_width.get(2, {}).get("cycles"):
+                _, generated = gen.next()
+                live -= {r.uid for r in generated if r.finish_reason}
+            gen.remove(list(live))
+        finally:
+            gen.prefill_batch_size = prefill_batch_size
         for uid in uids:
             self._forget_row(uid)
         if not spec.by_width.get(2, {}).get("cycles"):
