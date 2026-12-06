@@ -337,6 +337,9 @@ def rewrite(folder, edit):
 def test_a_table_layout_the_reader_does_not_know_is_refused(
     checkpoints, tmp_path, edit, said
 ):
+    """The reader's own checks, on a model from the intact files. A start
+    loads the altered files themselves: there the loader stops first on all
+    of these but the table in two layouts."""
     model, _ = utils.load_model(checkpoints[ngram.ROW_SHARDS], lazy=True)
     folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
     rewrite(folder, edit)

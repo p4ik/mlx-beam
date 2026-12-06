@@ -866,16 +866,17 @@ def serve(args) -> int:
             )
     log.info("loading %s", args.model)
     try:
-        # config.json names the format and the family: a flag either refuses
-        # stops the start before the weights of a repo id are fetched.
+        # A resolution of its own, so that a flag the format or the family
+        # refuses stops the start before the weights are fetched. The format
+        # and the table are taken from the download below, not from here.
         config_folder = format_file(args.model)
         renderer.check_flags(config_folder, template, args.chat_template_args)
         if args.stream_ngram_table:
             from mlx_beam.qwen4 import ngram
 
             ngram.check_family(config_folder)
-        # The files come first, resolved once: the renderer is a tokenizer
-        # argument, and a repo id resolved again could name another revision.
+        # The format, the weights, the tokenizer and the table come from this
+        # one download: a second resolution could name another revision.
         model_path = _download(args.model)
         rendering = renderer.choose(model_path, template)
     except ValueError as e:
