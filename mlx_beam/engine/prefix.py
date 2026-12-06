@@ -27,6 +27,7 @@ from mlx_beam._vendor.mlx_lm.generate import _cache_arrays
 from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
     BatchRotatingKVCache,
+    CacheList,
     PromptTrie,
     RotatingKVCache,
 )
@@ -92,6 +93,10 @@ def compact_kv(cache: list[Any]) -> None:
     from mlx.utils import tree_map
 
     for c in cache:
+        if isinstance(c, CacheList):
+            # A layer with several caches: each is cut at its own offset.
+            compact_kv(list(c.caches))
+            continue
         keys = getattr(c, "keys", None)
         if keys is None or isinstance(c, ArraysCache):
             continue
