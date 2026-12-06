@@ -166,7 +166,7 @@ def _get(arrays: dict, name: str, spec: Any):
     return spec
 
 
-def _supported(cache: list) -> list[str]:
+def unsupported(cache: list) -> list[str]:
     """Class names in `cache` the format does not carry."""
     return sorted(
         {
@@ -187,9 +187,9 @@ def entry_to_tensors(
     """The entry as safetensors arrays and string metadata. The head's
     sidecar goes only with a digest to check it against; the vision
     identity only with an image id in the key."""
-    unsupported = _supported(entry.cache)
-    if unsupported:
-        raise TypeError(f"cache classes not stored: {', '.join(unsupported)}")
+    missing = unsupported(entry.cache)
+    if missing:
+        raise TypeError(f"cache classes not stored: {', '.join(missing)}")
     arrays: dict[str, mx.array] = {"key": mx.array(key, dtype=mx.int64)}
     classes = [type(c).__name__ for c in entry.cache]
     scalars = {}
@@ -627,11 +627,11 @@ def save_store(
         )
         return r
     gen = _generation(ns_dir, old)
-    unsupported: set[str] = set()
+    not_carried: set[str] = set()
     for key, entry in pending:
-        classes = _supported(entry.cache)
+        classes = unsupported(entry.cache)
         if classes:
-            unsupported.update(classes)
+            not_carried.update(classes)
             r.skipped_unsupported += 1
             continue
         if monotonic() >= deadline:
@@ -654,11 +654,11 @@ def save_store(
         }
         r.entries += 1
         r.bytes += size
-    if unsupported:
+    if not_carried:
         log.warning(
             "prompt cache: %d entries not saved, their cache classes are not carried: %s",
             r.skipped_unsupported,
-            ", ".join(sorted(unsupported)),
+            ", ".join(sorted(not_carried)),
         )
     # The manifest in the store's own order: system first, oldest first.
     ordered = []
