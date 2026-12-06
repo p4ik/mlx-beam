@@ -756,6 +756,19 @@ caches stay upstream's. Neither keyword given: upstream's path. Tests:
 `tests/test_qwen4_images.py`,
 `packages/mlx-beam-vision/tests/test_qwen4_vision.py`.
 
+`hyper-connection streams` - `models/qwen4_exp/model.py`,
+`Qwen4ExpModel.__call__`: a keyword `streams` (default False) returns the
+hyper-connection streams after the last layer, `hc_count` times the hidden
+size wide, instead of the state the final mixer merges from them. The
+draft head of a Qwen4 MoE checkpoint reads the streams of the position
+before it; upstream's call returns only the merged state, and the engine
+would otherwise carry a copy of the layer loop. `mlx_beam.engine.proposer.trunk`
+calls the model with the keyword and composes the logits as
+`lm_head(mixer(streams))`; the warm-up holds that composition to the
+model's own forward (`check_head`). Without the keyword the call is
+upstream's. Tests: `tests/test_qwen4_mtp.py`
+(`test_the_trunk_hands_out_the_streams_and_its_head_gives_the_model_s_logits`).
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`

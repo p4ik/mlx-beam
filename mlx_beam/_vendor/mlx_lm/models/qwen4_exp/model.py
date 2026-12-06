@@ -53,6 +53,8 @@ class Qwen4ExpModel(nn.Module):
         input_embeddings: mx.array | None = None,
         position_ids: mx.array | None = None,
         rope_offset: mx.array | None = None,
+        *,
+        streams: bool = False,
     ) -> mx.array:
         # position_ids (3, B, L), or (3, B, positions_before + L) with the
         # tokens ahead of the call first; rope_offset (B,) shifts the indices
@@ -75,7 +77,9 @@ class Qwen4ExpModel(nn.Module):
             h = layer(
                 h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions
             )
-        return self.hyper_connection_mixer(h)
+        # The draft head reads the streams before the mixer (VENDORED.md,
+        # hyper-connection streams).
+        return h if streams else self.hyper_connection_mixer(h)
 
     def _positions(self, ids, cache, position_ids, rope_offset) -> Positions | None:
         if position_ids is None:
