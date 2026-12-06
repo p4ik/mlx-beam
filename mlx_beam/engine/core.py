@@ -60,6 +60,7 @@ from mlx_beam.engine.thinking import (
     close_cost,
     close_tail,
     opens_block,
+    outside_budget,
 )
 from mlx_beam.engine.valve import PrefillValve
 
@@ -458,9 +459,7 @@ class Engine:
         )
         limits = request.reasoning
         if limits is not None and reasoning_cap is not None:
-            # The reserve starts after the close's tail, which is neither
-            # reasoning nor answer.
-            reasoning_cap = max(0, reasoning_cap - close_tail(limits))
+            reasoning_cap = max(0, reasoning_cap - outside_budget(limits))
         if limits is not None and limits.max_tokens is not None:
             reasoning_cap = (
                 limits.max_tokens

@@ -51,9 +51,9 @@ from mlx_beam.engine.thinking import (
     ReasoningLimits,
     budget,
     close_cost,
-    close_tail,
     min_block,
     opens_block,
+    outside_budget,
 )
 from mlx_beam.modalities import Image
 from mlx_beam.renderer import is_mistral_common, mistral_tool_call_ids
@@ -553,33 +553,35 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
 
 
 # Per surface: the effort field (None where the surface has none), the
-# bound, the switch as a client writes it, the field a refusal names, the
-# answer's limit and the reserve's field (None where the surface has none).
+# bound, the switch as a client writes it, and the field a refusal names.
 _SURFACE_FIELDS = {
     "chat": (
         "reasoning_effort",
         "max_reasoning_tokens",
         "enable_thinking: true",
         "enable_thinking",
-        "max_tokens",
-        "min_response_tokens",
     ),
     "messages": (
         None,
         "thinking.budget_tokens",
         "thinking: {type: enabled}",
         "thinking",
-        "max_tokens",
-        None,
     ),
     "responses": (
         "reasoning.effort",
         "reasoning.max_tokens",
         "enable_thinking: true",
         "reasoning.effort",
-        "max_output_tokens",
-        "min_response_tokens",
     ),
+}
+
+# Per surface, what no_room asks a client to change: the bound and the
+# answer's limit under the name the parser reads first, so the change wins
+# over an alias also sent, and the reserve (None where there is none).
+_ROOM_FIELDS = {
+    "chat": ("max_reasoning_tokens", "max_completion_tokens", "min_response_tokens"),
+    "messages": ("thinking.budget_tokens", "max_tokens", None),
+    "responses": ("max_reasoning_tokens", "max_output_tokens", "min_response_tokens"),
 }
 
 
@@ -605,8 +607,7 @@ def no_switch(tokenizer, surface: str, by_default: bool = False) -> None:
         getattr(tokenizer, "thinking_switch", "template") is not None
     ):
         return
-    fields = _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])
-    effort, bound, switch, param = fields[:4]
+    effort, bound, switch, param = _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])
     takes_words = effort is not None and effort_capability(tokenizer).takes_words
     if by_default:
         ways = f"switch it on with {switch}"
@@ -628,68 +629,106 @@ def no_switch(tokenizer, surface: str, by_default: bool = False) -> None:
     raise ApiError(message, param=param)
 
 
+def keeps_its_block(tokenizer, limits: ReasoningLimits | None) -> bool:
+    """A model that writes its block's head whatever the budget is and has
+    no switch to leave the block out (Muse): a frame family without a
+    switch, the block not yet opened by the prompt."""
+    return (
+        limits is not None
+        and bool(limits.frame)
+        and not limits.seeded
+        and getattr(tokenizer, "thinking_switch", "template") is None
+    )
+
+
 def no_room(
     tokenizer,
     req: ChatRequest,
     limits: ReasoningLimits,
     max_reasoning: int | None,
-    completion_cap: int,
+    reasoning_cap: int | None,
+    free: int | None,
     min_response: int,
 ) -> None:
-    """A model that cannot switch its reasoning off (no_switch) and a
-    budget below its smallest block: the budget would close the block at
-    its head and set the model at the answer's opener, where it keeps
-    reasoning (Muse, measured). Refused with the room a block needs; the
-    cause named is the request's bound, else the server's default
-    (`max_reasoning` is the one that applies), else the answer's reserve."""
-    fields = _SURFACE_FIELDS.get(req.surface, _SURFACE_FIELDS["chat"])
-    effort, bound, _, _, answer, reserve = fields
+    """Raises the 400 for a budget below the smallest block on a model that
+    keeps its block: closed at its head, the block leaves the model at the
+    answer's opener, where it reasons on (Muse, measured). The message names
+    every cause and a change for each; with all of them made the request is
+    served. `max_reasoning` is the bound that applies, `reasoning_cap` what
+    the reserve leaves, `free` what the context leaves (None: no limit)."""
+    effort, _, switch, switch_param = _SURFACE_FIELDS.get(
+        req.surface, _SURFACE_FIELDS["chat"]
+    )
+    bound, answer, reserve = _ROOM_FIELDS.get(req.surface, _ROOM_FIELDS["chat"])
     needed = min_block(limits)
-    cannot = (
-        "this model cannot switch its reasoning off, and its smallest "
-        f"reasoning block takes {needed} tokens"
-    )
+    causes: list[str] = []
+    ways: list[str] = []
+    param = code = None
     if max_reasoning is not None and max_reasoning < needed:
-        hint = f"give {bound} at least {needed}"
-        if req.max_reasoning_tokens is not None:
+        if req.max_reasoning_tokens is None and max_reasoning == 0:
+            # Thinking off by default, which a request that asks for it lifts.
+            causes.append("the server's default switches it off")
+            way = f"switch it on with {switch}"
             if effort is not None and effort_capability(tokenizer).takes_words:
-                hint += f" or ask for less with {effort}: low"
-            raise ApiError(
-                f"{cannot}: a budget of {max_reasoning} holds none; {hint}",
-                param=bound,
-            )
-        if max_reasoning == 0:
-            # A default of 0 is thinking off by default, and a request that
-            # asked for thinking lifted it: this one named no switch.
-            no_switch(tokenizer, req.surface, by_default=True)
-        raise ApiError(
-            f"{cannot}: the server's default budget of {max_reasoning} holds "
-            f"none; {hint}",
-            param=bound,
+                way += f" or ask for it with {effort}: low"
+            ways.append(way)
+            param = switch_param
+        else:
+            whose = "the server's default budget"
+            if req.max_reasoning_tokens is not None:
+                whose = "a budget"
+            causes.append(f"{whose} of {max_reasoning} holds none")
+            ways.append(f"give {bound} at least {needed}")
+            param = bound
+    if reasoning_cap is not None and reasoning_cap < needed:
+        room = min_response + outside_budget(limits) + needed
+        short, fixes = [], []
+        if req.max_tokens < room:
+            short.append(f"{answer} {req.max_tokens}")
+            fixes.append(f"give {answer} at least {room}")
+            param = param or answer
+        if free is not None and free < room:
+            short.append(f"the {free} tokens left in the context")
+            fixes.append(f"shorten the prompt to leave {room} tokens in the context")
+            code = "context_length_exceeded"
+        kept = (
+            f"the answer's reserve of {min_response} tokens"
+            if reserve
+            else f"the server's reserve of {min_response} tokens for the answer"
         )
-    room = min_response + close_tail(limits) + needed
-    kept = (
-        f"the answer's reserve of {min_response} tokens"
-        if reserve
-        else f"the server's reserve of {min_response} tokens for the answer"
-    )
-    lower = f" or lower {reserve}" if reserve else ""
-    if completion_cap < room <= req.max_tokens:
-        raise ApiError(
-            f"{cannot}: the context leaves this request {completion_cap} tokens, "
-            f"and {kept} leaves them no room for one ({room} are needed); "
-            f"shorten the prompt{lower}",
-            code="context_length_exceeded",
-        )
+        causes.append(f"{kept} leaves {' and '.join(short)} no room for one")
+        way = " and ".join(fixes)
+        cap = req.max_tokens if free is None else min(req.max_tokens, free)
+        most = cap - (room - min_response)
+        if reserve and most >= 0:
+            way += f" (or give {reserve} at most {most})"
+        ways.append(way)
     raise ApiError(
-        f"{cannot}: {kept} leaves {answer} {req.max_tokens} no room for one; "
-        f"give {answer} at least {room}{lower}",
-        param=answer,
+        "this model cannot switch its reasoning off, and its smallest reasoning "
+        f"block takes {needed} tokens: {', and '.join(causes)}; "
+        f"{', and '.join(ways)}",
+        param=param,
+        code=code,
     )
 
 
 def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
-    return None
+    """Raises ValueError for a default budget of 1 up to the smallest block
+    on a model that keeps its block: no switch lifts it, so every request
+    that names no budget would be refused (no_room). 0 passes: it is
+    thinking off by default, which a request lifts by asking for thinking."""
+    value = defaults.max_reasoning_tokens
+    limits = reasoning_limits(tokenizer, [], None)
+    if not value or not keeps_its_block(tokenizer, limits):
+        return
+    needed = min_block(limits)
+    if value < needed:
+        raise ValueError(
+            f"max_reasoning_tokens from {defaults.sources.get('max_reasoning_tokens')} "
+            f"is {value}; this model cannot switch its reasoning off and refuses a "
+            f"budget below {needed}, its smallest reasoning block, so every request "
+            "that names none would fail"
+        )
 
 
 def _assistant_start(render, tokens: list[int], extra: dict) -> int:
@@ -802,20 +841,18 @@ def to_generation_request(
         tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
     )
     if reasoning_cap is not None and markers is not None:
-        reasoning_cap = max(0, reasoning_cap - close_tail(markers))
+        reasoning_cap = max(0, reasoning_cap - outside_budget(markers))
     bounded = [v for v in (max_reasoning, reasoning_cap) if v is not None]
     limit = min(bounded) if bounded else None
     if (
-        markers is not None
-        and markers.frame
-        and not markers.seeded
+        keeps_its_block(tokenizer, markers)
         and limit is not None
         and limit < min_block(markers)
-        and getattr(tokenizer, "thinking_switch", "template") is None
     ):
-        # A frame family without a switch (Muse) writes its head whatever
-        # the budget is: one that holds no block cannot be served as asked.
-        no_room(tokenizer, req, markers, max_reasoning, completion_cap, min_response)
+        free = max_context - len(prompt) if max_context else None
+        no_room(
+            tokenizer, req, markers, max_reasoning, reasoning_cap, free, min_response
+        )
     if (
         req.tools
         and req.template_kwargs.get("enable_thinking") is False

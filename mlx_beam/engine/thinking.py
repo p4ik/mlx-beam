@@ -114,12 +114,16 @@ def close_counted(limits: ReasoningLimits) -> int:
 
 def close_tail(limits: ReasoningLimits) -> int:
     """Tokens the forced close spends after the block: the marker's last
-    token and what follows it. The answer's reserve begins after them."""
+    token and what follows it."""
     return len(limits.close) - close_counted(limits)
 
 
 def outside_budget(limits: ReasoningLimits) -> int:
-    return close_tail(limits)
+    """Tokens a block spends that are neither reasoning nor answer: an
+    opener the budget does not count, unless the prompt holds it, and the
+    close's tail. The answer's reserve begins after them."""
+    opener = 0 if limits.opener_counted or limits.seeded else len(limits.start)
+    return opener + close_tail(limits)
 
 
 def close_cost(limits: ReasoningLimits) -> int:
@@ -142,8 +146,9 @@ def entry_cost(limits: ReasoningLimits) -> int:
 
 
 def min_block(limits: ReasoningLimits) -> int:
-    """The smallest budget that admits a block: entry, one free token, the
-    counted part of the close."""
+    """The smallest budget that admits a block with the canonical head:
+    entry, one free token, the counted part of the close. A longer form of
+    the head (Muse's `=` `self`) leaves no free token at this budget."""
     return entry_cost(limits) + 1 + close_counted(limits)
 
 

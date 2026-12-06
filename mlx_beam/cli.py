@@ -789,6 +789,7 @@ def serve(args) -> int:
     from mlx_beam import modalities, renderer
     from mlx_beam._vendor.mlx_lm.utils import _download, hf_repo_to_path, load
     from mlx_beam.api.access import Access, check_allowed_origins
+    from mlx_beam.api.chat import check_default_budget
     from mlx_beam.api.defaults import RequestDefaults
     from mlx_beam.engine import Engine, EngineDead
     from mlx_beam.server import Served
@@ -874,8 +875,10 @@ def serve(args) -> int:
         return 3
     try:
         defaults = RequestDefaults.resolve(model_path, flags=default_flags(args))
+        check_default_budget(tokenizer, defaults)
     except ValueError as e:
-        # The model's generation_config.json holds a value out of range.
+        # A value out of range in the model's generation_config.json, or a
+        # reasoning budget this model refuses on every request.
         log.error("request defaults: %s", e)
         return 3
     # A separate package may serve this checkpoint's images (entry point
