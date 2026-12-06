@@ -143,6 +143,13 @@ def _identity(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _stat(fd: int, path: Path) -> os.stat_result:
+    try:
+        return os.fstat(fd)
+    except OSError as e:
+        raise ReadError(f"{path.name}: cannot read its size and time ({e})") from e
+
+
 def _tensor(name: str, entry, path: Path, start: int, size: int) -> Tensor:
     try:
         dtype, shape = entry["dtype"], tuple(int(d) for d in entry["shape"])
@@ -187,15 +194,18 @@ class RecordReader:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         except OSError as e:
             raise ReadError(f"{path.name}: cannot open ({e})") from e
-        if _identity(os.fstat(fd)) != self.files[path]:
+        try:
+            if _identity(_stat(fd, path)) != self.files[path]:
+                raise ReadError(f"{path.name} is not the file the index read")
+        except BaseException:
             os.close(fd)
-            raise ReadError(f"{path.name} is not the file the index read")
+            raise
         self._fds[path] = fd
         return fd
 
     def _unchanged(self, paths) -> None:
         for path in paths:
-            st = os.fstat(self._fd(path))
+            st = _stat(self._fd(path), path)
             _, _, size, mtime = self.files[path]
             if st.st_size != size:
                 raise ReadError(f"{path.name} changed its size since the index read it")
