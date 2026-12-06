@@ -6,16 +6,23 @@ prefill chunking - and the store never holds a layer at model precision.
 (mlx-lm's default start of 5000 leaves shorter prompts unquantized; a
 start of 0 quantizes after every chunk; neither is a reference here.)"""
 
+import copy
 import time
 
 import mlx.core as mx
 import pytest
 
-from mlx_beam._vendor.mlx_lm.generate import generate_step
+from mlx_beam._vendor.mlx_lm.generate import (
+    BatchGenerator,
+    _cache_arrays,
+    _merge_caches,
+    generate_step,
+)
 from mlx_beam._vendor.mlx_lm.models.cache import KVCache, make_prompt_cache
 from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy
 from mlx_beam.engine.kv import (
+    DeferredBatchKVCache,
     DeferredQuantizedKVCache,
     for_prefill,
     for_store,
@@ -197,3 +204,143 @@ def test_a_cancelled_exact_prefill_is_stored_quantized():
         again = engine.submit(GenerationRequest(prompt, max_tokens=2))
         list(again)
         assert again.prompt_cached >= 4
+
+
+def stored_layer(tokens):
+    """A quantized layer as the store keeps it, in a buffer longer than its tokens."""
+    kv = KVCache()
+    kv.update_and_fetch(
+        mx.random.normal((1, 2, tokens, 64)), mx.random.normal((1, 2, tokens, 64))
+    )
+    stored = kv.to_quantized(group_size=64, bits=8)
+    stored.__class__ = MergeableQuantizedKVCache
+    return stored
+
+
+def test_a_fully_restored_row_hands_over_without_pinning_its_codes():
+    # A prefix shorter than the stored buffer: only then are the restored
+    # codes a copy of their own that can be left behind.
+    entry = [stored_layer(19), stored_layer(19)]
+    mx.eval(*_cache_arrays(entry))
+    active = []
+    for _ in range(40):
+        batch = _merge_caches([for_prefill(copy.deepcopy(entry), KVPolicy(bits=8))])
+        batch = [c.quantized() for c in batch]
+        mx.eval(*_cache_arrays(batch))
+        mx.synchronize()
+        active.append(mx.get_active_memory())
+    # Equal to the byte: the allocator books small buffers exactly, and a
+    # threshold would let a holder of a few 8-byte arrays through.
+    assert active[39] == active[9]
+
+
+def codes(tokens):
+    return mx.quantize(
+        mx.random.normal((1, 2, tokens, 64)).astype(mx.float16), group_size=64, bits=8
+    )
+
+
+def assert_restored_codes(got, fp, prefix, pad):
+    """`got` is `fp` quantized, with the prefix's codes at [pad, pad + n)."""
+    fresh = mx.quantize(fp, group_size=64, bits=8)
+    n = 0 if prefix is None else prefix[0].shape[2]
+    for j in range(3):
+        assert got[j].shape == fresh[j].shape and got[j].dtype == fresh[j].dtype
+        assert mx.array_equal(got[j][..., :pad, :], fresh[j][..., :pad, :])
+        if prefix is not None:
+            assert mx.array_equal(got[j][..., pad : pad + n, :], prefix[j])
+        assert mx.array_equal(got[j][..., pad + n :, :], fresh[j][..., pad + n :, :])
+
+
+def handed_over(left_padding, length, used, prefixes):
+    batch = DeferredBatchKVCache(left_padding)
+    shape = (len(left_padding), 2, length, 64)
+    batch.keys = mx.random.normal(shape).astype(mx.float16)
+    batch.values = mx.random.normal(shape).astype(mx.float16)
+    batch._idx = used
+    batch.packed_prefixes = prefixes
+    q = batch.quantized()
+    assert q._idx == used and (q.bits, q.group_size) == (8, 64)
+    for row, (prefix, pad) in enumerate(zip(prefixes, left_padding, strict=True)):
+        for part, (got, fp) in enumerate(
+            ((q.keys, batch.keys), (q.values, batch.values))
+        ):
+            assert_restored_codes(
+                tuple(a[row : row + 1] for a in got),
+                fp[row : row + 1],
+                None if prefix is None else prefix[part],
+                pad,
+            )
+    return q
+
+
+def test_the_handover_keeps_restored_codes_and_quantizes_the_rest():
+    mx.random.seed(3)
+    # Padding, prefix and a prefilled rest; a row without a prefix between.
+    handed_over(
+        [5, 12, 0], 40, 20, [(codes(7), codes(7)), None, (codes(12), codes(12))]
+    )
+    # One row that is its prefix and nothing else.
+    handed_over([0], 19, 19, [(codes(19), codes(19))])
+    # Two rows, each ending with its prefix.
+    handed_over([0, 12], 19, 19, [(codes(19), codes(19)), (codes(7), codes(7))])
+    # The store's way: a prefix and a rest of a few tokens, down to one.
+    for rest in (3, 1):
+        back = for_prefill([stored_layer(19)], KVPolicy(bits=8))[0]
+        prefix = back.packed_prefix
+        back.keys = mx.concatenate(
+            [back.keys, mx.random.normal((1, 2, rest, 64))], axis=2
+        )
+        back.values = mx.concatenate(
+            [back.values, mx.random.normal((1, 2, rest, 64))], axis=2
+        )
+        back.offset += rest
+        stored = back.to_quantized()
+        assert isinstance(stored, MergeableQuantizedKVCache)
+        assert stored.offset == 19 + rest
+        assert_restored_codes(stored.keys, back.keys, prefix[0], 0)
+        assert_restored_codes(stored.values, back.values, prefix[1], 0)
+
+
+def test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it():
+    """A restored row joins the prompt batch for one call and leaves for
+    decoding. The cache of the rows that still prefill keeps its codes
+    alive until their next call, so that call must come while such rows
+    arrive."""
+    model = tiny_llama()
+    model.set_dtype(mx.float16)
+    policy = KVPolicy(bits=8)
+
+    def fresh():
+        return [DeferredQuantizedKVCache(8, 64) for _ in model.layers]
+
+    prefix = [1 + i % 60 for i in range(256)]
+    entry = fresh()
+    model(mx.array([prefix]), cache=entry)
+    entry = for_store(entry)
+    mx.eval(*_cache_arrays(entry))
+    one = sum(a.nbytes for a in _cache_arrays(entry))
+
+    def restored():
+        cache = copy.deepcopy(entry)
+        for c in cache:
+            c.trim(1)
+        return for_prefill(cache, policy)
+
+    gen = BatchGenerator(
+        model, max_tokens=2, stop_tokens=[], prefill_slice=8, prefill_batch_size=2
+    )
+    gen.insert([[1 + i % 60 for i in range(600)]], caches=[fresh()])
+    active, sent = {}, 0
+    while sent < 180:
+        if not gen._unprocessed_sequences:
+            gen.insert([prefix[-1:]], caches=[restored()])
+            sent += 1
+            if sent in (20, 180):
+                mx.synchronize()
+                active[sent] = mx.get_active_memory()
+        gen.next()
+    gen.close()
+    # A bound: the waiting row's own cache grows too. Held for good, the
+    # 160 rows are 160 * one (2026-12-06, M4 Pro, mlx 0.32.5).
+    assert active[180] - active[20] < 40 * one

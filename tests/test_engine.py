@@ -1359,3 +1359,24 @@ def test_an_unchanged_store_is_not_rewritten_on_stop(tmp_path, monkeypatch):
         e["file"] for e in before["entries"]
     )
     assert after["generation"] == before["generation"] + 1
+
+
+@pytest.mark.parametrize("make", [tiny_llama, tiny_hybrid_q])
+def test_a_repeated_prompt_leaves_active_memory_flat(make):
+    model = make()
+    prompt = list(range(1, 21))
+    turns, active = [], []
+    with Engine(model, kv_policy=KVPolicy(bits=8)) as engine:
+        for _ in range(40):
+            stream = engine.submit(
+                GenerationRequest(prompt, max_tokens=2, top_logprobs=3)
+            )
+            turns.append([(e.token, e.logprob, e.top_logprobs) for e in stream])
+            mx.synchronize()
+            active.append(mx.get_active_memory())
+        # The whole prompt but its last token comes from the prompt cache.
+        assert stream.prompt_cached == 19
+    assert all(turn == turns[0] for turn in turns)
+    # A bound, not equality: the worker is a thread, and single requests
+    # differ by up to 1728 bytes (2026-11-13, M4 Pro, mlx 0.32.2).
+    assert active[39] - active[9] < 4096

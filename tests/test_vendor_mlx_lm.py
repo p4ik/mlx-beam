@@ -389,6 +389,29 @@ def test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill():
     assert delays and max(delays) <= 8, delays
 
 
+def test_rows_ready_on_arrival_cannot_starve_a_prefill():
+    """A row with one token left goes to decoding, and the call returns
+    before the prefill round. One such newcomer per call must not keep a
+    row that still needs its prefill waiting for as long as they arrive."""
+    model = tiny_hybrid()
+    gen = BatchGenerator(
+        model, max_tokens=2, stop_tokens=[], prefill_slice=64, prefill_batch_size=2
+    )
+    # Four slices: the first call runs before the first newcomer is here.
+    (waiting,) = gen.insert([[1 + i % 60 for i in range(200)]])
+    calls = 0
+    while True:
+        if not gen._unprocessed_sequences:
+            gen.insert([[3]])
+        _, generated = gen.next()
+        calls += 1
+        if any(r.uid == waiting for r in generated):
+            break
+        assert calls < 60, "the prompt is starving"
+    gen.close()
+    assert gen.starved_calls >= 2
+
+
 def test_an_emptied_batch_keeps_no_current_tokens():
     """filter([]) leaves the batch empty; extend() must then start from the
     incoming batch's current tokens instead of concatenating onto the
