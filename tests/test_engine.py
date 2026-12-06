@@ -1378,5 +1378,5 @@ def test_a_repeated_prompt_leaves_active_memory_flat(make):
         assert stream.prompt_cached == 19
     assert all(turn == turns[0] for turn in turns)
     # A bound, not equality: the worker is a thread, and single requests
-    # differ by up to 1728 bytes (2026-11-13, M4 Pro, mlx 0.32.2).
+    # differ by up to 1856 bytes (2026-12-06, M4 Pro, mlx 0.32.5).
     assert active[39] - active[9] < 4096

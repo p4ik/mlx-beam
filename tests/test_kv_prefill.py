@@ -330,8 +330,9 @@ def test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it():
     gen = BatchGenerator(
         model, max_tokens=2, stop_tokens=[], prefill_slice=8, prefill_batch_size=2
     )
-    gen.insert([[1 + i % 60 for i in range(600)]], caches=[fresh()])
-    active, sent = {}, 0
+    # Long enough that it still waits at the last reading.
+    (waiting,) = gen.insert([[1 + i % 60 for i in range(4000)]], caches=[fresh()])
+    active, sent, answered = {}, 0, False
     while sent < 180:
         if not gen._unprocessed_sequences:
             gen.insert([prefix[-1:]], caches=[restored()])
@@ -339,8 +340,11 @@ def test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it():
             if sent in (20, 180):
                 mx.synchronize()
                 active[sent] = mx.get_active_memory()
-        gen.next()
+        _, generated = gen.next()
+        answered = answered or any(r.uid == waiting for r in generated)
     gen.close()
-    # A bound: the waiting row's own cache grows too. Held for good, the
-    # 160 rows are 160 * one (2026-12-06, M4 Pro, mlx 0.32.5).
+    assert not answered
+    # Bound 40 * one. Measured 160.0 * one when the rows are held for good,
+    # 7.1 * one with the guard: the waiting row's own cache (2026-12-06,
+    # M4 Pro, mlx 0.32.5).
     assert active[180] - active[20] < 40 * one

@@ -353,27 +353,37 @@ def test_decode_burst_ends_when_a_row_finishes():
     )
 
 
-def test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill():
+@pytest.mark.parametrize("concurrency", [2, 3, 4, 8])
+def test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill(concurrency):
     """Width is the shortest row's segment, so one short newcomer per call
     would hold a long prompt at a few tokens per call for as long as the
     trickle lasts. After two such calls the next one admits nobody, and the
     long row gets a whole slice; the newcomers still wait at most one call
-    more than usual."""
+    more than usual, at any prompt concurrency."""
     model = tiny_hybrid()
     gen = BatchGenerator(
-        model, max_tokens=2, stop_tokens=[], prefill_slice=64, prefill_batch_size=2
+        model,
+        max_tokens=2,
+        stop_tokens=[],
+        prefill_slice=64,
+        prefill_batch_size=concurrency,
     )
     # Ids stay inside the 64-row table: a lookup past it reads foreign memory.
     (long_,) = gen.insert([[1 + i % 63 for i in range(600)]])
     waited = {}
-    calls = 0
+    calls, done, guarded = 0, 0, []
     while True:
         # A fresh eight-token newcomer whenever the previous one is admitted.
         if not gen._unprocessed_sequences:
             (uid,) = gen.insert([[3, 5, 7, 9, 11, 13, 15, 17]])
             waited[uid] = calls
-        _, generated = gen.next()
+        starved = gen.starved_calls
+        prompt, generated = gen.next()
         calls += 1
+        step = next((r.progress[0] for r in prompt if r.uid == long_), done) - done
+        done += step
+        if gen.starved_calls > starved:
+            guarded.append(step)
         for r in generated:
             if r.uid in waited and isinstance(waited[r.uid], int):
                 waited[r.uid] = ("done", calls - waited[r.uid])
@@ -387,29 +397,94 @@ def test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill():
     # A newcomer waits at most one call more than without the guard (7).
     delays = [v[1] for v in waited.values() if isinstance(v, tuple)]
     assert delays and max(delays) <= 8, delays
+    # A call counts for the guard only when it ran the long row's slice.
+    assert all(s == 64 for s in guarded), guarded
 
 
-def test_rows_ready_on_arrival_cannot_starve_a_prefill():
+@pytest.mark.parametrize("concurrency", [2, 3, 4, 8])
+def test_rows_ready_on_arrival_cannot_starve_a_prefill(concurrency):
     """A row with one token left goes to decoding, and the call returns
     before the prefill round. One such newcomer per call must not keep a
     row that still needs its prefill waiting for as long as they arrive."""
     model = tiny_hybrid()
     gen = BatchGenerator(
-        model, max_tokens=2, stop_tokens=[], prefill_slice=64, prefill_batch_size=2
+        model,
+        max_tokens=2,
+        stop_tokens=[],
+        prefill_slice=64,
+        prefill_batch_size=concurrency,
     )
-    # Four slices: the first call runs before the first newcomer is here.
+    # Four slices. It is queued at the first call, so no newcomer is inserted
+    # before that call, and the call runs its first slice.
     (waiting,) = gen.insert([[1 + i % 60 for i in range(200)]])
-    calls = 0
+    sent, delays, calls = {}, [], 0
     while True:
         if not gen._unprocessed_sequences:
-            gen.insert([[3]])
+            (uid,) = gen.insert([[3]])
+            sent[uid] = calls
         _, generated = gen.next()
         calls += 1
+        for r in generated:
+            if r.uid in sent:
+                delays.append(calls - sent.pop(r.uid))
         if any(r.uid == waiting for r in generated):
             break
+        # Its first token at call 18 with the guard, none in 400 calls
+        # without (2026-12-06, M4 Pro, mlx 0.32.5).
         assert calls < 60, "the prompt is starving"
     gen.close()
     assert gen.starved_calls >= 2
+    # A ready row waits at most one call more than without the guard (3).
+    assert delays and max(delays) <= 4, delays
+
+
+def ready_rows_before_its_call(gen, uid):
+    """Rows ready on arrival handed over before row `uid` gets a prefill call."""
+    handed = 0
+    for _ in range(60):
+        if not gen._unprocessed_sequences:
+            gen.insert([[3]])
+        prompt, _ = gen.next()
+        if any(r.uid == uid for r in prompt):
+            return handed
+        handed += len(prompt)
+    raise AssertionError("the prompt is starving")
+
+
+def test_a_cancelled_prefill_takes_its_starvation_count_along():
+    """The guard counts the calls that the rows waiting now went without. A
+    cancelled row takes that count along: a prompt that comes later waits
+    as long before its call as on a fresh generator."""
+    model = tiny_hybrid()
+    long_prompt = [1 + i % 60 for i in range(200)]
+
+    def generator():
+        return BatchGenerator(
+            model, max_tokens=2, stop_tokens=[], prefill_slice=64, prefill_batch_size=2
+        )
+
+    gen = generator()
+    (first,) = gen.insert([long_prompt])
+    gen.next()
+    # Two ready rows go over beside it; it is cancelled before its next call.
+    handed = 0
+    while handed < 2:
+        if not gen._unprocessed_sequences:
+            gen.insert([[3]])
+        prompt, _ = gen.next()
+        handed += sum(r.uid != first for r in prompt)
+    gen.remove([first])
+    # The prompt batch stays empty while the last ready rows decode.
+    for _ in range(10):
+        gen.next()
+    (later, _) = gen.insert([long_prompt, [3]])
+    reused = ready_rows_before_its_call(gen, later)
+    gen.close()
+
+    gen = generator()
+    (later, _) = gen.insert([long_prompt, [3]])
+    assert reused == ready_rows_before_its_call(gen, later)
+    gen.close()
 
 
 def test_an_emptied_batch_keeps_no_current_tokens():
