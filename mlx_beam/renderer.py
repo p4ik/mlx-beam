@@ -16,8 +16,7 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mlx_beam.api.errors import ApiError
-from mlx_beam.api.reasoning import effort_contradiction
+from mlx_beam.api.reasoning import server_effort_problem
 from mlx_beam.qwen4 import serving
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
@@ -97,20 +96,10 @@ def check_flags(
             f"checkpoint: the {name} format is built into mlx-beam and has no "
             "template, and its token ids do not come from a rendered text"
         )
-    args = template_args or {}
-    switch = args.get("enable_thinking")
-    if switch is not None and not isinstance(switch, bool):
-        raise ValueError("--chat-template-args: enable_thinking must be true or false")
-    try:
-        # The format's switch and effort word are one setting: a request
-        # could not override a pair that says both ways at once.
-        conflict = effort_contradiction(
-            args.get("enable_thinking"), args.get("reasoning_effort")
-        )
-    except ApiError as e:
-        conflict = e.message
-    if conflict:
-        raise ValueError(f"--chat-template-args: {conflict}")
+    # Else every request that leaves the setting to the server would fail.
+    problem = server_effort_problem(template_args or {})
+    if problem:
+        raise ValueError(f"--chat-template-args: {problem}")
 
 
 def choose(model_path: Path, template_flag: str | None = None) -> Renderer:

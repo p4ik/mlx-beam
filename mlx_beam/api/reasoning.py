@@ -229,6 +229,51 @@ def effort_contradiction(
     return None
 
 
+def server_effort_problem(args: dict) -> str | None:
+    """Why `--chat-template-args` cannot be the switch and effort word of a
+    format that checks the pair (Qwen4): a switch that is no boolean, an
+    unknown word, or a pair that contradicts itself. None when it can."""
+    switch, word = args.get("enable_thinking"), args.get("reasoning_effort")
+    if switch is not None and not isinstance(switch, bool):
+        return "enable_thinking must be true or false"
+    try:
+        normalise_effort(word)
+        return effort_contradiction(switch, word)
+    except ApiError as e:
+        return e.message
+
+
+def _server_error(problem: str) -> ApiError:
+    # The start refuses these arguments (renderer.check_flags); a caller that
+    # builds the defaults itself still gets the server's error, not the client's.
+    return ApiError(f"--chat-template-args: {problem}", status=500, type="server_error")
+
+
+def _level(word) -> str | None:
+    level = normalise_effort(word)
+    return None if level is None else EFFORT_ALIASES.get(level, level)
+
+
+def refuse_named_twice(twice) -> None:
+    """A 400 when the request sent its switch or its effort word under two
+    names that say two things; `twice` holds ((field, value), (field,
+    value)) pairs. A word that is unknown is refused on its own."""
+    for (field, value), (other, other_value) in twice:
+        if field.endswith("enable_thinking"):
+            same = not isinstance(value, bool) or value == other_value
+        else:
+            try:
+                same = _level(value) == _level(other_value)
+            except ApiError:
+                same = True
+        if not same:
+            raise ApiError(
+                f"{field}: {str(value).lower()} and {other}: "
+                f"{str(other_value).lower()} contradict each other; send one of them",
+                param=field,
+            )
+
+
 def settle_effort_switch(
     kwargs: dict,
     switch,
@@ -242,8 +287,8 @@ def settle_effort_switch(
     in place, end with one pair the format takes. `switch` and `word` are
     what the request itself sent; a server default in `kwargs` yields to
     either, and a request that says both ways at once is a 400 naming both
-    fields. Returns whether the request asked for thinking (None: it said
-    nothing)."""
+    fields. A server default the start would refuse is a 500. Returns
+    whether the request asked for thinking (None: it said nothing)."""
     if switch is not None and not isinstance(switch, bool):
         return None  # the format refuses such a value with its own words
     conflict = effort_contradiction(switch, word, switch_field, effort_field)
@@ -258,19 +303,17 @@ def settle_effort_switch(
         default = kwargs.get("reasoning_effort")
         if on and default is not None:
             # The server's level stands under the request's switch; its off yields.
-            level = normalise_effort(default, effort_field)
+            try:
+                level = normalise_effort(default)
+            except ApiError as e:
+                raise _server_error(e.message) from None
     else:
         asked = None
+        problem = server_effort_problem(kwargs)
+        if problem:
+            raise _server_error(problem)
         default_switch = kwargs.get("enable_thinking")
         default_word = kwargs.get("reasoning_effort")
-        if default_switch is not None and not isinstance(default_switch, bool):
-            return None  # refused at start; the format would refuse it too
-        conflict = effort_contradiction(default_switch, default_word)
-        if conflict:
-            # The start refuses such a pair (renderer.check_flags).
-            raise ApiError(
-                f"--chat-template-args: {conflict}", status=500, type="server_error"
-            )
         level = None if default_word is None else normalise_effort(default_word)
         on = default_switch is not False and (default_word is None or level is not None)
     kwargs.pop("reasoning_effort", None)

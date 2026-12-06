@@ -33,6 +33,7 @@ from mlx_beam.api.reasoning import (
     mirror_reasoning,
     normalise_effort,
     read_aliases,
+    refuse_named_twice,
     renderer_reasoning_keys,
     settle_effort_switch,
     translate_effort,
@@ -110,6 +111,9 @@ class ChatRequest:
     # server default: a format that checks the pair (Qwen4) settles them.
     asked_switch: Any = None
     asked_effort: Any = None
+    # The switch or word it sent both in chat_template_kwargs and at the top,
+    # as ((field, value), (field, value)): such a format refuses two that differ.
+    asked_twice: tuple = ()
     # The text parts of each content the parse joined, by message index: a
     # format that encodes each part apart (Qwen4) takes them as a list.
     text_parts: dict[int, list[str]] = field(default_factory=dict)
@@ -426,7 +430,24 @@ def parse_chat_request(
         thinking_requested=requested_thinking(switch, level),
         asked_switch=explicit.get("enable_thinking", aliases.get("enable_thinking")),
         asked_effort=explicit.get("reasoning_effort", aliases.get("reasoning_effort")),
+        asked_twice=_named_twice(body, explicit, aliases),
         text_parts=parts,
+    )
+
+
+def _named_twice(body: dict, explicit: dict, aliases: dict) -> tuple:
+    top_effort = (
+        "reasoning_effort"
+        if body.get("reasoning_effort") is not None
+        else "reasoning.effort"
+    )
+    return tuple(
+        ((f"chat_template_kwargs.{name}", explicit[name]), (top, aliases[name]))
+        for name, top in (
+            ("enable_thinking", "enable_thinking"),
+            ("reasoning_effort", top_effort),
+        )
+        if explicit.get(name) is not None and aliases.get(name) is not None
     )
 
 
@@ -496,6 +517,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         # On the request itself too: every later render reads the same.
         for i, texts in req.text_parts.items():
             req.messages[i]["content"] = [{"type": "text", "text": t} for t in texts]
+        refuse_named_twice(req.asked_twice)
         asked = settle_effort_switch(
             req.template_kwargs,
             req.asked_switch,
