@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from functools import partial
 
-from mlx_beam.qwen4 import vocabulary
+from mlx_beam.qwen4 import chat, vocabulary
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
 # The key the tokenizer loader takes this module's `load_wrapper` under.
@@ -92,6 +92,33 @@ class ServedTokenizer(Qwen4Tokenizer):
             reasoning_effort=reasoning_effort,
             preserve_thinking=preserve_thinking,
         )
+
+    def image_order(
+        self, conversation, preserve_thinking: bool | None = True, **kwargs
+    ) -> list[int]:
+        """Each `{"type": "image"}` part's index in `conversation`, in the
+        order `encode_with_images` writes their pads: the format puts each
+        run of tool results into the order of its calls."""
+        tagged, n = [], 0
+        for message in conversation:
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image":
+                        part = {**part, "index": n}
+                        n += 1
+                    parts.append(part)
+                message = {**message, "content": parts}
+            tagged.append(message)
+        rendered = chat.normalize_messages(tagged, preserve_thinking=preserve_thinking)
+        return [
+            part["index"]
+            for message in rendered
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") == "image"
+        ]
 
 
 def _refuse_media(conversation, allowed: tuple[str, ...], why: str) -> None:

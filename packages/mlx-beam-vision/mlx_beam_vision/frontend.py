@@ -184,8 +184,9 @@ class NativePrompt:
     """The prompt of a family whose format the engine encodes itself
     (Qwen4): the engine's encoder writes one vision-start, image-pad and
     vision-end per image part, the image processor transformers ships for
-    the checkpoint's preprocessor_config.json prepares the pixels, and each
-    pad becomes as many as the image has tokens (grid / merge^2)."""
+    the checkpoint's preprocessor_config.json prepares the pixels in the
+    order the pads are written, and each pad becomes as many as the image
+    has tokens (grid / merge^2)."""
 
     def __init__(self, tokenizer, image_processor, config: dict):
         self.tokenizer = tokenizer
@@ -205,7 +206,7 @@ class NativePrompt:
 
     def render(self, messages, images: Sequence[Image], template_kwargs: dict):
         """(ids with every pad expanded, the processor's arrays, where the
-        generation prompt begins)."""
+        generation prompt begins, the images in the order of their pads)."""
         import numpy as np
 
         # The thinking switch the engine's wrapper gives a text prompt.
@@ -218,6 +219,14 @@ class NativePrompt:
             head = self.encoder.encode_with_images(
                 messages, add_generation_prompt=False, **kwargs
             )
+            order = self.encoder.image_order(messages, **kwargs)
+        with _engine_stage("prompt's placeholders"):
+            if sorted(order) != list(range(len(images))):
+                raise RuntimeError(
+                    f"the format orders {len(order)} image parts for {len(images)} images"
+                )
+            # Tool results move into call order; each image moves with its part.
+            images = [images[i] for i in order]
         with _client_stage("processor"):
             pil = open_images(images)
             if pil:
@@ -233,7 +242,7 @@ class NativePrompt:
             grids = [tuple(int(v) for v in g) for g in processed["image_grid_thw"]]
             expanded = self.expand(ids, grids)
         # Every image is in the turns, ahead of the generation prompt.
-        return expanded, processed, len(head) + len(expanded) - len(ids)
+        return expanded, processed, len(head) + len(expanded) - len(ids), images
 
     def expand(self, ids: list[int], grids) -> list[int]:
         """Each image's one pad as its token count, in image order; the pads
@@ -345,7 +354,7 @@ class VisionFrontend:
         elif self.native is not None:
             if self.chat_template is not None:
                 raise RuntimeError("the engine's own format renders no template")
-            ids, processed, assistant_start = self.native.render(
+            ids, processed, assistant_start, images = self.native.render(
                 messages, images, kwargs
             )
         else:
