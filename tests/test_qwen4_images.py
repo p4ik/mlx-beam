@@ -268,7 +268,7 @@ def test_an_image_row_beside_a_text_row_decodes_as_each_alone():
     text = list(range(20, 45))
     want, want_lp = greedy(model, PROMPT, [s], POSITIONS, DELTA, 6)
     index = np.tile(np.arange(len(text), dtype=np.int32), (3, 1))
-    want_text, _ = greedy(model, text, [], index, 0, 6)
+    want_text, want_text_lp = greedy(model, text, [], index, 0, 6)
     with Engine(model, prefill_step_size=5, prefill_slice=5) as engine:
         streams = [
             engine.submit(
@@ -286,6 +286,7 @@ def test_an_image_row_beside_a_text_row_decodes_as_each_alone():
     assert [e.token for e in events[0]] == want
     np.testing.assert_allclose([e.logprob for e in events[0]], want_lp, atol=1e-4)
     assert [e.token for e in events[1]] == want_text
+    np.testing.assert_allclose([e.logprob for e in events[1]], want_text_lp, atol=1e-4)
 
 
 def _request(model, prompt, pos, delta, s, **kwargs):
