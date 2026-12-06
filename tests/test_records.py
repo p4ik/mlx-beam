@@ -1,0 +1,369 @@
+"""The reader of fixed-stride records in safetensors files: where a tensor
+lies comes from the header alone, records come back exactly as stored at
+any byte alignment, and every way the file can fail the index is an
+error, never other bytes."""
+
+import errno
+import json
+import os
+
+import numpy as np
+import pytest
+
+from mlx_beam.engine.records import (
+    ReadError,
+    RecordGroup,
+    RecordReader,
+    Records,
+    TensorIndex,
+)
+
+DTYPES = {np.dtype("uint8"): "U8", np.dtype("<u4"): "U32", np.dtype("<u2"): "BF16"}
+
+
+def write(path, tensors, *, header_order=None, header_pad=0):
+    """A safetensors file with the data in the order of `tensors` (name,
+    array) and the header's keys in `header_order`; the header is padded
+    to a multiple of 8 bytes plus `header_pad`."""
+    data, entries, at = [], {}, 0
+    for name, array in tensors:
+        raw = np.ascontiguousarray(array).tobytes()
+        entries[name] = {
+            "dtype": DTYPES[array.dtype],
+            "shape": list(array.shape),
+            "data_offsets": [at, at + len(raw)],
+        }
+        data.append(raw)
+        at += len(raw)
+    order = header_order or [n for n, _ in tensors]
+    header = json.dumps({n: entries[n] for n in order}).encode()
+    header += b" " * ((-len(header)) % 8 + header_pad)
+    path.write_bytes(len(header).to_bytes(8, "little") + header + b"".join(data))
+    return path
+
+
+def rows(n, width, seed, dtype="<u4"):
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 1 << 16, (n, width), dtype=np.uint64).astype(dtype)
+
+
+def table(index, names, reader=None):
+    reader = reader or RecordReader(index)
+    group = RecordGroup(tuple(index[n].records() for n in names))
+    return Records(reader, [group]), reader
+
+
+def test_where_a_tensor_lies_comes_from_its_header_not_the_key_order(tmp_path):
+    a, b, c = rows(5, 4, 1), rows(7, 2, 2), rows(3, 8, 3)
+    write(
+        tmp_path / "model.safetensors",
+        [("c", c), ("a", a), ("b", b)],
+        header_order=["b", "a", "c"],
+    )
+    index = TensorIndex(tmp_path)
+    assert list(index.tensors) == ["b", "a", "c"]
+    assert index["c"].offset < index["a"].offset < index["b"].offset
+    for name, want in (("a", a), ("b", b), ("c", c)):
+        records, _ = table(index, [name])
+        (got,), inverse = records.read(np.arange(len(want)))
+        assert np.array_equal(got.view("<u4")[inverse], want)
+
+
+@pytest.mark.parametrize("shift", [1, 2, 3])
+def test_records_at_an_offset_off_the_word_read_as_stored(tmp_path, shift):
+    codes = rows(9, 16, shift)
+    write(
+        tmp_path / "model.safetensors",
+        [("lead", np.zeros(shift, dtype=np.uint8)), ("codes", codes)],
+    )
+    index = TensorIndex(tmp_path)
+    assert index["codes"].offset % 4 == shift
+    records, _ = table(index, ["codes"])
+    (got,), inverse = records.read(np.array([8, 0, 4]))
+    assert np.array_equal(got.view("<u4")[inverse], codes[[8, 0, 4]])
+
+
+def test_a_group_spread_over_files_reads_the_same_records(tmp_path):
+    codes, scales = rows(6, 4, 4), rows(6, 2, 5, "<u2")
+    write(tmp_path / "model-00001-of-00002.safetensors", [("w", codes)])
+    write(tmp_path / "model-00002-of-00002.safetensors", [("s", scales)])
+    index = TensorIndex(tmp_path)
+    assert index["w"].path != index["s"].path
+    records, reader = table(index, ["w", "s"])
+    (w, s), inverse = records.read(np.array([5, 1]))
+    assert np.array_equal(w.view("<u4")[inverse], codes[[5, 1]])
+    assert np.array_equal(s.view("<u2")[inverse], scales[[5, 1]])
+    assert reader.open_files == 2
+
+
+def test_groups_end_to_end_read_each_row_once_and_merge_neighbours(tmp_path):
+    shards = [rows(n, 4, 10 + i) for i, n in enumerate((4, 3, 5))]
+    write(tmp_path / "model.safetensors", [(f"s{i}", s) for i, s in enumerate(shards)])
+    index = TensorIndex(tmp_path)
+    reader = RecordReader(index)
+    groups = [RecordGroup((index[f"s{i}"].records(),)) for i in range(3)]
+    records = Records(reader, groups)
+    whole = np.concatenate(shards)
+    asked = np.array([[11, 3, 4], [5, 3, 0]])
+    (got,), inverse = records.read(asked)
+    assert np.array_equal(got.view("<u4")[inverse], whole[asked.reshape(-1)])
+    # Rows 0, 3, 4-5, 11: four reads. 3 and 4 lie side by side in the file
+    # but in two groups; 4 and 5 are neighbours in one.
+    stats = records.stats
+    assert (stats.rows_asked, stats.rows_read, stats.waves) == (6, 5, 1)
+    assert stats.reads == 4 and stats.bytes_read == 5 * 16
+    (got,), _ = records.read(np.array([0, 1, 2, 3]))
+    assert records.stats.reads == 4 + 1
+
+
+def test_a_wave_reads_each_file_by_rising_offsets(tmp_path, monkeypatch):
+    """The later group and the scales lie first in their files: read in the
+    order the groups and sources are asked, the offsets would fall."""
+    w = [rows(6, 4, 21 + g) for g in range(2)]
+    s = [rows(6, 2, 23 + g, "<u2") for g in range(2)]
+    write(tmp_path / "model-00001-of-00002.safetensors", [("w1", w[1]), ("w0", w[0])])
+    write(tmp_path / "model-00002-of-00002.safetensors", [("s1", s[1]), ("s0", s[0])])
+    index = TensorIndex(tmp_path)
+    groups = [
+        RecordGroup((index[f"w{g}"].records(), index[f"s{g}"].records()))
+        for g in range(2)
+    ]
+    records = Records(RecordReader(index), groups)
+    seen = []
+    real = os.preadv
+
+    def recording(fd, buffers, offset):
+        seen.append((os.fstat(fd).st_ino, offset))
+        return real(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", recording)
+    asked = np.array([11, 0, 7, 2, 4, 9])
+    (got_w, got_s), inverse = records.read(asked)
+    assert np.array_equal(got_w.view("<u4")[inverse], np.concatenate(w)[asked])
+    assert np.array_equal(got_s.view("<u2")[inverse], np.concatenate(s)[asked])
+    by_file = {}
+    for inode, offset in seen:
+        by_file.setdefault(inode, []).append(offset)
+    assert sorted(len(o) for o in by_file.values()) == [6, 6]
+    for offsets in by_file.values():
+        assert offsets == sorted(set(offsets)), offsets
+
+
+def test_the_last_record_of_a_file_is_read(tmp_path):
+    codes = rows(4, 4, 6)
+    path = write(tmp_path / "model.safetensors", [("w", codes)])
+    index = TensorIndex(tmp_path)
+    assert index["w"].offset + index["w"].nbytes == path.stat().st_size
+    records, _ = table(index, ["w"])
+    (got,), _ = records.read(np.array([3]))
+    assert np.array_equal(got.view("<u4"), codes[3:])
+
+
+def test_a_row_past_the_end_is_an_error_and_counted(tmp_path):
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 7))])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    with pytest.raises(ReadError, match="row 4 is outside the 4 rows"):
+        records.read(np.array([1, 4]))
+    with pytest.raises(ReadError, match="row -1 is outside"):
+        records.read(np.array([-1]))
+    assert records.stats.read_errors == 2 and records.stats.waves == 0
+    source = records.groups[0].sources[0]
+    out = np.empty((1, source.stride), dtype=np.uint8)
+    with pytest.raises(ReadError, match="not all within the 4"):
+        reader.read([(source, np.array([4]), out)])
+
+
+def test_a_short_read_is_an_error(tmp_path, monkeypatch):
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 8))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    real = os.preadv
+    monkeypatch.setattr(os, "preadv", lambda fd, b, off: real(fd, b, off) - 1)
+    with pytest.raises(ReadError, match="short read at .*, 15 of 16 bytes"):
+        records.read(np.array([2]))
+    assert records.stats.read_errors == 1
+
+
+def test_an_io_error_is_a_read_error(tmp_path, monkeypatch):
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 9))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+
+    def failing(fd, buffers, offset):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "preadv", failing)
+    with pytest.raises(ReadError, match="read at .* failed"):
+        records.read(np.array([0]))
+    assert records.stats.read_errors == 1
+
+
+@pytest.mark.parametrize("change", ["shorter", "longer"])
+def test_a_file_that_changed_its_size_is_an_error(tmp_path, change):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 10))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    records.read(np.array([0]))
+    size = path.stat().st_size
+    if change == "shorter":
+        os.truncate(path, size - 8)
+    else:
+        with path.open("ab") as f:
+            f.write(b"\0" * 8)
+    with pytest.raises(ReadError, match="changed its size"):
+        records.read(np.array([0]))
+    assert records.stats.read_errors == 1
+
+
+@pytest.mark.parametrize(
+    "first_read, said",
+    [
+        (False, "not the file the index read"),
+        (True, "was modified since the index read it"),
+    ],
+    ids=["before the first read", "after it"],
+)
+def test_a_file_rewritten_in_place_is_an_error(tmp_path, first_read, said):
+    codes = rows(4, 4, 19)
+    path = write(tmp_path / "model.safetensors", [("w", codes)])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    if first_read:
+        records.read(np.array([0]))
+    stamp = path.stat()
+    with path.open("r+b") as f:
+        f.seek(-16, os.SEEK_END)
+        f.write(rows(1, 4, 20).tobytes())
+    # Stamped a second later: some file systems keep coarse clock ticks.
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+    assert path.stat().st_size == stamp.st_size
+    with pytest.raises(ReadError, match=said):
+        records.read(np.array([3]))
+    assert records.stats.read_errors == 1
+
+
+def test_a_file_changed_before_a_wave_is_not_read(tmp_path, monkeypatch):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 22))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    records.read(np.array([0]))
+    stamp = path.stat()
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+    offsets = []
+    real = os.preadv
+    monkeypatch.setattr(
+        os, "preadv", lambda fd, b, off: offsets.append(off) or real(fd, b, off)
+    )
+    with pytest.raises(ReadError, match="was modified since the index read it"):
+        records.read(np.array([1, 3]))
+    assert offsets == [] and records.stats.read_errors == 1
+
+
+@pytest.mark.parametrize("first_read", [False, True], ids=["at the open", "in a wave"])
+def test_a_file_that_cannot_be_statted_is_a_read_error(
+    tmp_path, monkeypatch, first_read
+):
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 23))])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    if first_read:
+        records.read(np.array([0]))
+    asked = []
+
+    def failing(fd):
+        asked.append(fd)
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fstat", failing)
+        with pytest.raises((ReadError, OSError)) as raised:
+            records.read(np.array([1]))
+    assert type(raised.value) is ReadError, raised.value
+    assert records.stats.read_errors == 1
+    # A descriptor opened for the check goes back at once, one opened
+    # before it with the others.
+    assert reader.open_files == (1 if first_read else 0)
+    reader.close()
+    with pytest.raises(OSError):
+        os.fstat(asked[0])
+
+
+def test_a_file_written_during_a_wave_is_an_error(tmp_path, monkeypatch):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 21))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    stamp = path.stat()
+    real = os.preadv
+
+    def writing(fd, buffers, offset):
+        got = real(fd, buffers, offset)
+        with path.open("r+b") as f:
+            f.seek(-16, os.SEEK_END)
+            f.write(bytes(16))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+        return got
+
+    monkeypatch.setattr(os, "preadv", writing)
+    with pytest.raises(ReadError, match="was modified since the index read it"):
+        records.read(np.array([0, 3]))
+    assert records.stats.read_errors == 1
+
+
+def test_a_file_replaced_after_the_index_is_refused(tmp_path):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 11))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    write(tmp_path / "other.safetensors", [("w", rows(4, 4, 12))])
+    os.replace(tmp_path / "other.safetensors", path)
+    with pytest.raises(ReadError, match="not the file the index read"):
+        records.read(np.array([0]))
+
+
+def test_a_file_replaced_once_open_is_still_read_as_indexed(tmp_path):
+    """The open descriptor keeps the file the index read; a new file under
+    its name is checked when the descriptors are opened again."""
+    codes = rows(4, 4, 11)
+    path = write(tmp_path / "model.safetensors", [("w", codes)])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    records.read(np.array([0]))
+    write(tmp_path / "other.safetensors", [("w", rows(4, 4, 12))])
+    os.replace(tmp_path / "other.safetensors", path)
+    (got,), _ = records.read(np.array([2]))
+    assert np.array_equal(got.view("<u4"), codes[2:3])
+    reader.close()
+    with pytest.raises(ReadError, match="not the file the index read"):
+        records.read(np.array([2]))
+
+
+def test_a_header_the_index_cannot_trust_is_refused(tmp_path):
+    write(tmp_path / "model-00001-of-00002.safetensors", [("w", rows(2, 4, 13))])
+    write(tmp_path / "model-00002-of-00002.safetensors", [("w", rows(2, 4, 14))])
+    with pytest.raises(ValueError, match="w is in model-00001.* and in model-00002"):
+        TensorIndex(tmp_path)
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    path = write(bad / "model.safetensors", [("w", rows(2, 4, 15))])
+    os.truncate(path, path.stat().st_size - 1)
+    with pytest.raises(ValueError, match="runs past the end of the file"):
+        TensorIndex(bad)
+
+
+def test_a_stacked_expert_tensor_reads_as_one_record_per_expert(tmp_path):
+    experts = rows(6 * 5, 8, 16).reshape(6, 5, 8)
+    scales = rows(6 * 5, 2, 17, "<u2").reshape(6, 5, 2)
+    write(tmp_path / "model.safetensors", [("gate", experts), ("scales", scales)])
+    index = TensorIndex(tmp_path)
+    source = index["gate"].records()
+    assert (source.count, source.stride) == (6, 5 * 8 * 4)
+    records, _ = table(index, ["gate", "scales"])
+    (w, s), inverse = records.read(np.array([4, 1, 4]))
+    assert np.array_equal(w.view("<u4").reshape(-1, 5, 8)[inverse], experts[[4, 1, 4]])
+    assert np.array_equal(s.view("<u2").reshape(-1, 5, 2)[inverse], scales[[4, 1, 4]])
+
+
+def test_close_gives_the_descriptors_back_and_a_read_opens_them_again(tmp_path):
+    codes = rows(4, 4, 18)
+    write(tmp_path / "model.safetensors", [("w", codes)])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    records.read(np.array([1]))
+    (fd,) = reader._fds.values()
+    os.fstat(fd)
+    reader.close()
+    assert reader.open_files == 0
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    (got,), _ = records.read(np.array([1]))
+    assert np.array_equal(got.view("<u4"), codes[1:2]) and reader.open_files == 1
+    reader.close()

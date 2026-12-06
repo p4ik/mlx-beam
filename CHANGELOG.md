@@ -87,6 +87,24 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     says it, with `mlx-beam[vision]` installed or not; neither the
     checkpoint's processor nor its tokenizer is loaded.
     `--prompt-cache-dir` writes nothing of this model.
+  - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
+    files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
+    reads the rows of its tokens in one pass, from the row shards the
+    conversions store or from one table per head, and dequantizes them as
+    the table in memory does, with the same bits on Metal and on the CPU.
+    The page cache is the only cache. A checkpoint of another family
+    (refused before its weights are fetched), a model without such a
+    table, a table that is not affine-packed in whole groups per row, a
+    table scale other than 1.0, a quantization map that disagrees with the
+    tensors, row shards of unequal length, a table in two layouts or one
+    part of it under two names, or an array of the table still reachable
+    from the model after the swap stops the start. A read error (a short
+    read, an I/O error, a failed `fstat`, or a file whose size or
+    modification time changed since it was indexed) stops the engine, and
+    every running request gets it. `/health.streamed.ngram_table` reports
+    the layout, the rows and bytes left on disk, the arrays the streamed
+    embedding holds (the hash's constants alone), and the passes, rows,
+    reads, bytes and read errors so far.
   - Checked on tiny random-weight models and a small vocabulary in the
     checkpoint's file formats.
 - `/health.prompt_cache.persistent.unsupported_classes` names the cache
@@ -386,6 +404,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the switch that was off, or beside the request's own
   `enable_thinking: true`. They are dropped now, as
   `/v1/chat/completions` drops them.
+- A start from a repository id resolved it twice: the prompt format was
+  chosen from the files of one resolution, the weights and the tokenizer
+  were loaded from another, so a repository updated during the start
+  could be served with a format chosen for another revision. The prompt
+  format, the weights, the tokenizer and every file the start reads after
+  the flag checks now come from one resolution.
 
 ## [0.1.0a12] - 2026-11-05
 
