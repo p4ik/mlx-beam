@@ -24,7 +24,7 @@ from mlx_beam_vision._vendor import mlx_vlm as vendored
 from mlx_beam_vision.families import qwen3_vl
 from mlx_beam_vision.frontend import load_image_processor
 
-from mlx_beam import modalities, renderer
+from mlx_beam import cli, modalities, renderer
 from mlx_beam._vendor.mlx_lm import tokenizer_utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam.api import chat
@@ -225,6 +225,8 @@ def test_the_native_path_loads_nothing_of_the_checkpoint_s_code(
     assert d["vendored"] == {"mlx_vlm": vendored.UPSTREAM_COMMIT}
     assert d["tower"]["loaded_from"] == ["model.safetensors"]
     assert "refused" not in d
+    # The prompt cache's key reads the image settings of this processor.
+    assert len(cli._settings_digest(front)) == 64
 
 
 def test_the_prompt_holds_one_triple_per_image_expanded_to_its_grid(front, tok):
