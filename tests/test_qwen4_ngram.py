@@ -577,10 +577,11 @@ def test_a_repo_id_is_resolved_once_for_the_whole_start(tmp_path, monkeypatch):
     # A load from a snapshot without the weights fails; the folders say which.
     with pytest.raises((Past, FileNotFoundError)) as ended:
         cli.main([*argv, "--stream-ngram-table"])
-    (full,) = [s for s, asked in snapshots if asked == utils.DEFAULT_ALLOW_PATTERNS]
-    assert [(name, path.name) for name, path in used] == [
-        (name, full.name) for name in ("render", "load", "stream")
+    asked = {s.name: patterns for s, patterns in snapshots}
+    assert [(name, asked[path.name]) for name, path in used] == [
+        (name, utils.DEFAULT_ALLOW_PATTERNS) for name in ("render", "load", "stream")
     ]
+    assert len({path for _, path in used}) == 1, [(n, p.name) for n, p in used]
     assert ended.type is Past
 
 
