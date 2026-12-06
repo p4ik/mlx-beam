@@ -133,6 +133,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   renderer read the arguments as JSON text, and the API hands them over
   as an object. It takes both, and it ignores a `chat_template_kwargs`
   name it does not know, where it refused the request.
+- Gemma 4's encoder-free models (12B and up) did not see their images
+  since 0.1.0a10: the patch embedder's features were handed to the text model as they
+  were, and that model multiplies every input embedding by sqrt(hidden),
+  so the image tokens entered the trunk about sixty times louder than in
+  the reference implementation and the model answered as if no image
+  were there. The features now go in divided by that scale, as the
+  E-series tower's already do.
 
 ## [0.1.0a12] - 2026-11-05
 

@@ -1132,10 +1132,11 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
     """The encoder-free family on a tiny config: the embedder against a
     numpy reading of transformers' Gemma4UnifiedVisionEmbedder (patch
     norms, the factorized position embedding summed per axis, the
-    scaleless RMSNorm before the projection), padded patches dropped per
-    image; both checkpoint layouts load, mlx-vlm's with the projection
-    quantized as the 8-bit conversions ship it; the frontend's spans are
-    blocks and the family asks the trunk for the block mask."""
+    scaleless RMSNorm before the projection), the features being that
+    result divided by sqrt(hidden), which the text model multiplies back,
+    padded patches dropped per image; both checkpoint layouts load, mlx-vlm's with the
+    projection quantized as the 8-bit conversions ship it; the frontend's
+    spans are blocks and the family asks the trunk for the block mask."""
     import mlx.nn as nn
     from mlx.utils import tree_flatten
     from mlx_beam_vision.families import gemma4_unified
@@ -1195,7 +1196,9 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
         )
         h = ln(h, e["pos_norm.weight"], e["pos_norm.bias"])
         h = h / np.sqrt((h**2).mean(-1, keepdims=True) + 1e-6)
-        assert np.allclose(np.asarray(enc.features), h @ proj.T, atol=1e-4)
+        assert np.allclose(
+            np.asarray(enc.features) * np.sqrt(text_hidden), h @ proj.T, atol=1e-4
+        )
 
     # Both layouts; the mlx-vlm one with the projection quantized.
     embedder = dict(tree_flatten(t.embedder.parameters()))
@@ -1229,7 +1232,8 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
         )
         assert loaded.quantized == (name == "mlx-vlm")
         got = loaded.encode(mx.array(pv), mx.array(pos))
-        tol = 1e-5 if name == "hf" else 0.3  # the 8-bit projection
+        # The 8-bit projection is 0.011 off, a 4-bit one 0.11 (2026-12-06, M4 Pro).
+        tol = 1e-5 if name == "hf" else 0.3 / np.sqrt(text_hidden)
         for a, b in zip(got, want, strict=True):
             assert np.allclose(np.asarray(a.features), b, atol=tol)
 
@@ -1268,6 +1272,72 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
     assert provider.needs(config) == ("input_embeddings", "block_mask")
 
 
+def test_gemma4_unified_features_enter_the_trunk_at_the_reference_scale():
+    """What the first layer of the text model gets at an image position
+    is the projection as transformers scatters it: the embeddings built as
+    the prefill builds them, on a tiny Gemma 4 text model without
+    per-layer inputs."""
+    from mlx.utils import tree_flatten
+    from mlx_beam_vision.families import gemma4_unified
+
+    from mlx_beam._vendor.mlx_lm.models import gemma4_text
+    from mlx_beam.engine.proposer import trunk
+
+    core = importlib.import_module("tests.test_engine")
+    model = core._tiny(
+        gemma4_text,
+        **dict(
+            core.GEMMA4_SHARED,
+            hidden_size_per_layer_input=0,
+            use_bidirectional_attention="vision",
+        ),
+    )
+    patch, mm, text_hidden = 4, 32, model.args.hidden_size
+    config = {
+        "model_type": "gemma4_unified",
+        "image_token_id": 62,
+        "vision_config": {
+            "model_patch_size": patch,
+            "mm_embed_dim": mm,
+            "mm_posemb_size": 8,
+            "output_proj_dims": mm,
+            "rms_norm_eps": 1e-6,
+        },
+        "text_config": {"hidden_size": text_hidden},
+    }
+    mx.random.seed(3)
+    t = gemma4_unified.Tower(config, None, dtype=mx.float32)
+    for module in (t.embedder, t.projection):
+        module.load_weights(
+            [
+                (k, mx.random.normal(v.shape) * 0.5)
+                for k, v in tree_flatten(module.parameters())
+            ]
+        )
+    mx.eval(t.embedder.parameters(), t.projection.parameters())
+    rs = np.random.RandomState(0)
+    pv = mx.array(rs.randn(1, 6, patch * patch * 3).astype(np.float32))
+    pos = mx.array([[[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]]])
+
+    inner, _, embed = trunk(model)
+    ids = [2, 6, 3, 61, 62, 62, 62, 62, 62, 62, 60, 7]
+    h = embed(mx.array([ids]))
+    h[0, 4:10, :] = t.encode(pv, pos)[0].features.astype(h.dtype)
+    first, seen = inner.layers[0], []
+
+    def recording(x, *args, **kwargs):
+        seen.append(x)
+        return first(x, *args, **kwargs)
+
+    recording.layer_type = first.layer_type
+    inner.layers[0] = recording
+    inner(mx.array([ids]), input_embeddings=h)
+    want = t.projection(t.embedder(pv, pos))[0, :6]
+    assert mx.allclose(seen[0][0, 4:10], want, atol=1e-3)
+    # Family and text model form the scale from the same config value.
+    assert t.embed_scale == inner.embed_scale
+
+
 def test_gemma4_family_pools_and_projects_per_image():
     from mlx_beam_vision.families import gemma4
 
@@ -1297,6 +1367,12 @@ def test_gemma4_family_pools_and_projects_per_image():
     small = mx.array(np.random.RandomState(1).randn(3, 48, 96).astype(np.float32))
     encoded = t.encode([big, small], None)
     assert [e.features.shape for e in encoded] == [(4, 32), (2, 32)]
+    # The E-series holds the same contract: divided by sqrt(hidden).
+    assert mx.allclose(
+        encoded[0].features * t.embed_scale,
+        t.embedder(t.model(big[None], None)[0]),
+        atol=1e-3,
+    )
     assert provider.family_for(config) == "gemma4"
     # As transformers' Gemma 4 processor hands them: patchified and padded
     # to one length, with `image_position_ids` (-1 on the padding rows).

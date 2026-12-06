@@ -5,7 +5,9 @@ checkpoint's processor cuts an image into 48-pixel patches with their
 LayerNorm, then a scaleless RMSNorm and a Linear - transformers'
 Gemma4UnifiedVisionEmbedder), and the text model lets an image's tokens
 attend to each other both ways in its sliding layers: every span is a
-block, and the engine hands the trunk the block ids.
+block, and the engine hands the trunk the block ids. The features are
+handed to the text model divided by sqrt(hidden), which that model
+multiplies back - as the E-series tower's features are.
 """
 
 from __future__ import annotations
@@ -78,11 +80,15 @@ class Tower:
             self.mm_dim,
             int(vc.get("mm_posemb_size", 1120)),
         )
+        text_hidden = int(text.get("hidden_size", 3840))
         self.projection = Projection(
             int(vc.get("output_proj_dims", self.mm_dim)),
-            int(text.get("hidden_size", 3840)),
+            text_hidden,
             float(vc.get("rms_norm_eps", 1e-6)),
         )
+        # mlx-lm's text model multiplies every input embedding by
+        # sqrt(hidden); the reference scatters the projection as it is.
+        self.embed_scale = text_hidden**0.5
         self.dtype = dtype
         self.loaded_from: list[str] = []
         self.quantized = False
@@ -122,6 +128,8 @@ class Tower:
         features = self.projection(
             self.embedder(pixel_values.astype(self.dtype), positions)
         )
+        # Divided in float32 and cast back, as the E-series tower does.
+        features = (features.astype(mx.float32) / self.embed_scale).astype(self.dtype)
         out = []
         for i in range(features.shape[0]):
             keep = positions[i, :, 0] != -1
