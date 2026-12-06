@@ -309,8 +309,14 @@ def _download(
         # pass fetches exactly those (VENDORED.md, sidecar download).
         extra = package_files(model_path)
         if extra:
+            # A branch can move: get the sidecars from the commit of the weights.
+            pinned = model_path.parent.name == "snapshots" and re.fullmatch(
+                r"[0-9a-f]{40}", model_path.name
+            )
             snapshot_download(
-                path_or_hf_repo, revision=revision, allow_patterns=extra
+                path_or_hf_repo,
+                revision=model_path.name if pinned else revision,
+                allow_patterns=extra,
             )
 
     return model_path
