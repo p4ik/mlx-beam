@@ -39,7 +39,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   only at two rows, where its width check held too (a wider batch decodes
   plainly, with the reason in `/health`).
 - Qwen4 MoE checkpoints (`model_type` `qwen4_moe`, for example
-  Qwen4-35B-A3B and its MLX conversions) are served as text.
+  Qwen4-35B-A3B and its MLX conversions) are served, text and, with
+  `mlx-beam[vision]`, images.
   - The family ships its tokenizer and its prompt format as Python inside
     the checkpoint. mlx-beam never runs that code, with
     `--trust-remote-code` neither (the flag is reported as without effect):
@@ -81,11 +82,24 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     names a parameter twice goes back as text (the family's parser keeps
     the last value). An answer that ends at either of the two stop ids is
     complete.
+  - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
+    format writes one vision-start, image-pad and vision-end per image
+    part, and the pad grows to the image's token count; the pixels come
+    from the image processor transformers ships for the checkpoint's
+    `preprocessor_config.json` (Qwen2-VL's). The processor code the
+    checkpoint ships is never loaded, with `--trust-remote-code` neither.
+    Every token rotates at its time, height and width position (MRoPE) in
+    the attention, in the sparse indexer's query and in its key blocks,
+    each block at the position of its first token; the n-gram embedding
+    reads the image placeholder's own id there, as the reference does.
+    Video and audio parts are a 400. `/health.vision` names the tower
+    family `qwen3_vl`, `positions: mrope`, the vendored commit and the
+    processor (`source: transformers`, its class and backend). A prompt
+    built outside the chat API whose image ends fewer than four tokens
+    before its end is refused: the decode reads those tokens at their
+    index plus the delta.
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
-    and `--draft-model bundled` (the head's form is not built). An image
-    is a 400 that names the family's reason, and `/health.vision.refused`
-    says it, with `mlx-beam[vision]` installed or not; neither the
-    checkpoint's processor nor its tokenizer is loaded.
+    and `--draft-model bundled` (the head's form is not built).
     `--prompt-cache-dir` writes nothing of this model.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
