@@ -58,6 +58,13 @@ class ReasoningLimits:
     # Frame family: whether the head written so far can still be an opener
     # (` to` followed by `=`); None never aborts a head.
     head_may_open: Callable[[tuple[int, ...]], bool] | None = None
+    # The tool-call opener as ids, when the automaton leaves a block at it
+    # (tools on offer, a family with a marker of its own); the block ends
+    # there for the budget too.
+    tool_start: tuple[int, ...] = ()
+    # The label the prompt holds after the opener, when it ends inside one
+    # the budget reads; the budget starts in that head and pays nothing for it.
+    head: tuple[int, ...] | None = None
 
 
 def budget(
@@ -109,6 +116,31 @@ def close_tail(limits: ReasoningLimits) -> int:
     """Tokens the forced close spends after the block: the marker's last
     token and what follows it. The answer's reserve begins after them."""
     return len(limits.close) - close_counted(limits)
+
+
+def close_cost(limits: ReasoningLimits) -> int:
+    """Tokens that close a block the prompt opened, at the least: the
+    close, and before it the label's end when the prompt stops in the head."""
+    head_end = len(limits.label_end) if limits.head is not None else 0
+    return head_end + len(limits.close)
+
+
+def _means_reasoning(limits: ReasoningLimits, label: tuple[int, ...]) -> bool:
+    verdict = limits.label_means_reasoning
+    if verdict is not None:
+        return verdict(label)
+    return label in limits.labels
+
+
+def opens_block(limits: ReasoningLimits) -> bool:
+    """The prompt leaves a think block to close: it ends inside one, or
+    inside a head that means reasoning as far as the prompt wrote it. A
+    head that is the answer's or a tool's has nothing to close."""
+    if not limits.seeded:
+        return False
+    if limits.head is None or not limits.label_end:
+        return True
+    return _means_reasoning(limits, limits.head)
 
 
 class _Matcher:
@@ -164,8 +196,13 @@ class ThinkingBudget:
         self._state = "reasoning" if limits.seeded else "normal"
         self._start = _Matcher(limits.start)
         self._end = _Matcher(limits.end)
+        self._tool = _Matcher(limits.tool_start)
         self._label_end = _Matcher(limits.label_end)
         self._label: list[int] = []
+        # A head the prompt began: what of it the prompt wrote (not counted),
+        # and that no mask could keep it out.
+        self._head_paid = 0
+        self._seeded_head = False
         # A frame family: the window in which the opener is the frame's -
         # open at the frame, shut by the first token that is no opener.
         self._frame = _Matcher(limits.frame)
@@ -207,12 +244,25 @@ class ThinkingBudget:
         self._free = 0
         # Lazy scalar: the model began the close itself on the free token.
         self._closed = None
+        # The tool opener's last token when the free token may complete it
+        # (-1: it cannot), and the lazy scalar that it did, set at arming.
+        self._tool_guard = -1
+        self._called = None
         self._close_counted = close_counted(limits)
         # What a block costs before its first free token: the opener when
         # it counts, and for a labelled family the shortest head with its
         # end - Harmony's header is three counted tokens, Muse's two, the
         # channel's one (observe books them together).
         self._opener_cost = 1 if limits.opener_counted else 0
+        if limits.seeded and limits.head is not None and limits.label_end:
+            # The prompt ends inside a head: read on from there, as the
+            # assembler does, and judge the head at its end.
+            self._state = "label"
+            self._label = list(limits.head)
+            for token in limits.head:
+                self._label_end.feed(token)
+            self._head_paid = self._opener_cost + len(limits.head)
+            self._seeded_head = True
         self._entry = self._opener_cost
         if limits.labels:
             self._entry += len(limits.labels[0]) + len(limits.label_end)
@@ -240,12 +290,15 @@ class ThinkingBudget:
         limit = limits.max_tokens
         if limit is None:
             return
-        if limits.seeded and limit <= self._close_counted + 1:
-            # Below this the observe-and-arm path cannot land exactly; force
-            # from the first token instead and stay under the budget.
-            self._arm(free=0)
-        elif not limits.seeded:
-            self._gate_opener()
+        if self._state == "reasoning":
+            if limit <= self._close_counted + 1:
+                # Below this the observe-and-arm path cannot land exactly;
+                # force from the first token instead and stay under the budget.
+                self._arm(free=0)
+            return
+        self._gate_opener()
+        if self._state == "label":
+            self._close_on_end = self._header_overruns()
 
     # -- the generator's side -----------------------------------------------
 
@@ -261,6 +314,7 @@ class ThinkingBudget:
         if self._pos < len(self._queue):
             k = self._pos
             self._pos += 1
+            unforced = logits
             forced = self._forced(self._queue[k], vocab, logits.dtype)
             if self._closed is None:
                 self._closed = context[-1] == self._guard
@@ -270,6 +324,12 @@ class ThinkingBudget:
                 logits = mx.where(self._closed, other, forced)
             else:
                 logits = mx.where(self._closed, logits, forced)
+            if self._tool_guard >= 0:
+                # The free token opened a tool call: observe leaves the
+                # block one step later, until then nothing is forced.
+                if self._called is None:
+                    self._called = context[-1] == self._tool_guard
+                logits = mx.where(self._called, unforced, logits)
             logits = mx.broadcast_to(logits, shape)
         return logits
 
@@ -330,6 +390,7 @@ class ThinkingBudget:
         elif self._state == "reasoning":
             if self._end.feed(token):
                 self._state = "normal"
+                self._tool = _Matcher(self.limits.tool_start)
                 if self._armed_at is not None:
                     # Before this count the close came from the model itself
                     # (finished by the force, at most); from it on it was forced.
@@ -345,6 +406,8 @@ class ThinkingBudget:
                         self._closing = tail
                     else:
                         self._disarm()
+            elif self._tool.feed(token):
+                self._leave_block()
             else:
                 self._count(1)
                 self._gate_opener()
@@ -405,10 +468,12 @@ class ThinkingBudget:
         self._close_on_end = False
         if self._means_reasoning(label):
             self._state = "reasoning"
-            cost = self._opener_cost + len(self._label)
-            if not self.limits.mask_opener and self._overflows(cost):
-                # Only the head says whether it is reasoning, and it does
-                # not fit what is left: closed at once, counted nothing.
+            cost = self._opener_cost + len(self._label) - self._head_paid
+            unmasked = not self.limits.mask_opener or self._seeded_head
+            if unmasked and self._overflows(cost):
+                # Only the head says whether it is reasoning (or the prompt
+                # began it), and it does not fit what is left: closed at
+                # once, counted nothing.
                 self._suppressed = self.last_suppressed = True
             self._count(cost)
             if fired:
@@ -424,6 +489,17 @@ class ThinkingBudget:
             self._state = "normal"
         self._label = []
         self._window = False
+        self._head_paid = 0
+        self._seeded_head = False
+
+    def _leave_block(self) -> None:
+        """The tool opener ends the block, as the automaton routes it:
+        nothing is forced inside a call, the opener's last token and the
+        call count for nothing."""
+        self._state = "normal"
+        self._end = _Matcher(self.limits.end)
+        if self._armed_at is not None:
+            self._disarm()
 
     def _head_aborts(self) -> bool:
         verdict = self.limits.head_may_open
@@ -435,6 +511,8 @@ class ThinkingBudget:
         self._label_end = _Matcher(self.limits.label_end)
         self._close_on_end = False
         self._window = False
+        self._head_paid = 0
+        self._seeded_head = False
 
     def _count(self, n: int) -> None:
         """`n` tokens of a block seen: the progress always, the published
@@ -473,13 +551,11 @@ class ThinkingBudget:
         if not so_far or not self._means_reasoning(so_far):
             return False
         cost = self._opener_cost + len(so_far) + len(self.limits.label_end)
+        cost -= self._head_paid
         return self.reasoning_tokens + cost > limit - 1 - self._close_counted
 
     def _means_reasoning(self, label: tuple[int, ...]) -> bool:
-        verdict = self.limits.label_means_reasoning
-        if verdict is not None:
-            return verdict(label)
-        return label in self.limits.labels
+        return _means_reasoning(self.limits, label)
 
     @property
     def in_reasoning(self) -> bool:
@@ -547,6 +623,11 @@ class ThinkingBudget:
         done = self._end.matched if free else 0
         self._guard = end[done] if done < len(end) else -1
         self._cont = tuple(end[done + 1 :])
+        # The same for the tool opener, whose last token the free one may be.
+        tool = self.limits.tool_start
+        last = bool(free and tool) and self._tool.matched == len(tool) - 1
+        self._tool_guard = tool[-1] if last else -1
+        self._called = None
 
     def _disarm(self) -> None:
         self._queue = ()

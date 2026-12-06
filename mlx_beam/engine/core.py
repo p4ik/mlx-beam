@@ -57,8 +57,9 @@ from mlx_beam.engine.thinking import (
     ContextTooLong,
     ThinkingBudget,
     budget,
-    close_counted,
+    close_cost,
     close_tail,
+    opens_block,
 )
 from mlx_beam.engine.valve import PrefillValve
 
@@ -469,16 +470,16 @@ class Engine:
             )
         if (
             limits is not None
-            and limits.seeded
+            and opens_block(limits)
             and reasoning_cap is not None
-            and reasoning_cap <= close_counted(limits)
-            and completion_cap - len(limits.close) < request.min_response_tokens
+            and reasoning_cap <= close_cost(limits) - close_tail(limits)
+            and completion_cap - close_cost(limits) < request.min_response_tokens
         ):
-            # The block is open already and closing it costs the whole close
-            # whatever the cap says; the answer's reserve cannot be kept.
+            # The block is open already: closing it costs the close and a
+            # head's end whatever the cap says, and the reserve cannot be kept.
             raise ContextTooLong(
                 f"the prompt opens a think block; closing it takes "
-                f"{len(limits.close)} of the {completion_cap} completion tokens, "
+                f"{close_cost(limits)} of the {completion_cap} completion tokens, "
                 f"below the {request.min_response_tokens} the answer reserves"
             )
         return completion_cap, reasoning_cap

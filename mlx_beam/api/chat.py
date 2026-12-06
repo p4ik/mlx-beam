@@ -47,7 +47,13 @@ from mlx_beam.api.text import (
     xtc_special_ids,
 )
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
-from mlx_beam.engine.thinking import ReasoningLimits, budget, close_tail
+from mlx_beam.engine.thinking import (
+    ReasoningLimits,
+    budget,
+    close_cost,
+    close_tail,
+    opens_block,
+)
 from mlx_beam.modalities import Image
 from mlx_beam.renderer import is_mistral_common, mistral_tool_call_ids
 
@@ -719,7 +725,9 @@ def to_generation_request(
     completion_cap, reasoning_cap = budget(
         max_context, len(prompt), req.max_tokens, min_response
     )
-    markers = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
+    markers = reasoning_limits(
+        tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
+    )
     if reasoning_cap is not None and markers is not None:
         reasoning_cap = max(0, reasoning_cap - close_tail(markers))
     bounded = [v for v in (max_reasoning, reasoning_cap) if v is not None]
@@ -748,12 +756,18 @@ def to_generation_request(
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
             )
-        markers = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
+        markers = reasoning_limits(
+            tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
+        )
         limits = markers
-        if limits is not None and limits.seeded and len(limits.close) >= completion_cap:
+        if (
+            limits is not None
+            and opens_block(limits)
+            and close_cost(limits) >= completion_cap
+        ):
             raise ApiError(
                 "the prompt opens a think block the template cannot switch off; "
-                f"closing it takes {len(limits.close)} tokens, the request leaves "
+                f"closing it takes {close_cost(limits)} tokens, the request leaves "
                 f"{completion_cap} for the answer",
                 code="context_length_exceeded",
             )
@@ -786,9 +800,10 @@ def to_generation_request(
 
 
 def reasoning_limits(
-    tokenizer, prompt: list[int], max_tokens: int | None
+    tokenizer, prompt: list[int], max_tokens: int | None, tools: bool = False
 ) -> ReasoningLimits | None:
-    """The think markers as ids and the budget; None for a model without."""
+    """The think markers as ids and the budget; None for a model without.
+    `tools`: the request offers tools, as the text assembler is told."""
     if not getattr(tokenizer, "has_thinking", False):
         return None
     start = tuple(getattr(tokenizer, "think_start_tokens", None) or ())
@@ -860,12 +875,28 @@ def reasoning_limits(
 
     else:
         label_end = ()
+    state, _ = initial_state(tokenizer, prompt)
+    prompt_head: tuple[int, ...] | None = None
+    if state == "label" and label_end:
+        # The prompt ends inside a head the budget reads: what it holds of
+        # the head after the opener, for the budget to start there.
+        opened = tokenizer.rfind_think_start(prompt)
+        prompt_head = tuple(prompt[opened + len(start) :])
+    tool_start: tuple[int, ...] = ()
+    if (
+        tools
+        and getattr(tokenizer, "has_tool_calling", False)
+        and not getattr(tokenizer, "tool_call_via_label", False)
+    ):
+        # The condition under which the text automaton leaves a block at
+        # the tool opener (make_state_machine).
+        tool_start = tuple(getattr(tokenizer, "tool_call_start_tokens", None) or ())
 
     return ReasoningLimits(
         start=start,
         end=end,
         close=close,
-        seeded=initial_state(tokenizer, prompt)[0] in ("reasoning", "label"),
+        seeded=state in ("reasoning", "label"),
         max_tokens=max_tokens,
         labels=labels,
         label_end=label_end,
@@ -878,6 +909,8 @@ def reasoning_limits(
         at_frame=at_frame,
         opener_counted=opener_counted,
         head_may_open=head_may_open,
+        tool_start=tool_start,
+        head=prompt_head,
     )
 
 

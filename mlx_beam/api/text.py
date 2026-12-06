@@ -221,6 +221,12 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             (tokenizer.think_start, "reasoning")
         )
         transitions["reasoning"] = [(tokenizer.think_end, "normal")]
+        if tokenizer.think_end not in (
+            getattr(tokenizer, "structural_markers", None) or ()
+        ):
+            # An end marker outside a block (after a tool call that ended
+            # the block, or without an opener) is cut like a stray marker.
+            transitions["normal"].append((tokenizer.think_end, "normal"))
     if tools and getattr(tokenizer, "has_tool_calling", False):
         if not via_label:
             transitions.setdefault("normal", []).append(
@@ -228,6 +234,11 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             )
             if thinking:
                 transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
+            if thinking and label_end:
+                # A call ends the block from the label too (Gemma 4's channel):
+                # true while every family whose label the budget reads calls
+                # through the label.
+                transitions["label"].append((tokenizer.tool_call_start, "tool"))
         transitions["tool"] = (
             [(tokenizer.tool_call_end, "normal")] if tokenizer.tool_call_end else []
         )
@@ -457,12 +468,25 @@ class TextAssembler:
         self._think_start = getattr(tokenizer, "think_start", None) or ""
         self._think_end = getattr(tokenizer, "think_end", None) or ""
         self._label_end = getattr(tokenizer, "think_label_end", None) or ""
+        # A family whose opener is plain text at the frame (` to=`): text
+        # there shuts the opener's window, as the budget reads it.
+        self._frame_window = bool(
+            getattr(tokenizer, "frame_start", None)
+            and self._think_start
+            and not self._think_start.startswith("<")
+        )
         # The opener's label so far, until its line end shows up.
         self._label = seeded[len(self._think_start) :] if start == "label" else ""
         # A think block the template opened: with routing off the client
         # sees its opener once, up front - not for a raw prompt the client
         # wrote itself (completions), where the opener is already theirs.
         self._lead = seeded if lead and not route_thinking else ""
+        # Routing off: the content holds an opener that no end marker closed
+        # yet. A structural end marker ends the message and is never shown.
+        self._opener_shown = False
+        self._stray_end = self._think_end not in (
+            getattr(tokenizer, "structural_markers", None) or ()
+        )
         self._tool_text = ""
         # (text, closed): a block still open when the stream ended was cut.
         self._pending_tools: list[tuple[str, bool, str | None]] = []
@@ -560,6 +584,10 @@ class TextAssembler:
         # marker of the automaton's, it is read from the text).
         automaton = current
         parts: list[tuple[str | None, str]] | None = None
+        # A marker this branch put back into the content by its own rule,
+        # and the text released before a block's opener (the answer's).
+        put_back = False
+        kept = ""
         if current is None:
             # A stop word matched in the text: what came before it is the
             # last of the output, whatever state we were in - except a
@@ -607,47 +635,66 @@ class TextAssembler:
                 delta.finish_reason = "tool_calls"
             return self._hide(event, delta, booked)
         if current == "label":
-            # The label is the opener's, not text; with routing off the
-            # client gets the block as the model wrote it, label included.
-            shown = ""
-            if not self._route:
-                # With routing off the block goes out as the model wrote
-                # it, label and opener included - unless the label turns
-                # out a tool call, which is parsed, not shown.
-                opened = self._think_start if self._prev != "label" else ""
-                shown = (self._take_lead() or opened) + clean
-                delta.content = shown
-            if self._prev != "label":
+            # The label is the opener's, not text (routing off shows it);
+            # text held back before the opener is the old state's.
+            entered = self._prev != "label" and bool(markers)
+            held = before if entered else ""
+            text = after if entered else clean
+            if held and self._prev == "frame" and self._frame_window:
+                # Text stood between the frame and the opener: there the
+                # opener is none, it and the recipient are the answer's.
+                self._state = self._enter("normal")
+                current = "normal"
                 self._label = ""
-                # Which opener it was (the segment carried it): a call that
-                # does not parse is handed back behind the same one.
-                openers = getattr(self._tokenizer, "think_openers", None) or ()
-                self._label_opener = next((o for o in openers if o in segment), None)
-            label = self._label
-            rest = self._after_label(clean)
-            parts = [("label", clean)]
-            if rest is not None:
-                # The label's end may arrive in one segment with the label,
-                # or with the first text behind it: that text goes where
-                # the label says - reasoning, the answer, or a tool call
-                # (the header stays with the call's text for the parser).
-                label = (label + clean).split(self._label_end, 1)[0]
-                target = route_label(self._tokenizer, label)
-                if target == "tool" and "tool" not in self._state[2]:
-                    target = "normal"  # tools off: the model's text as is
-                self._state = self._enter(target)
-                current = target
-                parts = [("label", clean[: len(clean) - len(rest)]), (target, rest)]
-                if target == "reasoning":
-                    if self._route:
-                        delta.reasoning = rest
-                elif target == "tool":
-                    self._tool_text = label + self._label_end + rest
-                    self._tool_opener = self._label_opener
-                    if shown:
-                        delta.content = delta.content[: -len(shown)]
-                elif not shown:  # the label opened the answer; with routing
-                    delta.content += rest  # off `clean` already holds it
+                delta.content = held + markers[-1] + text
+                parts = [("normal", text)]
+                put_back = True
+            else:
+                kept = held
+                shown = ""
+                if not self._route:
+                    # With routing off the block goes out as the model wrote
+                    # it, label and opener included - unless the label turns
+                    # out a tool call, which is parsed, not shown.
+                    opened = self._think_start if self._prev != "label" else ""
+                    opened = self._take_lead() or opened
+                    shown = opened + text
+                    self._opener_shown |= bool(opened)
+                delta.content = held + shown
+                if self._prev != "label":
+                    self._label = ""
+                    # Which opener it was (the segment carried it): a call
+                    # that does not parse is handed back behind the same one.
+                    openers = getattr(self._tokenizer, "think_openers", None) or ()
+                    self._label_opener = next(
+                        (o for o in openers if o in segment), None
+                    )
+                label = self._label
+                rest = self._after_label(text)
+                parts = [("label", text)]
+                if rest is not None:
+                    # The label's end may arrive in one segment with the
+                    # label, or with the first text behind it: that text
+                    # goes where the label says - reasoning, the answer, or
+                    # a tool call (the header stays with the call's text
+                    # for the parser).
+                    label = (label + text).split(self._label_end, 1)[0]
+                    target = route_label(self._tokenizer, label)
+                    if target == "tool" and "tool" not in self._state[2]:
+                        target = "normal"  # tools off: the model's text as is
+                    self._state = self._enter(target)
+                    current = target
+                    parts = [("label", text[: len(text) - len(rest)]), (target, rest)]
+                    if target == "reasoning":
+                        if self._route:
+                            delta.reasoning = rest
+                    elif target == "tool":
+                        self._tool_text = label + self._label_end + rest
+                        self._tool_opener = self._label_opener
+                        if shown:
+                            delta.content = delta.content[: -len(shown)]
+                    elif not shown:  # the label opened the answer; with
+                        delta.content += rest  # routing off `text` holds it
         elif current == "reasoning":
             entered = self._prev not in ("reasoning", "label")
             head = before if entered and markers else ""
@@ -657,19 +704,34 @@ class TextAssembler:
                 delta.reasoning = body
             else:
                 opened = self._think_start if self._prev != "reasoning" else ""
-                delta.content = head + (self._take_lead() or opened) + body
+                opened = self._take_lead() or opened
+                delta.content = head + opened + body
+                self._opener_shown |= bool(opened)
         elif current == "tool":
             if self._prev != "tool" and markers:
                 # What the opener released was written before it: the
                 # block's when a think block ended in the call.
                 if self._prev == "reasoning" and self._route:
                     delta.reasoning = before
-                else:
-                    delta.content = before
+                elif not (self._prev == "label" and self._route):
+                    delta.content = before  # a routed label is no text
+                # A block the prompt opened and the call ends at once was
+                # never shown: its opener does not come out later.
+                self._lead = ""
                 self._tool_text += after
             else:
                 self._tool_text += clean
         else:
+            if (
+                current == "frame"
+                and self._frame_window
+                and self._pieces
+                and self._pieces[-1][1:] == ("text", "frame")
+            ):
+                # Text at the frame is the answer's and shuts the opener's
+                # window: a ` to=` after it is text, as the budget reads it.
+                self._state = self._enter("normal")
+                current = "normal"
             head, body = (before, after) if markers else ("", clean)
             if self._prev == "tool":
                 # The end marker may sit inside a text segment (ATEM's is
@@ -692,11 +754,17 @@ class TextAssembler:
                 else:
                     # A block the prompt opened may close on the first token.
                     head = head + self._take_lead() + self._think_end
+                self._opener_shown = False
             elif self._raw and markers:
                 # The raw endpoint: a structural marker (the frame's, a
                 # message's) is what the model wrote and goes back where it
                 # was cut - the automaton only tracked it.
                 head, body = "", self._verbatim()
+            elif self._think_end in markers and self._prev == "normal":
+                if self._opener_shown and self._stray_end:
+                    head += self._think_end
+                    put_back = True
+                self._opener_shown = False
             self._label = ""
             delta.content = head + body
         # A marker token releases no text; the stop token none either -
@@ -708,7 +776,7 @@ class TextAssembler:
         # the marker went back into the content - then the held tokens
         # that spelled it (a textual marker) are too.
         if markers:
-            shown = self._markers_shown(markers, automaton)
+            shown = self._markers_shown(markers, automaton) or put_back
             held = self._shown(self._prev, before) or (shown and not before)
             own = parts if parts is not None else [(current, after)]
             own_text = shown or any(self._shown(st, tx) for st, tx in own)
@@ -737,18 +805,23 @@ class TextAssembler:
             # Only calls that really parsed make this a tool-call turn; a
             # cut-off one keeps the engine's reason and its text.
             delta.finish_reason = "tool_calls"
-        return self._hide(event, delta, booked)
+        return self._hide(event, delta, booked, kept)
 
-    def _hide(self, event: TokenEvent, delta: TextDelta, booked: int) -> TextDelta:
+    def _hide(
+        self, event: TokenEvent, delta: TextDelta, booked: int, kept: str = ""
+    ) -> TextDelta:
         """With routing on, a block the budget closed at once shows nothing:
         the event's text is dropped - its opener, label, forced close and
         tail would be reasoning or answer text - and what this call booked
         is no content (logprobs.content follows the message content).
-        Routing off keeps the block, as the model wrote it."""
+        `kept` is the answer's text released before the opener: it stays,
+        with the verdicts of the tokens that wrote it (booked before the
+        event's own). Routing off keeps the block, as the model wrote it."""
         if event.suppressed and self._route:
-            delta.content = delta.reasoning = ""
-            self.pending_events[booked:] = [
-                (e, False) for e, _ in self.pending_events[booked:]
+            delta.content, delta.reasoning = kept, ""
+            first = max(booked, len(self.pending_events) - 1) if kept else booked
+            self.pending_events[first:] = [
+                (e, False) for e, _ in self.pending_events[first:]
             ]
         return delta
 
@@ -762,10 +835,14 @@ class TextAssembler:
 
     def _shown(self, state: str | None, text: str) -> bool:
         """Text released in `state` went to the content: the answer's
-        always, a block's and its label when the reasoning is not routed
-        apart (the client gets the block as written); a tool call's never."""
+        always (text at the frame of a family whose opener is textual is
+        the answer's), a block's and its label when the reasoning is not
+        routed apart (the client gets the block as written); a tool call's
+        never."""
         return bool(text) and (
-            state == "normal" or (not self._route and state in ("reasoning", "label"))
+            state == "normal"
+            or (state == "frame" and self._frame_window)
+            or (not self._route and state in ("reasoning", "label"))
         )
 
     def _markers_shown(self, markers: list[str], current: str | None) -> bool:

@@ -6,6 +6,7 @@ says. The chat templates are the models' own (tests/fixtures/templates)."""
 
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,10 +14,16 @@ import pytest
 from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
 from mlx_beam._vendor.mlx_lm.tool_parsers import atem, harmony
 from mlx_beam.api import chat
+from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import effort_capability
 from mlx_beam.api.text import TextAssembler, ToolCallParser, initial_state
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
-from tests.stub_tokenizer import StubDetokenizer
+from tests.stub_tokenizer import (
+    CHANNEL_OPEN,
+    LABEL,
+    ChannelStubTokenizer,
+    StubDetokenizer,
+)
 from tests.test_thinking import Steps
 from tests.tracked import limits_for, tracked_events
 
@@ -231,6 +238,7 @@ class ScriptTokenizer:
         self.eos_token_ids = {self.eos}
         self.think_start_tokens = self.encode(self.think_start)
         self.think_end_tokens = self.encode(self.think_end)
+        self.tool_call_start_tokens = self.encode(self.tool_call_start or "")
         self.think_label_end_tokens = self.encode(self.think_label_end or "")
         self.reasoning_label_tokens = self.encode(label)
         self.think_close_tokens = self.encode(family.get("close", "")) or None
@@ -268,19 +276,23 @@ class ScriptTokenizer:
         return self._rfind(tokens, self.think_end_tokens or (-1,))
 
 
-def run(tok, pieces, tools=None, tools_enabled=True, prompt=()):
+def run(tok, pieces, tools=None, tools_enabled=True, prompt=(), limits=None, **kw):
     asm = TextAssembler(
         tok,
         prompt_tokens=list(prompt),
         tools=tools,
         streaming=False,
         tools_enabled=tools_enabled,
+        **kw,
     )
     content = reasoning = ""
     calls = []
     # The events as the engine would build them, the stop token (the `""`
-    # piece, an eos) appended: it is never text.
-    events = tracked_events(limits_for(tok, list(prompt)), tok.ids(pieces), eos=tok.eos)
+    # piece, an eos) appended: it is never text. `limits`: the budget the
+    # sequence was emitted under, when the test set one.
+    if limits is None:
+        limits = limits_for(tok, list(prompt), tools=tools_enabled)
+    events = tracked_events(limits, tok.ids(pieces), eos=tok.eos)
     for ev in events:
         d = asm.feed(ev)
         content += d.content
@@ -380,27 +392,312 @@ def test_muse_stream_routes_self_user_and_a_tool_recipient():
     assert not calls and content.startswith("<atem:function_calls>")
 
 
-def test_a_prompt_ending_in_an_answer_head_counts_what_the_budget_booked():
+def steps_over(tok, limits, pieces, prompt):
+    """The budget driven as the generator drives it over a script: the
+    wishes are `pieces`, the context starts with `prompt`."""
+    tracker = ThinkingBudget(limits)
+    steps = Steps(tracker, tok.ids(pieces), prompt=prompt)
+    steps.run(len(pieces))
+    return tracker, steps
+
+
+def test_a_prompt_in_an_answer_head_opens_no_block():
     """A prompt that ends inside the head of the answer's label (Harmony's
-    `<|channel|>final` before `<|message|>`) is a seeded block to the
-    budget: it counts what follows up to the end marker, and usage reports
-    that count - the assembler routes the text as the answer all the same."""
-    tok = ScriptTokenizer(
-        HARMONY, ["<|channel|>", "final", "<|message|>", "Hello", "<|end|>"]
-    )
+    `<|channel|>final` before `<|message|>`): the budget starts in that
+    head, as the assembler does, and judges it at its end - the answer is
+    no reasoning, nothing counts, nothing is forced."""
+    script = ["<|channel|>", "final", "<|message|>", "Hi", " there", ",", " friend"]
+    tok = ScriptTokenizer(HARMONY, [*script, "Hello", "<|end|>"])
     prompt = tok.ids(["<|channel|>", "final"])
+    assert limits_for(tok, prompt) is not None
     assert initial_state(tok, prompt) == ("label", "<|channel|>final")
-    assert limits_for(tok, prompt).seeded is True
     content, reasoning, _, asm = run(
         tok, ["<|message|>", "Hello", "<|end|>"], prompt=prompt
     )
     assert content == "Hello" and reasoning == ""
-    tracker = ThinkingBudget(limits_for(tok, prompt))
-    for t in tok.ids(["<|message|>", "Hello", "<|end|>"]) + [tok.eos]:
-        tracker.observe(t, None)
-    # `<|message|>` and `Hello`; the end marker leaves the block uncounted.
-    assert tracker.reasoning_tokens == 2
+    assert asm.reasoning_tokens == 0
+    wishes = [*script[2:], "<|end|>"]
+    limits = replace(limits_for(tok, prompt), max_tokens=4)
+    tracker, steps = steps_over(tok, limits, wishes, prompt)
+    assert steps.out == tok.ids(wishes)
+    assert tracker.reasoning_tokens == 0 and not tracker.thinking_truncated
+    assert not any(steps.forced)
+
+
+def test_the_limits_carry_the_head_the_prompt_holds():
+    tok = ScriptTokenizer(
+        HARMONY, ["<|channel|>", "final", "analysis", "<|message|>", "<|end|>"]
+    )
+    limits = limits_for(tok, tok.ids(["<|channel|>", "final"]))
+    assert limits.head == tuple(tok.ids(["final"])) and limits.seeded
+    # The opener alone: an empty head, still to be written.
+    limits = limits_for(tok, tok.ids(["<|channel|>"]))
+    assert limits.head == () and limits.seeded
+    # A head the prompt completed is no head any more: the block is open.
+    limits = limits_for(tok, tok.ids(["<|channel|>", "analysis", "<|message|>"]))
+    assert limits.head is None and limits.seeded
+    # A channel whose label the budget does not read starts in the block.
+    limits = limits_for(ChannelStubTokenizer(), [6, 1, 7, CHANNEL_OPEN, LABEL])
+    assert limits.head is None and limits.seeded
+
+
+def test_a_prompt_in_a_tool_head_opens_no_block():
+    """The prompt ends in `<|channel|>commentary`, the model adds the
+    recipient: a tool call, as the assembler routes it - no reasoning,
+    and no close forced into the call's head under a small budget."""
+    pieces = [
+        "<|channel|>", "commentary", " to=", "functions.get_weather", "<|message|>",
+        '{"city": "Kiel"}', "<|call|>", "final", "<|end|>",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(HARMONY, pieces)
+    prompt = tok.ids(pieces[:2])
+    assert limits_for(tok, prompt) is not None
+    content, reasoning, calls, asm = run(tok, pieces[2:7], TOOLS, prompt=prompt)
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
+    assert content == "" and reasoning == ""
+    assert asm.reasoning_tokens == 0
+    limits = replace(limits_for(tok, prompt), max_tokens=2)
+    tracker, steps = steps_over(tok, limits, pieces[2:7], prompt)
+    assert steps.out == tok.ids(pieces[2:7])
+    assert tracker.reasoning_tokens == 0 and not any(steps.forced)
+
+
+REASONING_HEAD = [
+    "<|channel|>", "analysis", "<|message|>", "thought", "<|end|>", "final", "Bye", "x",
+]  # fmt: skip
+# What the forced close looks like after the head's end: the end marker,
+# the next message's frame, the answer's channel.
+HARMONY_CLOSE = [
+    "<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>",
+]  # fmt: skip
+
+
+def test_a_prompt_in_a_reasoning_head_at_budget_zero_is_closed_at_once():
+    """The head could not be masked (the prompt wrote it): at its end the
+    close follows at once. Without room even for the head's end nothing
+    counts and nothing is shown; a budget of one holds it, and counts it."""
+    tok = ScriptTokenizer(HARMONY, REASONING_HEAD)
+    prompt = tok.ids(["<|channel|>", "analysis"])
+    assert limits_for(tok, prompt) is not None
+    wishes = ["<|message|>", "thought", *["x"] * 5, "Bye"]
+    emitted = ["<|message|>", *HARMONY_CLOSE, "Bye"]
+    limits = replace(limits_for(tok, prompt), max_tokens=0)
+    tracker, steps = steps_over(tok, limits, wishes, prompt)
+    assert steps.out == tok.ids(emitted)
+    assert tracker.reasoning_tokens == 0 and not tracker.thinking_truncated
+    assert steps.suppressed[0] and steps.forced == [False] + [True] * 6 + [False]
+    content, reasoning, _, asm = run(tok, emitted, prompt=prompt, limits=limits)
+    assert content == "Bye" and reasoning == ""
+    assert asm.reasoning_tokens == 0 and not asm.thinking_truncated
+
+    limits = replace(limits, max_tokens=1)
+    tracker, steps = steps_over(tok, limits, wishes, prompt)
+    assert steps.out == tok.ids(emitted)
+    assert tracker.reasoning_tokens == 1 and tracker.thinking_truncated
+    assert not any(steps.suppressed)
+
+
+def test_a_prompt_in_a_reasoning_head_counts_as_before():
+    tok = ScriptTokenizer(HARMONY, REASONING_HEAD)
+    prompt = tok.ids(["<|channel|>", "analysis"])
+    content, reasoning, _, asm = run(
+        tok, ["<|message|>", "thought", "<|end|>"], prompt=prompt
+    )
+    assert reasoning == "thought" and content == ""
+    # The head's end and the thought; the prompt's part is paid for.
     assert asm.reasoning_tokens == 2
+    # With a budget the close lands where it did: head end, thought, one
+    # more, the free token, then the close.
+    wishes = ["<|message|>", "thought", *["x"] * 8, "Bye"]
+    limits = replace(limits_for(tok, prompt), max_tokens=4)
+    tracker, steps = steps_over(tok, limits, wishes, prompt)
+    emitted = ["<|message|>", "thought", "x", "x", *HARMONY_CLOSE, "Bye"]
+    assert steps.out == tok.ids(emitted)
+    assert tracker.reasoning_tokens == 4 and tracker.thinking_truncated
+
+
+def test_a_prompt_in_an_answer_head_keeps_the_opener_gate():
+    """The gate that keeps a block out stands from the first token on, also
+    for a prompt that ends inside the answer's head: a reasoning channel
+    the model opens later has no room and is masked."""
+    script = [
+        "<|message|>", "Hi", "<|end|>", "<|start|>", "assistant", "<|channel|>",
+        "analysis", "<|message|>", "thought", "thought", "thought", "Bye",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(HARMONY, ["final", *script])
+    prompt = tok.ids(["<|channel|>", "final"])
+    for budget in (0, 2):
+        limits = replace(limits_for(tok, prompt), max_tokens=budget)
+        tracker, steps = steps_over(tok, limits, script, prompt)
+        assert tok.ids(["analysis"])[0] not in steps.out
+        assert tracker.reasoning_tokens == 0 and not any(steps.forced)
+
+
+def test_a_block_after_a_prompt_in_a_reasoning_head_pays_its_own_head():
+    """What the prompt wrote of a head is paid for once: the head of the
+    next block counts whole."""
+    tok = ScriptTokenizer(HARMONY, REASONING_HEAD)
+    prompt = tok.ids(["<|channel|>", "analysis"])
+    block = ["<|message|>", "thought", "<|end|>"]
+    pieces = [*block, "<|start|>", "assistant", "<|channel|>", "analysis", *block]
+    content, reasoning, _, asm = run(tok, pieces, prompt=prompt)
+    assert reasoning == "thoughtthought" and content == ""
+    # The head's end and the thought; then opener, label, its end, the thought.
+    assert asm.reasoning_tokens == 6
+
+
+def test_a_label_end_the_prompt_began_is_finished_by_the_model():
+    """A label end of several tokens whose first the prompt holds: the
+    head ends with the token that completes it."""
+    tok = ScriptTokenizer(HARMONY, [*REASONING_HEAD, "~"])
+    limits = limits_for(tok, tok.ids(["<|channel|>", "analysis"]))
+    message, rest = tok.ids(["<|message|>", "~"])
+    limits = replace(limits, label_end=(message, rest), head=(*limits.head, message))
+    tracker = ThinkingBudget(limits)
+    for t in tok.ids(["~", "thought"]):
+        tracker.observe(t, None)
+    # The label end's own token and the thought.
+    assert tracker.in_reasoning and tracker.reasoning_tokens == 2
+
+
+HEAD_TEMPLATE = (
+    "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>"
+    "{% endfor %}{% if add_generation_prompt %}<|start|>assistant<|channel|>HEAD"
+    "{% endif %}"
+)
+
+
+def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
+    """No room to think and a prompt inside a head: only a head that means
+    reasoning leaves a block to close, and only that is refused when the
+    close does not fit. With tools on offer, so that the answer's opener
+    stays out of the prompt and the head is the prompt's end."""
+
+    def served(head, max_tokens=4):
+        hf = FakeHF(HARMONY_SPECIALS, HEAD_TEMPLATE.replace("HEAD", head))
+        tok = tu.TokenizerWrapper(
+            hf,
+            tool_parser=harmony.parse_tool_call,
+            tool_call_start=harmony.tool_call_start,
+            tool_call_end=harmony.tool_call_end,
+        )
+        body = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": TOOLS,
+            "max_tokens": max_tokens,
+            "max_reasoning_tokens": 0,
+        }
+        req = chat.parse_chat_request(body, "m")
+        try:
+            return hf, chat.to_generation_request(tok, req)
+        except ApiError as e:
+            return hf, e
+
+    hf, gen = served("final")
+    assert not isinstance(gen, ApiError), gen
+    assert gen.reasoning.head == tuple(hf.encode("final"))
+    assert gen.reasoning.seeded and gen.reasoning.max_tokens == 0
+    _, refused = served("analysis")
+    assert isinstance(refused, ApiError)
+    assert "opens a think block" in str(refused)
+    # Closing a head costs its end and the close, seven tokens: a request
+    # that leaves the answer none is refused, one more is served.
+    _, refused = served("analysis", max_tokens=7)
+    assert isinstance(refused, ApiError) and "takes 7 tokens" in str(refused)
+    _, gen = served("analysis", max_tokens=8)
+    assert not isinstance(gen, ApiError), gen
+
+
+def test_a_prompt_in_a_muse_answer_recipient_opens_no_block():
+    """A prompt that ends in the recipient's opener (` to=`): the head is
+    all the model's. `user` is the answer - no block, nothing forced under
+    a budget of one; `self` reasons and counts as at the frame."""
+    pieces = [
+        "<|start|>", "assistant", " to=", "user", "<|message|>", "Done.", "<|eom|>",
+        "self", "plan",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(MUSE, pieces)
+    prompt = tok.ids(pieces[:3])
+    assert limits_for(tok, prompt) is not None
+    assert initial_state(tok, prompt) == ("label", " to=")
+    answer = ["user", "<|message|>", "Done.", "<|eom|>"]
+    content, reasoning, _, asm = run(tok, answer, prompt=prompt)
+    assert content == "Done." and reasoning == ""
+    assert asm.reasoning_tokens == 0
+    limits = replace(limits_for(tok, prompt), max_tokens=1)
+    tracker, steps = steps_over(tok, limits, answer, prompt)
+    assert steps.out == tok.ids(answer) and not any(steps.forced)
+    assert tracker.reasoning_tokens == 0
+    # The head (`self`, `<|message|>`) and `plan`.
+    content, reasoning, _, asm = run(
+        tok, ["self", "<|message|>", "plan", "<|eom|>"], prompt=prompt
+    )
+    assert reasoning == "plan" and asm.reasoning_tokens == 3
+
+
+HELD = [
+    "Hi <", "<|channel|>", "analysis", "<|message|>", "thought", "<|end|>", "<|start|>",
+    "assistant", "<|channel|>", "final", "<|message|>", "Bye",
+]  # fmt: skip
+
+
+def test_text_held_before_the_opener_stays_the_answers():
+    """A `<` before the opener is held back as its possible start and
+    released with it: the answer's text, not the label's - `analysis`
+    stays `analysis`, the block is reasoning, as the budget counted it."""
+    tok = ScriptTokenizer(HARMONY, HELD)
+    assert limits_for(tok, []) is not None
+    content, reasoning, _, asm = run(tok, HELD)
+    assert content == "Hi <Bye" and reasoning == "thought"
+    # The opener, `analysis`, `<|message|>` and the thought.
+    assert asm.reasoning_tokens == 4
+
+
+def test_text_held_before_the_opener_stays_in_order_without_routing():
+    tok = ScriptTokenizer(HARMONY, HELD)
+    content, reasoning, _, _ = run(tok, HELD, route_thinking=False)
+    assert reasoning == ""
+    assert content == (
+        "Hi <<|channel|>analysis<|message|>thought<|end|>"
+        "<|channel|>final<|message|>Bye"
+    )
+
+
+def test_text_held_before_a_recipient_keeps_the_call():
+    """Harmony's recipient before the channel, a `<` held before it: the
+    recipient is read after the opener, the call is a call."""
+    pieces = [
+        "<", " to=", "functions.get_weather", "<|channel|>", "commentary", " json",
+        "<|message|>", '{"city": "Oslo"}', "<|call|>",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(HARMONY, [*pieces, "<|end|>"])
+    assert limits_for(tok, []) is not None
+    content, reasoning, calls, asm = run(tok, pieces, TOOLS)
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
+    assert calls[0]["function"]["arguments"] == '{"city": "Oslo"}'
+    assert content == "<" and reasoning == "" and asm.reasoning_tokens == 0
+
+
+@pytest.mark.parametrize("text", ["<", "Hi"])
+def test_text_at_the_frame_makes_the_recipient_the_answers(text):
+    """Muse's ` to=` is the opener right after the frame only. Text between
+    the two - held back before the opener or written out before it - shuts
+    that window for the budget; the assembler reads it the same way: the
+    recipient is the answer's text, nothing is reasoning."""
+    pieces = [
+        text, " to=", "self", "<|message|>", "plan", "<|eom|>", "<|start|>",
+        "assistant", "<|message|>", "Done.",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(MUSE, pieces)
+    prompt = tok.ids(["<|start|>", "assistant"])
+    assert limits_for(tok, prompt) is not None
+    content, reasoning, calls, asm = run(tok, pieces, prompt=prompt)
+    assert content == text + " to=selfplanDone."
+    assert reasoning == "" and not calls
+    assert asm.reasoning_tokens == 0
+    # The text, the opener and the recipient are in the content, and so
+    # are the log probabilities of their tokens.
+    assert [shown for _, shown in asm.pending_events[:3]] == [True] * 3
 
 
 def test_muse_limits_carry_the_frame_and_the_head():
