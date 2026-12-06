@@ -171,9 +171,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "for requests that do not ask for it - a request that switches "
         "thinking on (enable_thinking, an effort word, thinking.type enabled) "
         "is bound by its room alone; a model that opens its reasoning as a "
-        "message of its own and has no switch for it (Muse) refuses a budget "
-        "below its smallest block (a default below it other than 0 already at "
-        "start)",
+        "message of its own, with neither a switch in its template nor an "
+        "answer the prompt can open (Muse), refuses a budget below its "
+        "smallest block (a default below it other than 0 already at start)",
     )
     limits.add_argument(
         "--min-response-tokens",
@@ -183,8 +183,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "sends no min_response_tokens; the reasoning budget is cut to leave "
         "them, and a request whose context cannot hold them is a 400 - as is "
         "one in which they leave no room for the smallest reasoning block, on "
-        "a model that opens its reasoning as a message of its own and has no "
-        "switch for it (Muse)",
+        "a model that opens its reasoning as a message of its own, with "
+        "neither a switch in its template nor an answer the prompt can open "
+        "(Muse)",
     )
     sampling = p.add_argument_group(
         "sampling defaults",
