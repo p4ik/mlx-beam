@@ -3,11 +3,14 @@ engine image spans (features for the placeholder positions, per-layer
 extras for DeepStack), and the prefill embeds them - the same forward a
 direct call with input embeddings and the layer hook makes; the prefix
 cache keys on the image's digest; the API decodes data URLs and refuses
-the rest; without a frontend an image is the 400 naming the extra."""
+the rest; without a frontend an image is the 400 naming the extra, or the
+reason the provider was refused."""
 
 import base64
 import hashlib
 import itertools
+import json
+import threading
 
 import mlx.core as mx
 import pytest
@@ -25,8 +28,9 @@ from mlx_beam.engine.proposer import trunk
 from mlx_beam.engine.request import PromptProgress, ResultStream
 from mlx_beam.engine.valve import PrefillValve
 from mlx_beam.modalities import Built, Image
-from mlx_beam.server import Served
+from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
+from tests.test_server import call
 from tests.test_speculative import tiny_qwen35
 
 PAD = 62  # the placeholder id a fake processor expands an image into
@@ -380,7 +384,8 @@ def test_a_frontend_the_text_model_cannot_serve_is_refused_at_load():
     """The family may claim the checkpoint; whether the prefill can apply
     its spans is read from the text model. A frontend that adds per-layer
     extras is refused on a trunk without the layer hook, the reason goes
-    to health, and the request path says the same before the worker."""
+    to health and into the 400 an image gets on every API surface, and the
+    request path says the same before the worker."""
     from mlx_beam._vendor.mlx_lm.models import llama
     from mlx_beam.engine import InvalidRequest
 
@@ -449,6 +454,49 @@ def test_a_frontend_the_text_model_cannot_serve_is_refused_at_load():
             )
         )
         assert len(out) == 2 and engine.health()["alive"]
+        httpd = BeamServer(served, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            for path, body, code in refused_image_posts():
+                status, _, raw = call(httpd, "POST", path, body)
+                error = json.loads(raw)["error"]
+                assert status == 400 and why in error["message"], (path, error)
+                assert error.get("code") == code, (path, error)
+        finally:
+            httpd.shutdown()
+
+
+def refused_image_posts():
+    """An image on each API surface, with the code its error envelope carries
+    (Anthropic's envelope has none)."""
+    data = base64.b64encode(b"\x89PNG fake").decode()
+    url = f"data:image/png;base64,{data}"
+    image = {"type": "image_url", "image_url": {"url": url}}
+    source = {"type": "base64", "media_type": "image/png", "data": data}
+    block = [{"type": "image", "source": source}]
+    response = [{"type": "input_image", "image_url": url}]
+    return [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": [image]}], "max_tokens": 2},
+            "unsupported",
+        ),
+        (
+            "/v1/messages",
+            {"max_tokens": 2, "messages": [{"role": "user", "content": block}]},
+            None,
+        ),
+        (
+            "/v1/messages/count_tokens",
+            {"messages": [{"role": "user", "content": block}]},
+            None,
+        ),
+        (
+            "/v1/responses",
+            {"input": [{"role": "user", "content": response}]},
+            "unsupported",
+        ),
+    ]
 
 
 @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
