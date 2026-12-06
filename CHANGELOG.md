@@ -124,6 +124,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     it.
   - `/health.vision.vendored` names the upstream commit of the tower
     code.
+  - The floor of mlx moves on from 0.32.3 to 0.32.4. The block kernels of
+    `--exact-verify kernels` give the bytes of MLX's own kernel from that
+    version on; with mlx 0.32.3 they do not (195 734 of 414 720 output
+    elements differ on a 512-to-64 layer, 2026-12-06, M4 Pro), and the
+    old kernels did.
 - Two tests keep their token ids inside the vocabulary of their tiny
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
@@ -210,16 +215,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   weight became 0 and a patch between rows got no position. The weights
   keep their fractions. A tower with a float table was not affected.
 - `--exact-verify kernels` did not keep its kernels for a model with 4- or
-  5-bit layers on MLX 0.32.5, in 0.1.0a12 as in the releases before it:
-  the block kernel added up the input row in the input's 16-bit type,
-  MLX's single-row kernel adds in float32, and the two round differently.
-  On a 512-to-64 layer, 195 464 of 414 720 output elements differed from
-  single-row calls (2026-12-06, M4 Pro, blocks of 2 to 12 rows, groups of
-  32 and 64); 8-bit layers were bit-equal. The check at start saw the
-  difference, the engine ran the plain block verify instead, and
-  `/health.speculative.exact` said so. The kernel adds in float32 now and
-  no element differs. Whether a model keeps the kernels is still measured
-  at start; no real checkpoint was run for this entry.
+  5-bit layers on MLX 0.32.4 and later, in 0.1.0a12 as in the releases
+  before it: the block kernel added up the input row in the input's
+  16-bit type, and from 0.32.4 on MLX's single-row kernel gives the bytes
+  of a float32 sum. On a 512-to-64 layer, 195 464 of 414 720 output
+  elements differed from single-row calls (2026-12-06, M4 Pro, mlx
+  0.32.5, blocks of 2 to 12 rows, groups of 32 and 64; the same picture
+  with 0.32.4, none with 0.32.3); 8-bit layers were bit-equal. The check
+  at start saw the difference, the engine ran the plain block verify
+  instead, and `/health.speculative.exact` said so. The kernel adds in
+  float32 now and no element differs with mlx 0.32.4 and 0.32.5. Whether
+  a model keeps the kernels is still measured at start; no real
+  checkpoint was run for this entry.
 
 ## [0.1.0a12] - 2026-11-05
 

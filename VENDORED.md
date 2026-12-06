@@ -745,11 +745,15 @@ changed.
   rows against single-row calls of the same layer (2026-12-06, M4 Pro,
   mlx 0.32.5, Metal; group 32 and 64, float16 and bfloat16): with the old
   text 195 464 of 414 720 output elements differ, all of them at 4 and 5
-  bit and none at 8 bit; with the new text none differs. For the engine:
-  a model with 4- or 5-bit layers failed the warm-up check under
-  `--exact-verify kernels` on such an MLX and ran the plain block verify
-  (`/health.speculative.exact` said so); the kernel is no longer the
-  reason. Tests: `tests/test_vendor_mlx_vlm.py`
+  bit and none at 8 bit; with the new text none differs. The kernel
+  follows MLX: a second run with other inputs gives the same picture on
+  mlx 0.32.4 and 0.32.5 (old text 195 734 of 414 720, new text none) and
+  the opposite one on mlx 0.32.3 (old text none, new text 195 734), so
+  the floor of mlx is 0.32.4 with this pin, as upstream's is. For the
+  engine: a model with 4- or 5-bit layers failed the warm-up check under
+  `--exact-verify kernels` from mlx 0.32.4 on and ran the plain block
+  verify (`/health.speculative.exact` said so); the kernel is no longer
+  the reason. Tests: `tests/test_vendor_mlx_vlm.py`
   (`test_the_block_kernel_gives_the_bytes_of_single_row_calls`,
   `test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal`).
 - mlx-vlm #2696: `supports_quantization` takes
