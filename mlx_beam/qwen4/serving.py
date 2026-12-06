@@ -40,6 +40,15 @@ class ServedTokenizer(Qwen4Tokenizer):
     # reads the block first. The text and the budget both follow this.
     calls_end_reasoning = False
 
+    @property
+    def marker_tokens(self) -> dict[int, str]:
+        """The format's markers by control-token id. The family's parser
+        finds its boundaries by these ids: the same text written with
+        ordinary tokens is text."""
+        markers = (chat.THINK_OPEN, chat.THINK_CLOSE)
+        markers += (chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE)
+        return {self._controls[text]: text for text in markers}
+
     def apply_chat_template(
         self,
         conversation,

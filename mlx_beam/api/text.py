@@ -84,6 +84,16 @@ def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
     return "normal", ""
 
 
+def marker_stand_ins(tokenizer) -> dict[str, str]:
+    """For a family whose markers are boundaries only as their control
+    tokens (`marker_tokens`): each marker's text and the character the
+    automaton matches instead, written for the control token alone. A lone
+    surrogate: no UTF-8 decoding gives one, so ordinary tokens cannot spell
+    it. Empty for every other family."""
+    texts = sorted(set((getattr(tokenizer, "marker_tokens", None) or {}).values()))
+    return {text: chr(0xDC80 + i) for i, text in enumerate(texts)}
+
+
 def stop_sequence_ids(tokenizer, stop_words: list[str] | None) -> list[tuple]:
     """EOS ids plus the encoded stop words, for the engine's stop matcher."""
     seqs = [(t,) for t in tokenizer.eos_token_ids]
@@ -251,6 +261,13 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             transitions.setdefault("normal", []).append((w, "normal"))
             if frame:
                 transitions.setdefault("frame", []).append((w, "normal"))
+    stand_in = marker_stand_ins(tokenizer)
+    if stand_in:
+        # Before the stop words: a client's stop string stays text.
+        transitions = {
+            state: [(stand_in.get(w, w), to) for w, to in edges]
+            for state, edges in transitions.items()
+        }
     for state in set(transitions) | {"normal"}:
         for w in stop_words or []:
             transitions.setdefault(state, []).append((w, None))
@@ -462,6 +479,10 @@ class TextAssembler:
         # The automaton always runs, whatever the routing; routing off puts
         # the markers back into the text where they were cut.
         self._sm = make_state_machine(tokenizer, stop_words, tools=tools_enabled)
+        stand_in = marker_stand_ins(tokenizer)
+        markers = getattr(tokenizer, "marker_tokens", None) or {}
+        self._stand_in = {token: stand_in[text] for token, text in markers.items()}
+        self._marker_text = {char: text for text, char in stand_in.items()}
         start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._prev = self._state[0]
@@ -548,7 +569,8 @@ class TextAssembler:
             # sees the whole word and cuts there - held back as a prefix,
             # its start would otherwise come out as text. What the
             # detokenizer and the automaton still hold is text - a marker
-            # that never completed is what the model said.
+            # that never completed is what the model said. A marker token
+            # here ends a client's stop string and stays text for it.
             if event.token not in self._eos:
                 self._detok.add_token(event.token)
             self._detok.finalize()
@@ -567,7 +589,7 @@ class TextAssembler:
             self._detok.add_token(event.token)
             if event.finish_reason == "length":
                 self._detok.finalize()
-            segment = self._detok.last_segment
+            segment = self._as_marker(event.token, self._detok.last_segment)
             self._tail = self._tail[-self._tail_len() :] + segment
             clean, before, after, markers, current = self._step(segment)
             if event.forced and self._fragment:
@@ -900,6 +922,8 @@ class TextAssembler:
         self._state, pieces, current = TextStateMachine.step_pieces(
             self._state, segment
         )
+        if self._marker_text:
+            pieces = [(self._spelled(text), *rest) for text, *rest in pieces]
         self._pieces = pieces
         before, after, markers = [], [], []
         for text, kind, _ in pieces:
@@ -930,6 +954,25 @@ class TextAssembler:
     def _verbatim(self) -> str:
         """The segment as the model wrote it: text and markers in order."""
         return "".join(text for text, _, _ in self._pieces)
+
+    def _as_marker(self, token: int, segment: str) -> str:
+        """The segment with a marker's control token as the stand-in the
+        automaton matches (`marker_stand_ins`); any other segment as it is."""
+        stand_in = self._stand_in.get(token)
+        if stand_in is None:
+            return segment
+        text = self._marker_text[stand_in]
+        # The token's text ends the segment; bytes of a cut character the
+        # detokenizer held come out before it.
+        if not segment.endswith(text):
+            return segment
+        return segment[: len(segment) - len(text)] + stand_in
+
+    def _spelled(self, text: str) -> str:
+        """`text` with each stand-in as the marker's own text."""
+        for char, marker in self._marker_text.items():
+            text = text.replace(char, marker)
+        return text
 
     def _tail_len(self) -> int:
         return max((len(w) for w in self._stop_words), default=0)
