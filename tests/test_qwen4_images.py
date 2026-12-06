@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+from mlx_beam._vendor.mlx_lm.models import qwen3, qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
 from mlx_beam.engine import Engine, GenerationRequest
@@ -511,9 +511,22 @@ def test_an_image_row_of_a_trunk_that_reads_no_positions_ahead_drafts():
     assert health["image_rows"] == {"draft": True, "reason": None}
 
 
-def test_a_trunk_that_takes_no_image_positions_has_no_image_rows_field():
+def tiny_qwen3_text():
+    """A Qwen3 text model: it takes `position_ids`, and its rope parameters
+    name no MRoPE section to rotate by them."""
+    mx.random.seed(0)
+    config = {**mrope.VL_CONFIG, "rope_scaling": None}
+    model = qwen3.Model(qwen3.ModelArgs.from_dict(config))
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize(
+    "make", [tiny_llama, tiny_qwen3_text], ids=["llama", "qwen3 text"]
+)
+def test_a_trunk_that_takes_no_image_positions_has_no_image_rows_field(make):
     with Engine(
-        tiny_llama(), proposer=FixedDraftProposer([1, 2, 3]), max_draft_tokens=3
+        make(), proposer=FixedDraftProposer([1, 2, 3]), max_draft_tokens=3
     ) as engine:
         health = engine.health()["speculative"]
     assert health is not None and "image_rows" not in health
