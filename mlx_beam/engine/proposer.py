@@ -55,12 +55,15 @@ class Proposer(Protocol):
         own depth) following `token` (shape (1,)), given the target's hidden
         state at that position ((1, 1, H)). `choose(logits, i)` turns the
         (1, V) logits of draft i into its token ((1,)); None means argmax.
-        A proposer with `free_depth` true (a lookup, a chain that holds one)
-        drafts up to its own `depth` whatever `depth` it is asked, 0
-        included: the cycle verifies a longer draft only as far as the
-        row's processors hold still and, under an exact mode, the warm-up
-        checked, and tells a proposer that has `cut(uid, n)` the n that
-        run. An empty array means: nothing to draft, decode this step
+        A proposer with `free_depth` true (a lookup, a chain that holds one;
+        the chain's head drafts as asked) drafts up to its own `depth`
+        whatever `depth` it is asked, 0 included; one without it is asked
+        for the cap at most. The cycle verifies a longer draft as far as
+        the row's processors hold still and, under an exact mode, the
+        warm-up checked (`free_depth`: its `depth`, else the cap), and
+        tells a proposer that has `cut(uid, n)` the n that run. The
+        proposer is set before the engine starts. An empty array means:
+        nothing to draft, decode this step
         plainly - and the pair (hidden, token) was not consumed: the cycle
         delivers it through `follow`."""
 

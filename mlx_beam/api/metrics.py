@@ -152,7 +152,8 @@ def render(health: dict, model: str) -> str:
             {"rung": rung},
         )
     spec = health.get("speculative")
-    if spec:
+    # A speculator asked for and off has no counters to render.
+    if spec and spec.get("active"):
         metric(
             "mlx_beam_speculative_cycles_total",
             "counter",

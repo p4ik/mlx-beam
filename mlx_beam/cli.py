@@ -286,16 +286,21 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--exact-verify",
         choices=("auto", "off", "kernels", "positions"),
         default="auto",
-        help="how the verify runs: 'off' checks the k+1 drafts in one forward "
+        help="how the verify runs: 'auto' is 'off', except on a model whose "
+        "recurrent layers cannot take a verify block back (the qwen4_exp "
+        "package: Qwen4 MoE, Qwen3.8 Flash-Next), where the server starts "
+        "without speculative decoding and says why in the log and in "
+        "/health.speculative; 'off' checks the k+1 drafts in one forward "
         "(the fast path; /health.speculative.exact says whether that forward "
         "gives the same logits as one-token forwards on this machine); "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
-        "no sparse attention path they do not reach, else falls back "
-        "to 'off' and says so (in a batch they run only at two rows, where "
-        "the check also held; a wider batch, or one where it failed, decodes "
-        "plainly); 'positions' feeds "
+        "no sparse attention path they do not reach, else falls back to what "
+        "'auto' does and says so - where 'auto' starts without speculative "
+        "decoding, it does so at once (in a batch they run only at two rows, "
+        "where the check also held; a wider batch, or one where it failed, "
+        "decodes plainly); 'positions' feeds "
         "one token per forward and stops at the first rejected draft - exact "
         "by construction at plain decoding's cost, the reference for the other "
         "two, one row at a time (a batch decodes plainly)",
@@ -824,14 +829,35 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
-# Families whose verify block cannot be taken back: on qwen4_moe's recurrent
-# layers it dies with RollbackUnsupported (tiny model, 2026-12-06, M4 Pro).
-POSITIONS_VERIFY_ONLY = ("qwen4_moe",)
+# Model packages, by the loader's own mapping (`model_type` qwen4_moe and
+# qwen4_exp alike), whose recurrent layers take no verify block back:
+# RollbackUnsupported on tiny models (2026-12-06, M4 Pro).
+POSITIONS_VERIFY_ONLY = ("qwen4_exp",)
 
 
 def check_verify_family(config_dir: Path, args) -> str | None:
-    """Why the server starts without speculative decoding, or None."""
-    return None
+    """Why the server starts without speculative decoding, or None: a
+    proposer asked for on a family that verifies one position at a time
+    only, under `--exact-verify auto` or `kernels`. Reads config.json alone,
+    before the load."""
+    proposing = getattr(args, "lookup", False) or args.draft_model
+    if not proposing or args.exact_verify not in ("auto", "kernels"):
+        return None
+    from mlx_beam._vendor.mlx_lm.utils import model_package
+
+    try:
+        config = json.loads((config_dir / "config.json").read_text())
+        package = model_package(config)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if package not in POSITIONS_VERIFY_ONLY:
+        return None
+    return (
+        f"{config['model_type']}: speculative decoding is off under "
+        f"--exact-verify {args.exact_verify}, this family's recurrent layers "
+        "cannot take a verify block back; --exact-verify positions verifies "
+        "one position per forward, --exact-verify off asks for the block verify"
+    )
 
 
 def default_flags(args) -> dict:
@@ -929,7 +955,7 @@ def serve(args) -> int:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
         renderer.check_flags(config_folder, template, args.chat_template_args)
-        check_verify_family(config_folder, args)
+        plain = check_verify_family(config_folder, args)
         if args.stream_ngram_table:
             from mlx_beam.qwen4 import ngram
 
@@ -943,6 +969,8 @@ def serve(args) -> int:
         return 3
     if rendering.note:
         log.info("template: %s", rendering.note)
+    if plain:
+        log.warning("%s", plain)
     trust_remote_code = args.trust_remote_code
     if rendering.name == renderer.QWEN4 and trust_remote_code:
         # The family's format and model are the engine's own code.
@@ -1012,7 +1040,8 @@ def serve(args) -> int:
         log.error("package manifest: %s", e)
         return 3
     try:
-        proposer = proposer_from_args(args, model, model_path, log)
+        # Off by the family rule: no proposer is built, no draft head loaded.
+        proposer = None if plain else proposer_from_args(args, model, model_path, log)
     except (OSError, KeyError, ValueError) as e:
         log.error("--draft-model %s: %s", args.draft_model, e)
         return 3
@@ -1059,7 +1088,9 @@ def serve(args) -> int:
         max_prompt_tokens=args.max_prompt_tokens,
         max_queued=args.max_queued,
         proposer=proposer,
+        # `auto` on every other family is the block verify.
         exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
+        speculative_off=plain,
         max_draft_tokens=args.max_draft_tokens,
         prompt_cache_dir=args.prompt_cache_dir or None,
         prompt_cache_save_seconds=args.prompt_cache_save_seconds,
@@ -1067,7 +1098,7 @@ def serve(args) -> int:
         cache_identity=identity,
         streamed=streamed or None,
     )
-    if args.lookup:
+    if args.lookup and proposer is not None:
         # A prompt of zeros the warm-up's lookup rows find their copy in.
         engine.warmup_tokens = [0] * (args.min_lookup_match + 1)
     try:

@@ -78,6 +78,9 @@ class Speculator:
         # The regulator picks each cycle's depth for the draft head below it.
         self._draft_cap = cap
         self.regulator: Regulator | None = None
+        # The most drafts the warm-up's checks covered; set, the proposer
+        # they were run for stays.
+        self.checked_width: int | None = None
         self.proposer = proposer
         # eligible(uid, tokens_this_cycle): no logits processor whose state
         # could change within the cycle.
@@ -98,9 +101,6 @@ class Speculator:
         # forwards from the same state, logits compared bit for bit;
         # `rows` holds it per row count (1, and 2 where a batch can form).
         self.exact: dict | None = None
-        # The most drafts that check covered; a proposer set later does not
-        # widen it.
-        self.checked_width: int | None = None
         self.cycles = 0
         self.plain_steps = 0
         self.drafted = 0
@@ -117,7 +117,14 @@ class Speculator:
 
     @proposer.setter
     def proposer(self, proposer: Proposer) -> None:
-        """What follows from the proposer, read again when it changes."""
+        """What follows from the proposer, read again when it changes -
+        before the start: the warm-up's checks, widths and prices are the
+        evidence for the proposer it ran."""
+        if self.checked_width is not None:
+            raise ValueError(
+                "the proposer is set before the engine starts; the warm-up "
+                "checked the one it found"
+            )
         self._proposer = proposer
         kind = getattr(proposer, "kind", None)
         # The part whose depth the regulator picks: a chain's head, none for
@@ -137,19 +144,13 @@ class Speculator:
         if self.regulator is None or self.regulator.cap != self.cap:
             self.regulator = Regulator(self.cap)
         self.regulator.applies_to = applies_to
-        # The widest block the proposer drafts and the warm-up checks.
-        self.max_width = max(self.cap or 0, getattr(proposer, "depth", 0) or 0)
+        # The widest block the warm-up checks: the regulated part is asked
+        # for the cap at most, a part on its own depth drafts up to that.
+        own = (getattr(proposer, "depth", 0) or 0) if self.free else 0
+        self.max_width = max(self.cap or 0, own)
         # A chain can leave a cycle to the regulated part alone.
         self.isolates = hasattr(proposer, "regulated_only")
         self.begin_takes_tokens = takes_tokens(proposer)
-
-    @property
-    def widest(self) -> int:
-        """The most drafts a cycle verifies: under an exact mode no more
-        than the warm-up checked."""
-        if self.mode == "block" or self.checked_width is None:
-            return self.max_width
-        return min(self.max_width, self.checked_width)
 
     def source(self, uid: int) -> str | None:
         """The kind that drafted the row's last proposal."""
@@ -196,13 +197,14 @@ class Speculator:
         reg = self.regulator.describe()
         parked = [w for w, p in reg["parked"].items() if p]
         return {
+            "active": True,
             "proposer": self.proposer.describe(),
             # The regulator's last choice: a chosen cycle that did not run,
             # or a batch the mode holds back, leaves it.
             "depth": reg["depth_last"],
             # The widest block, a lookup's copies included; the head's cap,
             # None without a head.
-            "max_depth": self.widest,
+            "max_depth": self.max_width,
             "cap": reg["cap"],
             "mode": self.mode,
             "exact": self.exact,
@@ -432,10 +434,6 @@ def rollback_check(
                 mx.eval(model(mx.array([probe] * rows), cache=caches))
             take_back(caches, windows, keep, width)
             mx.eval(*_cache_arrays(caches))
-        except RollbackUnsupported as e:
-            raise RollbackUnsupported(
-                f"{e}; the positions verify takes nothing back"
-            ) from None
         finally:
             for c in recurrent:
                 c.stash = None
@@ -939,11 +937,12 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def _cleared(self, uid: int, drafts: list[int], cleared: int) -> list[int]:
         """A row's drafts as far as they may run: under an exact mode no
-        wider than the warm-up checked, and past the `cleared` drafts the
-        row was asked for only while its processors hold still - never cut
-        below them, the proposer has taken the row's token."""
+        wider than the warm-up checked (the block verify takes them whole),
+        and past the `cleared` drafts the row was asked for only while its
+        processors hold still - never cut below them, the proposer has taken
+        the row's token."""
         spec = self.speculator
-        n = min(len(drafts), spec.widest)
+        n = len(drafts) if spec.mode == "block" else min(len(drafts), spec.max_width)
         while n > cleared and not spec.eligible(uid, 1 + n):
             n -= 1
         return drafts[:n]

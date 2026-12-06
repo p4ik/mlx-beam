@@ -55,6 +55,7 @@ from mlx_beam.engine.request import (
 )
 from mlx_beam.engine.sampling import SamplerPool, SeededSampler, is_greedy, top_logprobs
 from mlx_beam.engine.speculative import (
+    RollbackUnsupported,
     SpeculativeGenerationBatch,
     Speculator,
     rollback_check,
@@ -202,6 +203,7 @@ class Engine:
         proposer: Any = None,
         max_draft_tokens: int = 3,
         exact_verify: str = "off",
+        speculative_off: str | None = None,
         prompt_cache_dir: str | None = None,
         prompt_cache_save_seconds: float = 8.0,
         prompt_cache_disk_bytes: int = 100 * 1024**3,
@@ -234,6 +236,11 @@ class Engine:
         takes = self.image_capabilities["position_ids"]
         self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
+        # Why speculative decoding was asked for and is off (the server's
+        # `--exact-verify auto` on a family it leaves plain); /health says it.
+        if speculative_off and proposer is not None:
+            raise ValueError("speculative_off says why no proposer runs; pass none")
+        self.speculative_off = speculative_off
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
@@ -701,9 +708,16 @@ class Engine:
                 "persistent": self._persist_health(),
             },
             "sampling": self._samplers.describe(),
-            # None: no proposer configured, every row decodes plainly.
+            # None: no proposer asked for; a reason: asked for and off. Either
+            # way every row decodes plainly.
             "speculative": (
-                self._speculative_health() if self.speculator is not None else None
+                self._speculative_health()
+                if self.speculator is not None
+                else (
+                    {"active": False, "reason": self.speculative_off}
+                    if self.speculative_off
+                    else None
+                )
             ),
             # None: every weight is in memory.
             "streamed": (
@@ -1498,7 +1512,14 @@ class Engine:
         lock_fd = None
         clean = False
         try:
-            self._warmup(gen)
+            try:
+                self._warmup(gen)
+            except RollbackUnsupported as e:
+                # Only a block verify takes drafts back; such a model serves
+                # under `positions`.
+                raise RollbackUnsupported(
+                    f"{e}; --exact-verify positions takes nothing back"
+                ) from None
             if self._persist is not None:
                 lock_fd = self._lock_namespace()
             self._ready.set()

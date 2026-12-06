@@ -114,7 +114,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     before its end is refused: the decode reads those tokens at their
     index plus the delta.
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
-    and `--draft-model bundled` (the head's form is not built).
+    and `--draft-model bundled` under `--exact-verify off` or `positions`
+    (the head's form is not built; under `auto` the server starts without
+    speculative decoding and loads no head).
     `--prompt-cache-dir` writes nothing of this model.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
@@ -148,37 +150,40 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   row wrote since - the tokens that followed them are proposed, a match of
   m tokens 2m of them, up to `--max-lookup-tokens` (default 16, at most 32)
   whatever depth the regulator picks for a draft head. It needs no draft
-  head and serves any model the verify path serves (on `qwen4_moe` only
-  under `--exact-verify positions`: a verify block cannot be taken back on
-  its recurrent layers, and a start without it is refused before the
-  load). Beside `--draft-model bundled` the lookup goes first and the head
-  drafts where it finds nothing; the head's history stays whole either
-  way. The regulator's acceptance table, prices and park are the head's
-  alone: in a cycle beside the lookup's rows the head's rows are judged
-  on their own, against the measured cost of a cycle the head drafted
-  alone at its depth, and not at all while there is none; where rows copy
-  beside the head, the lookup sits out a cycle whenever that cost is
-  missing or 32 of the width's cycles old. A head that loses beside a row
-  that copies still parks; a parked head leaves the lookup drafting, and
-  those cycles count the park down too. A row whose long
+  head and serves any model the verify path serves (on a model whose
+  recurrent layers cannot take a verify block back, `qwen4_moe` among
+  them, under `--exact-verify positions`: see `--exact-verify auto` under
+  Changed). Beside `--draft-model bundled` the lookup goes first and the
+  head drafts where it finds nothing; the head's history stays whole
+  either way. The regulator's acceptance table, prices and park are the
+  head's alone: in a cycle beside the lookup's rows the head's rows are
+  judged on their own, against the head's own price at its depth - the
+  median of its last three cycles alone there, so one slow cycle is not
+  the price - and not at all while there is none; where rows copy beside
+  the head, the lookup sits out a cycle whenever that price is missing or
+  32 steps of the width old, the steps of a park included, and a park
+  ends with that price measured anew, and with the plain step when the
+  park measured none. A head that loses beside a row that copies still
+  parks; a parked head leaves the lookup drafting, and those cycles count
+  the park down too. A row whose long
   copies fail is cut to 8 drafts, a row whose copies keep failing drafts
   nothing; both probe again. A copy longer than the depth a row was asked
   for runs as far as the row's logits processors hold still, under
   `--exact-verify positions` or `kernels` no wider than the warm-up
-  checked, also for a proposer set after the start; what the lookup
-  counts as drafted, and what its gate judges, is the part that ran. A
+  checked; what the lookup counts as drafted, and what its gate judges,
+  is the part that ran. A
   row's index of its context is built at its first draft, not when the
   request is admitted: a request that waits for a slot holds its tokens
   only. The warm-up checks up to the lookup's cap
   and takes one row to its first cycle for the lookup and one for the
   head; without a head `--max-draft-tokens` sizes nothing. Its copies all
   hold, so it also takes a rejected draft back under the verify that will
-  serve, whatever was drafted: a model whose recurrent layers cannot is
-  refused at start, with any proposer, unless `--exact-verify positions`.
+  serve: a model whose recurrent layers cannot is refused at start, and
+  the refusal names `--exact-verify positions`.
   `/health.speculative.proposer` reports both proposers, what each drafted
   and what held, `cap` the head's cap (`null` without a head, here and
   under `regulator`), `depth` 0 without a head and `max_depth` the widest
-  block;
+  block - the head's cap, or the lookup's beside it;
   `regulator.applies_to` names what the regulator judges (`null` for a
   lookup alone, with `rate` and `acceptance_by_position` `null`),
   `regulator.sources` the cycles each kind drafted in, per batch width,
@@ -239,7 +244,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     Beyond text decode these types are not checked. On `olmo_hybrid` and
     `qwen4_exp` the block verify of speculative decoding is refused at
     start, because their gated delta layers do not record what a rollback
-    reads.
+    reads (on `qwen4_exp` the default `--exact-verify auto` starts the
+    server without speculative decoding instead).
   - Gated delta models (`qwen3_5`, `qwen3_5_moe`, `qwen3_next`): the
     logits are not bit-identical to those under the old pin. mlx-lm #1896
     scales the epsilon of the query and key normalisation; on tiny
@@ -320,10 +326,27 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   table's: on the GPU the test went on with arbitrary rows, on the CPU
   backend it could end the test process with a segmentation fault.
 - A proposer keeps its own `depth`; the draft head is asked for the depth
-  the regulator picks below `max_draft_tokens`, as before. A proposer
+  the regulator picks, up to `max_draft_tokens`, as before, whatever its
+  own `depth`. A proposer
   needs a `kind` for the regulator to pick a depth for, or `free_depth` to
   draft on its own; one with neither is refused by name when the engine
-  is built.
+  is built. The proposer is set before the engine starts: the warm-up's
+  checks are for the one it finds, and setting `speculator.proposer`
+  after the start raises `ValueError`.
+- `--exact-verify` takes `auto`, its new default: the block verify
+  (`off`), except on a model whose recurrent layers cannot take a verify
+  block back - the `qwen4_exp` package, `model_type` `qwen4_moe` (Qwen4
+  MoE) or `qwen4_exp` (Qwen3.8 Flash-Next). With `--lookup` or
+  `--draft-model bundled` such a server starts without speculative
+  decoding, loads no proposer, logs a warning, and
+  `/health.speculative` is `{"active": false, "reason": ...}`: the reason
+  and the ways out, `--exact-verify positions` (one position per
+  forward) and `--exact-verify off` (the block verify, which the start
+  refuses on these layers). `--exact-verify kernels` does the same there;
+  elsewhere, where its kernels are not kept, it falls back to what `auto`
+  does, the block verify, as before. `/health.speculative.active` is true
+  while a proposer runs, and the `mlx_beam_speculative_*` metrics are
+  rendered only then.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the
@@ -332,6 +355,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   provider was refused, on chat completions, Messages (with
   `count_tokens`) and Responses; on chat completions and Responses its
   code is `unsupported` (it was `extra_not_installed`).
+- A model whose recurrent layers cannot take a verify block back (in
+  v0.1.0a12 `jamba`, `lfm2`, `kimi_linear`) passed the start with a
+  proposer of the caller's own whose warm-up drafts all held - the
+  warm-up took nothing back - and the worker ended at the first rejected
+  draft. The start now takes a rejected draft back under the verify that
+  will serve, whatever was drafted, at one row and at two, and refuses
+  such a model unless `--exact-verify positions`. No bundled head exists
+  for these families, so `beam serve` could not reach it.
 - A Muse checkpoint whose `tokenizer_config.json` names mlx-lm's tool
   parser `muse_spark` failed at load: the tree had no parser of that name
   (mlx-lm 0.32.2 and later write the name into a conversion). It loads,

@@ -321,7 +321,9 @@ class ChainedProposer:
 
     @property
     def depth(self) -> int:
-        return max(self.first.depth, self.second.depth)
+        """The lookup's own cap; the head drafts as deep as a cycle asks,
+        whatever its own `depth`."""
+        return self.first.depth
 
     def source_of(self, uid: int) -> str | None:
         """The kind of the part that drafted the row's last proposal."""
