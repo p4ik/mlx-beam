@@ -144,7 +144,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         type=_positive_int,
         help="prompt plus generated tokens, a hard cap: a prompt whose reserve "
         "does not fit is a 400, a larger max_tokens is served capped at what "
-        "the context holds (default: the model's own context length)",
+        "the context holds (default: the model's own context length); on Muse "
+        "the context must also leave the reserve room for the smallest "
+        "reasoning block (see --min-response-tokens)",
     )
     limits.add_argument(
         "--max-prompt-tokens",
@@ -168,8 +170,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "force at the budget (default: unbounded); 0 switches reasoning off "
         "for requests that do not ask for it - a request that switches "
         "thinking on (enable_thinking, an effort word, thinking.type enabled) "
-        "is bound by its room alone; a model that cannot switch its reasoning "
-        "off refuses a budget below its smallest block",
+        "is bound by its room alone; a model that opens its reasoning as a "
+        "message of its own and has no switch for it (Muse) refuses a budget "
+        "below its smallest block (a default below it other than 0 already at "
+        "start)",
     )
     limits.add_argument(
         "--min-response-tokens",
@@ -178,8 +182,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         help="tokens kept for the answer after the think block when the client "
         "sends no min_response_tokens; the reasoning budget is cut to leave "
         "them, and a request whose context cannot hold them is a 400 - as is "
-        "one they leave no reasoning block, on a model that cannot switch "
-        "its reasoning off",
+        "one in which they leave no room for the smallest reasoning block, on "
+        "a model that opens its reasoning as a message of its own and has no "
+        "switch for it (Muse)",
     )
     sampling = p.add_argument_group(
         "sampling defaults",
