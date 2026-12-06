@@ -277,7 +277,9 @@ def test_committed_tokens_equal_plain_greedy(name, plan):
     if bit_exact(spec):
         assert out == truth and not oracle.diverged
         if name == "everything":
-            assert spec["accepted"] == spec["drafted"]
+            # Every draft is right; only those past the length limit stay
+            # uncommitted, at most one block's worth.
+            assert 0 <= spec["drafted"] - spec["accepted"] <= 3
     if name == "nothing":
         assert spec["accepted"] == 0
 
