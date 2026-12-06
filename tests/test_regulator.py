@@ -2,6 +2,8 @@
 width, parking on losses with a doubling cooldown, and the engine following
 it."""
 
+import random
+
 import pytest
 
 from mlx_beam.api.metrics import render
@@ -12,6 +14,8 @@ from mlx_beam.engine.regulator import (
     HEAD_SHARE,
     PARK_AFTER,
     PLAIN_EVERY,
+    PRICE_EVERY,
+    PRICE_SAMPLES,
     PROBE_EVERY,
     Regulator,
 )
@@ -262,19 +266,25 @@ def test_a_mixed_cycle_prices_the_heads_rows_at_their_own_depth():
     assert reg.losses[2] == 0 and not reg.parked[2]
 
 
-def beside_a_copy(reg, width, steps, plain, head, mixed, holds):
+def beside_a_copy(reg, width, steps, plain, head, mixed, holds, copies=True, seen=None):
     """`steps` steps of `width` rows as the engine runs them while one row
     copies 16 tokens a cycle beside the head's rows: a measured plain step
     when one is due; the copy alone while the head is parked; a cycle the
     head drafts alone when its own price is due (the copying row keeps none
     of the head's drafts); else a mixed cycle. `head(step)` is the wall time
     of a cycle the head drafts alone, `holds` the drafts each head row
-    keeps. The parks after each step."""
+    keeps (or `holds(step, k)`). `copies` False: the lookup finds nothing,
+    every cycle is the head's and a parked step is plain - the head alone.
+    `seen` collects (what ran, depth) per step. The parks after each step."""
     parks = []
+    rows = holds
     for step in range(steps):
         k, due = reg.choose(width)
-        if due:
+        if callable(rows):
+            holds = rows(step, k)
+        if due or (k == 0 and not copies):
             reg.observe_plain(width, plain)
+            ran = "plain"
         elif k == 0:
             nothing = [0] * (width - 1)
             reg.observe_cycle(
@@ -287,11 +297,13 @@ def beside_a_copy(reg, width, steps, plain, head, mixed, holds):
                 [16, *nothing],
             )
             reg.tick(width)
-        elif reg.price_due(width, k):
+            ran = "copy"
+        elif not copies or reg.price_due(width, k):
             kept = [0, *holds]
             reg.observe_cycle(
-                width, k, kept, head(step), [m < k for m in kept], ["mtp"] * width
+                width, k, kept, head(step, k), [m < k for m in kept], ["mtp"] * width
             )
+            ran = "head"
         else:
             reg.observe_cycle(
                 width,
@@ -302,6 +314,9 @@ def beside_a_copy(reg, width, steps, plain, head, mixed, holds):
                 ["lookup", *["mtp"] * (width - 1)],
                 [16, *[k] * (width - 1)],
             )
+            ran = "mixed"
+        if seen is not None:
+            seen.append((ran, k))
         parks.append(reg.parks[width])
     return parks
 
@@ -326,7 +341,7 @@ def test_beside_a_copying_row_the_head_is_judged_at_its_own_measured_price(
     the head run now and then; a mixed cycle measures only its own block."""
     reg = Regulator(1)
     parks = beside_a_copy(
-        reg, width, 4 * PARK_AFTER, 0.1, lambda step: head, 0.3, holds
+        reg, width, 4 * PARK_AFTER, 0.1, lambda step, k: head, 0.3, holds
     )
     assert (parks[-1] > 0) is parked
     assert reg.cost(width, 1) == pytest.approx(head)
@@ -335,20 +350,103 @@ def test_beside_a_copying_row_the_head_is_judged_at_its_own_measured_price(
 
 def test_the_heads_own_price_follows_the_context_while_rows_copy():
     """The head's cycle grows dear as the context grows: its price is
-    measured again every PROBE_EVERY cycles, and the head parks once the
+    measured again every PRICE_EVERY steps, and the head parks once the
     price says it loses - not before."""
     reg = Regulator(1)
-    rise = 3 * PROBE_EVERY
+    rise = 3 * PRICE_EVERY
     parks = beside_a_copy(
         reg,
         8,
-        rise + 8 * PROBE_EVERY + PARK_AFTER,
+        rise + 8 * PRICE_EVERY + PARK_AFTER,
         0.1,
-        lambda step: 0.12 if step < rise else 0.3,
+        lambda step, k: 0.12 if step < rise else 0.3,
         0.3,
         [1, 1, 1, 0, 0, 0, 0],
     )
     assert parks[rise] == 0 and parks[-1] > 0
+
+
+def parks_after(at, steps, head, holds=(1,), width=2):
+    """Parks from step `at` on, beside a copy and alone (the same rows with
+    no copy), one depth, the plain step 0.1."""
+    out = {}
+    for copies in (True, False):
+        parks = beside_a_copy(
+            Regulator(1), width, steps, 0.1, head, 0.3, list(holds), copies
+        )
+        out[copies] = parks[-1] - (parks[at - 1] if at else 0)
+    return out
+
+
+def test_a_price_that_falls_during_a_park_is_measured_again_as_it_ends():
+    """A losing head's own cycle gets cheap while its width is parked (its
+    row starts a short request): the park ends with the price measured
+    anew, so beside a copy the head parks no more often than alone."""
+    fall = 4000
+    after = parks_after(fall, 12000, lambda step, k: 0.32 if step < fall else 0.12)
+    assert after[True] <= after[False]
+
+
+def test_one_slow_cycle_of_the_heads_own_is_not_its_price():
+    """A winning head's second cycle alone takes 2.5 times its price once:
+    beside a copy that one cycle does not become the price - the head
+    parks no more often than alone, where the cost follows every cycle."""
+    calls = []
+
+    def head(step, k):
+        calls.append(step)
+        return 0.30 if len(calls) == 2 else 0.12
+
+    reg = Regulator(1)
+    parks = beside_a_copy(reg, 2, 4000, 0.1, head, 0.3, [1])
+    calls.clear()
+    alone = beside_a_copy(Regulator(1), 2, 4000, 0.1, head, 0.3, [1], False)
+    assert parks[-1] <= alone[-1]
+
+
+def test_a_park_ends_with_the_plain_step_and_the_heads_price_measured_again():
+    """A park the copies ran through measured no plain step: as it ends, a
+    plain step is due first, then a cycle of the head's alone - what both
+    cost before the park is no evidence for the context after it."""
+    reg = Regulator(1)
+    parks = beside_a_copy(reg, 2, 2 * PARK_AFTER, 0.1, lambda step, k: 0.22, 0.3, [1])
+    assert parks[-1] == 1 and reg.parked[2]
+    while reg.parked[2]:
+        assert reg.choose(2) == (0, False)
+        reg.observe_cycle(2, 16, [16, 0], 0.3, [False, False], ["lookup", None])
+        reg.tick(2)
+    assert reg.choose(2) == (0, True)
+    reg.observe_plain(2, 0.1)
+    k, plain = reg.choose(2)
+    assert k == 1 and not plain and reg.price_due(2, k)
+
+
+def test_beside_a_copy_at_three_depths_the_head_runs_alone_rarely():
+    """Cap 3, a head row that keeps up to three drafts beside a row that
+    copies: the cycles the head runs alone - to price the depth it runs
+    and the neighbour it probes - are a small share, each run of them
+    short, and the lookup comes back after every one."""
+    rng = random.Random(0)
+    seen = []
+    beside_a_copy(
+        Regulator(3),
+        2,
+        100 * PRICE_EVERY,
+        0.1,
+        lambda step, k: 0.1 * (1.1 + 0.08 * k),
+        0.3,
+        lambda step, k: [min(k, rng.choice([0, 1, 2, 3, 3]))],
+        seen=seen,
+    )
+    cycles = [(ran, k) for ran, k in seen if ran in ("head", "mixed")]
+    alone = [k for ran, k in cycles if ran == "head"]
+    # 4.8 % in this run (2026-12-06, M4 Pro 64 GB): a refresh per PRICE_EVERY
+    # steps, a probe per PROBE_EVERY cycles.
+    assert len(alone) < 0.08 * len(cycles)
+    assert len(set(alone)) >= 2
+    runs = "".join("h" if ran == "head" else "m" for ran, _ in cycles).split("m")
+    assert max(map(len, runs)) <= PRICE_SAMPLES + 1
+    assert cycles[-1][0] == "mixed"
 
 
 def test_a_cycle_with_a_copy_is_no_price_of_the_heads():

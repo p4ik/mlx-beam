@@ -820,6 +820,27 @@ def test_an_exact_mode_runs_no_block_wider_than_its_warm_up_checked(mode, monkey
     assert set(spec["regulator"]["cost_ms"]["cycle"][1]) == {3}
 
 
+def test_the_block_verify_takes_a_draft_past_the_proposers_depth_whole():
+    """The same proposer under the block verify: the width check is
+    evidence there, not a limit, and all eight drafts run."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    truth = plain_transcript(model, prompt, n)
+    proposer = UncappedDraftProposer(truth[1:9])
+    proposer.depth = 3
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
+        spec = engine.speculator.describe()
+    assert spec["mode"] == "block" and out == truth
+    cycles = spec["cycles"] - before["cycles"]
+    assert cycles > 0 and spec["drafted"] - before["drafted"] == 8 * cycles
+
+
 class TokensRecorder(OracleProposer):
     """Records what each `begin` hands it."""
 
@@ -1184,14 +1205,10 @@ def test_sampled_row_speculates_and_matches_its_plain_seeded_transcript(mode):
 
 def test_unseeded_sampled_row_speculates():
     model = tiny_qwen35()
-    oracle = OracleProposer(lambda call: 3)
-    engine = run_speculative(model, oracle)
+    # Drafts whatever the row: an oracle without a script drafts nothing.
+    engine = run_speculative(model, FixedDraftProposer([1, 2, 3]))
     with engine:
-        oracle.start([])
         before = engine.speculator.cycles
-        # Unscripted, the oracle drafts nothing: the fixed proposer below
-        # is what runs the cycles.
-        engine.speculator.proposer = FixedDraftProposer([1, 2, 3])
         out = collect(
             engine.submit(
                 GenerationRequest(

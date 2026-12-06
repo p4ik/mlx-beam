@@ -482,7 +482,7 @@ def test_the_head_history_holds_through_a_change_of_the_drafting_part(tmp_path, 
     assert drafted[0] == "mtp" and turns[:2] == ["lookup", "mtp"]
 
 
-def test_chain_depth_is_the_maximum_and_the_cap_stays_the_heads(tmp_path):
+def test_chain_depth_is_the_lookups_and_the_cap_stays_the_heads(tmp_path):
     engine, chain, head, _ = chain_engine(tmp_path, tiny_qwen35())
     assert chain.depth == 16 and head.depth == 3
     with started(engine):
@@ -494,46 +494,36 @@ def test_chain_depth_is_the_maximum_and_the_cap_stays_the_heads(tmp_path):
     assert described["exact"]["width"] == 17
 
 
-@pytest.mark.parametrize("mode", ["positions", "kernels"])
-def test_a_wider_proposer_set_after_the_start_runs_no_wider_than_was_checked(
-    mode, forced, monkeypatch
-):
-    """The warm-up checked blocks for a lookup of four; a lookup of sixteen
-    set in its place afterwards has its copies cut to four."""
-    real = core.width_check
-
-    def passing(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if kwargs.get("exact"):
-            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
-        return result
-
-    monkeypatch.setattr(core, "width_check", passing)
-    forced(periodic(20))
-    engine = Engine(
-        tiny_qwen35(),
-        proposer=LookupProposer(3, 4),
-        max_draft_tokens=3,
-        exact_verify=mode,
+@pytest.mark.parametrize("lookup", [None, 4])
+def test_the_widest_block_is_what_runs_under_the_cap(tmp_path, lookup):
+    """A head built for 16 drafts under a cap of 3 is asked for 3 at most:
+    the widest block, the one the warm-up checks and /health reports, is
+    the cap's, or the lookup's beside it."""
+    model = tiny_qwen35()
+    path = synthetic_head_checkpoint(tmp_path, model, "beam")
+    module, info = load_bundled_head(model, path)
+    head = BundledHeadProposer(model, module, 16, info)
+    proposer = (
+        head if lookup is None else ChainedProposer(LookupProposer(3, lookup), head)
     )
-    verified = []
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
     with started(engine):
-        spec = engine.speculator
-        spec.proposer = LookupProposer(3, 16)
-        count = spec.count_cycle
+        h = engine.health()["speculative"]
+    widest = 3 if lookup is None else lookup
+    assert (h["max_depth"], h["exact"]["width"]) == (widest, widest + 1)
 
-        def counting(width, drafted, accepted):
-            verified.append(drafted)
-            count(width, drafted, accepted)
 
-        spec.count_cycle = counting
-        out = collect(
-            engine.submit(GenerationRequest(stream(0, 40, 20), max_tokens=48))
-        )
-        described = spec.describe()
-    assert out == stream(40, 48, 20)
-    assert described["mode"] == mode and described["exact"]["width"] == 5
-    assert verified and max(verified) == 4 and described["max_depth"] == 4
+def test_a_proposer_is_set_before_the_start_not_after():
+    """The warm-up checks widths and takes a draft back for the proposer it
+    finds; one set before the start is checked at its own width, one set
+    after it is refused."""
+    engine = Engine(tiny_qwen35(), proposer=LookupProposer(3, 4), max_draft_tokens=3)
+    engine.speculator.proposer = LookupProposer(3, 8)
+    with started(engine):
+        assert engine.health()["speculative"]["exact"]["width"] == 9
+        with pytest.raises(ValueError, match="before the engine starts"):
+            engine.speculator.proposer = LookupProposer(3, 16)
+        assert engine.speculator.proposer.depth == 8
 
 
 @pytest.mark.parametrize("n", [2, 3, 5])
@@ -781,8 +771,8 @@ def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
 ):
     """Two rows decode together, one copying a period of 3, the other
     drafted by the head: now and then every row is left to the head, and
-    only those cycles price the head's depth. The cycles with a copy are
-    booked apart."""
+    only those cycles price the head's depth; after them the lookup drafts
+    again. The cycles with a copy are booked apart."""
 
     def rows(context, logits):
         t = context.size
@@ -811,7 +801,9 @@ def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
         a, b = (collect(s) for s in submit_together(engine, requests))
         costs = reg.describe()["cost_ms"]
     assert a == stream(6, 120, 3) and b == list(range(26, 56))
-    assert ("lookup", "mtp") in seen and ("mtp", "mtp") in seen
+    alone = seen.index(("mtp", "mtp"))
+    # The lookup comes back after the head ran alone.
+    assert ("lookup", "mtp") in seen[alone:] and not chain.regulated_only
     assert costs["cycle"].get(2) and costs.get("copies", {}).get(2)
 
 

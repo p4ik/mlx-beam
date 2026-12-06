@@ -284,8 +284,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     spec.add_argument(
         "--exact-verify",
-        choices=("off", "kernels", "positions"),
-        default="off",
+        choices=("auto", "off", "kernels", "positions"),
+        default="auto",
         help="how the verify runs: 'off' checks the k+1 drafts in one forward "
         "(the fast path; /health.speculative.exact says whether that forward "
         "gives the same logits as one-token forwards on this machine); "
@@ -829,21 +829,9 @@ def check_speculative_flags(args) -> None:
 POSITIONS_VERIFY_ONLY = ("qwen4_moe",)
 
 
-def check_verify_family(config_dir: Path, args) -> None:
-    """`StartupError` for speculative decoding on a family that verifies one
-    position at a time only, without `--exact-verify positions`. Reads
-    config.json alone, before the load."""
-    if not (args.lookup or args.draft_model) or args.exact_verify == "positions":
-        return
-    try:
-        model_type = json.loads((config_dir / "config.json").read_text())["model_type"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return
-    if model_type in POSITIONS_VERIFY_ONLY:
-        raise StartupError(
-            f"{model_type}: a verify block cannot be taken back on this family's "
-            "recurrent layers; speculative decoding needs --exact-verify positions"
-        )
+def check_verify_family(config_dir: Path, args) -> str | None:
+    """Why the server starts without speculative decoding, or None."""
+    return None
 
 
 def default_flags(args) -> dict:
@@ -1071,7 +1059,7 @@ def serve(args) -> int:
         max_prompt_tokens=args.max_prompt_tokens,
         max_queued=args.max_queued,
         proposer=proposer,
-        exact_verify=args.exact_verify,
+        exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
         max_draft_tokens=args.max_draft_tokens,
         prompt_cache_dir=args.prompt_cache_dir or None,
         prompt_cache_save_seconds=args.prompt_cache_save_seconds,

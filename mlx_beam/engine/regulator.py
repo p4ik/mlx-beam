@@ -53,6 +53,12 @@ PROBE_EVERY = 32
 # Cycles between one measured plain step, so the cost the cycles are held
 # against is the plain step at the current context, not the warm-up's.
 PLAIN_EVERY = 64
+# Steps of a width after which the head's own price beside a copy is due
+# again (placeholder: the depth probe's cadence).
+PRICE_EVERY = 32
+# The head's own cycles whose median is its price beside a copy
+# (placeholder: the fewest where one outlier is not the median).
+PRICE_SAMPLES = 3
 PARKED = (
     f"{PARK_AFTER} cycles in a row committed fewer tokens than their cost in "
     "plain steps"

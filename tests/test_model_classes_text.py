@@ -295,27 +295,39 @@ def test_a_cache_with_no_batch_form_is_refused_at_start(name):
 
 
 NO_STASH = ["olmo_hybrid", "qwen4_exp"]
+# The engine's own concurrency, and a batch of one row: there only the
+# start's check at one row takes a draft back.
+BATCHES = [{}, {"decode_concurrency": 1, "prompt_concurrency": 1}]
+NOT_TAKEN_BACK = "does not support the speculative verify.*--exact-verify positions"
 
 
 # One right draft a call, or all of them: the start refuses either way.
+@pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("right", [1, 3])
 @pytest.mark.parametrize("name", NO_STASH)
-def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(name, right):
+def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(
+    name, right, batch
+):
     # These classes carry gated delta layers of their own, without the
     # record a partial rollback reads.
-    engine = run_speculative(tiny(name), OracleProposer(lambda call: right))
-    with pytest.raises(EngineDead, match="does not support the speculative verify"):
+    engine = run_speculative(tiny(name), OracleProposer(lambda call: right), **batch)
+    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
         engine.start()
 
 
+@pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("mode", ["off", "kernels"])
 @pytest.mark.parametrize("name", NO_STASH)
-def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(name, mode):
+def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(
+    name, mode, batch
+):
     """What `--lookup` builds: the warm-up's copies all hold, so its cycles
     take nothing back. The start takes a rejected draft back all the same,
     under the verify that will serve, and refuses."""
-    engine = Engine(tiny(name), proposer=LookupProposer(3, 16), exact_verify=mode)
-    with pytest.raises(EngineDead, match="does not support the speculative verify"):
+    engine = Engine(
+        tiny(name), proposer=LookupProposer(3, 16), exact_verify=mode, **batch
+    )
+    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
         engine.start()
 
 
