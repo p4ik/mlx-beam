@@ -32,6 +32,17 @@ const families = [
     ],
   },
   {
+    name: "Qwen4 MoE",
+    example: "Qwen/Qwen4-35B-A3B",
+    cells: [
+      ["built", "GDN hybrid, MoE", "Gated DeltaNet and indexed attention, MoE, an n-gram embedding ahead of one layer. No layer takes a quantized KV cache: --kv-bits is refused at start. --prompt-cache-dir writes nothing of this class yet, and /health says so. Exercised on a tiny model; the real checkpoint is still to be measured."],
+      ["built", "<think>", "<think> blocks. The checkpoint ships its prompt format as Python, which never runs: the format is built into the engine and --chat-template is refused. reasoning_effort takes low, high and xhigh; off, or enable_thinking false, switches the block off, and a request that sends both ways at once is refused. generation_config.json carries the sampling set for thinking; the card's set for thinking off (temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5) is in no file and goes into the request."],
+      ["built", "qwen3_coder", "qwen3_coder parser; a value takes the type the tool's schema names."],
+      ["planned", "Qwen4 tower", "The tower and the processor are not built yet: the checkpoint is served as text only, an image is refused and /health.vision says why."],
+      ["planned", "mtp.* bundled", "The bundled mtp.* head has a form the engine does not load yet; --draft-model bundled stops at start."],
+    ],
+  },
+  {
     name: "Gemma 4",
     example: "google/gemma-4-12B-it, E-series",
     cells: [
