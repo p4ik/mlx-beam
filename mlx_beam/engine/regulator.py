@@ -29,9 +29,11 @@ while there is none. That price is the median of the last PRICE_SAMPLES
 cycles the head ran alone there, so one slow cycle is not the price.
 Where rows copy beside the head, a cycle is the head's alone
 (`price_due`) while that price is missing or PRICE_EVERY steps of the
-width old, the steps of a park included; a park ends with the price, and
-the plain step if none was measured in it, measured anew. With no part to
-regulate (cap None) it picks no depth and only measures.
+width old, the steps of a park included; such a cycle that books nothing
+there counts as measured all the same. A park ends with the price, and
+the plain step if none was measured in it, measured anew: the next step
+is plain, and its time is the plain price, not smoothed into the old one.
+With no part to regulate (cap None) it picks no depth and only measures.
 """
 
 from __future__ import annotations
@@ -102,11 +104,13 @@ class Regulator:
         # step of the newest.
         self._samples: dict[tuple[int, int], deque] = {}
         self._sampled_at: dict[tuple[int, int], int] = {}
-        # Per width: the step of the last measured plain step, the step a
-        # park began, and whether a plain step is due as the park ends.
+        # (width, depth) -> the step of the head's last cycle alone there
+        # that booked no sample.
+        self._missed_at: dict[tuple[int, int], int] = {}
+        # Per width: the step of the last measured plain step, and the step
+        # a park began.
         self._plain_at: dict[int, int] = {}
         self._parked_at: dict[int, int] = {}
-        self._replain: dict[int, bool] = {}
         # Widths where rows copied beside the head's.
         self._mixed: dict[int, bool] = defaultdict(bool)
         self.depth: dict[int, int] = {}
@@ -189,7 +193,7 @@ class Regulator:
             return self._chosen(width, self.fixed), self.fixed == 0
         if self.parked[width]:
             return self._chosen(width, 0), False
-        if width not in self.plain_cost or self._replain.pop(width, False):
+        if width not in self.plain_cost:
             return self._chosen(width, 0), True
         if self.applies_to is None:
             return self._chosen(width, 0), False
@@ -209,17 +213,28 @@ class Regulator:
         """Whether the next cycle of `width` rows at depth k is the head's
         alone, to measure its own price there: rows copied beside the head
         at this width, and that price is missing or its newest cycle
-        PRICE_EVERY steps of the width old."""
+        PRICE_EVERY steps of the width old - a cycle alone there that
+        booked nothing (`price_missed`) counts as one."""
         if not self.measure or self.fixed is not None or not self._mixed[width]:
+            return False
+        missed = self._missed_at.get((width, k))
+        if missed is not None and self._steps[width] - missed < PRICE_EVERY:
             return False
         if self._price(width, k) is None:
             return True
         return self._steps[width] - self._sampled_at[(width, k)] >= PRICE_EVERY
 
+    def price_missed(self, width: int, k: int) -> None:
+        """The head's cycle alone at depth k booked no sample there (it
+        drafted nothing, or fewer): the copies beside it do not wait on a
+        price the head does not run."""
+        self._missed_at[(width, k)] = self._steps[width]
+
     def tick(self, width: int) -> None:
         """A step of `width` rows went by: one step of a park's cooldown.
-        As the park ends, what the head's prices and the plain step were
-        before it is no evidence for the context after it."""
+        As the park ends, the head's prices from before it are dropped, and
+        the plain step too when the park measured none: neither is evidence
+        for the context after it, and `choose` takes the plain step first."""
         if self.parked[width]:
             self.cooldown[width] -= 1
             if self.cooldown[width] <= 0:
@@ -227,9 +242,9 @@ class Regulator:
                 self.losses[width] = 0
                 for key in [key for key in self._samples if key[0] == width]:
                     del self._samples[key]
-                self._replain[width] = self.measure and self._plain_at.get(
-                    width, -1
-                ) < self._parked_at.get(width, 0)
+                plain_at = self._plain_at.get(width, -1)
+                if self.measure and plain_at < self._parked_at.get(width, 0):
+                    self.plain_cost.pop(width, None)
 
     def skipped(self, width: int) -> None:
         """The chosen cycle did not run (no row was eligible, or nobody
@@ -253,9 +268,9 @@ class Regulator:
         self._copy_cold = set()
         self._samples = {}
         self._sampled_at = {}
+        self._missed_at = {}
         self._plain_at = {}
         self._parked_at = {}
-        self._replain = {}
         self.depth = {}
         # Without a part to regulate no depth is chosen: 0, not the cap.
         self.depth_last = (self.cap or 0) if self.applies_to is not None else 0

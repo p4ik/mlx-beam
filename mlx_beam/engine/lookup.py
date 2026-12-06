@@ -151,8 +151,10 @@ class _Row:
 class LookupProposer:
     """Drafts copies from the row's context. `depth` is its own cap: up to
     that many drafts whatever depth a cycle asks, 0 included. The warm-up
-    needs `engine.warmup_tokens` of `min_match + 1` zeros (the default 4
-    serve a `min_match` up to 3)."""
+    row is a prompt of `engine.warmup_tokens` zeros and the zeros it writes,
+    as many as its widest block and two more: a `min_match` that row does
+    not reach (a long match under a short cap) needs a longer prompt;
+    `min_match + 1` zeros always serve, and the CLI sets them."""
 
     kind = "lookup"
     # The regulator picks no depth for it, and the cycle asks it at depth 0.

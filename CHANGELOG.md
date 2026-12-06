@@ -162,9 +162,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   median of its last three cycles alone there, so one slow cycle is not
   the price - and not at all while there is none; where rows copy beside
   the head, the lookup sits out a cycle whenever that price is missing or
-  32 steps of the width old, the steps of a park included, and a park
-  ends with that price measured anew, and with the plain step when the
-  park measured none. A head that loses beside a row that copies still
+  32 steps of the width old, the steps of a park included (a cycle alone
+  in which the head drafts nothing at that depth counts as measured), and
+  a park ends with that price measured anew, and with the plain step
+  measured anew when the park measured none: that step's time is the
+  plain price, not smoothed into the one from before the park. A head
+  that loses beside a row that copies still
   parks; a parked head leaves the lookup drafting, and those cycles count
   the park down too. A row whose long
   copies fail is cut to 8 drafts, a row whose copies keep failing drafts
@@ -327,7 +330,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   backend it could end the test process with a segmentation fault.
 - A proposer keeps its own `depth`; the draft head is asked for the depth
   the regulator picks, up to `max_draft_tokens`, as before, whatever its
-  own `depth`. A proposer
+  own `depth`, and `/health.speculative.proposer` gives the head's
+  `depth` as that cap. A proposer
   needs a `kind` for the regulator to pick a depth for, or `free_depth` to
   draft on its own; one with neither is refused by name when the engine
   is built. The proposer is set before the engine starts: the warm-up's

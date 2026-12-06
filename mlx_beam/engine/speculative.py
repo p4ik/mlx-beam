@@ -196,9 +196,16 @@ class Speculator:
     def describe(self) -> dict:
         reg = self.regulator.describe()
         parked = [w for w, p in reg["parked"].items() if p]
+        proposer = self.proposer.describe()
+        # The regulated part is asked for up to the cap, whatever depth it
+        # was built with: the cap is the depth that can run.
+        for part in (proposer, *proposer.get("proposers", ())):
+            regulated = self.cap is not None and part.get("kind") == reg["applies_to"]
+            if regulated and "depth" in part:
+                part["depth"] = self.cap
         return {
             "active": True,
-            "proposer": self.proposer.describe(),
+            "proposer": proposer,
             # The regulator's last choice: a chosen cycle that did not run,
             # or a batch the mode holds back, leaves it.
             "depth": reg["depth_last"],
@@ -691,6 +698,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
         finally:
             if alone:
                 spec.proposer.regulated_only = False
+        # A shallower block is booked at its own depth: nothing at k.
+        if alone and (cycle is None or max(cycle[1]) != k):
+            spec.regulator.price_missed(width, k)
         if cycle is None:
             if k:
                 spec.regulator.skipped(width)
