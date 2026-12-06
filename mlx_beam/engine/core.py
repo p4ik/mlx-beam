@@ -225,9 +225,8 @@ class Engine:
         self.image_capabilities = image_capabilities(model)
         self._positions_before = positions_before(model)
         # Image rows exist only where the trunk has the layout to rotate them.
-        self._image_rows = (
-            self.image_capabilities["position_ids"] and rotates_by_positions(model)
-        )
+        takes = self.image_capabilities["position_ids"]
+        self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
         if proposer is not None:
             if max_draft_tokens < 1:

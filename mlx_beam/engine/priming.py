@@ -76,9 +76,7 @@ def rotates_by_positions(model) -> bool:
         inner, _, _ = trunk(model)
     except ValueError:
         return False
-    return any(
-        getattr(m, "_mrope_selector", None) is not None for m in inner.modules()
-    )
+    return any(getattr(m, "_mrope_selector", None) is not None for m in inner.modules())
 
 
 def positions_before(model) -> int:

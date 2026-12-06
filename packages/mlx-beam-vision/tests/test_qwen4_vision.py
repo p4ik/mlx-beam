@@ -546,7 +546,10 @@ def test_a_trunk_without_the_mrope_layout_refuses_images_and_serves_text(
         status, _, raw = call(httpd, "POST", "/v1/messages", body)
         assert status == 400 and reason in json.loads(raw)["error"]["message"]
         content = [{"type": "input_image", "image_url": data_url(image)}]
-        body = {"max_output_tokens": 16, "input": [{"role": "user", "content": content}]}
+        body = {
+            "max_output_tokens": 16,
+            "input": [{"role": "user", "content": content}],
+        }
         status, _, raw = call(httpd, "POST", "/v1/responses", body)
         error = json.loads(raw)["error"]
         assert status == 400 and error["code"] == "unsupported"
