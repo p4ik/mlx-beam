@@ -187,6 +187,31 @@ def _byte_level_regex(data):
     data["pre_tokenizer"]["pretokenizers"][1]["use_regex"] = True
 
 
+# The tokenizers library reads a missing `use_regex` as true (0.23.3).
+def _no_regex_field(data):
+    del data["pre_tokenizer"]["pretokenizers"][1]["use_regex"]
+
+
+def _null_regex(data):
+    data["pre_tokenizer"]["pretokenizers"][1]["use_regex"] = None
+
+
+def _regex_as_number(data):
+    data["pre_tokenizer"]["pretokenizers"][1]["use_regex"] = 0
+
+
+def _no_prefix_space_field(data):
+    del data["pre_tokenizer"]["pretokenizers"][1]["add_prefix_space"]
+
+
+def _null_prefix_space(data):
+    data["pre_tokenizer"]["pretokenizers"][1]["add_prefix_space"] = None
+
+
+def _prefix_space_as_number(data):
+    data["pre_tokenizer"]["pretokenizers"][1]["add_prefix_space"] = 0
+
+
 def _merges_first(data):
     data["model"]["ignore_merges"] = False
 
@@ -323,6 +348,12 @@ def _truncation(data):
         (_byte_level_only, "its pre_tokenizer is not a Split followed by ByteLevel"),
         (_prefix_space, "ByteLevel without prefix space and regex"),
         (_byte_level_regex, "ByteLevel without prefix space and regex"),
+        (_no_regex_field, "ByteLevel without prefix space and regex"),
+        (_null_regex, "ByteLevel without prefix space and regex"),
+        (_regex_as_number, "ByteLevel without prefix space and regex"),
+        (_no_prefix_space_field, "ByteLevel without prefix space and regex"),
+        (_null_prefix_space, "ByteLevel without prefix space and regex"),
+        (_prefix_space_as_number, "ByteLevel without prefix space and regex"),
         (_merges_first, "its model is not BPE with ignore_merges: true"),
         (_no_ignore_merges, "its model is not BPE with ignore_merges: true"),
         (_word_piece, "its model is not BPE with ignore_merges: true"),

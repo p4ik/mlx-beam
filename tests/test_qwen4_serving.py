@@ -35,6 +35,7 @@ from mlx_beam.server import BeamServer, Served
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
+from tests.tracked import tracked_events
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "qwen4" / "reference.json").read_text(
@@ -773,7 +774,7 @@ def case_ids(tok, case) -> list[int]:
     return ids
 
 
-def answer(tok, ids) -> dict:
+def answer(tok, ids, tools=TOOLS) -> dict:
     """What the API makes of an assistant block. As in the reference's
     cases the ids begin with the prompt's opened block when there is one;
     the engine stops at the first stop id, or at the length."""
@@ -788,7 +789,7 @@ def answer(tok, ids) -> dict:
     else:
         if events:
             events[-1] = TokenEvent(events[-1].token, -0.1, "length")
-    assembler = TextAssembler(tok, prompt_tokens=prompt, tools=TOOLS)
+    assembler = TextAssembler(tok, prompt_tokens=prompt, tools=tools)
     out = {"reasoning_content": "", "content": "", "tool_calls": []}
     for event in events:
         delta = assembler.feed(event)
@@ -825,12 +826,6 @@ OWN_CONTRACT = {
     "call-broken-markup": {
         "content": "<tool_call>\n<function=get_weather>\n"
         "<parameter=city>Köln</parameter>\n</tool_call>"
-    },
-    # The markers are matched in the text: written out as plain characters
-    # they open a call too, as in the family's own detector for serving.
-    "call-text-markup-as-data": {
-        "content": "",
-        "tool_calls": [{"name": "f", "arguments": {}}],
     },
 }
 
@@ -910,6 +905,250 @@ def test_a_call_inside_the_block_is_reasoning_for_the_budget_too(tok):
     # does: here at its end marker, so it counts the call as reasoning.
     prompt = reference_ids(tok, USER, enable_thinking=True)
     assert chat.reasoning_limits(tok, prompt, None, tools=True).tool_start == ()
+
+
+def plain(tok, text: str) -> list[int]:
+    """`text` in ordinary tokens, as a model writes a marker it spells out
+    instead of emitting the marker's control token."""
+    ids = tok.tokenize_segment(text, allow_special=False)
+    assert not set(ids) & set(CONTROL.values())
+    return ids
+
+
+TOOL_CALL, TOOL_CALL_END = CONTROL["<tool_call>"], CONTROL["</tool_call>"]
+SHOWN_CALL = (
+    "So sieht ein Aufruf aus:\n```\n<tool_call>\n<function=get_weather>\n"
+    "<parameter=city>\nKöln\n</parameter>\n</function>\n</tool_call>\n```\n"
+)
+THOUGHT = "Das Ende heißt </think>, ich denke weiter."
+REPLY = "Ein Block beginnt mit <think> im Text."
+
+
+def test_call_markup_written_as_text_is_content_and_runs_no_call(tok):
+    ids = [THINK, THINK_END, *plain(tok, SHOWN_CALL), IM_END]
+    assert answer(tok, ids) == {
+        "reasoning_content": "",
+        "content": SHOWN_CALL,
+        "tool_calls": [],
+    }
+
+
+def test_think_markers_written_as_text_stay_where_they_are(tok):
+    ids = [THINK, *plain(tok, THOUGHT), THINK_END, *plain(tok, REPLY), IM_END]
+    assert answer(tok, ids) == {
+        "reasoning_content": THOUGHT,
+        "content": REPLY,
+        "tool_calls": [],
+    }
+
+
+def on_surface_answer(tok, surface: str, stream: bool, ids: list[int]) -> dict:
+    """The reasoning, content, calls and end one API surface gives for the
+    generated `ids` (the prompt opened the block), streamed or whole."""
+    events = [TokenEvent(t, -0.1) for t in ids] + [TokenEvent(IM_END, -0.1, "stop")]
+    weather = TOOLS[0]["function"]
+    if surface == "chat":
+        body = {"messages": USER, "tools": TOOLS, "stream": stream}
+        req = chat.parse_chat_request(body, "m")
+        responder = chat.ChatResponder(
+            tok, req, chat.to_generation_request(tok, req).tokens
+        )
+        if stream:
+            out = [c["choices"][0] for c in responder.stream(iter(events), 0)]
+            deltas = [c["delta"] for c in out]
+            return {
+                "reasoning": "".join(d.get("reasoning", "") for d in deltas),
+                "content": "".join(d.get("content", "") for d in deltas),
+                "calls": [
+                    c["function"]["name"]
+                    for d in deltas
+                    for c in d.get("tool_calls", [])
+                ],
+                "end": out[-1]["finish_reason"],
+            }
+        choice = responder.complete(iter(events), 0)["choices"][0]
+        message = choice["message"]
+        return {
+            "reasoning": message.get("reasoning", ""),
+            "content": message["content"] or "",
+            "calls": [c["function"]["name"] for c in message.get("tool_calls", [])],
+            "end": choice["finish_reason"],
+        }
+    if surface == "responses":
+        body = {"input": USER[0]["content"], "tools": [{"type": "function", **weather}]}
+        req = responses.parse_responses_request(body, "m")
+        prompt = responses.to_generation_request(tok, req).tokens
+        responder = responses.ResponsesResponder(tok, req, prompt)
+        if stream:
+            evs = list(responder.stream(iter(events), 0))
+            return {
+                "reasoning": "".join(
+                    e["delta"]
+                    for e in evs
+                    if e["type"] == "response.reasoning_text.delta"
+                ),
+                "content": "".join(
+                    e["delta"] for e in evs if e["type"] == "response.output_text.delta"
+                ),
+                "calls": [
+                    e["item"]["name"]
+                    for e in evs
+                    if e["type"] == "response.output_item.done"
+                    and e["item"]["type"] == "function_call"
+                ],
+                "end": evs[-1]["response"]["status"],
+            }
+        final = responder.complete(iter(events), 0)
+        items = final["output"]
+        return {
+            "reasoning": "".join(
+                part["text"]
+                for i in items
+                if i["type"] == "reasoning"
+                for part in i["content"]
+            ),
+            "content": "".join(
+                part["text"]
+                for i in items
+                if i["type"] == "message"
+                for part in i["content"]
+            ),
+            "calls": [i["name"] for i in items if i["type"] == "function_call"],
+            "end": final["status"],
+        }
+    body = {
+        "messages": USER,
+        "max_tokens": 64,
+        "tools": [{"name": weather["name"], "input_schema": weather["parameters"]}],
+    }
+    req = messages.parse_messages_request(body, "m")
+    prompt = messages.to_generation_request(tok, req).tokens
+    responder = messages.MessagesResponder(tok, req, prompt)
+    if stream:
+        evs = list(responder.stream(iter(events), 0))
+        deltas = [e["delta"] for e in evs if e["type"] == "content_block_delta"]
+        return {
+            "reasoning": "".join(d.get("thinking", "") for d in deltas),
+            "content": "".join(d.get("text", "") for d in deltas),
+            "calls": [
+                e["content_block"]["name"]
+                for e in evs
+                if e["type"] == "content_block_start"
+                and e["content_block"]["type"] == "tool_use"
+            ],
+            "end": next(e for e in evs if e["type"] == "message_delta")["delta"][
+                "stop_reason"
+            ],
+        }
+    final = responder.complete(iter(events), 0)
+    blocks = final["content"]
+    return {
+        "reasoning": "".join(b["thinking"] for b in blocks if b["type"] == "thinking"),
+        "content": "".join(b["text"] for b in blocks if b["type"] == "text"),
+        "calls": [b["name"] for b in blocks if b["type"] == "tool_use"],
+        "end": final["stop_reason"],
+    }
+
+
+ENDS = {"chat": "stop", "responses": "completed", "messages": "end_turn"}
+CALL_ENDS = {"chat": "tool_calls", "responses": "completed", "messages": "tool_use"}
+WEATHER_BODY = (
+    "\n<function=get_weather>\n<parameter=city>\nKöln\n</parameter>\n</function>\n"
+)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("surface", ["chat", "responses", "messages"])
+def test_markers_spelled_out_are_text_on_every_surface(tok, surface, stream):
+    ids = [*plain(tok, THOUGHT), THINK_END, *plain(tok, SHOWN_CALL + REPLY)]
+    assert on_surface_answer(tok, surface, stream, ids) == {
+        "reasoning": THOUGHT,
+        "content": SHOWN_CALL + REPLY,
+        "calls": [],
+        "end": ENDS[surface],
+    }
+    # The control tokens still end the block and open a call.
+    ids = [*plain(tok, "denke"), THINK_END, TOOL_CALL]
+    ids += [*plain(tok, WEATHER_BODY), TOOL_CALL_END]
+    assert on_surface_answer(tok, surface, stream, ids) == {
+        "reasoning": "denke",
+        "content": "",
+        "calls": ["get_weather"],
+        "end": CALL_ENDS[surface],
+    }
+
+
+def test_the_budget_and_the_text_end_the_block_at_the_same_token(tok):
+    prompt = reference_ids(tok, USER, enable_thinking=True)
+    limits = chat.reasoning_limits(tok, prompt, None, tools=True)
+    inside = plain(tok, THOUGHT)
+    ids = [*inside, THINK_END, *plain(tok, REPLY)]
+    events = tracked_events(limits, ids, eos=IM_END)
+    assembler = TextAssembler(tok, prompt_tokens=prompt, tools=TOOLS)
+    deltas = [assembler.feed(event) for event in events]
+    # Token by token: the text a token releases is reasoning where the
+    # budget counts the token, the spelled-out end marker inside the block
+    # too. A token held for a character still forming releases nothing.
+    pairs = zip(events, deltas, strict=True)
+    released = [(e, d) for e, d in pairs if d.reasoning or d.content]
+    assert [e.reasoning_counted > 0 for e, _ in released] == [
+        bool(d.reasoning) and not d.content for _, d in released
+    ]
+    assert sum(e.reasoning_counted for e in events) == len(inside)
+    assert assembler.reasoning_tokens == len(inside)
+    assert "".join(d.reasoning for d in deltas) == THOUGHT
+    assert "".join(d.content for d in deltas) == REPLY
+
+
+VALUE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "g",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer"},
+                    "flag": {"type": "boolean"},
+                    "s": {"type": "string"},
+                },
+            },
+        },
+    }
+]
+
+
+def g_call(**values) -> str:
+    """The markup between the two call tokens of a call to `g`."""
+    params = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in values.items())
+    return f"\n<function=g>\n{params}</function>\n"
+
+
+def test_a_value_is_typed_as_the_family_s_serving_parser_types_it():
+    markup = g_call(n="9007199254740993", flag="unknown", s="null")
+    # An integer keeps every digit, a word that is no boolean stays its
+    # text, and a string parameter keeps the text null.
+    assert serving.parse_tool_call(markup, VALUE_TOOLS)["arguments"] == {
+        "n": 9007199254740993,
+        "flag": "unknown",
+        "s": "null",
+    }
+
+
+def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
+    markup = g_call(n="9007199254740993", s="null")
+    ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
+    got = answer(tok, ids, tools=VALUE_TOOLS)
+    assert got["tool_calls"] == [
+        {"name": "g", "arguments": {"n": 9007199254740993, "s": "null"}}
+    ]
+    # The schema validation refuses the text where a boolean belongs: the
+    # call goes back as text, no value is made up for it.
+    markup = g_call(flag="unknown")
+    ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
+    got = answer(tok, ids, tools=VALUE_TOOLS)
+    assert got["tool_calls"] == []
+    assert got["content"] == "<tool_call>" + markup + "</tool_call>"
 
 
 def test_request_defaults_come_from_the_checkpoint_s_generation_config(folder):
