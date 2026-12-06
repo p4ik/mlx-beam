@@ -572,10 +572,13 @@ OWN_CONTRACT = {
 }
 
 
-@pytest.mark.parametrize("case", FIXTURE["parse"], ids=lambda case: case["name"])
+@pytest.mark.parametrize(
+    "case",
+    # The case that names one parameter twice has its own test below.
+    [case for case in FIXTURE["parse"] if case["name"] != "call-value-typing"],
+    ids=lambda case: case["name"],
+)
 def test_an_answer_splits_as_the_reference_parser_or_by_the_api_s_own_rule(tok, case):
-    if case["name"] == "call-value-typing":
-        pytest.skip("its own test below: the case names one parameter twice")
     want = {"reasoning_content": "", "content": "", "tool_calls": []}
     # The reference says null where the API says an empty text.
     want.update({k: v for k, v in (case.get("result") or {}).items() if v is not None})
