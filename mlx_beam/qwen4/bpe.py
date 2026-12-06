@@ -105,6 +105,30 @@ def splitter() -> Splitter:
     return Splitter()
 
 
+def merge_list(tokens: Sequence[bytes]) -> list[tuple[bytes, bytes]]:
+    """The merges under which a BPE model that applies them in order gives
+    the ids of the rank algorithm: for each token by rank, the two parts the
+    algorithm leaves of its bytes. A token it leaves in more parts has
+    none; only a piece that is the whole token reaches it."""
+    ranks = {token: rank for rank, token in enumerate(tokens)}
+    out = []
+    for token in tokens:
+        parts = [token[i : i + 1] for i in range(len(token))]
+        while len(parts) > 2:
+            pairs = [
+                (ranks[parts[i] + parts[i + 1]], i)
+                for i in range(len(parts) - 1)
+                if parts[i] + parts[i + 1] in ranks
+            ]
+            if not pairs:
+                break
+            i = min(pairs)[1]
+            parts[i : i + 2] = [parts[i] + parts[i + 1]]
+        if len(parts) == 2:
+            out.append((parts[0], parts[1]))
+    return out
+
+
 class RankBPE:
     """Encoder and decoder over a rank table and a table of control tokens.
 
@@ -180,12 +204,10 @@ class RankBPE:
     def _merge(self, data: bytes) -> list[int]:
         """The ids of a piece that is no token itself.
 
-        A part is named by its start offset. The heap holds every pair that
-        was a token when it was pushed; a popped pair counts only if both
-        parts still stand as they were, which its rank tells: a pair with
-        the same start and the same rank has the same bytes. Looking for
-        the lowest pair by a scan after each merge takes 8.1 s for one piece
-        of 16,000 letters, the heap 0.02 s (2026-12-06, Mac mini M4 Pro).
+        A part is named by its start offset; a popped pair counts only if
+        both parts stand as pushed (same start, same rank: same bytes). One
+        piece of 16,000 letters: 0.02 s, a scan per merge 8.1 s (2026-12-06,
+        Mac mini M4 Pro).
         """
         ranks = self._ranks
         n = len(data)

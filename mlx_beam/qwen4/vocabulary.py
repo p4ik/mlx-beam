@@ -15,7 +15,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from mlx_beam.qwen4.bpe import SPLIT_EXPRESSION
+from mlx_beam.qwen4.bpe import SPLIT_EXPRESSION, merge_list
 
 TIKTOKEN_MODEL = "tiktoken.model"
 TOKENIZER_JSON = "tokenizer.json"
@@ -202,13 +202,40 @@ def _read_tokenizer_json(path: Path) -> tuple[list[bytes], dict[int, str]]:
             ranks[bytes(alphabet[ch] for ch in word)] = rank
     except KeyError:
         raise _Unusable("its vocab is not in the byte-level alphabet") from None
+    tokens = _rank_table(ranks)
+    _check_merges(model.get("merges"), tokens, alphabet)
     added: dict[int, str] = {}
     try:
         for entry in data.get("added_tokens") or []:
             added[int(entry["id"])] = str(entry["content"])
     except (KeyError, TypeError, ValueError):
         raise _Unusable("its added_tokens have no id and content") from None
-    return _rank_table(ranks), added
+    return tokens, added
+
+
+def _check_merges(listed, tokens: list[bytes], alphabet: dict[str, int]) -> None:
+    """A BPE model merges by its list, the engine by rank: the list must be
+    the one the ranks imply, or the same file gives other ids elsewhere.
+    1.3 s of the 1.75 s read of the family's file (2026-12-06, Mac mini M4 Pro)."""
+    pairs = []
+    try:
+        for entry in listed:
+            left, right = entry.split(" ") if isinstance(entry, str) else entry
+            pairs.append(
+                (bytes(alphabet[c] for c in left), bytes(alphabet[c] for c in right))
+            )
+    except (KeyError, TypeError, ValueError):
+        raise _Unusable("its merges are not a list of pairs") from None
+    implied = merge_list(tokens)
+    if pairs != implied:
+        first = next(
+            (i for i, (a, b) in enumerate(zip(pairs, implied, strict=False)) if a != b),
+            min(len(pairs), len(implied)),
+        )
+        raise _Unusable(
+            "its merges are not the ones the rank algorithm forms from its vocab "
+            f"(they differ from merge {first} on)"
+        )
 
 
 def _token_text(value) -> str | None:
