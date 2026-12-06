@@ -497,8 +497,8 @@ def test_a_trunk_without_the_mrope_layout_refuses_images_and_serves_text(
 ):
     """The trunk takes `position_ids` by its signature but has no layout to
     apply them with: the frontend is refused at load with the reason, an
-    image is a 400, a request with positions is refused before the worker
-    sees it, and text is served."""
+    image is a 400 that names it on every surface, a request with positions
+    is refused before the worker sees it, and text is served."""
     config = copy.deepcopy(CONFIG)
     rope = config["text_config"]["rope_parameters"]
     if layout == "no section":
@@ -520,7 +520,7 @@ def test_a_trunk_without_the_mrope_layout_refuses_images_and_serves_text(
     )
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        with pytest.raises(InvalidRequest, match="position ids"):
+        with pytest.raises(InvalidRequest, match="no interleaved MRoPE section"):
             engine.submit(
                 GenerationRequest(
                     images_core.PROMPT,
@@ -532,10 +532,25 @@ def test_a_trunk_without_the_mrope_layout_refuses_images_and_serves_text(
         health = json.loads(raw)
         assert health["vision"] == {"refused": reason}
         assert health["capabilities"]["vision"] is False and health["alive"]
+        image = png(64, 64)
         status, _, raw = call(
-            httpd, "POST", "/v1/chat/completions", body_with(png(64, 64), max_tokens=2)
+            httpd, "POST", "/v1/chat/completions", body_with(image, max_tokens=2)
         )
-        assert status == 400
+        error = json.loads(raw)["error"]
+        assert status == 400 and error["code"] == "unsupported"
+        assert reason in error["message"]
+        data = base64.b64encode(image.data).decode()
+        source = {"type": "base64", "media_type": "image/png", "data": data}
+        content = [{"type": "image", "source": source}]
+        body = {"max_tokens": 2, "messages": [{"role": "user", "content": content}]}
+        status, _, raw = call(httpd, "POST", "/v1/messages", body)
+        assert status == 400 and reason in json.loads(raw)["error"]["message"]
+        content = [{"type": "input_image", "image_url": data_url(image)}]
+        body = {"max_output_tokens": 16, "input": [{"role": "user", "content": content}]}
+        status, _, raw = call(httpd, "POST", "/v1/responses", body)
+        error = json.loads(raw)["error"]
+        assert status == 400 and error["code"] == "unsupported"
+        assert reason in error["message"]
         text = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
         status, _, raw = call(httpd, "POST", "/v1/chat/completions", text)
         assert status == 200, raw
