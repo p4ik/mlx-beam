@@ -769,8 +769,9 @@ changed.
   in `models/quantized.py`, imported inside the function. That file is
   not vendored, so here `exact_quantized_linear` and the two functions
   that call it, `decode_quantized_linear` and `decode_quantized_argmax`,
-  raise `ModuleNotFoundError` for a block of an affine layer (one row
-  still works). The engine calls none of them
+  raise `ModuleNotFoundError` for a block of an affine, mxfp4 or mxfp8
+  layer, and `exact_quantized_linear` also for nvfp4 (one row still
+  works). The engine calls none of them
   (`optimized_affine_linear`, `_exact_time_batch` and
   `supports_quantization` are what it takes, and none of them leads
   there). `test_the_engine_reaches_no_function_that_needs_a_file_the_tree_lacks`

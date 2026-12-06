@@ -85,14 +85,16 @@ below.
   compiled. The matrix product rounds otherwise than the convolution, in
   float32 and in bfloat16: at the width of Qwen3.5's tower (hidden 1152,
   patch 16, random weights, four layers; 2026-12-06, M4 Pro, mlx 0.32.5,
-  Metal) one patch-embedding output in 7 000 to 10 000 moves by one
-  bfloat16 step, and most features differ after the four layers, by at
+  Metal) about one patch-embedding output in 7 000 to 10 500 differs, by
+  at most 0.008 (the bias is added in bfloat16 after the rounded product),
+  and most features differ after the four layers, by at
   most 0.05 in bfloat16 and 1.8e-5 in float32 on features up to 6. The
   old patch embedding put back into the new tower gives the old bytes in
   both types, and the rotary function gives the same bytes compiled and
   plain, so the patch embedding is the whole difference. On a tiny tower
   (hidden 32) bfloat16 stayed bit-equal and float32 moved by at most
-  4.5e-7. The compiled function is traced once per input shape.
+  4.5e-7. The compiled function is traced once per input shape and
+  request thread (MLX keeps its compile cache per thread).
 - mlx-vlm #2897: the type check takes `qwen4`, `qwen4_vision`,
   `qwen4_moe` and `qwen4_moe_vision`. Nothing routes such a checkpoint to
   the tower yet: `families.FAMILIES` has no Qwen4 entry, so it is refused

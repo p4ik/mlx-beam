@@ -120,14 +120,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `Neywa-Labs/mlx-vlm` now. What changes with it, each point checked on
   tiny towers and single layers with fixed weights (the three repairs are
   under Fixed). On a real checkpoint of each of the five tower families
-  the image checks give the same results as before the update.
+  all image checks but one pass, and the one that fails (Granite Vision,
+  two images in one message) gives the same answer without the update.
   - The towers of Gemma 4 (E-series), Granite Vision and Mistral 3 give
     the same bytes as under the old pin. The Qwen3-VL tower (Qwen3-VL,
     Qwen3.5, Qwen3.8) gives other bytes in float32 and in bfloat16, by
     rounding: its patch embedding is a matrix product where it was a
     convolution. At the width of Qwen3.5's tower (random weights, four
-    layers, 2026-12-06, M4 Pro), one patch-embedding output in 7 000 to
-    10 000 moves by one bfloat16 step, and most features differ after the
+    layers, 2026-12-06, M4 Pro), about one patch-embedding output in 7 000
+    to 10 500 differs, by at most 0.008, and most features differ after the
     four layers, by at most 0.05 in bfloat16 and 2e-5 in float32 on
     features up to 6.
   - The Qwen3-VL tower takes the vision type names of Qwen4 (`qwen4`,
