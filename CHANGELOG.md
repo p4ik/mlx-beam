@@ -152,7 +152,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   shown only when the reasoning is not routed apart and the block's opener
   was shown; the raw completions endpoint keeps it. A tool opener written
   in place of a channel's label (Gemma 4) is a call too; before, the call
-  was not read, and without a budget the rest of the response was dropped.
+  was not read, and without a budget the rest of the response was lost
+  from the answer. With the reasoning not routed apart, the opener of a
+  block the prompt opened and the model left by a call at once came out
+  later, behind the answer at a stop word; it now stays out, like the
+  block.
 - A prompt that ends inside the head of a label (Harmony's
   `<|channel|>final` before `<|message|>`) was an open think block to the
   budget: the answer was counted as reasoning, closed by force under a
@@ -161,11 +165,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the budget, 0.1.0a12 for the count). The budget now starts in the head,
   pays nothing for the prompt's part and judges it at its end as the API
   routes it: an answer's or a tool's head opens no block and needs no
-  room for a close;
-  a head that means reasoning and leaves no room is closed at its end and
-  counts what it holds - nothing when even that does not fit - like a
-  channel or recipient the budget could not mask; the room such a request
-  must leave is the label's end and the close.
+  room for a close; a head that means reasoning and leaves no room is
+  closed at its end and counts what it holds - nothing when even that
+  does not fit - like a channel or recipient the budget could not mask;
+  the room such a request must leave is the label's end and the close.
 - Text the automaton held back before a label's opener (a `<` before
   `<|channel|>` or ` to=`) was folded into the label: `analysis` read
   `<analysis`, the think block came out as the answer, Muse's `self` as a
