@@ -150,19 +150,27 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     index plus the delta.
   - `--draft-model bundled` drafts with the checkpoint's own draft head
     (its `mtp.*` tensors): one decoder layer with hyper-connections that
-    reads the trunk's streams before their final mix, packed module by
-    module as its tensors are; a tensor of the head that no module takes,
-    or a module without its tensor, stops the start. Both verify modes
-    serve it: `--exact-verify positions`, one row at a time as for every
-    family, and the block verify, for every row of a batch, which puts the
-    recurrent state, the n-gram context and the short convolution window
-    back to the accepted drafts and trims both caches of every attention
-    layer. The head keeps its whole history (its indexer cache stays in
-    step with its attention cache) and the entries of chained drafts that
-    held. `/health.speculative.proposer` names the form (`qwen4_mtp`), the
-    packings found (`packings`, `unpacked`) and the norm the head takes the
-    streams with (`hidden_norm`).
-  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache).
+    reads the trunk's streams before their final mix, each stream normed
+    on its own, packed module by module as its tensors are; a tensor of
+    the head that no module takes, or a module without its tensor, stops
+    the start. It is served with `--exact-verify positions` only, one row
+    at a time (a batch decodes plainly). On Qwen4-35B-A3B oQ4e the answers
+    equal plain decoding, the three drafts of a cycle hold at 0.96, 0.45
+    and 0.51 by position (1.82 tokens per cycle), and decoding runs at
+    0.95x to 0.96x plain, since this mode checks each position in its own
+    forward (M4 Pro 64 GB). The block verify waits until the cause of a gap
+    is found: the trunk's forward over a block gives other logits than
+    single steps (up to 1.05 apart, with another argmax), so it could
+    commit other tokens than plain decoding. The head keeps its whole
+    history (its indexer cache stays in step with its attention cache) and
+    the entries of chained drafts that held. `/health.speculative.proposer`
+    names the form (`qwen4_mtp`), the packings found (`packings`,
+    `unpacked`) and the norm the head takes the streams with
+    (`hidden_norm`); `/health.speculative.block_refused` says why the block
+    verify is off.
+  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache),
+    and a draft proposer without `--exact-verify positions`, before the
+    weights are read.
     `--prompt-cache-dir` writes nothing of this model, the draft head's
     history included.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
