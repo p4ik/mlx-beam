@@ -54,8 +54,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     the vocabulary is read from the checkpoint's `tiktoken.model`, else
     from its `tokenizer.json` when that file's merges are the ones the
     rank algorithm forms from its vocabulary and its other settings are
-    the family's. A vocabulary that does not name the control tokens the
-    format writes stops the load. The encoder and the
+    the family's (its ByteLevel pre-tokenizer names `add_prefix_space` and
+    `use_regex` as false; the `tokenizers` library reads a missing
+    `use_regex` as true). A vocabulary that does not name the control
+    tokens the format writes stops the load. The encoder and the
     chat format are part of the engine, compared with the output of the
     family's reference encoder on its real vocabulary. A conversation is
     encoded part by part, each text part of a message on its own, so the
@@ -81,9 +83,19 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     effort word or a switch that is not a boolean stops the start. A
     reasoning budget closes the block with `</think>` alone, as the
     format writes it.
-  - Tool calls are read by the `qwen3_coder` parser, values typed by the
-    tool's schema, also with `\r\n` line ends in the call's markup; a
-    value keeps its own line ends and any end tag written in it. A call
+  - `<think>`, `</think>`, `<tool_call>` and `</tool_call>` are
+    boundaries only as their control tokens, as the family's own parser
+    reads them: the same characters written as ordinary text stay text, in
+    the answer and in the reasoning, so a call shown as an example runs no
+    call. The reasoning budget and the answer end a block at the same
+    token. A client's stop string still matches the text.
+  - Tool calls are read in the `qwen3_coder` markup, also with `\r\n` line
+    ends; a value keeps its own line ends and any end tag written in it.
+    A value is typed as the family's own serving parser types it: a
+    string parameter keeps its text (`null` too), another type takes the
+    text's JSON value when it is of that type, the text otherwise. An
+    integer keeps every digit; a word where a boolean belongs stays text,
+    which the tool's schema refuses, and the call goes back as text. A call
     written inside the think block is reasoning, for the answer and for
     the reasoning budget, as the family's own parser reads it. A call that
     names a parameter twice goes back as text (the family's parser keeps
