@@ -288,8 +288,15 @@ class QSAIndexer(nn.Module):
             blocks = raw_k[:, : n_blocks * r].reshape(B, n_blocks, r, self.head_dim)
             block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
             block_keys = self.k_layernorm(block_keys)
-            if positions is None or positions.ids is None:
+            if positions is None:
                 block_keys = self.block_rope(block_keys)
+            elif positions.ids is None:
+                # Block n at n * r plus the row's shift, as the cached path puts it.
+                at = mx.arange(n_blocks) * r + mx.array(positions.shift).reshape(-1, 1)
+                at = mx.broadcast_to(at, (B, n_blocks)).reshape(-1)
+                block_keys = self.rope(
+                    block_keys.reshape(B * n_blocks, 1, -1), offset=at
+                ).reshape(B, n_blocks, -1)
             else:
                 # Block n at the position of its first token.
                 at = positions.ids[..., : n_blocks * r : r]

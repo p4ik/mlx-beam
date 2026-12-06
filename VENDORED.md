@@ -723,8 +723,9 @@ block can begin up to `indexer_compress_ratio - 1` tokens ahead of a call,
 so `position_ids` may hold the positions of those tokens first;
 `positions_before` on the trunk says how many, and the engine's prefill
 hands them. A call that starts inside a block without them is refused. With
-`rope_offset` the tokens ahead of the call sit at their index plus the
-shift, and the engine refuses a prompt whose last tokens do not.
+`rope_offset` every token, the first token of each key block included,
+sits at its index plus the row's shift, with a cache or without; the
+engine refuses a prompt whose last tokens do not.
 `image_placeholder_ids` on the trunk asks the prefill for the image
 placeholder's own id at an image's positions: the n-gram layer hashes the
 ids it is given, as the reference implementations do. Upstream's image
