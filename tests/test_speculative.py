@@ -215,36 +215,27 @@ def warm_script(model):
     return {1: [solo, solo, *duo]}
 
 
-def bit_exact(spec: dict, rows: int = 1, probes: dict | None = None) -> bool:
+def bit_exact(spec: dict) -> bool:
     """Whether this verify commits exactly the plain tokens on this
     machine. Per position it does by construction; the block path only
     where the width probe found the same bytes - on the CPU always, on
     Metal not (the quantized matmul from two rows on, the multi-query
     attention); the kernel path where its self-check held and the mode
     stayed. Bit-equality is evidence only where it can fail: the CPU
-    cannot refute it, the Mac can. Rows that decode together pass through
-    every width from `rows` down to one: each needs its probe - the warm-up
-    brings one and two rows, `probes` the test's own beyond - and a width
-    without a probe is not exact."""
+    cannot refute it, the Mac can."""
     if spec["mode"] == "positions":
         return True
     if spec["mode"] == "kernels":
         return True
-    if rows == 1:
-        return bool(spec["exact"]["block_equals_positions"])
-    checks = {**spec["exact"]["rows"], **(probes or {})}
-    return all(
-        width in checks and checks[width]["block_equals_positions"]
-        for width in range(1, rows + 1)
-    )
+    return bool(spec["exact"]["block_equals_positions"])
 
 
-def assert_plain(engine, out, truth, rows=1, probes=None):
+def assert_plain(engine, out, truth):
     """`out` is the plain transcript wherever the verify is bit-exact on
     this machine (`bit_exact`); elsewhere the row still has to run through
     to its length - the tokens are the kernel's, not the bookkeeping's."""
     assert len(out) == len(truth), (len(out), len(truth))
-    if bit_exact(engine.speculator.describe(), rows, probes):
+    if bit_exact(engine.speculator.describe()):
         assert out == truth
 
 
@@ -384,11 +375,8 @@ def test_two_rows_speculate_together_and_match_plain():
         spec = engine.speculator.describe()
     assert oracle.calls > asked
     assert spec["cycles"] > cycles
-    assert_plain(engine, oa, ta, rows=2)
-    assert_plain(engine, ob, tb, rows=2)
+    assert (oa, ob) == (ta, tb) and not oracle.diverged
     assert spec["by_width"][2]["cycles"] > 1  # more than the warm-up's
-    if bit_exact(spec, rows=2):
-        assert not oracle.diverged
 
 
 def entry_of(engine, prompt, out):
@@ -441,10 +429,8 @@ def test_ragged_acceptance_across_rows_keeps_every_cache_exact():
         spec = engine.speculator.describe()
     assert oracle.calls > asked
     assert spec["by_width"][3]["cycles"] > 0
-    # The warm-up probes one and two rows; three is this test's own.
-    probes = {3: width_check(model, KVPolicy(), [1], 4, rows=3)}
-    for prompt, out, want in zip(prompts, outs, truth, strict=True):
-        assert_plain(engine, out, want, rows=3, probes=probes)
+    assert outs == truth and not oracle.diverged
+    for prompt, out in zip(prompts, outs, strict=True):
         assert_entry_holds_exactly(model, engine, prompt, out)
     # The rows did keep different counts: one accepted nothing, one a lot.
     assert 0 < spec["accepted"] < spec["drafted"]
@@ -476,8 +462,7 @@ def test_a_row_finishing_inside_a_batched_block_leaves_the_others_running():
     assert oracle.asked.count(oracle.uid_of(a[-1])) > 0
     assert spec["cycles"] > before["cycles"] + 2
     assert ga[-1].finish_reason == "stop" and gb[-1].finish_reason == "length"
-    assert_plain(engine, tokens_of(ga), tokens_of(ea), rows=2)
-    assert_plain(engine, tokens_of(gb), tokens_of(eb), rows=2)
+    assert tokens_of(ga) == tokens_of(ea) and tokens_of(gb) == tokens_of(eb)
     for width in (1, 2):
         assert spec["by_width"][width]["cycles"] > before["by_width"][width]["cycles"]
     assert_entry_holds_exactly(model, engine, a, tokens_of(ga))
@@ -503,8 +488,7 @@ def test_a_row_joining_a_speculating_batch_gets_its_own_cycles():
     # The newcomer was asked for drafts while the first row was running.
     assert oracle.asked.count(oracle.uid_of(b[-1])) > 0
     assert spec["by_width"][2]["cycles"] > before["by_width"][2]["cycles"]
-    assert_plain(engine, oa, ta, rows=2)
-    assert_plain(engine, ob, tb, rows=2)
+    assert (oa, ob) == (ta, tb)
     assert_entry_holds_exactly(model, engine, b, ob)
 
 
@@ -592,12 +576,11 @@ def test_a_draft_longer_than_k_widens_the_block():
         before = engine.speculator.describe()
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
         spec = engine.speculator.describe()
-    assert_plain(engine, out, truth)
+    assert out == truth
     cycles = spec["cycles"] - before["cycles"]
     assert cycles > 0 and spec["drafted"] - before["drafted"] == 8 * cycles
-    if bit_exact(spec):
-        # The first cycle starts on the transcript's first token: all eight hold.
-        assert spec["accepted"] - before["accepted"] >= 8
+    # The first cycle starts on the transcript's first token: all eight hold.
+    assert spec["accepted"] - before["accepted"] >= 8
     assert 8 in spec["regulator"]["cost_ms"]["cycle"][1]
     assert len(spec["regulator"]["acceptance_by_position"]) == 3
 
@@ -701,7 +684,7 @@ def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatc
     assert start["mode"] == "kernels"
     two = (start["exact"].get("rows") or {}).get(2)
     assert two is not None and two["block_equals_positions"] is equal
-    assert len(oa) == len(ta) and len(ob) == len(tb)
+    assert (oa, ob) == (ta, tb)
     if equal:
         assert cycles_at(spec, 2) > cycles_at(start, 2) >= 1
         assert "reason" not in spec["exact"]
@@ -709,7 +692,6 @@ def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatc
         assert cycles_at(spec, 2) == 0 and spec["by_width"][2]["plain_steps"] > 0
         assert "two rows" in spec["exact"]["reason"]
         assert "two rows" in spec["by_width"][2]["reason"]
-        assert oa == ta and ob == tb
 
 
 def budget_that_arms(model, prompt, n):
@@ -751,9 +733,7 @@ def test_a_budget_that_could_arm_decodes_plainly_inside_the_block():
     assert 0 < oracle.asked.count(ub) and together > 0
     assert oracle.followed.count(ub) - 1 >= 3
     assert oracle.pairs(ua) == len(ga) and oracle.pairs(ub) == len(gb)
-    assert len(ga) == len(ea) and len(gb) == len(eb)
-    if bit_exact(spec, rows=2):
-        assert _flags(ga) == _flags(ea) and _flags(gb) == _flags(eb)
+    assert _flags(ga) == _flags(ea) and _flags(gb) == _flags(eb)
 
 
 def test_an_empty_draft_and_an_ineligible_row_feed_the_history_once():
@@ -782,9 +762,7 @@ def test_an_empty_draft_and_an_ineligible_row_feed_the_history_once():
     plain = spec["by_width"][2]["plain_steps"] - before["by_width"][2]["plain_steps"]
     assert plain > 1
     assert oracle.pairs(ua) == len(ga) and oracle.pairs(ub) == len(gb)
-    assert len(ga) == len(ea) and len(gb) == len(eb)
-    if bit_exact(spec, rows=2):
-        assert _flags(ga) == _flags(ea) and _flags(gb) == _flags(eb)
+    assert _flags(ga) == _flags(ea) and _flags(gb) == _flags(eb)
 
 
 def test_sampled_rows_in_a_batch_match_their_seeded_plain_transcripts():
@@ -813,8 +791,7 @@ def test_sampled_rows_in_a_batch_match_their_seeded_plain_transcripts():
         oa, ob = collect(sa), collect(sb)
         spec = engine.speculator.describe()
     assert oracle.calls > asked
-    assert_plain(engine, oa, ta, rows=2)
-    assert_plain(engine, ob, tb, rows=2)
+    assert (oa, ob) == (ta, tb) and not oracle.diverged
     assert spec["accepted"] > accepted
     for prompt, out in ((a, oa), (b, ob)):
         # One draw per token and the one after; a cut inside a block leaves
