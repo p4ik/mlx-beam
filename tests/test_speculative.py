@@ -669,6 +669,31 @@ def test_warm_up_runs_a_two_row_cycle_then_resets(settings):
     assert "reason" not in spec["exact"]
 
 
+def test_the_two_warm_up_rows_meet_whatever_a_step_costs():
+    """Prompts prefilled one at a time and a decode share that lets the
+    first warm-up row run to its end while the second prefills (a prefill
+    slow against a step does the same): the rows still meet, and the
+    scheduler keeps its own settings afterwards. The engine's own warm-up
+    prompt: a prompt of one token needs no prefill call to wait on."""
+    engine = Engine(
+        tiny_qwen35(),
+        proposer=FixedDraftProposer([1, 2, 3]),
+        max_draft_tokens=3,
+        prompt_concurrency=1,
+        decode_share=1e6,
+    )
+    failure = None
+    try:
+        with engine:
+            spec = engine.speculator.describe()
+            settings = engine._gen.prefill_batch_size, engine._gen.decode_share
+    except EngineDead as dead:
+        failure = str(dead)
+    assert failure is None
+    assert cycles_at(spec, 2) >= 1
+    assert settings == (1, 1e6)
+
+
 def test_a_proposer_silent_at_two_rows_fails_the_warm_up():
     engine = Engine(
         tiny_qwen35(), proposer=AloneOnlyProposer([1, 2, 3]), max_draft_tokens=3
