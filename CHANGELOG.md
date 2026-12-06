@@ -92,14 +92,17 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     reads the rows of its tokens in one pass, from the row shards the
     conversions store or from one table per head, and dequantizes them as
     the table in memory does, with the same bits on Metal and on the CPU.
-    The page cache is the only cache. A model without such a table, a
-    table that is not affine-packed in whole groups per row, a table scale
-    other than 1.0, a quantization map that disagrees with the tensors or
-    a layout the reader does not know stops the start. A read error (a
-    file that changed, an I/O error) stops the engine, and every running
+    The page cache is the only cache. A checkpoint of another family
+    (refused before its weights are fetched), a model without such a
+    table, a table that is not affine-packed in whole groups per row, a
+    table scale other than 1.0, a quantization map that disagrees with the
+    tensors or a layout the reader does not know stops the start. A read
+    error (a short read, an I/O error, a file whose size or modification
+    time changed since it was indexed) stops the engine, and every running
     request gets it. `/health.streamed.ngram_table` reports the layout,
-    the rows and bytes left on disk, and the passes, rows, reads, bytes
-    and read errors so far.
+    the rows and bytes left on disk, the arrays the model still holds for
+    the table (the hash's constants alone), and the passes, rows, reads,
+    bytes and read errors so far.
   - Checked on tiny random-weight models and a small vocabulary in the
     checkpoint's file formats.
 - `/health.prompt_cache.persistent.unsupported_classes` names the cache
