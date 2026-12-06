@@ -88,19 +88,24 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     reads them: the same characters written as ordinary text stay text, in
     the answer and in the reasoning, so a call shown as an example runs no
     call. The reasoning budget and the answer end a block at the same
-    token. A client's stop string still matches the text.
-  - Tool calls are read in the `qwen3_coder` markup, also with `\r\n` line
+    token. A client's stop string is matched on the text as written: it may
+    begin, end or lie inside a marker's control token or run across one,
+    and no part of it shows; a marker it covers in part is cut whole.
+  - Tool calls are read in the `qwen3_coder` markup by the family's own
+    parser (`/health.tools.parser` says `qwen4`), also with `\r\n` line
     ends; a value keeps its own line ends and any end tag written in it.
-    A value is typed as the family's own serving parser types it: a
-    string parameter keeps its text (`null` too), another type takes the
-    text's JSON value when it is of that type, the text otherwise. An
-    integer keeps every digit; a word where a boolean belongs stays text,
-    which the tool's schema refuses, and the call goes back as text. A call
-    written inside the think block is reasoning, for the answer and for
-    the reasoning budget, as the family's own parser reads it. A call that
-    names a parameter twice goes back as text (the family's parser keeps
-    the last value). An answer that ends at either of the two stop ids is
-    complete.
+    A value is typed as the family's own serving parser types it: `null`
+    is null where the parameter's schema admits null, a nullable string's
+    too; a string parameter keeps its text (`null` too where it does not
+    admit null), another type takes the text's JSON value when it is of
+    that type, the text otherwise. An integer keeps every digit; a word
+    where a boolean belongs stays text, and where the parameter's own
+    `type` names `boolean` the schema check refuses it and the call goes
+    back as text. A call written inside the think block is reasoning,
+    for the answer and for the reasoning budget, as the family's own
+    parser reads it. A call that names a parameter twice goes back as
+    text (the family's parser keeps the last value). An answer that ends
+    at either of the two stop ids is complete.
   - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
     format writes one vision-start, image-pad and vision-end per image
     part, and the pad grows to the image's token count; the pixels come
@@ -392,6 +397,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Pythonic tool calls (`[f(a=1), g(b=2)]`): a list of several calls was
   read as one call that carried the arguments of all of them. Every call
   is read.
+- A tool call with a number JSON cannot carry in its arguments (`NaN`,
+  an infinity, also inside a list or an object) came out with `NaN` or
+  `Infinity` in them, which is no JSON; for an integer or number
+  parameter of the `qwen3_coder` markup the parser's error ended the
+  request. Such a call goes back as text.
+- A client's stop string whose first characters came with an earlier
+  token let them into the answer (`\n\n` as two line breaks left one
+  behind), and a stop string could end the answer where the text did not
+  hold it: the text held back for it was matched twice.
 - A conversation with a past tool call was refused with "the chat
   template rejected the messages" for a checkpoint rendered by mlx-lm's
   DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
