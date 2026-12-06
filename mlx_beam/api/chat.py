@@ -48,6 +48,7 @@ from mlx_beam.api.text import (
 )
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 from mlx_beam.engine.thinking import (
+    ContextTooLong,
     ReasoningLimits,
     budget,
     close_cost,
@@ -540,7 +541,12 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         req.assistant_start = _assistant_start(render, tokens, settled)
     if kwargs.get("enable_thinking") is False:
         # Off without a word from the request: the server's default did it.
-        no_switch(tokenizer, req.surface, by_default=req.thinking_requested is None)
+        no_switch(
+            tokenizer,
+            req.surface,
+            by_default=req.thinking_requested is None,
+            prompt=tokens[req.assistant_start :],
+        )
     opener = getattr(tokenizer, "answer_opener_tokens", None)
     if opener and kwargs.get("enable_thinking") is False and not req.tools:
         # A family whose template has no switch (Harmony): the answer is
@@ -593,7 +599,9 @@ def effort_field(surface: str) -> str:
     return effort or "reasoning_effort"
 
 
-def no_switch(tokenizer, surface: str, by_default: bool = False) -> None:
+def no_switch(
+    tokenizer, surface: str, by_default: bool = False, prompt: list[int] | None = None
+) -> None:
     """A model that thinks but cannot be told not to: its template has no
     switch and the family's answer cannot be opened in the prompt either
     (Muse keeps reasoning inside a primed answer, measured). The request
@@ -602,12 +610,19 @@ def no_switch(tokenizer, surface: str, by_default: bool = False) -> None:
     template takes a word. `by_default`: the server's default switched
     thinking off, not the request - the hint names the switch, and the
     bound as what applies once it is on (the bound alone keeps the
-    default and runs into this refusal again)."""
+    default and runs into this refusal again). `prompt`: the generation
+    prompt; where it leaves the block to the model, the bound is named as
+    no_room names it, at the smallest block."""
     if not getattr(tokenizer, "has_thinking", False) or (
         getattr(tokenizer, "thinking_switch", "template") is not None
     ):
         return
     effort, bound, switch, param = _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])
+    limits = None if prompt is None else reasoning_limits(tokenizer, prompt, None)
+    if keeps_its_block(tokenizer, limits):
+        # A smaller bound is refused too (no_room).
+        bound = _ROOM_FIELDS.get(surface, _ROOM_FIELDS["chat"])[0]
+        bound = f"{bound} of at least {min_block(limits)}"
     takes_words = effort is not None and effort_capability(tokenizer).takes_words
     if by_default:
         ways = f"switch it on with {switch}"
@@ -647,7 +662,8 @@ def no_room(
     limits: ReasoningLimits,
     max_reasoning: int | None,
     reasoning_cap: int | None,
-    free: int | None,
+    max_context: int | None,
+    prompt: int,
     min_response: int,
 ) -> None:
     """Raises the 400 for a budget below the smallest block on a model that
@@ -655,7 +671,9 @@ def no_room(
     answer's opener, where it reasons on (Muse, measured). The message names
     every cause and a change for each; with all of them made the request is
     served. `max_reasoning` is the bound that applies, `reasoning_cap` what
-    the reserve leaves, `free` what the context leaves (None: no limit)."""
+    the reserve leaves, `prompt` the prompt's length in `max_context` (None:
+    no limit); a context no prompt leaves the room in names the server's
+    flags."""
     effort, _, switch, switch_param = _SURFACE_FIELDS.get(
         req.surface, _SURFACE_FIELDS["chat"]
     )
@@ -682,6 +700,7 @@ def no_room(
             param = bound
     if reasoning_cap is not None and reasoning_cap < needed:
         room = min_response + outside_budget(limits) + needed
+        free = None if max_context is None else max(0, max_context - prompt)
         short, fixes = [], []
         if req.max_tokens < room:
             short.append(f"{answer} {req.max_tokens}")
@@ -689,8 +708,18 @@ def no_room(
             param = param or answer
         if free is not None and free < room:
             short.append(f"the {free} tokens left in the context")
-            fixes.append(f"shorten the prompt to leave {room} tokens in the context")
             code = "context_length_exceeded"
+            if max_context > room:
+                fixes.append(
+                    f"shorten the prompt to leave {room} tokens in the context"
+                )
+            else:
+                # Not even a prompt of one token leaves the room.
+                server = f"--max-context at least {prompt + room}"
+                lowered = free - (room - min_response)
+                if req.min_response_tokens is None and lowered >= 0:
+                    server += f" or --min-response-tokens at most {lowered}"
+                fixes.append(f"start the server with {server}")
         kept = (
             f"the answer's reserve of {min_response} tokens"
             if reserve
@@ -714,12 +743,27 @@ def no_room(
 
 def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
     """Raises ValueError for a default budget of 1 up to the smallest block
-    on a model that keeps its block: no switch lifts it, so every request
-    that names no budget would be refused (no_room). 0 passes: it is
-    thinking off by default, which a request lifts by asking for thinking."""
+    on a model that keeps its block in the generation prompt a request
+    renders: no switch lifts it, so every request that names no budget
+    would be refused (no_room). 0 passes: it is thinking off by default,
+    which a request lifts by asking for thinking."""
     value = defaults.max_reasoning_tokens
-    limits = reasoning_limits(tokenizer, [], None)
-    if not value or not keeps_its_block(tokenizer, limits):
+    if (
+        not value
+        or not getattr(tokenizer, "has_chat_template", True)
+        or getattr(tokenizer, "thinking_switch", "template") is not None
+    ):
+        return
+    # Thinking asked for, which this template ignores: a default that
+    # switches it off is refused per request (no_switch), not here.
+    probe = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": True}
+    try:
+        req = parse_chat_request(probe, "", defaults)
+        prompt = build_prompt(tokenizer, req)
+    except ApiError:
+        return  # each request is refused with the template's own reason
+    limits = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
+    if not keeps_its_block(tokenizer, limits):
         return
     needed = min_block(limits)
     if value < needed:
@@ -834,12 +878,18 @@ def to_generation_request(
             # A server budget of 0 is thinking switched off by default; a
             # request that switched it on is bound by its room alone.
             max_reasoning = None
-    completion_cap, reasoning_cap = budget(
-        max_context, len(prompt), req.max_tokens, min_response
-    )
     markers = reasoning_limits(
         tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
     )
+    try:
+        completion_cap, reasoning_cap = budget(
+            max_context, len(prompt), req.max_tokens, min_response
+        )
+    except ContextTooLong:
+        if not min_response or not keeps_its_block(tokenizer, markers):
+            raise
+        # The reserve alone does not fit: no_room names the room of a block too.
+        completion_cap, reasoning_cap = 0, 0
     if reasoning_cap is not None and markers is not None:
         reasoning_cap = max(0, reasoning_cap - outside_budget(markers))
     bounded = [v for v in (max_reasoning, reasoning_cap) if v is not None]
@@ -849,9 +899,15 @@ def to_generation_request(
         and limit is not None
         and limit < min_block(markers)
     ):
-        free = max_context - len(prompt) if max_context else None
         no_room(
-            tokenizer, req, markers, max_reasoning, reasoning_cap, free, min_response
+            tokenizer,
+            req,
+            markers,
+            max_reasoning,
+            reasoning_cap,
+            max_context or None,
+            len(prompt),
+            min_response,
         )
     if (
         req.tools
