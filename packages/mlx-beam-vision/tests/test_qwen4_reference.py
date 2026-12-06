@@ -76,6 +76,8 @@ GRID = (1, 4, 6)
 PROMPT = [5, 6, 7, 8, 9, START] + [IMAGE] * 6 + [END] + list(range(10, 31))
 FIRST, LAST = 6, 12
 DECODED = [40, 41, 42]
+# float32 on both sides; 2026-12-06, Mac mini M4 Pro: at most 9.6e-7.
+ATOL = 1e-4
 CHUNKS = {
     "whole": (len(PROMPT),),
     "inside the image, then two after it": (9, 14, len(PROMPT)),
@@ -155,7 +157,7 @@ def test_the_logits_at_and_after_an_image_are_transformers(pair, borders):
         outs.append(model(mx.array([[t]]), cache=cache, rope_offset=mx.array([delta])))
     got = np.array(mx.concatenate(outs, axis=1)[0])
     assert got.shape == want.shape
-    np.testing.assert_allclose(got[:FIRST], want[:FIRST], atol=1e-4)
-    np.testing.assert_allclose(got[FIRST:LAST], want[FIRST:LAST], atol=1e-4)
-    np.testing.assert_allclose(got[LAST:], want[LAST:], atol=1e-4)
+    np.testing.assert_allclose(got[:FIRST], want[:FIRST], atol=ATOL)
+    np.testing.assert_allclose(got[FIRST:LAST], want[FIRST:LAST], atol=ATOL)
+    np.testing.assert_allclose(got[LAST:], want[LAST:], atol=ATOL)
     assert (got.argmax(-1) == want.argmax(-1)).all()

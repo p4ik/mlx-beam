@@ -55,7 +55,18 @@ def positions(n_text_before, rows, cols, n_after):
     return out, nxt + n_after - n
 
 
+def largest(a, b) -> float:
+    return mx.abs(a - b).max().item()
+
+
 POSITIONS, DELTA = positions(START, ROWS, COLS, len(PROMPT) - END)
+# One float32 computation by two paths: whole or in chunks, with or without
+# a cache, the engine or whole forwards.
+# 2026-12-06, Mac mini M4 Pro: at most 2.7e-6.
+CLOSE = 1e-4
+# Positions at the index or none, a trimmed cache or a fed one.
+# 2026-12-06, Mac mini M4 Pro: at most 1.2e-7.
+EQUAL = 1e-5
 
 
 def tiny(config=CONFIG, seed=0):
@@ -148,25 +159,25 @@ def test_an_image_prompt_in_chunks_is_the_whole_forward(borders):
     for i in range(borders[-1], len(PROMPT)):
         outs.append(model(x[:, i : i + 1], cache=cache, rope_offset=shift))
     got = mx.concatenate(outs, axis=1)
-    assert mx.abs(whole - got).max().item() < 1e-4
-    # The positions matter here: at their indices the logits are others.
+    assert largest(whole, got) < CLOSE
+    # The positions matter here; 2026-12-06, Mac mini M4 Pro: 0.11.
     plain = model(x, input_embeddings=h)
-    assert mx.abs(whole - plain)[0, END:].max().item() > 1e-2
+    assert largest(whole[0, END:], plain[0, END:]) > 1e-2
 
 
 def test_positions_at_the_index_are_the_call_without_them():
     model = tiny()
     x = mx.array([PROMPT])
     index = mx.tile(mx.arange(len(PROMPT), dtype=mx.int32)[None, None], (3, 1, 1))
-    assert mx.allclose(model(x, position_ids=index), model(x), atol=1e-5)
+    assert largest(model(x, position_ids=index), model(x)) < EQUAL
     # In chunks, with the cache, and a shift of 0.
     cache, ref = make_prompt_cache(model), make_prompt_cache(model)
     for a, b in ((0, 6), (6, 13), (13, 30)):
         idx = mx.tile(mx.arange(a - 3, b, dtype=mx.int32)[None, None], (3, 1, 1))
         got = model(x[:, a:b], cache=cache, position_ids=mx.maximum(idx, 0))
-        assert mx.allclose(got, model(x[:, a:b], cache=ref), atol=1e-5)
+        assert largest(got, model(x[:, a:b], cache=ref)) < EQUAL
     got = model(mx.array([[3]]), cache=cache, rope_offset=mx.array([0]))
-    assert mx.allclose(got, model(mx.array([[3]]), cache=ref), atol=1e-5)
+    assert largest(got, model(mx.array([[3]]), cache=ref)) < EQUAL
     can = image_capabilities(model)
     assert can["input_embeddings"] and can["position_ids"]
     assert positions_before(model) == 3
@@ -197,13 +208,15 @@ def test_a_shift_without_a_cache_is_the_call_at_explicit_shifted_positions():
     model = tiny()
     x = mx.array([PROMPT, list(range(31, 61))])
     assert x.shape[1] > model.args.text.indexer_budget
-    shift = mx.array([DELTA, 7])
+    # Shifts that keep every position at 0 or above: below 0 mlx's fast RoPE
+    # kernel does not give the rotation (mlx 0.32.5).
+    shift = mx.array([5, 11])
     at = (mx.arange(x.shape[1])[None] + shift[:, None]).astype(mx.int32)
     want = model(x, position_ids=mx.broadcast_to(at[None], (3, *at.shape)))
     got = model(x, rope_offset=shift)
-    assert mx.abs(got - want).max().item() < 1e-4
+    assert largest(got, want) < CLOSE
     cached = model(x, cache=make_prompt_cache(model), rope_offset=shift)
-    assert mx.abs(cached - want).max().item() < 1e-4
+    assert largest(cached, want) < CLOSE
 
 
 def _ngram_rows(table, ids):
@@ -305,9 +318,9 @@ def test_an_image_row_beside_a_text_row_decodes_as_each_alone():
         ]
         events = [list(st) for st in streams]
     assert [e.token for e in events[0]] == want
-    np.testing.assert_allclose([e.logprob for e in events[0]], want_lp, atol=1e-4)
+    np.testing.assert_allclose([e.logprob for e in events[0]], want_lp, atol=CLOSE)
     assert [e.token for e in events[1]] == want_text
-    np.testing.assert_allclose([e.logprob for e in events[1]], want_text_lp, atol=1e-4)
+    np.testing.assert_allclose([e.logprob for e in events[1]], want_text_lp, atol=CLOSE)
 
 
 def _request(model, prompt, pos, delta, s, **kwargs):
@@ -349,7 +362,7 @@ def test_a_second_turn_resumes_from_the_store_and_decodes_a_cold_run():
         assert again.prompt_cached == len(second) + len(answer)
     assert answer == [e.token for e in cold_events]
     np.testing.assert_allclose(
-        [e.logprob for e in events], [e.logprob for e in cold_events], atol=1e-4
+        [e.logprob for e in events], [e.logprob for e in cold_events], atol=CLOSE
     )
     want, _ = greedy(model, third, [s], pos3, delta3, 6)
     assert resumed == want
@@ -389,13 +402,10 @@ def test_a_verify_block_after_an_image_trims_back_to_its_accepted_tokens():
         for vc, fc in zip(v.caches, f.caches, strict=True):
             assert vc.offset == fc.offset == len(PROMPT) + accepted
             for a, b in zip(vc.keys_and_values(), fc.keys_and_values(), strict=True):
-                assert mx.allclose(a, b, atol=1e-5), "a trimmed cache differs"
+                assert largest(a, b) < EQUAL, "a trimmed cache differs"
     nxt = mx.array([[44]])
-    assert mx.allclose(
-        model(nxt, cache=verified, rope_offset=shift),
-        model(nxt, cache=fed, rope_offset=shift),
-        atol=1e-4,
-    )
+    got = model(nxt, cache=verified, rope_offset=shift)
+    assert largest(got, model(nxt, cache=fed, rope_offset=shift)) < CLOSE
 
 
 def test_decode_steps_and_a_verify_block_write_the_keys_of_a_prefill_at_their_positions():
@@ -432,12 +442,10 @@ def test_decode_steps_and_a_verify_block_write_the_keys_of_a_prefill_at_their_po
         (attention, indexer), (attention_ref, indexer_ref) = d.caches, p.caches
         assert attention.offset == indexer.offset == m
         rows = slice(n, m)
-        assert mx.allclose(
-            attention.keys[..., rows, :], attention_ref.keys[..., rows, :], atol=1e-4
-        ), "attention keys"
-        assert mx.allclose(
-            indexer.values[..., rows, :], indexer_ref.values[..., rows, :], atol=1e-4
-        ), "indexer block keys"
+        keys, keys_ref = attention.keys[..., rows, :], attention_ref.keys[..., rows, :]
+        assert largest(keys, keys_ref) < CLOSE, "attention keys"
+        blocks = indexer.values[..., rows, :]
+        assert largest(blocks, indexer_ref.values[..., rows, :]) < CLOSE, "block keys"
 
 
 def test_an_image_row_decodes_plainly_beside_a_proposer_a_text_row_drafts():
