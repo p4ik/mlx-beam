@@ -188,9 +188,13 @@ class Engine:
         prompt_cache_save_seconds: float = 8.0,
         prompt_cache_disk_bytes: int = 100 * 1024**3,
         cache_identity: dict | None = None,
+        streamed: dict[str, Any] | None = None,
     ):
         self.model = model
         self.model_key = model_key
+        # Parts of the model read from the checkpoint's files as it runs, by
+        # name: each reports itself to /health and is closed with the worker.
+        self.streamed = dict(streamed or {})
         self.kv_policy = kv_policy or KVPolicy()
         # Speculative decoding: a proposer drafts, the verify cycle in
         # SpeculativeGenerationBatch checks.
@@ -647,6 +651,12 @@ class Engine:
             # None: no proposer configured, every row decodes plainly.
             "speculative": (
                 self.speculator.describe() if self.speculator is not None else None
+            ),
+            # None: every weight is in memory.
+            "streamed": (
+                {name: part.describe() for name, part in self.streamed.items()}
+                if self.streamed
+                else None
             ),
         }
 
@@ -1503,6 +1513,8 @@ class Engine:
             finally:
                 gen.close()
                 self._gen = None
+                for part in self.streamed.values():
+                    part.close()
                 if lock_fd is not None:
                     # The lock is the worker's: freed after the save, so the
                     # namespace can be taken again in this process.

@@ -104,9 +104,19 @@ Off unless asked; a checkpoint that bundles a draft head says so at start.
 | `--prompt-cache-save-seconds` | `SECONDS` | `8.0` | <span class="hint" tabindex="0" data-tip="time budget for writing the store on a stop; system entries go first, then conversations newest first, the rest is dropped">time budget for writing the store on a stop</span> |
 | `--prompt-cache-disk-bytes` | integer ≥ 1 | `107374182400` | <span class="hint" tabindex="0" data-tip="cap on the whole --prompt-cache-dir across model revisions and layouts: when a save would exceed it, other folders go, the least recently saved first, never one another process holds">cap on the whole --prompt-cache-dir across model revisions and layouts</span> |
 
+### Weights on disk
+
+Every weight is held in memory unless a flag here leaves a part in the checkpoint's files.
+
+| Flag | Value | Default | What it does |
+|---|---|---|---|
+| `--stream-ngram-table` | switch | — | <span class="hint" tabindex="0" data-tip="read the n-gram table of a Qwen4 MoE checkpoint from its files on every forward instead of holding it in memory: only the rows of the tokens at hand are read and dequantized as the resident table does, with the same result bit for bit; the page cache is the only cache. A checkpoint without such a table, or with one the reader cannot stream, stops the start; /health.streamed reports the reads">read the n-gram table of a Qwen4 MoE checkpoint from its files on every forward instead of holding it in memory</span> |
+
 <!-- /generated -->
 
 `--prompt-cache-dir` keeps the prompt cache across restarts: on a clean stop the engine writes its store there, one folder per model revision and KV layout with a manifest and one file per entry, and reads it back after the start. The folder grows to the size of the store in RAM (`--prompt-cache-bytes`) per configuration, and whole folders of other configurations are removed when the directory would exceed `--prompt-cache-disk-bytes`. The files hold the conversations in another form: the directory is created with mode 0700 and must stay private.
+
+`--stream-ngram-table` leaves the n-gram table of a Qwen4 MoE checkpoint in its files (12.8 of the 35.2 GB of its 4-bit conversion): each forward hashes its tokens, reads the rows it needs (one per hash head and position) in one pass, each row once, and dequantizes them as the table in memory would, so the tokens are the same bit for bit. The page cache is the only cache: after a start, or once the system has dropped the pages, the rows come from the SSD. A forward waits for its token ids before it can read, which the table in memory does not need. A read error - a file that changed or an I/O error - stops the engine: every running request gets the error, none an answer from other rows. `/health.streamed` reports the layout found, the rows and bytes left on disk, and the passes, rows, reads, bytes and read errors so far.
 
 ## Request: fields a call may send
 
@@ -156,4 +166,4 @@ A standard MLX checkpoint can carry settings of its own:
 - **A draft head** - named by the manifest (`parts.mtp`, SHA-256 checked), else by `mtp_file` in `config.json`, else found in the shards (Qwen's `mtp.*` tensors, GLM-4.7 / DeepSeek's NextN layer). Used only with `--draft-model bundled`; a checkpoint that bundles one says so when started without it. Its bits come from the manifest, else `config.json`, else it is quantized to 4 bits at load.
 - **A package manifest** - `extras/manifest.json` in the B.E.A.M. package layout names the draft head and the KV profile, each with file and SHA-256. A plain checkpoint has none.
 
-`/health` shows what was built from all of this: the KV layout per layer, batching and cache settings, the draft head and its counters, and every default with its source.
+`/health` shows what was built from all of this: the KV layout per layer, batching and cache settings, the draft head and its counters, the weights left on disk and their reads, and every default with its source.

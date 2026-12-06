@@ -344,6 +344,21 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "layouts: when a save would exceed it, other folders go, the least "
         "recently saved first, never one another process holds",
     )
+    memory = p.add_argument_group(
+        "weights on disk",
+        "every weight is held in memory unless a flag here leaves a part in the "
+        "checkpoint's files",
+    )
+    memory.add_argument(
+        "--stream-ngram-table",
+        action="store_true",
+        help="read the n-gram table of a Qwen4 MoE checkpoint from its files on "
+        "every forward instead of holding it in memory: only the rows of the "
+        "tokens at hand are read and dequantized as the resident table does, "
+        "with the same result bit for bit; the page cache is the only cache. "
+        "A checkpoint without such a table, or with one the reader cannot "
+        "stream, stops the start; /health.streamed reports the reads",
+    )
     p.add_argument(
         "--trust-remote-code",
         action="store_true",
@@ -878,11 +893,37 @@ def serve(args) -> int:
     tokenizer_config.update(rendering.tokenizer_kwargs)
     if trust_remote_code:
         tokenizer_config["trust_remote_code"] = True
+    model_path = (
+        Path(args.model) if Path(args.model).exists() else hf_repo_to_path(args.model)
+    )
+    # Lazy, so the table is replaced before anything of it is read.
     model, tokenizer = load(
         args.model,
         tokenizer_config=tokenizer_config,
         trust_remote_code=trust_remote_code,
+        lazy=args.stream_ngram_table,
     )
+    streamed = {}
+    if args.stream_ngram_table:
+        import mlx.core as mx
+
+        from mlx_beam.qwen4 import ngram
+
+        try:
+            streamed["ngram_table"] = ngram.stream_tables(model, model_path)
+        except (OSError, ValueError) as e:
+            log.error("--stream-ngram-table: %s", e)
+            return 3
+        mx.eval(model.parameters())
+        table = streamed["ngram_table"].describe()
+        log.info(
+            "n-gram table on disk: %d rows, %.2f GB in %d %s over %d files",
+            table["rows"],
+            table["bytes"] / 1e9,
+            table["groups"],
+            table["layout"],
+            table["files"],
+        )
     template_source = "flag" if template else "model"
     if rendering.name == renderer.QWEN4:
         log.info(
@@ -902,9 +943,6 @@ def serve(args) -> int:
         tokenizer.chat_template = DEFAULT_CHAT_TEMPLATE
         tokenizer.has_chat_template = True
         template_source = "default"
-    model_path = (
-        Path(args.model) if Path(args.model).exists() else hf_repo_to_path(args.model)
-    )
     try:
         policy = policy_with_package_prefill(policy, args, model_path, log)
     except (OSError, ValueError) as e:
@@ -964,6 +1002,7 @@ def serve(args) -> int:
         prompt_cache_save_seconds=args.prompt_cache_save_seconds,
         prompt_cache_disk_bytes=args.prompt_cache_disk_bytes,
         cache_identity=identity,
+        streamed=streamed or None,
     )
     try:
         engine.start()

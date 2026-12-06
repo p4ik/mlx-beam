@@ -1,0 +1,423 @@
+"""Qwen4 MoE with its n-gram table read from the checkpoint's files: the
+model computes the resident table's bits on every device, the table is
+never held, a table the reader cannot stream stops the swap, and the
+engine decodes, reports the reads, fails on a read error and closes the
+files."""
+
+import copy
+import json
+import os
+import re
+import shutil
+import socket
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+from mlx.utils import tree_flatten
+
+from mlx_beam import cli, modalities
+from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
+from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import NGramEmbedding
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest
+from mlx_beam.engine.arrays import materialize
+from mlx_beam.qwen4 import ngram
+from tests import test_model_classes_text as classes
+from tests.test_model_classes import SYSTEM, A, B, collect
+from tests.test_qwen4_moe import MOE, PROMPT, TABLE, as_checkpoint, packing
+from tests.test_speculative import FixedDraftProposer
+
+# The CPU always; Metal where there is one. Nothing here is skipped on a
+# machine without Metal.
+DEVICES = ["cpu"] + (["gpu"] if mx.metal.is_available() else [])
+LAYOUTS = (ngram.ROW_SHARDS, ngram.PER_HEAD)
+SHARDS = "language_model.model." + TABLE
+
+
+def model_with_table(config=MOE, *, seed=0, table=None):
+    """A bf16 model packed as the converted checkpoints are, its n-gram
+    table random codes and scales: no float table is ever built."""
+    mx.random.seed(seed)
+    model = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(config))
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(model, class_predicate=table or packing)
+    for m in model.model.layers[1].ple.ple_embedding.ngram_embedding:
+        if isinstance(m, nn.QuantizedEmbedding) and m.mode == "affine":
+            hi = mx.random.randint(0, 1 << 16, m.weight.shape).astype(mx.uint32)
+            lo = mx.random.randint(0, 1 << 16, m.weight.shape).astype(mx.uint32)
+            m.weight = (hi << 16) | lo
+            m.scales = (0.05 * mx.random.normal(m.scales.shape)).astype(mx.bfloat16)
+            m.biases = (0.05 * mx.random.normal(m.biases.shape)).astype(mx.bfloat16)
+    mx.eval(model.parameters())
+    return model.eval()
+
+
+def write_checkpoint(folder, layout, config=MOE, *, model=None, scale=None):
+    """The model's weights as a converted checkpoint stores them: row shards
+    with non-zero padding rows under mlx-vlm's names, the table's scale and
+    the hash constants beside them; or one tensor triple per head under
+    mlx-lm's names. Two files, the table spread over both."""
+    folder.mkdir(parents=True, exist_ok=True)
+    model = model or model_with_table(config)
+    if layout == ngram.ROW_SHARDS:
+        ckpt = as_checkpoint(
+            model,
+            "language_model.model.",
+            True,
+            "shards.",
+            shards=8,
+            scale=1.0 if scale is None else scale.item(),
+            filler=True,
+        )
+        ckpt = {
+            ("language_model." + k if k.startswith("lm_head.") else k): v
+            for k, v in ckpt.items()
+        }
+        ckpt[SHARDS + "weight_scale"] = (
+            mx.array([1.0], dtype=mx.bfloat16) if scale is None else scale
+        )
+        table = model.model.layers[1].ple.ple_embedding
+        p = "language_model.model.layers.1.ple.ple_embedding."
+        ckpt[p + "layer_multipliers"] = table._mults
+        ckpt[p + "ngram_heads_vocab_sizes"] = table._sizes
+        ckpt[p + "ngram_heads_offsets"] = table._offsets
+    else:
+        weights = dict(tree_flatten(model.parameters()))
+        ckpt = as_checkpoint(model, "model.", False, "shards.")
+        ckpt = {k: v for k, v in ckpt.items() if ".ngram_embedding." not in k}
+        ckpt |= {k: v for k, v in weights.items() if ".ngram_embedding." in k}
+    quantization = {"group_size": 64, "bits": 4, "mode": "affine"}
+    for k in ckpt:
+        # Keyed by checkpoint paths, as the family's conversions write it.
+        if k.endswith(".scales") and k.startswith(SHARDS):
+            quantization[k[: -len(".scales")]] = {
+                "group_size": 32,
+                "bits": 4,
+                "mode": "affine",
+            }
+    (folder / "config.json").write_text(
+        json.dumps({**config, "quantization": quantization})
+    )
+    keys = sorted(ckpt)
+    for i, part in enumerate((keys[::2], keys[1::2]), 1):
+        name = f"model-0000{i}-of-00002.safetensors"
+        mx.save_safetensors(str(folder / name), {k: ckpt[k] for k in part})
+    return folder
+
+
+@pytest.fixture(scope="module")
+def checkpoints(tmp_path_factory):
+    root = tmp_path_factory.mktemp("qwen4_ngram")
+    return {
+        layout: write_checkpoint(root / layout.replace(" ", "_"), layout)
+        for layout in LAYOUTS
+    }
+
+
+def streamed(folder):
+    """The model loaded as the server loads it with the table on disk."""
+    model, _ = utils.load_model(folder, lazy=True)
+    stream = ngram.stream_tables(model, folder)
+    mx.eval(model.parameters())
+    return model, stream
+
+
+def bits(a: mx.array) -> mx.array:
+    return a.view({1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[a.dtype.size])
+
+
+def same_bits(a: mx.array, b: mx.array) -> bool:
+    return (
+        a.dtype == b.dtype
+        and a.shape == b.shape
+        and mx.array_equal(bits(a), bits(b)).item()
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_the_streamed_table_gives_the_resident_bits(checkpoints, layout, device):
+    folder = checkpoints[layout]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    ids = mx.array([PROMPT, [3, 1, 63, 0, 2, 2, 2, 8, 9, 10, 1, 7]])
+    with mx.stream(getattr(mx, device)):
+        tables = [m.model.layers[1].ple.ple_embedding for m in (resident, model)]
+        want, got = (t(ids) for t in tables)
+        assert want.dtype == mx.bfloat16 and same_bits(got, want)
+        # A prefill in chunks and single steps, two rows at once.
+        calls = [(0, 5), (5, 9), (9, 10), (10, 11), (11, 12)]
+        logits = []
+        for m in (resident, model):
+            cache = make_prompt_cache(m)
+            logits.append([m(ids[:, a:b], cache=cache) for a, b in calls])
+        for want, got in zip(*logits, strict=True):
+            assert same_bits(got, want)
+    stats = stream.describe()
+    assert stats["layout"] == layout and stats["read_errors"] == 0
+    # The table alone and the model's calls each ask 4 heads at 12 positions
+    # of two rows; a wave reads each of its rows once.
+    assert stats["rows_asked"] == 2 * 12 * 4 * 2
+    assert 0 < stats["rows_read"] < stats["rows_asked"]
+    stream.close()
+
+
+def test_the_table_is_never_resident(tmp_path):
+    """A table four times the backbone: loading lazily, swapping and then
+    evaluating everything the engine evaluates leaves the backbone alone in
+    memory."""
+    config = copy.deepcopy(MOE)
+    config["text_config"]["ngram_vocab_size_base"] = 50_000
+    folder = write_checkpoint(tmp_path, ngram.ROW_SHARDS, config)
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    model, stream = streamed(folder)
+    materialize(model)
+    grown = mx.get_active_memory() - before
+    held = sum(v.nbytes for _, v in tree_flatten(model.parameters()))
+    table = stream.describe()["bytes"]
+    assert table > 4 * held
+    assert [
+        k for k, _ in tree_flatten(model.parameters()) if "ngram_embedding" in k
+    ] == []
+    assert stream.describe()["resident_parameters"] == 0
+    assert grown < held + table // 4, (grown, held, table)
+    stream.close()
+
+
+def refusal(model, folder) -> str:
+    """What stream_tables says when it refuses; the model keeps its tables."""
+    with pytest.raises(ValueError) as refused:
+        ngram.stream_tables(model, folder)
+    ples = ngram._ple_layers(model)
+    assert all(type(p.ple_embedding) is NGramEmbedding for p in ples.values())
+    return str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "scale, said",
+    [
+        (mx.array([2.0], dtype=mx.bfloat16), "weight_scale is 2.0, not 1.0"),
+        # Resident, a float32 scale turns the table float32: another dtype.
+        (mx.array([1.0], dtype=mx.float32), "BF16; the resident table holds .*float32"),
+    ],
+)
+def test_a_table_scale_the_stored_rows_do_not_carry_is_refused(tmp_path, scale, said):
+    folder = write_checkpoint(tmp_path, ngram.ROW_SHARDS, scale=scale)
+    model, _ = utils.load_model(folder, lazy=True)
+    assert re.search(said, refusal(model, folder))
+
+
+def test_a_table_that_is_not_affine_packed_is_refused(tmp_path):
+    def floats(path, m):
+        return False if ".ngram_embedding." in path else packing(path, m)
+
+    folder = write_checkpoint(
+        tmp_path / "float", ngram.PER_HEAD, model=model_with_table(table=floats)
+    )
+    model, _ = utils.load_model(folder, lazy=True)
+    assert "is Embedding, not a quantized table" in refusal(model, folder)
+
+    def mxfp4(path, m):
+        if ".ngram_embedding." in path:
+            return {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+        return packing(path, m)
+
+    folder = write_checkpoint(
+        tmp_path / "mxfp4", ngram.PER_HEAD, model=model_with_table(table=mxfp4)
+    )
+    model, _ = utils.load_model(folder, lazy=True)
+    assert "is mxfp4, not affine" in refusal(model, folder)
+
+
+def test_a_quantization_map_that_disagrees_is_refused(checkpoints, tmp_path):
+    folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
+    config = json.loads((folder / "config.json").read_text())
+    config["quantization"][SHARDS + "shards.3"] = {"bits": 8, "group_size": 32}
+    (folder / "config.json").write_text(json.dumps(config))
+    model, _ = utils.load_model(folder, lazy=True)
+    assert "shards.3.weight: the quantization map says" in refusal(model, folder)
+
+
+def rewrite(folder, edit):
+    """The checkpoint's tensors through `edit`, saved again as one file."""
+    tensors = {}
+    for path in sorted(folder.glob("model*.safetensors")):
+        tensors |= mx.load(str(path))
+    mx.eval(tensors)
+    for path in folder.glob("model*.safetensors"):
+        path.unlink()
+    mx.save_safetensors(str(folder / "model.safetensors"), edit(tensors))
+
+
+@pytest.mark.parametrize(
+    "edit, said",
+    [
+        (
+            lambda t: {k: v for k, v in t.items() if ".shards.2." not in k},
+            r"n-gram table row shards \[2\] are missing",
+        ),
+        (
+            lambda t: {k: v for k, v in t.items() if k != SHARDS + "shards.5.biases"},
+            "part 5 has .'scales', 'weight'., not the codes, scales and biases",
+        ),
+        (
+            lambda t: {**t, SHARDS + "0.weight": t[SHARDS + "shards.0.weight"]},
+            "stored in more than one layout",
+        ),
+        (
+            lambda t: {**t, SHARDS + "rows.weight": t[SHARDS + "shards.0.weight"]},
+            "rows.weight: a part of the n-gram table the reader does not know",
+        ),
+        (
+            lambda t: {
+                k: v for k, v in t.items() if ".ngram_embedding.shards." not in k
+            },
+            "layer 1 has no n-gram table in the checkpoint's files",
+        ),
+    ],
+    ids=["missing shard", "missing part", "two layouts", "unknown part", "no table"],
+)
+def test_a_table_layout_the_reader_does_not_know_is_refused(
+    checkpoints, tmp_path, edit, said
+):
+    model, _ = utils.load_model(checkpoints[ngram.ROW_SHARDS], lazy=True)
+    folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
+    rewrite(folder, edit)
+    assert re.search(said, refusal(model, folder))
+
+
+def test_a_model_without_an_n_gram_table_is_refused(checkpoints):
+    model = classes.tiny("flint")
+    with pytest.raises(ValueError, match="has no n-gram table to stream"):
+        ngram.stream_tables(model, checkpoints[ngram.ROW_SHARDS])
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_two_rows_decode_as_each_alone_with_the_table_on_disk(checkpoints, layout):
+    folder = checkpoints[layout]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    prompts = [SYSTEM + A, SYSTEM[:10] + B]
+    alone = [classes.own_forward(resident, p, 6) for p in prompts]
+    with Engine(model, streamed={"ngram_table": stream}) as engine:
+        rows = [engine.submit(GenerationRequest(p, max_tokens=6)) for p in prompts]
+        assert [collect(s) for s in rows] == alone
+        health = engine.health()["streamed"]["ngram_table"]
+        fds = list(stream.reader._fds.values())
+    assert health["layout"] == layout and health["resident_parameters"] == 0
+    assert health["rows"] >= sum(
+        model.model.layers[1].ple.ple_embedding._hash.head_vocab_sizes
+    )
+    for counter in (
+        "waves",
+        "rows_asked",
+        "rows_read",
+        "reads",
+        "bytes_read",
+        "open_files",
+    ):
+        assert health[counter] > 0, counter
+    assert health["read_errors"] == 0
+    # The worker gave the files back when it ended.
+    assert fds and stream.reader.open_files == 0
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+def test_speculative_rows_commit_the_resident_tokens(checkpoints):
+    """A verify forward feeds drafts through the table like any other ids.
+    Qwen4's recurrent layers keep no rollback yet, so the per-position verify
+    runs here."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    out = []
+    for m, parts in ((resident, None), (model, {"ngram_table": stream})):
+        with Engine(
+            m,
+            proposer=FixedDraftProposer([2, 4, 6]),
+            exact_verify="positions",
+            streamed=parts,
+        ) as engine:
+            out.append(
+                collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
+            )
+            assert engine.speculator.describe()["cycles"] > 0
+    assert out[0] == out[1] and len(out[0]) == 12
+
+
+def test_a_read_error_fails_the_request_and_is_counted(checkpoints, tmp_path):
+    folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
+    model, stream = streamed(folder)
+    with Engine(model, streamed={"ngram_table": stream}) as engine:
+        collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=2)))
+        for path in folder.glob("model*.safetensors"):
+            os.truncate(path, path.stat().st_size - 40)
+        with pytest.raises(
+            EngineDead, match="changed its size since the index read it"
+        ):
+            collect(engine.submit(GenerationRequest(SYSTEM + B, max_tokens=2)))
+        health = engine.health()
+    assert not health["alive"] and "ReadError" in health["error"]
+    assert health["streamed"]["ngram_table"]["read_errors"] == 1
+
+
+def free_port() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return str(s.getsockname()[1])
+
+
+class Past(Exception):
+    """The start went on beyond the load."""
+
+
+def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
+    from tests import qwen4_stub as stub
+    from tests.test_qwen4_serving import END_OF_TEXT, IM_END, TOKENS, write_format_files
+
+    config = copy.deepcopy(MOE)
+    config["eos_token_id"] = [IM_END, END_OF_TEXT]
+    config["text_config"]["vocab_size"] = len(TOKENS) + stub.CONTROL_SLOTS
+    config["text_config"]["eos_token_id"] = IM_END
+    folder = write_format_files(tmp_path / "ck")
+    write_checkpoint(folder, ngram.ROW_SHARDS, config)
+    started = {}
+
+    def past(model, *a, **k):
+        started["model"] = model
+        raise Past
+
+    monkeypatch.setattr(modalities, "load_frontend", past)
+    argv = ["serve", "--model", str(folder), "--port", free_port()]
+    with caplog.at_level("INFO"), pytest.raises(Past):
+        cli.main([*argv, "--stream-ngram-table"])
+    table = started["model"].model.layers[1].ple.ple_embedding
+    assert type(table) is ngram.StreamedNGramEmbedding
+    assert re.search(r"n-gram table on disk: \d+ rows, .* in 8 row shards", caplog.text)
+    with pytest.raises(Past):
+        cli.main(argv)
+    assert type(started["model"].model.layers[1].ple.ple_embedding) is NGramEmbedding
+
+
+def test_the_flag_on_a_model_without_the_table_stops_the_start(
+    tmp_path, monkeypatch, caplog
+):
+    from tests.test_families import MUSE
+
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    asked = []
+
+    def load(*a, **k):
+        asked.append(k.get("lazy"))
+        return classes.tiny("flint"), MUSE
+
+    monkeypatch.setattr(utils, "load", load)
+    argv = ["serve", "--model", str(tmp_path), "--port", free_port()]
+    assert cli.main([*argv, "--stream-ngram-table"]) == 3
+    assert asked == [True]
+    assert "--stream-ngram-table: the model has no n-gram table" in caplog.text
