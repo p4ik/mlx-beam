@@ -491,12 +491,10 @@ HIDDEN_NORM_ENV = "MLX_BEAM_MTP_HIDDEN_NORM"
 def _hyper_connection_head(
     inner, args, weights: dict, quant: dict, shifted: bool
 ) -> tuple[nn.Module, dict]:
-    """Qwen4's head from its stripped tensors: the block inject of each of
-    the layer's hyper-connections merged into its mix down as the trunk's
-    sanitize merges them, the named norms shifted, every module packed as
-    its own tensors are (a module without scales stays float), the load
-    strict. Returns the head (in eval mode, so its attention takes the
-    sparse path) and what /health reports of it."""
+    """Qwen4's head from its stripped tensors, in eval mode, and what /health
+    reports of it. ValueError for a tensor no module takes, a module without
+    its tensor, a packing other than the checkpoint states, or a norm form in
+    `HIDDEN_NORM_ENV` other than global or per_stream."""
     from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _merge_linears
     from mlx_beam._vendor.mlx_lm.utils import infer_quant_config
 
@@ -548,6 +546,7 @@ def _hyper_connection_head(
 
     nn.quantize(head, class_predicate=predicate)
     head.load_weights(list(weights.items()), strict=True)
+    # Its attention takes the sparse path in eval mode only.
     head.eval()
     mx.eval(head.parameters())
     return head, {

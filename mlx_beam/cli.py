@@ -772,8 +772,7 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
         "group_size": info.get("group_size"),
         "norms_shifted": info.get("norms_shifted"),
     }
-    # A head packed module by module, and the norm it reads the trunk with;
-    # absent for the other forms, whose digests stay as they were.
+    # Only where present: the other forms keep the digests they had.
     for key in ("packings", "hidden_norm"):
         if key in info:
             parts[key] = info[key]
