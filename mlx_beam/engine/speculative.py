@@ -716,6 +716,12 @@ class SpeculativeGenerationBatch(GenerationBatch):
         mx.eval(y, *[d for d in proposals if d is not None])
         y_l = y.tolist()
         drafts = [d.tolist() if d is not None and d.ndim else [] for d in proposals]
+        # The row was cleared for k drafts: a longer draft stays whole only
+        # where its processors hold still for all of it.
+        drafts = [
+            d if len(d) <= k or spec.eligible(uid, 1 + len(d)) else d[:k]
+            for uid, d in zip(uids, drafts, strict=True)
+        ]
         # A proposer may draft fewer than asked, or more: the block is as
         # deep as the longest draft.
         depth = max(len(d) for d in drafts)

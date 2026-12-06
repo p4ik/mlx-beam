@@ -34,10 +34,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `/health.speculative.by_width` reports cycles, acceptance and the park
   state per width, `regulator` its costs, rates, depth and park state per
   width, `exact.rows` the width check at one and two rows. A proposer may
-  hand out more drafts than the cap; the block takes them all.
-  `--exact-verify positions` still verifies one row at a time (a batch
-  decodes plainly under it), and `--exact-verify kernels` runs in a batch
-  only where its width check holds at two rows.
+  hand out more drafts than it was asked for; the block takes them all
+  where the row's thinking budget cannot change state inside it, else as
+  many as were asked for. `--exact-verify positions` still verifies one row
+  at a time (a batch decodes plainly under it), and `--exact-verify
+  kernels` runs in a batch only where its width check holds at two rows.
 
 ### Changed
 - The repository carries Claude Code project settings
