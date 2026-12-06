@@ -712,6 +712,28 @@ Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
 (`test_no_code_of_the_checkpoint_runs_at_load`,
 `test_a_start_with_remote_code_allowed_runs_none_of_it`).
 
+`qwen4 positions` - `models/qwen4_exp/layers.py` (`Positions`, `QSAIndexer`,
+`Attention`, `DecoderLayer`) and `models/qwen4_exp/model.py`
+(`Qwen4ExpModel`, `Model`): the trunk takes `position_ids` and `rope_offset`
+beside `input_embeddings`, as the text models of the other Qwen vision
+families do (`multimodal positions` above), and rotates by them in three
+places: the attention's queries and keys, the indexer's query, and each
+key block of the indexer, at the position of the block's first token. A
+block can begin up to `indexer_compress_ratio - 1` tokens ahead of a call,
+so `position_ids` may hold the positions of those tokens first;
+`positions_before` on the trunk says how many, and the engine's prefill
+hands them. A call that starts inside a block without them is refused. With
+`rope_offset` the tokens ahead of the call sit at their index plus the
+shift, and the engine refuses a prompt whose last tokens do not.
+`image_placeholder_ids` on the trunk asks the prefill for the image
+placeholder's own id at an image's positions: the n-gram layer hashes the
+ids it is given, as the reference implementations do. Upstream's image
+input (mlx-lm #2141, open on 2026-12-06) keeps the positions in an extra
+cache that cannot trim, which the speculative verify needs; here the
+caches stay upstream's. Neither keyword given: upstream's path. Tests:
+`tests/test_qwen4_images.py`,
+`packages/mlx-beam-vision/tests/test_qwen4_vision.py`.
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`
