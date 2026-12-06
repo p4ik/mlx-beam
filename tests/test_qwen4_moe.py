@@ -355,13 +355,13 @@ def test_the_exact_switch_counts_every_packed_projection(checkpoint):
     exact.uninstall(loaded)
 
 
-def test_the_bundled_head_is_found_and_refused_for_the_form_it_lacks(checkpoint):
+def test_the_bundled_head_is_found_and_an_incomplete_one_refused(checkpoint):
     folder, _ = checkpoint
     loaded, _ = utils.load_model(folder)
     files, _ = bundled_head_files(folder, verify=False)
     assert [f.name for f in files] == ["model-00002-of-00002.safetensors"]
-    # The head fuses through `fc_embedding` and `fc_hidden`, not one `fc`.
-    with pytest.raises(ValueError, match="no fc.weight"):
+    # Four of the head's tensors: its form, but no layer to load.
+    with pytest.raises(ValueError, match=r"Missing \d+ parameters"):
         load_bundled_head(loaded, folder)
 
 

@@ -1,0 +1,688 @@
+"""Qwen4 MoE's bundled draft head (form `qwen4_mtp`) on tiny random models:
+the form, the head read from a checkpoint in the family's layout, the
+fuse, the streams the trunk hands out, the prefill, the verify by
+position at one and two rows, and the head's history across cycles and
+the prefix store."""
+
+import copy
+import json
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+from mlx.utils import tree_flatten, tree_unflatten
+
+from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
+from mlx_beam._vendor.mlx_lm.models.cache import CacheList
+from mlx_beam.engine import Engine, GenerationRequest
+from mlx_beam.engine.prefix import HEAD
+from mlx_beam.engine.priming import image_capabilities
+from mlx_beam.engine.proposer import (
+    HIDDEN_NORM_ENV,
+    HYPER_HEAD_NORMS,
+    BundledHeadProposer,
+    HyperConnectionHead,
+    check_head,
+    head_form,
+    load_bundled_head,
+    trunk,
+)
+from tests.test_engine import IDENTITY, wait_loaded
+from tests.test_model_classes import SYSTEM, A, B
+from tests.test_qwen4_moe import MOE, as_checkpoint, flat, packed, packing, tiny
+from tests.test_speculative import (
+    OracleProposer,
+    collect,
+    cycles_at,
+    plain_rows,
+    plain_transcript,
+    run_speculative,
+    submit_together,
+    tokens_of,
+)
+
+TEXT = MOE["text_config"]
+WIDTH = TEXT["hc_count"] * TEXT["hidden_size"]
+# Past the indexer's budget of 8: the attention picks its keys.
+PROMPT = SYSTEM[:12]
+
+
+def trunk_model(seed=0):
+    return tiny(MOE, seed)
+
+
+def new_head(model, hidden_norm="global", seed=7):
+    """A head of the trunk's classes with random weights, its norms away
+    from 1 and unequal: a shift left out or done twice shows."""
+    inner, args = model.model, model.args.text
+    mixer = inner.hyper_connection_mixer
+    attention = args.layer_types.index("full_attention")
+    mx.random.seed(seed)
+    head = HyperConnectionHead(
+        args,
+        type(inner.layers[attention]),
+        type(mixer),
+        type(mixer.hc_norm),
+        hidden_norm,
+    )
+    params = {
+        k: 1 + 0.2 * mx.random.normal(v.shape) if k in HYPER_HEAD_NORMS else v
+        for k, v in tree_flatten(head.parameters())
+    }
+    head.update(tree_unflatten(list(params.items())))
+    mx.eval(head.parameters())
+    return head.eval()
+
+
+def head_packing(path, module):
+    """The packings of the family's converted head: the experts at 4 bits,
+    the shared expert at 8 bits in groups of 128, the rest at 8 bits in
+    groups of 64; the router stays at model precision."""
+    if not hasattr(module, "to_quantized") or path.endswith("mlp.gate"):
+        return False
+    if ".switch_mlp." in path:
+        return {"bits": 4, "group_size": 64}
+    if ".shared_expert." in path:
+        return {"bits": 8, "group_size": 128}
+    return {"bits": 8, "group_size": 64}
+
+
+def as_head_checkpoint(head, rank) -> dict:
+    """The head under the checkpoint's names: `mtp.` first, the norms stored
+    as `w` for `1 + w`, the block inject of each hyper-connection of the
+    layer apart from its mix down."""
+    out = {k: v - 1 if k in HYPER_HEAD_NORMS else v for k, v in flat(head).items()}
+    for hc in ("attn_hyper_connection", "mlp_hyper_connection"):
+        p = f"layers.0.{hc}."
+        for name in ("weight", "scales", "biases"):
+            down = f"{p}input_mix_weight_down.{name}"
+            if down in out:
+                v = out.pop(down)
+                out[down], out[f"{p}block_inject_weight.{name}"] = v[:rank], v[rank:]
+    return {f"mtp.{k}": v for k, v in out.items()}
+
+
+def dequantized(packed_head, like):
+    """A float head holding the values the packed head computes with."""
+    ref = copy.deepcopy(like)
+    params = {
+        k: v
+        for k, v in flat(packed_head).items()
+        if not k.endswith(("scales", "biases"))
+    }
+    for path, m in packed_head.named_modules():
+        if isinstance(m, (nn.QuantizedLinear, QuantizedSwitchLinear)):
+            params[f"{path}.weight"] = mx.dequantize(
+                m.weight, m.scales, m.biases, group_size=m.group_size, bits=m.bits
+            )
+    ref.load_weights(list(params.items()), strict=True)
+    mx.eval(ref.parameters())
+    return ref.eval()
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    """(folder, packed head, float head): a converted checkpoint of the
+    family with its draft head - text model under `language_model.`, the
+    head's tensors under `mtp.` spread over both weight files beside the
+    trunk's, packed module by module, norms as `w`, the block injects apart."""
+    folder = tmp_path_factory.mktemp("qwen4_mtp")
+    ref = packed(trunk_model(), class_predicate=packing)
+    ckpt = as_checkpoint(
+        ref, "language_model.model.", True, "shards.", shards=8, filler=True
+    )
+    ckpt = {
+        ("language_model." + k if k.startswith("lm_head.") else k): v
+        for k, v in ckpt.items()
+    }
+    table = ref.model.layers[1].ple.ple_embedding
+    p = "language_model.model.layers.1.ple.ple_embedding."
+    ckpt[p + "layer_multipliers"] = table._mults
+    ckpt[p + "ngram_heads_vocab_sizes"] = table._sizes
+    ckpt[p + "ngram_heads_offsets"] = table._offsets
+    float_head = new_head(trunk_model())
+    packed_head = packed(float_head, class_predicate=head_packing)
+    ckpt.update(as_head_checkpoint(packed_head, TEXT["hc_lowrank"]))
+    quantization = {"group_size": 64, "bits": 4, "mode": "affine"}
+    for k in ckpt:
+        if k.endswith(".scales"):
+            quantization[k[: -len(".scales")]] = {"bits": 2, "group_size": 16}
+    config = {**MOE, "quantization": quantization, "quantization_config": quantization}
+    (folder / "config.json").write_text(json.dumps(config))
+    keys = sorted(ckpt)
+    files = {
+        "model-00001-of-00002.safetensors": keys[0::2],
+        "model-00002-of-00002.safetensors": keys[1::2],
+    }
+    for name, part in files.items():
+        mx.save_safetensors(str(folder / name), {k: ckpt[k] for k in part})
+    index = {k: name for name, part in files.items() for k in part}
+    (folder / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": index})
+    )
+    return folder, packed_head, float_head
+
+
+def head_only(folder, ckpt: dict, manifest_form=None):
+    """A folder with the head alone in `mtp/weights.safetensors`, named by
+    `mtp_file`, or by a package manifest with `manifest_form`."""
+    from mlx_beam.package import sha256_of
+
+    (folder / "mtp").mkdir(parents=True)
+    file = folder / "mtp" / "weights.safetensors"
+    mx.save_safetensors(str(file), ckpt)
+    config = {**MOE, "mtp_file": "mtp/weights.safetensors"}
+    if manifest_form is not None:
+        (folder / "extras").mkdir()
+        config["extras"] = {"manifest": "extras/manifest.json"}
+        entry = {"file": "mtp/weights.safetensors", "sha256": sha256_of(file)}
+        entry["form"] = manifest_form
+        (folder / "extras" / "manifest.json").write_text(
+            json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+        )
+    (folder / "config.json").write_text(json.dumps(config))
+    return folder
+
+
+def head_checkpoint_tensors(model, hidden_norm="global"):
+    head = packed(new_head(model, hidden_norm), class_predicate=head_packing)
+    return as_head_checkpoint(head, TEXT["hc_lowrank"])
+
+
+# -- the form and the loader -------------------------------------------------
+
+
+def test_the_form_is_named_by_the_pair_of_projections():
+    pair = {"fc_embedding.weight": 0, "fc_hidden.weight": 0}
+    assert head_form(pair) == "qwen4_mtp"
+    assert head_form({"fc.weight": 0}) == "qwen_mtp"
+    assert head_form({"eh_proj.weight": 0}) == "glm_nextn"
+    for half in pair:
+        with pytest.raises(ValueError, match="match no form"):
+            head_form({half: 0})
+
+
+def test_a_manifest_that_names_another_form_is_refused(tmp_path):
+    model = trunk_model()
+    folder = head_only(tmp_path, head_checkpoint_tensors(model), "qwen_mtp")
+    with pytest.raises(ValueError, match="form says 'qwen_mtp'"):
+        load_bundled_head(model, folder)
+
+
+def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):
+    """Read strictly from both weight files: every module packed as its
+    tensors are, the block injects merged, the nine norms shifted - the
+    module is the packed head itself, and its output the float head's of
+    the same values."""
+    folder, packed_head, float_head = checkpoint
+    loaded, _ = utils.load_model(folder)
+    head, info = load_bundled_head(loaded, folder)
+    assert info["form"] == "qwen4_mtp" and info["norms_shifted"]
+    assert sorted(info["files"]) == [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ]
+    # Fourteen modules at 8/64 once the two block injects are merged.
+    assert info["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
+    assert info["unpacked"] == ["layers.0.mlp.gate"]
+    assert info["hidden_norm"] == "global" and info["prequantized"]
+    got, want = flat(head), flat(packed_head)
+    assert set(got) == set(want)
+    assert [k for k, v in want.items() if not mx.array_equal(got[k], v)] == []
+    reference = dequantized(packed_head, float_head)
+    mx.random.seed(3)
+    hidden = mx.random.normal((1, 5, WIDTH))
+    ids = mx.array([[3, 9, 27, 17, 40]])
+    embed = loaded.model.embed_tokens
+    out = head(hidden, ids, embed, head.make_cache())
+    ref = reference(hidden, ids, embed, reference.make_cache())
+    mx.eval(out, ref)
+    assert out.shape == (1, 5, WIDTH)
+    assert mx.allclose(out, ref, atol=1e-4, rtol=1e-4)
+    mixed = head.hyper_connection_mixer(out)
+    assert mx.allclose(
+        mixed, reference.hyper_connection_mixer(ref), atol=1e-4, rtol=1e-4
+    )
+
+
+def test_a_stray_tensor_or_a_missing_one_stops_the_load(tmp_path):
+    model = trunk_model()
+    ckpt = head_checkpoint_tensors(model)
+    stray = {**ckpt, "mtp.layers.0.mlp.extra.weight": mx.zeros((4, 4))}
+    with pytest.raises(ValueError, match="extra"):
+        load_bundled_head(model, head_only(tmp_path / "stray", stray))
+    missing = {k: v for k, v in ckpt.items() if k != "mtp.pre_fc_norm_hidden.weight"}
+    with pytest.raises(ValueError, match="pre_fc_norm_hidden"):
+        load_bundled_head(model, head_only(tmp_path / "missing", missing))
+
+
+def test_the_hidden_norm_is_switched_by_the_environment(tmp_path, monkeypatch):
+    model = trunk_model()
+    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    head, info = load_bundled_head(model, folder)
+    assert (
+        info["hidden_norm"] == "global" and head.pre_fc_norm_hidden.group_size is None
+    )
+    monkeypatch.setenv(HIDDEN_NORM_ENV, "per_stream")
+    head, info = load_bundled_head(model, folder)
+    assert info["hidden_norm"] == "per_stream"
+    assert head.pre_fc_norm_hidden.group_size == TEXT["hidden_size"]
+    monkeypatch.setenv(HIDDEN_NORM_ENV, "both")
+    with pytest.raises(ValueError, match=HIDDEN_NORM_ENV):
+        load_bundled_head(model, folder)
+
+
+def rms(x, w, eps=1e-6):
+    x32 = x.astype(mx.float32)
+    return x32 * mx.rsqrt((x32 * x32).mean(axis=-1, keepdims=True) + eps) * w
+
+
+@pytest.mark.parametrize("hidden_norm", ["global", "per_stream"])
+def test_the_fuse_against_a_hand_written_expectation(hidden_norm):
+    """Both norm forms against the sum written out: the normed streams each
+    through `fc_hidden`, the normed embedding through `fc_embedding` added
+    to every stream. On streams of unequal scale the two forms differ."""
+    model = trunk_model()
+    head = new_head(model, hidden_norm)
+    d, hc = TEXT["hidden_size"], TEXT["hc_count"]
+    mx.random.seed(5)
+    scales = mx.array([1.0, 10.0, 0.1, 3.0])
+    hidden = (mx.random.normal((1, 3, hc, d)) * scales[:, None]).reshape(1, 3, hc * d)
+    ids = mx.array([[4, 21, 60]])
+    embed = model.model.embed_tokens
+    e = rms(embed(ids), head.pre_fc_norm_embedding.weight) @ head.fc_embedding.weight.T
+    w = head.pre_fc_norm_hidden.weight
+    if hidden_norm == "global":
+        h = rms(hidden, w).reshape(1, 3, hc, d)
+    else:
+        h = rms(hidden.reshape(1, 3, hc, d), w.reshape(hc, d))
+    want = (h @ head.fc_hidden.weight.T + e[..., None, :]).reshape(1, 3, hc * d)
+    got = head.fuse(hidden, ids, embed)
+    assert mx.allclose(got, want, atol=1e-5, rtol=1e-4)
+    other = new_head(model, "per_stream" if hidden_norm == "global" else "global")
+    assert not mx.allclose(other.fuse(hidden, ids, embed), got, atol=1e-3)
+
+
+# -- the trunk's streams ---------------------------------------------------
+
+
+def test_the_trunk_hands_out_the_streams_and_its_head_gives_the_model_s_logits():
+    model = trunk_model()
+    inner, head, _ = trunk(model)
+    x = mx.array([PROMPT])
+    streams = inner(x)
+    assert streams.shape == (1, len(PROMPT), WIDTH)
+    mixer = model.model.hyper_connection_mixer
+    assert mx.array_equal(mixer(streams), model.model(x))
+    assert mx.array_equal(head(streams), model(x))
+    check_head(model, PROMPT[:4])
+    # The keyword binding keeps what the prefill reads off the trunk.
+    assert image_capabilities(model)["input_embeddings"]
+
+
+def proposer_of(model, hidden_norm="global"):
+    head = new_head(model, hidden_norm)
+    return BundledHeadProposer(model, head, 3, {"kind": "mtp", "form": "qwen4_mtp"})
+
+
+def test_the_prefill_primes_the_head_with_the_streams():
+    """The prompt's pairs (streams at t, token at t + 1) go through the head
+    in the prefill, past the head's indexer budget and without a window:
+    one decode step later the head holds them all, both of its caches in
+    step, as a head fed the trunk's streams in one call holds them."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    engine = Engine(
+        model,
+        proposer=proposer,
+        exact_verify="positions",
+        prefill_step_size=5,
+        prefill_slice=5,
+    )
+    with engine:
+        primed = proposer.describe()["primed_pairs"]
+        out = collect(engine.submit(GenerationRequest(PROMPT, max_tokens=1)))
+        d = proposer.describe()
+    # Chunks of 5, 5 and 1 of the 11 tokens before the last; the pairs of
+    # the last token and of the one emitted go in with the decode steps.
+    assert d["primed_pairs"] - primed == len(PROMPT) - 2
+    assert d["history_window"] is None
+    seen = PROMPT + out
+    entry = engine.prefix_store._trie.get(engine.model_key, seen)
+    *arrays, tail = entry.checkpoints[len(seen)][HEAD]
+    assert len(arrays) == 4 and tail.shape == (1, 1, WIDTH)
+    assert {a.shape[2] for a in arrays} == {len(seen) - 1}
+    inner, _, embed = trunk(model)
+    streams = inner(mx.array([seen]))
+    reference = proposer.head.make_cache()
+    mx.eval(proposer.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
+    want = [a for c in reference[0].caches for a in c.keys_and_values()]
+    for got, ref in zip(arrays, want, strict=True):
+        assert mx.allclose(got, ref, atol=1e-4, rtol=1e-3)
+    assert mx.allclose(tail, streams[:, -1:], atol=1e-4, rtol=1e-3)
+
+
+# -- the verify: the committed tokens are the plain greedy ones ---------------
+
+PLANS = {
+    "nothing": lambda call: 0,
+    "everything": lambda call: 3,
+    "ragged": lambda call: [0, 3, 1, 2, 0, 1][call % 6],
+}
+# The `--exact-verify` value of each mode.
+MODES = {"positions": "positions"}
+# Two rows of one length, so they prefill together and meet at the first step.
+ROW_A, ROW_B = SYSTEM[:12] + A, SYSTEM[12:24] + B
+
+
+def assert_caches_hold_exactly(model, engine, prompt, out):
+    """The stored caches of a finished row cover prompt + emitted tokens and
+    nothing else: both caches of every attention layer at that length, the
+    n-gram context exactly the last tokens, the other slots and the step
+    after them what a fresh prefill of the same tokens gives."""
+    entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
+    assert entry is not None and entry.length == len(prompt) + len(out)
+    fresh = model.make_cache()
+    mx.eval(model(mx.array([prompt + out]), cache=fresh))
+    for got, want in zip(entry.cache, fresh, strict=True):
+        if isinstance(want, CacheList):
+            assert [c.offset for c in got.caches] == [entry.length] * 2
+            continue
+        for slot, (g, w) in enumerate(zip(got.cache, want.cache, strict=True)):
+            if slot == 3:
+                assert mx.array_equal(g, w)
+            else:
+                # One prefill against steps and blocks rounds apart.
+                assert mx.allclose(g, w, atol=1e-4, rtol=1e-3), slot
+    step = mx.array([[out[-1]]])
+    stored = model(step, cache=copy.deepcopy(entry.cache))
+    assert mx.allclose(stored, model(step, cache=fresh), atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+@pytest.mark.parametrize("plan", list(PLANS))
+def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode):
+    """Nothing, everything or a ragged mix of the drafts right, through a
+    history past the indexer's budget: the row commits the plain tokens and
+    its caches hold exactly them - in block mode after a rollback of every
+    kind of the family's cache at each rejected draft."""
+    model = trunk_model()
+    prompt, n = SYSTEM + A, 24
+    truth = plain_transcript(model, prompt, n)
+    oracle = OracleProposer(PLANS[plan])
+    engine = run_speculative(model, oracle, exact_verify=MODES[mode])
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        oracle.start(truth)
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
+        spec = engine.speculator.describe()
+    assert spec["mode"] == mode and spec["cycles"] > 0
+    assert out == truth and not oracle.diverged
+    if plan == "nothing":
+        assert spec["accepted"] == 0
+    elif plan == "everything":
+        assert 0 <= spec["drafted"] - spec["accepted"] <= 3
+    else:
+        assert 0 < spec["accepted"] < spec["drafted"] - 3
+    assert_caches_hold_exactly(model, engine, prompt, out)
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+@pytest.mark.parametrize("plan", list(PLANS))
+def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
+    """Two rows that step together are held to the plain tokens of the same
+    two rows; block mode verifies them in one forward and rolls each back to
+    its own count, `positions` decodes the batch plainly."""
+    model = trunk_model()
+    requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
+    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
+    oracle = OracleProposer(PLANS[plan])
+    engine = run_speculative(model, oracle, exact_verify=MODES[mode])
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        oracle.start({ROW_A[-1]: [ta], ROW_B[-1]: [tb]})
+        before = cycles_at(engine.speculator.describe(), 2)
+        oa, ob = (collect(s) for s in submit_together(engine, requests))
+        spec = engine.speculator.describe()
+    assert (oa, ob) == (ta, tb) and not oracle.diverged
+    cycles = cycles_at(spec, 2) - before
+    assert cycles == 0 if mode == "positions" else cycles > 0
+    for prompt, out in ((ROW_A, oa), (ROW_B, ob)):
+        assert_caches_hold_exactly(model, engine, prompt, out)
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
+    """The head itself as proposer, random and so mostly wrong: one row and
+    two rows commit the plain tokens of the same rows, and the rows leave
+    no history behind."""
+    model = trunk_model()
+    alone = SYSTEM[6:18] + A
+    truth = plain_transcript(model, alone, 20)
+    requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
+    rows = [tokens_of(e) for e in plain_rows(model, requests)]
+    proposer = proposer_of(model)
+    with Engine(model, proposer=proposer, exact_verify=MODES[mode]) as engine:
+        out = collect(engine.submit(GenerationRequest(alone, max_tokens=20)))
+        both = [collect(s) for s in submit_together(engine, requests)]
+        h = engine.health()["speculative"]
+    assert out == truth and both == rows
+    assert h["mode"] == mode and h["cycles"] >= 8
+    assert h["proposer"]["form"] == "qwen4_mtp"
+    assert h["proposer"]["rows_with_history"] == 0
+
+
+# -- the head's history -----------------------------------------------------
+
+
+def offsets(cache):
+    return [c.offset for c in cache.caches]
+
+
+def test_a_chained_draft_that_held_keeps_its_entry():
+    """Three drafts: the head writes the pair it was handed and two chained
+    entries from its own streams, in both of its caches. A chained draft
+    that held keeps its entry and is not fed again; the entry of a rejected
+    draft goes; a draft that held beyond the chain waits with the target's
+    streams for the next call."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    mx.random.seed(29)
+    hidden = mx.random.normal((1, 1, WIDTH))
+    drafts = proposer.propose(7, hidden, mx.array([5], dtype=mx.uint32))
+    mx.eval(drafts)
+    cache = proposer._cache[7][0]
+    assert offsets(cache) == [3, 3]
+    before = [a for c in cache.caches for a in c.keys_and_values()]
+    mx.eval(*before)
+    proposer.commit(7, mx.random.normal((1, 2, WIDTH)), drafts.tolist()[:2])
+    assert offsets(cache) == [3, 3] and 7 not in proposer._pending
+    after = [a for c in cache.caches for a in c.keys_and_values()]
+    assert all(mx.array_equal(x, y) for x, y in zip(before, after, strict=True))
+    drafts = proposer.propose(7, hidden, mx.array([9], dtype=mx.uint32))
+    mx.eval(drafts)
+    assert offsets(cache) == [6, 6]
+    proposer.commit(7, mx.random.normal((1, 1, WIDTH)), drafts.tolist()[:1])
+    assert offsets(cache) == [5, 5] and 7 not in proposer._pending
+    drafts = proposer.propose(7, hidden, mx.array([11], dtype=mx.uint32))
+    mx.eval(drafts)
+    confirmed = mx.random.normal((1, 3, WIDTH))
+    proposer.commit(7, confirmed, drafts.tolist())
+    assert offsets(cache) == [8, 8]
+    hs, ts = proposer._pending[7]
+    assert ts == drafts.tolist()[2:] and mx.array_equal(hs[0], confirmed[:, 2:])
+
+
+def test_the_history_is_kept_whole_past_the_window(monkeypatch):
+    """No window for this head: a prompt past HEAD_HISTORY is primed whole,
+    and a restored history longer than it is taken back whole."""
+    from mlx_beam.engine import proposer as proposer_module
+
+    monkeypatch.setattr(proposer_module, "HEAD_HISTORY", 4)
+    model = trunk_model()
+    proposer = proposer_of(model)
+    with Engine(model, proposer=proposer, exact_verify="positions") as engine:
+        primed = proposer.describe()["primed_pairs"]
+        out = collect(engine.submit(GenerationRequest(PROMPT, max_tokens=1)))
+        assert proposer.describe()["primed_pairs"] - primed == len(PROMPT) - 2
+        seen = PROMPT + out
+        snapshot = engine.prefix_store._trie.get(engine.model_key, seen).checkpoints[
+            len(seen)
+        ][HEAD]
+    assert snapshot[0].shape[2] == len(seen) - 1
+    proposer.begin(3, len(seen) + 2, snapshot)
+    assert offsets(proposer._cache[3][0]) == [len(seen) - 1] * 2
+
+
+def test_the_head_history_grows_by_its_shapes():
+    """What the head's two caches hold per token of history: the attention's
+    keys and values and the indexer's raw and block keys, a row each; the
+    buffers grow in steps of 256 tokens."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    n = 1000
+    mx.random.seed(31)
+    hidden = mx.random.normal((1, n, WIDTH))
+    ids = mx.random.randint(0, 64, (1, n))
+    out, cache = proposer._feed(0, hidden, ids)
+    mx.eval(out, *cache[0].state)
+    attention = 2 * TEXT["num_key_value_heads"] * TEXT["head_dim"]
+    per_token = (attention + 2 * TEXT["indexer_head_dim"]) * 4  # float32
+    held = sum(a.nbytes for c in cache[0].caches for a in c.keys_and_values())
+    assert held == n * per_token == 640_000
+    assert cache[0].nbytes == 1024 * per_token
+
+
+# -- the head across the prefix store ------------------------------------------
+
+
+def test_the_head_resumes_across_a_prefix_cache_hit():
+    """The boundary checkpoint carries both caches of the head; a request
+    that shares the system block resumes them as stored."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    system = SYSTEM[:12]
+    restored, real = [], proposer.begin
+
+    def spy(uid, prompt_len, snapshot):
+        real(uid, prompt_len, snapshot)
+        if snapshot is not None:
+            restored.append(
+                [a for c in proposer._cache[uid][0].caches for a in c.keys_and_values()]
+            )
+
+    proposer.begin = spy
+    with Engine(model, proposer=proposer, exact_verify="positions") as engine:
+        first = collect(
+            engine.submit(
+                GenerationRequest(
+                    system + [30, 31, 32], max_tokens=4, boundaries=[len(system)]
+                )
+            )
+        )
+        entry = engine.prefix_store._trie.get(
+            engine.model_key, system + [30, 31, 32] + first
+        )
+        *stored, tail = entry.checkpoints[len(system)][HEAD]
+        assert len(stored) == 4 and {a.shape[2] for a in stored} == {len(system) - 1}
+        other = system + [40, 41, 42, 43]
+        truth = plain_transcript(model, other, 4)
+        stream = engine.submit(
+            GenerationRequest(other, max_tokens=4, boundaries=[len(system)])
+        )
+        assert collect(stream) == truth
+        assert stream.prompt_cached == len(system)
+        assert proposer.describe()["histories_restored"] == 1
+    assert len(restored) == 1
+    assert all(mx.array_equal(a, b) for a, b in zip(restored[0], stored, strict=True))
+
+
+def test_the_store_on_disk_writes_nothing_of_the_family_head_included(tmp_path):
+    """The family's attention caches are a pair the store on disk does not
+    carry; its entries are skipped whole, and the head's sidecar with them."""
+    model = trunk_model()
+    proposer = proposer_of(model)
+    identity = {**IDENTITY, "head_digest": "head"}
+    engine = Engine(
+        model,
+        proposer=proposer,
+        exact_verify="positions",
+        prompt_cache_dir=str(tmp_path),
+        cache_identity=identity,
+    )
+    n = len(SYSTEM)
+    with engine:
+        wait_loaded(engine)
+        started = engine.health()["prompt_cache"]["persistent"]
+        request = GenerationRequest(
+            SYSTEM + A, max_tokens=4, boundaries=[n], system_end=n
+        )
+        collect(engine.submit(request))
+    stopped = engine.health()["prompt_cache"]["persistent"]
+    assert started["unsupported_classes"] == ["CacheList"]
+    assert stopped["saved_entries"] == 0 and stopped["save_skipped_unsupported"] >= 1
+    assert not list(tmp_path.rglob("*.safetensors"))
+
+
+# -- the start ---------------------------------------------------------------
+
+
+def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import proposer_from_args
+
+    folder, _, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+    log = logging.getLogger("beam-test")
+    args = SimpleNamespace(model=str(folder), draft_model=None, max_draft_tokens=3)
+    with caplog.at_level(logging.INFO, logger="beam-test"):
+        assert proposer_from_args(args, loaded, folder, log) is None
+    assert (
+        "bundles a draft head (model-00001-of-00002.safetensors, "
+        "model-00002-of-00002.safetensors); pass --draft-model bundled" in caplog.text
+    )
+    args.draft_model = "bundled"
+    proposer = proposer_from_args(args, loaded, folder, log)
+    with Engine(loaded, proposer=proposer, exact_verify="positions") as engine:
+        h = engine.health()["speculative"]
+    assert h["mode"] == "positions" and h["cycles"] >= 1
+    p = h["proposer"]
+    assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "global"
+    assert p["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
+    assert p["unpacked"] == ["layers.0.mlp.gate"] and p["history_window"] is None
+
+
+def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
+    """A stored head history is only taken back by a head of the same
+    packings and norm; the digest of the other forms stays as it was."""
+    import hashlib
+
+    from mlx_beam.cli import _head_digest
+
+    (tmp_path / "w.safetensors").write_bytes(b"x")
+    base = {"files": ["w.safetensors"], "form": "qwen4_mtp", "norms_shifted": True}
+    digests = {
+        _head_digest(tmp_path, {**base, "packings": {"8/64": 14}, "hidden_norm": n})
+        for n in ("global", "per_stream")
+    }
+    digests.add(
+        _head_digest(
+            tmp_path, {**base, "packings": {"4/64": 14}, "hidden_norm": "global"}
+        )
+    )
+    assert len(digests) == 3
+    old = {"files": ["w.safetensors"], "form": "qwen_mtp", "bits": 4, "group_size": 64}
+    st = (tmp_path / "w.safetensors").stat()
+    parts = {
+        "files": [["w.safetensors", st.st_size, st.st_mtime_ns]],
+        "sha256": None,
+        "form": "qwen_mtp",
+        "bits": 4,
+        "group_size": 64,
+        "norms_shifted": None,
+    }
+    canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
+    assert _head_digest(tmp_path, old) == hashlib.sha256(canonical.encode()).hexdigest()
