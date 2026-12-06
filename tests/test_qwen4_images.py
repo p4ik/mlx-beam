@@ -186,6 +186,23 @@ def test_a_call_inside_a_key_block_without_the_positions_ahead_is_refused():
         tiny(text)(x, position_ids=mx.array(POSITIONS)[:, None])
 
 
+def test_a_shift_without_a_cache_is_the_call_at_explicit_shifted_positions():
+    """`rope_offset` without a cache puts each row's tokens at their index
+    plus its shift, the indexer's key blocks too, as the cached path does:
+    past the indexer's budget the blocks it picks are those of the explicit
+    positions."""
+    model = tiny()
+    x = mx.array([PROMPT, list(range(31, 61))])
+    assert x.shape[1] > model.args.text.indexer_budget
+    shift = mx.array([DELTA, 7])
+    at = (mx.arange(x.shape[1])[None] + shift[:, None]).astype(mx.int32)
+    want = model(x, position_ids=mx.broadcast_to(at[None], (3, *at.shape)))
+    got = model(x, rope_offset=shift)
+    assert mx.abs(got - want).max().item() < 1e-4
+    cached = model(x, cache=make_prompt_cache(model), rope_offset=shift)
+    assert mx.abs(cached - want).max().item() < 1e-4
+
+
 def _ngram_rows(table, ids):
     """By hand: for each token, the row of every head's table - the hash of
     the token with the one before it, then with the two before it, the
