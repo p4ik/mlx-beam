@@ -38,7 +38,11 @@ from mlx_beam.engine.prefix import (
     snapshot_window,
     window_layers,
 )
-from mlx_beam.engine.priming import PrimingPromptBatch, image_capabilities
+from mlx_beam.engine.priming import (
+    PrimingPromptBatch,
+    image_capabilities,
+    positions_before,
+)
 from mlx_beam.engine.proposer import check_head, trunk
 from mlx_beam.engine.request import (
     GenerationRequest,
@@ -211,6 +215,7 @@ class Engine:
         # What the trunk takes of an image request; checked at submit so a
         # frontend the model cannot serve is a 400, not a dead worker.
         self.image_capabilities = image_capabilities(model)
+        self._positions_before = positions_before(model)
         self.speculator: Speculator | None = None
         if proposer is not None:
             if max_draft_tokens < 1:
@@ -511,6 +516,19 @@ class Engine:
                 "this model takes no position ids; the frontend's multimodal "
                 "positions cannot be applied"
             )
+        if request.positions is not None and self._positions_before:
+            # The decode reads the key blocks of the prompt's last tokens at
+            # their index plus the delta (the trunk's `rope_offset`).
+            n = len(request.tokens)
+            k = min(self._positions_before + 1, n)
+            tail = mx.array(request.positions)[:, n - k :]
+            if not mx.all(tail == mx.arange(n - k, n) + request.rope_delta).item():
+                raise InvalidRequest(
+                    f"the prompt's last {k} tokens must sit at their index plus "
+                    "rope_delta: this model's decode reads their positions that "
+                    f"way, so an image must end {k} tokens or more before the "
+                    "prompt does"
+                )
         p = request.sampling
         # These raise inside the sampler, i.e. inside the worker.
         if not 0.0 <= p.xtc_probability <= 1.0 or not 0.0 <= p.xtc_threshold <= 0.5:

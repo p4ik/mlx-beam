@@ -55,6 +55,16 @@ def image_capabilities(model) -> dict[str, bool]:
     return {name: _inner_takes(inner, kw) for name, kw in IMAGE_NEEDS.items()}
 
 
+def positions_before(model) -> int:
+    """How many tokens ahead of a call the trunk reads the positions of
+    (`positions_before` on the trunk; 0 for a trunk without it)."""
+    try:
+        inner, _, _ = trunk(model)
+    except ValueError:
+        return 0
+    return getattr(inner, "positions_before", 0)
+
+
 class PrimingPromptBatch(PromptProcessingBatch):
     """PromptProcessingBatch whose chunks prime the proposer bound to the
     generation batch class (`SpeculativeGenerationBatch.speculator`) and
@@ -85,6 +95,12 @@ class PrimingPromptBatch(PromptProcessingBatch):
         self._hook_kw = _inner_takes(self._inner, "layer_hook")
         self._positions_kw = _inner_takes(self._inner, "position_ids")
         self._blocks_kw = _inner_takes(self._inner, "block_ids")
+        # Positions the trunk reads ahead of a call: where a key block that
+        # the call closes began (Qwen4's sparse attention).
+        self._before = getattr(self._inner, "positions_before", 0)
+        # A trunk that hashes its ids (Qwen4's n-gram layer) reads the
+        # placeholder's own id at an image's positions.
+        self._placeholder_ids = getattr(self._inner, "image_placeholder_ids", False)
         super().__init__(model, *args, **kwargs)
 
     @property
@@ -114,20 +130,23 @@ class PrimingPromptBatch(PromptProcessingBatch):
         return h
 
     def _positions(self, starts: list[int], done: int, n: int):
-        """The chunk's positions (3, B, n) when a row carries multimodal
-        positions, every other row at its indices; None when no row does."""
+        """The chunk's positions (3, B, before + n) when a row carries
+        multimodal positions, every other row at its indices; None when no
+        row does. The `before` the trunk reads ahead of the chunk come
+        first; a row's place before its first token holds 0, read by no
+        key block."""
         given = [self.positions_of(uid) for uid in self.uids]
         if all(g is None for g in given):
             return None
         rows = []
         for i, g in enumerate(given):
-            lo = starts[i] + done
+            lo = starts[i] + done - self._before
             if g is None:
-                rows.append(
-                    mx.tile(mx.arange(lo, lo + n, dtype=mx.int32)[None], (3, 1))
-                )
+                row = mx.tile(mx.arange(lo, lo + self._before + n)[None], (3, 1))
+                rows.append(mx.maximum(row, 0).astype(mx.int32))
             else:
-                rows.append(g[:, lo : lo + n].astype(mx.int32))
+                row = g[:, max(lo, 0) : lo + self._before + n].astype(mx.int32)
+                rows.append(mx.pad(row, [(0, 0), (max(-lo, 0), 0)]))
         return mx.stack(rows, axis=1)
 
     def block_widths(self, width: int, rows=None) -> tuple[int, int, dict[int, int]]:
@@ -253,9 +272,10 @@ class PrimingPromptBatch(PromptProcessingBatch):
                 # per position beside them (Gemma's per-layer inputs); the
                 # image positions read the pad id there, as the reference
                 # implementations do.
-                ids = mx.array(chunk)
-                for i, a, b, _, _ in overlaps:
-                    ids[i, a:b] = 0
+                if not self._placeholder_ids:
+                    ids = mx.array(chunk)
+                    for i, a, b, _, _ in overlaps:
+                        ids[i, a:b] = 0
                 if not self._embeds_kw:
                     raise ValueError(
                         f"{type(self.model).__name__} takes no input embeddings; "
