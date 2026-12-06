@@ -1,8 +1,8 @@
 """Qwen4 MoE's bundled draft head (form `qwen4_mtp`) on tiny random models:
 the form, the head read from a checkpoint in the family's layout, the
-fuse, the streams the trunk hands out, the prefill, the verify by
-position at one and two rows, and the head's history across cycles and
-the prefix store."""
+fuse, the streams the trunk hands out, the prefill, the verify in both
+modes at one and two rows, the rollback of the trunk's caches, and the
+head's history across cycles and the prefix store."""
 
 import copy
 import json
@@ -13,8 +13,11 @@ import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
 from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
 from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
-from mlx_beam._vendor.mlx_lm.models.cache import CacheList
+from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
+from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import GatedDeltaNet
 from mlx_beam.engine import Engine, GenerationRequest
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
@@ -28,6 +31,7 @@ from mlx_beam.engine.proposer import (
     load_bundled_head,
     trunk,
 )
+from mlx_beam.engine.speculative import rollback_recurrent
 from tests.test_engine import IDENTITY, wait_loaded
 from tests.test_model_classes import SYSTEM, A, B
 from tests.test_qwen4_moe import MOE, as_checkpoint, flat, packed, packing, tiny
@@ -38,6 +42,7 @@ from tests.test_speculative import (
     plain_rows,
     plain_transcript,
     run_speculative,
+    stash_of_rows,
     submit_together,
     tokens_of,
 )
@@ -333,13 +338,7 @@ def test_the_prefill_primes_the_head_with_the_streams():
     step, as a head fed the trunk's streams in one call holds them."""
     model = trunk_model()
     proposer = proposer_of(model)
-    engine = Engine(
-        model,
-        proposer=proposer,
-        exact_verify="positions",
-        prefill_step_size=5,
-        prefill_slice=5,
-    )
+    engine = Engine(model, proposer=proposer, prefill_step_size=5, prefill_slice=5)
     with engine:
         primed = proposer.describe()["primed_pairs"]
         out = collect(engine.submit(GenerationRequest(PROMPT, max_tokens=1)))
@@ -371,7 +370,7 @@ PLANS = {
     "ragged": lambda call: [0, 3, 1, 2, 0, 1][call % 6],
 }
 # The `--exact-verify` value of each mode.
-MODES = {"positions": "positions"}
+MODES = {"positions": "positions", "block": "off"}
 # Two rows of one length, so they prefill together and meet at the first step.
 ROW_A, ROW_B = SYSTEM[:12] + A, SYSTEM[12:24] + B
 
@@ -473,6 +472,193 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
     assert h["proposer"]["rows_with_history"] == 0
 
 
+# -- the rollback of the trunk's caches, on the Metal kernels -----------------
+
+
+def text_args(**changed):
+    return TextArgs.from_dict({**TEXT, **changed})
+
+
+def same_kernels(keep: int, dtype) -> bool:
+    """Whether a block and a shorter forward round alike: bf16 everywhere,
+    float32 from two tokens on (one token takes the GEMV path)."""
+    return mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16)
+
+
+@pytest.mark.exactness
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("head_dim", [32, 128])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("keep", [1, 2, 3])
+def test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward(
+    head_dim, dtype, keep
+):
+    mx.random.seed(91)
+    layer = GatedDeltaNet(
+        text_args(linear_key_head_dim=head_dim, linear_value_head_dim=32)
+    )
+    layer.set_dtype(dtype)
+    layer.eval()
+    mx.eval(layer.parameters())
+    x = mx.random.normal((1, 9, TEXT["hidden_size"])).astype(dtype)
+    spec, plain = ArraysCache(2), ArraysCache(2)
+    mx.eval(layer(x[:, :5], cache=spec), layer(x[:, :5], cache=plain))
+    spec.stash = {}
+    mx.eval(layer(x[:, 5:], cache=spec))
+    assert spec.stash["use_kernel"] and spec.stash["k"].shape[-1] == head_dim
+    rollback_recurrent(spec, keep, 4)
+    spec.stash = None
+    mx.eval(layer(x[:, 5 : 5 + keep], cache=plain))
+    for got, want in zip(spec.cache, plain.cache, strict=True):
+        g, w = got.astype(mx.float32), want.astype(mx.float32)
+        assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
+        if same_kernels(keep, dtype):
+            assert mx.array_equal(got, want)
+
+
+def ple_layer(dtype):
+    model = trunk_model()
+    layer = model.model.layers[1]
+    assert layer.ple is not None and layer.layer_type == "linear_attention"
+    layer.set_dtype(dtype)
+    return layer
+
+
+def ple_run(layer, rows, dtype):
+    """A five-token prefill and a four-token verify of the layer over
+    `rows` rows, the stash armed for the verify: (run, cache, the slots the
+    verify's forward left)."""
+    mx.random.seed(17)
+    h = mx.random.normal((rows, 9, WIDTH)).astype(dtype)
+    ids = mx.random.randint(0, 64, (rows, 9))
+
+    def run(cache, lo, hi, i=None):
+        sel = slice(None) if i is None else slice(i, i + 1)
+        call = dict(mask=None, conv_mask=None, cache=cache, ids=ids[sel, lo:hi])
+        return layer(h[sel, lo:hi], **call)
+
+    cache = ArraysCache(4)
+    mx.eval(run(cache, 0, 5))
+    cache.stash = {}
+    mx.eval(run(cache, 5, 9))
+    assert sorted(cache.stash["windows"]) == [2, 3]
+    return run, cache, list(cache.cache)
+
+
+@pytest.mark.exactness
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("keep", [1, 2, 3])
+def test_the_n_gram_layer_rolls_back_all_four_slots_on_metal(dtype, keep):
+    """The layer with the n-gram embedding keeps four slots: the deltanet's
+    conv window and state, the short conv window and the n-gram context.
+    A four-token verify rolled back to `keep` against a forward of only the
+    kept tokens: the context exactly, the rest bit for bit where both sides
+    run the same kernels."""
+    layer = ple_layer(dtype)
+    run, spec, _ = ple_run(layer, 1, dtype)
+    rollback_recurrent(spec, keep, 4)
+    spec.stash = None
+    plain = ArraysCache(4)
+    mx.eval(run(plain, 0, 5), *spec.cache)
+    mx.eval(run(plain, 5, 5 + keep))
+    for slot, (got, want) in enumerate(zip(spec.cache, plain.cache, strict=True)):
+        if slot == 3 or same_kernels(keep, dtype):
+            assert mx.array_equal(got, want), slot
+        else:
+            g, w = got.astype(mx.float32), want.astype(mx.float32)
+            assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), slot
+
+
+def stash_rows(stash: dict, rows: list[int]) -> dict:
+    """The stash a verify over just `rows` of the batch would have left."""
+    index = mx.array(rows)
+    out = stash_of_rows(stash, rows)
+    out["windows"] = {slot: w[index] for slot, w in stash["windows"].items()}
+    return out
+
+
+@pytest.mark.exactness
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
+    """Four rows of one verify keep 1, 3, 4 and 2 tokens: every row holds,
+    bit for bit, what the rollback of a batch of only the rows with its
+    count leaves, the row that kept the block the forward's own slots, and
+    each row is close to a forward of its own kept tokens - its n-gram
+    context exactly."""
+    keep = [1, 3, 4, 2]
+    layer = ple_layer(dtype)
+    run, spec, forward = ple_run(layer, len(keep), dtype)
+    stash = spec.stash
+    rollback_recurrent(spec, keep, 4)
+    spec.stash = None
+    mx.eval(*spec.cache)
+    for e in sorted(set(keep)):
+        rows = [i for i, n in enumerate(keep) if n == e]
+        group = ArraysCache(4)
+        group.stash = stash_rows(stash, rows)
+        rollback_recurrent(group, e, 4)
+        for got, want in zip(spec.cache, group.cache, strict=True):
+            assert mx.array_equal(got[mx.array(rows)], want), (e, rows)
+    tolerance = 2e-2 if dtype == mx.bfloat16 else 1e-4
+    for i, e in enumerate(keep):
+        if e == 4:
+            for got, want in zip(spec.cache, forward, strict=True):
+                assert mx.array_equal(got[i], want[i])
+        plain = ArraysCache(4)
+        mx.eval(run(plain, 0, 5, i))
+        mx.eval(run(plain, 5, 5 + e, i))
+        for slot, (got, want) in enumerate(zip(spec.cache, plain.cache, strict=True)):
+            got = got[i : i + 1]
+            if slot == 3:
+                assert mx.array_equal(got, want)
+            else:
+                g, w = got.astype(mx.float32), want.astype(mx.float32)
+                assert mx.allclose(g, w, atol=tolerance, rtol=tolerance), (slot, i, e)
+
+
+@pytest.mark.exactness
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("keep", [1, 2, 3])
+def test_the_attention_pair_trims_past_the_indexer_budget_on_metal(dtype, keep):
+    """An attention layer's two caches after a 16-token history (twice the
+    indexer's budget): a four-token verify trimmed to `keep` holds what a
+    forward of the kept tokens leaves - keys, values, the indexer's keys and
+    its block keys - and the steps after it read the same picked keys."""
+    model = trunk_model()
+    layer = model.model.layers[3]
+    assert layer.layer_type == "full_attention"
+    layer.set_dtype(dtype)
+    assert 16 > TEXT["indexer_budget"]
+    mx.random.seed(23)
+    h = mx.random.normal((1, 23, WIDTH)).astype(dtype)
+
+    def run(cache, lo, hi):
+        x = h[:, lo:hi]
+        mask = create_attention_mask(x, cache[0])
+        return layer(x, mask=mask, conv_mask=None, cache=cache, ids=None)
+
+    spec, plain = (CacheList(KVCache(), KVCache()) for _ in range(2))
+    mx.eval(run(spec, 0, 16), run(plain, 0, 16))
+    mx.eval(run(spec, 16, 20))
+    spec.trim(4 - keep)
+    mx.eval(run(plain, 16, 16 + keep))
+    exact = same_kernels(keep, dtype)
+
+    def check(a, b):
+        a, b = a.astype(mx.float32), b.astype(mx.float32)
+        assert mx.array_equal(a, b) if exact else mx.allclose(a, b, atol=1e-4)
+
+    for s, p in zip(spec.caches, plain.caches, strict=True):
+        assert s.offset == p.offset == 16 + keep
+        for a, b in zip(s.keys_and_values(), p.keys_and_values(), strict=True):
+            check(a, b)
+    for t in range(16 + keep, 16 + keep + 3):
+        check(run(spec, t, t + 1), run(plain, t, t + 1))
+
+
 # -- the head's history -----------------------------------------------------
 
 
@@ -522,7 +708,7 @@ def test_the_history_is_kept_whole_past_the_window(monkeypatch):
     monkeypatch.setattr(proposer_module, "HEAD_HISTORY", 4)
     model = trunk_model()
     proposer = proposer_of(model)
-    with Engine(model, proposer=proposer, exact_verify="positions") as engine:
+    with Engine(model, proposer=proposer) as engine:
         primed = proposer.describe()["primed_pairs"]
         out = collect(engine.submit(GenerationRequest(PROMPT, max_tokens=1)))
         assert proposer.describe()["primed_pairs"] - primed == len(PROMPT) - 2
@@ -573,7 +759,7 @@ def test_the_head_resumes_across_a_prefix_cache_hit():
             )
 
     proposer.begin = spy
-    with Engine(model, proposer=proposer, exact_verify="positions") as engine:
+    with Engine(model, proposer=proposer) as engine:
         first = collect(
             engine.submit(
                 GenerationRequest(
@@ -607,7 +793,6 @@ def test_the_store_on_disk_writes_nothing_of_the_family_head_included(tmp_path):
     engine = Engine(
         model,
         proposer=proposer,
-        exact_verify="positions",
         prompt_cache_dir=str(tmp_path),
         cache_identity=identity,
     )
@@ -646,9 +831,9 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
     )
     args.draft_model = "bundled"
     proposer = proposer_from_args(args, loaded, folder, log)
-    with Engine(loaded, proposer=proposer, exact_verify="positions") as engine:
+    with Engine(loaded, proposer=proposer) as engine:
         h = engine.health()["speculative"]
-    assert h["mode"] == "positions" and h["cycles"] >= 1
+    assert h["mode"] == "block" and h["cycles"] >= 1
     p = h["proposer"]
     assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "global"
     assert p["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
