@@ -537,7 +537,7 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
 
 
-def test_a_repo_id_is_resolved_once_for_the_whole_start(tmp_path, monkeypatch):
+def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypatch):
     """A remote that moves gives each resolution another snapshot, with the
     files that call asked for: the renderer, the weights and the streamed
     table come from the one download of the weights."""
