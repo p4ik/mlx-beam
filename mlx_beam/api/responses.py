@@ -23,7 +23,6 @@ from mlx_beam.api.chat import (
     _number,
     completion_details,
     effort_field,
-    off_word,
     parse_sampling,
     parse_thinking,
     requested_thinking,
@@ -56,9 +55,9 @@ class ResponsesRequest:
 
 
 def _content_parts(content: Any, item_index: int):
-    """A message's content as the chat path takes it: text parts folded
-    into a string, or the list of parts when an image is among them
-    (`_normalise_messages` decodes it, or refuses it without a frontend)."""
+    """A message's content as the chat path takes it: text, or the list of
+    parts, which `_normalise_messages` folds (text) or decodes (an image,
+    refused without a frontend)."""
     if content is None or isinstance(content, str):
         return content
     if not isinstance(content, list):
@@ -66,7 +65,6 @@ def _content_parts(content: Any, item_index: int):
             f"input[{item_index}].content must be text or parts", param="input"
         )
     parts: list[dict] = []
-    with_image = False
     for part in content:
         kind = part.get("type") if isinstance(part, dict) else None
         if kind in ("input_text", "output_text", "text"):
@@ -78,14 +76,13 @@ def _content_parts(content: Any, item_index: int):
             )
         elif kind == "input_image":
             parts.append({"type": "input_image", "image_url": part.get("image_url")})
-            with_image = True
         elif kind in ("input_audio", "input_file"):
             raise unsupported(f"input part {kind}", "input")
         else:
             raise ApiError(
                 f"input[{item_index}] has an unknown part type {kind!r}", param="input"
             )
-    return parts if with_image else "".join(p["text"] for p in parts)
+    return parts
 
 
 def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
@@ -214,8 +211,9 @@ def parse_responses_request(
     default_model: str,
     defaults: RequestDefaults = DEFAULTS,
     vision: bool = False,
+    images_refused: str | None = None,
 ) -> ResponsesRequest:
-    """`vision` says a frontend serves images (as for chat)."""
+    """`vision` and `images_refused` say how images are served (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     for key in ("previous_response_id", "conversation"):
@@ -256,10 +254,18 @@ def parse_responses_request(
         # enable_thinking.
         if thinking is None:
             template_kwargs.pop("enable_thinking", None)
+    elif "reasoning_effort" in aliases:
+        # Effort none: off, and no server-default effort word either.
+        for name in EFFORT_KWARGS:
+            template_kwargs.pop(name, None)
     images: list[Image] | None = [] if vision else None
+    parts: dict[int, list[str]] = {}
     chat = ChatRequest(
         messages=_normalise_messages(
-            items_to_messages(body.get("input"), body.get("instructions")), images
+            items_to_messages(body.get("input"), body.get("instructions")),
+            images,
+            parts,
+            images_refused,
         ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
@@ -283,7 +289,9 @@ def parse_responses_request(
         images=images or [],
         surface="responses",
         thinking_requested=requested_thinking(thinking, level),
-        effort_off=off_word(aliases, level),
+        asked_switch=aliases.get("enable_thinking"),
+        asked_effort=aliases.get("reasoning_effort"),
+        text_parts=parts,
     )
     return ResponsesRequest(
         chat=chat,

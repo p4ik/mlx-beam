@@ -232,7 +232,8 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
             transitions.setdefault("normal", []).append(
                 (tokenizer.tool_call_start, "tool")
             )
-            if thinking:
+            if thinking and getattr(tokenizer, "calls_end_reasoning", True):
+                # Qwen4 reads a call inside the block as reasoning (False).
                 transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
             if thinking and label_end:
                 # A call ends the block from the label too (Gemma 4's channel):

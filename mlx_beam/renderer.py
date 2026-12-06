@@ -16,6 +16,8 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from mlx_beam.api.errors import ApiError
+from mlx_beam.api.reasoning import effort_contradiction
 from mlx_beam.qwen4 import serving
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
@@ -79,16 +81,36 @@ def native_format(model_path: Path) -> str | None:
     return NATIVE_FORMATS.get(config.get("model_type"))
 
 
-def check_flags(model_path: Path, template_flag: str | None = None) -> None:
+def check_flags(
+    model_path: Path,
+    template_flag: str | None = None,
+    template_args: dict | None = None,
+) -> None:
     """`ValueError` for a flag the checkpoint's format cannot take. It
     reads config.json alone, so it can run before the weights are there."""
     name = native_format(model_path)
-    if name is not None and template_flag is not None:
+    if name is None:
+        return
+    if template_flag is not None:
         raise ValueError(
             "--chat-template cannot replace the prompt format of this "
             f"checkpoint: the {name} format is built into mlx-beam and has no "
             "template, and its token ids do not come from a rendered text"
         )
+    args = template_args or {}
+    switch = args.get("enable_thinking")
+    if switch is not None and not isinstance(switch, bool):
+        raise ValueError("--chat-template-args: enable_thinking must be true or false")
+    try:
+        # The format's switch and effort word are one setting: a request
+        # could not override a pair that says both ways at once.
+        conflict = effort_contradiction(
+            args.get("enable_thinking"), args.get("reasoning_effort")
+        )
+    except ApiError as e:
+        conflict = e.message
+    if conflict:
+        raise ValueError(f"--chat-template-args: {conflict}")
 
 
 def choose(model_path: Path, template_flag: str | None = None) -> Renderer:

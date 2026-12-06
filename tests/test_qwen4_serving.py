@@ -832,6 +832,7 @@ def test_health_reports_the_native_renderer(server):
         "source": "qwen4",
         "roles": {"developer": "native"},
         "detokenizer": "BytePieceStreamingDetokenizer",
+        "vocabulary": "tiktoken.model",
     }
     assert health["api"]["chat_template"] == "qwen4"
     assert health["api"]["reasoning_keys_read"] == ["reasoning_content"]

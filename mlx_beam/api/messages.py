@@ -44,9 +44,9 @@ class MessagesRequest:
 # -- request -----------------------------------------------------------------
 
 
-def _text_blocks(content: Any, where: str) -> str:
-    """The text of a block list (or a string); other block kinds are the
-    caller's to route."""
+def _text_blocks(content: Any, where: str) -> str | list[dict]:
+    """A string, or a block list as text parts (`_normalise_messages` folds
+    them); another block kind is refused."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -57,32 +57,30 @@ def _text_blocks(content: Any, where: str) -> str:
     for j, block in enumerate(content):
         kind = block.get("type") if isinstance(block, dict) else None
         if kind == "text":
-            out.append(str(block.get("text", "")))
+            out.append({"type": "text", "text": str(block.get("text", ""))})
         else:
             raise ApiError(f"{where}[{j}] has an unsupported block type {kind!r}")
-    return "".join(out)
+    return out
 
 
 def _result_content(content: Any, where: str):
-    """A tool result's content as the chat path takes it: text folded to a
-    string, or the parts when an image is among them (a screenshot tool's
-    result), which the frontend then renders in the tool's turn."""
+    """A tool result's content as the chat path takes it: text, or the
+    parts, which `_normalise_messages` folds (text) or decodes (an image a
+    screenshot tool took, rendered in the tool's turn)."""
     if content is None or isinstance(content, str):
         return content or ""
     if not isinstance(content, list):
         raise ApiError(f"{where} must be a string or a list of blocks", param=where)
     parts: list[dict] = []
-    with_image = False
     for j, block in enumerate(content):
         kind = block.get("type") if isinstance(block, dict) else None
         if kind == "text":
             parts.append({"type": "text", "text": str(block.get("text", ""))})
         elif kind == "image":
             parts.append(_image_part(block, f"{where}[{j}]"))
-            with_image = True
         else:
             raise ApiError(f"{where}[{j}] has an unsupported block type {kind!r}")
-    return parts if with_image else "".join(p["text"] for p in parts)
+    return parts
 
 
 def _image_part(block: dict, where: str) -> dict:
@@ -127,17 +125,11 @@ def _convert_message(m: Any, i: int) -> list[dict]:
     out: list[dict] = []
 
     def flush() -> None:
-        # The turn's own text and calls, in the order the blocks came. A
-        # turn with an image keeps its parts (the chat path decodes them,
-        # or refuses them without a frontend); text alone folds to a string.
+        # The turn's own text and calls, in the order the blocks came; the
+        # chat path folds the text parts and decodes an image (or refuses it
+        # without a frontend).
         if parts or thinking or tool_calls:
-            with_image = any(p["type"] != "text" for p in parts)
-            turn: dict[str, Any] = {
-                "role": role,
-                "content": (
-                    list(parts) if with_image else "".join(p["text"] for p in parts)
-                ),
-            }
+            turn: dict[str, Any] = {"role": role, "content": list(parts)}
             if thinking:
                 turn["reasoning_content"] = "".join(thinking)
             if tool_calls:
@@ -238,9 +230,11 @@ def parse_messages_request(
     default_model: str,
     defaults: RequestDefaults = DEFAULTS,
     vision: bool = False,
+    images_refused: str | None = None,
 ) -> MessagesRequest:
     """`vision` says a frontend serves images: image blocks are decoded
-    and kept; without one an image block is a 400 (as for chat)."""
+    and kept; without one an image block is a 400 (as for chat, with
+    `images_refused` as the reason when there is one)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     for key in ("mcp_servers", "container", "context_management"):
@@ -306,8 +300,9 @@ def parse_messages_request(
     elif thinking is not None:
         raise ApiError("thinking must be an object", param="thinking")
     images: list[Image] | None = [] if vision else None
+    parts: dict[int, list[str]] = {}
     chat = ChatRequest(
-        messages=_normalise_messages(messages, images),
+        messages=_normalise_messages(messages, images, parts, images_refused),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
@@ -319,6 +314,8 @@ def parse_messages_request(
         images=images or [],
         surface="messages",
         thinking_requested=thinking_requested,
+        asked_switch=thinking_requested,
+        text_parts=parts,
     )
     return MessagesRequest(chat=chat, stream=chat.stream)
 

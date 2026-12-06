@@ -106,9 +106,13 @@ class ChatRequest:
     # switched it off, None when it said nothing. A server budget of 0
     # does not bind a True.
     thinking_requested: bool | None = None
-    # The request's own effort word as sent, when it meant off (none, off):
-    # parsing drops it, and beside a switch that is on it contradicts.
-    effort_off: str | None = None
+    # The request's own switch and effort word as it sent them, before any
+    # server default: a format that checks the pair (Qwen4) settles them.
+    asked_switch: Any = None
+    asked_effort: Any = None
+    # The text parts of each content the parse joined, by message index: a
+    # format that encodes each part apart (Qwen4) takes them as a list.
+    text_parts: dict[int, list[str]] = field(default_factory=dict)
 
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
@@ -238,12 +242,18 @@ def decode_image(part: dict, where: str) -> Image:
     return Image(data, head.split(";")[0] or "image/png")
 
 
-def _normalise_messages(messages: Any, images: list[Image] | None = None) -> list[dict]:
+def _normalise_messages(
+    messages: Any,
+    images: list[Image] | None = None,
+    text_parts: dict[int, list[str]] | None = None,
+    images_refused: str | None = None,
+) -> list[dict]:
     """Messages as the template renders them. Text parts fold into a
-    string; with `images` given, image parts are decoded into it and the
-    content stays a list of parts (`{"type": "image"}` in place), which is
-    what a vision template renders; without it, an image is refused with
-    the extra that serves it."""
+    string, and `text_parts` keeps them by message index; with `images`
+    given, image parts are decoded into it and the content stays a list of
+    parts (`{"type": "image"}` in place), which is what a vision template
+    renders; without it, an image is refused with the extra that serves
+    it, or with `images_refused` when the model's family is the reason."""
     if not isinstance(messages, list) or not messages:
         raise ApiError("messages must be a non-empty list", param="messages")
     out = []
@@ -267,7 +277,7 @@ def _normalise_messages(messages: Any, images: list[Image] | None = None) -> lis
                     )
                 elif kind in ("image_url", "input_image"):
                     if images is None:
-                        raise no_vision()
+                        raise no_vision(images_refused)
                     images.append(decode_image(part, where))
                     parts.append({"type": "image"})
                     with_image = True
@@ -278,7 +288,12 @@ def _normalise_messages(messages: Any, images: list[Image] | None = None) -> lis
                         f"messages[{i}].content has an unknown part type {kind!r}",
                         param="messages",
                     )
-            m["content"] = parts if with_image else "".join(p["text"] for p in parts)
+            if with_image:
+                m["content"] = parts
+            else:
+                m["content"] = "".join(p["text"] for p in parts)
+                if text_parts is not None and len(parts) > 1:
+                    text_parts[i] = [p["text"] for p in parts]
         elif content is None:
             # A turn made of tool calls has no content; a template that trims
             # or concatenates it must see "", not None.
@@ -336,9 +351,11 @@ def parse_chat_request(
     default_model: str,
     defaults: RequestDefaults = DEFAULTS,
     vision: bool = False,
+    images_refused: str | None = None,
 ) -> ChatRequest:
     """`vision` says a frontend serves images: their parts are decoded and
-    kept; without one an image part is a 400 naming the extra."""
+    kept; without one an image part is a 400 naming the extra, or
+    `images_refused`, why this model's images are not served."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     _reject_unsupported(body)
@@ -384,8 +401,11 @@ def parse_chat_request(
     # The switch the template gets: an explicit kwarg beats the alias.
     switch = explicit["enable_thinking"] if "enable_thinking" in explicit else thinking
     stream_opts = object_field(body, "stream_options")
+    parts: dict[int, list[str]] = {}
     return ChatRequest(
-        messages=_normalise_messages(body.get("messages"), images),
+        messages=_normalise_messages(
+            body.get("messages"), images, parts, images_refused
+        ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
@@ -404,16 +424,10 @@ def parse_chat_request(
         template_kwargs=template_kwargs,
         images=images or [],
         thinking_requested=requested_thinking(switch, level),
-        effort_off=off_word(aliases, level),
+        asked_switch=explicit.get("enable_thinking", aliases.get("enable_thinking")),
+        asked_effort=explicit.get("reasoning_effort", aliases.get("reasoning_effort")),
+        text_parts=parts,
     )
-
-
-def off_word(aliases: dict, level: str | None) -> str | None:
-    """The effort word as the request sent it, when it switched thinking
-    off; None for a level or no word."""
-    if level is not None or "reasoning_effort" not in aliases:
-        return None
-    return str(aliases["reasoning_effort"]).lower()
 
 
 def parse_thinking(
@@ -479,16 +493,21 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         # On the request itself: the boundary re-renders read req.messages.
         mistral_tool_call_ids(req.messages)
     if is_qwen4(tokenizer):
-        # On the request itself too: every later render reads the same pair.
-        settle_effort_switch(
+        # On the request itself too: every later render reads the same.
+        for i, texts in req.text_parts.items():
+            req.messages[i]["content"] = [{"type": "text", "text": t} for t in texts]
+        asked = settle_effort_switch(
             req.template_kwargs,
-            req.reasoning_effort,
-            req.thinking_requested,
+            req.asked_switch,
+            req.asked_effort,
             effort_capability(tokenizer),
             "thinking" if req.surface == "messages" else "enable_thinking",
             effort_field(req.surface),
-            said_off=req.effort_off,
         )
+        if asked is not None:
+            # A word in chat_template_kwargs asks as the same word at the top.
+            req.thinking_requested = asked
+        req.reasoning_effort = req.template_kwargs.get("reasoning_effort")
     kwargs = dict(req.template_kwargs)
     if req.tools:
         kwargs["tools"] = req.tools
@@ -954,9 +973,8 @@ def to_generation_request(
         ):
             req.template_kwargs["enable_thinking"] = False
             if is_qwen4(tokenizer):
-                # The format takes no effort word beside a switch that is off.
-                req.template_kwargs.pop("reasoning_effort", None)
-                req.reasoning_effort = None
+                # No room to think stands for the request's off in the pair.
+                req.asked_switch, req.asked_effort = False, None
             prompt = build_prompt(tokenizer, req, frontend)
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
@@ -1092,6 +1110,7 @@ def reasoning_limits(
         tools
         and getattr(tokenizer, "has_tool_calling", False)
         and not getattr(tokenizer, "tool_call_via_label", False)
+        and getattr(tokenizer, "calls_end_reasoning", True)
     ):
         # The condition under which the text automaton leaves a block at
         # the tool opener (make_state_machine).

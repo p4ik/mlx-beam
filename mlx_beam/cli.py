@@ -134,7 +134,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         default={},
         metavar="JSON",
         help="handed to every template render, e.g. '{\"enable_thinking\": false}'; "
-        "a request's chat_template_kwargs override it",
+        "a request's chat_template_kwargs override it. For the Qwen4 MoE format, "
+        "where the effort word off is the switch, a request's own switch or effort "
+        "word overrides either, and a switch and a word that contradict each other "
+        "stop the start",
     )
     limits = p.add_argument_group(
         "token limits", "every value counts tokens; each one counts a different set"
@@ -850,7 +853,7 @@ def serve(args) -> int:
     try:
         # config.json names the format: a flag the format refuses stops the
         # start before the weights of a repo id are fetched.
-        renderer.check_flags(format_file(args.model), template)
+        renderer.check_flags(format_file(args.model), template, args.chat_template_args)
         # The files come first (a download when the model is a repo id): the
         # renderer is a tokenizer argument, so it is decided before the load.
         rendering = renderer.choose(_download(args.model), template)
@@ -882,7 +885,6 @@ def serve(args) -> int:
     )
     template_source = "flag" if template else "model"
     if rendering.name == renderer.QWEN4:
-        template_source = renderer.QWEN4
         log.info(
             "template: the Qwen4 format is built in, vocabulary from %s; "
             "tool calls parsed by %s",

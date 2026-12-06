@@ -5,17 +5,28 @@ and the close a reasoning budget forces."""
 
 from __future__ import annotations
 
-import inspect
 import os
+import re
 from functools import partial
 
-from mlx_beam.qwen4 import chat
-from mlx_beam.qwen4 import tokenizer as native
 from mlx_beam.qwen4 import vocabulary
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
 # The key the tokenizer loader takes this module's `load_wrapper` under.
 LOADER_KEY = "native_loader"
+
+# Why an image is refused for this family, in the 400 and in /health.vision.
+IMAGES_REFUSED = (
+    "the tower and the processor of the Qwen4 MoE family are not built yet; "
+    "the checkpoint is served as text only"
+)
+
+# A line end of the call's markup written as \r\n, as the family's parser
+# reads it; a line end inside a value is the value's own.
+_MARKUP_CRLF = re.compile(
+    r"(<function=[^>\r\n]*>|<parameter=[^>\r\n]*>|</parameter>|</function>)\r\n"
+    r"|\r\n(?=</?parameter[=>]|</?function[=>])"
+)
 
 # Content parts whose placeholder a processor must expand to the features'
 # length; rendered as they are, the prompt would hold one pad token each.
@@ -36,14 +47,12 @@ class ServedTokenizer(Qwen4Tokenizer):
     """The tokenizer as the API calls it: text only, and silent about a
     template argument the format does not know."""
 
-    @property
-    def renderer_source(self) -> str:
-        """The source of the format, for the API's look-ups in a renderer:
-        the keyword it reads the effort from, a message's reasoning keys."""
-        try:
-            return inspect.getsource(chat) + inspect.getsource(native)
-        except OSError:
-            return ""
+    # What the format reads, for the API: no template text to search.
+    effort_kwarg = "reasoning_effort"
+    reasoning_keys_read = ("reasoning_content",)
+    # A tool call inside the think block is reasoning: the family's parser
+    # reads the block first. The text and the budget both follow this.
+    calls_end_reasoning = False
 
     def apply_chat_template(
         self,
@@ -82,6 +91,16 @@ class ServedTokenizer(Qwen4Tokenizer):
         )
 
 
+def parse_tool_call(text: str, tools=None):
+    """qwen3_coder's reading of one call, the markup's CRLF line ends read
+    as LF first."""
+    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder
+
+    return qwen3_coder.parse_tool_call(
+        _MARKUP_CRLF.sub(lambda m: (m.group(1) or "") + "\n", text), tools
+    )
+
+
 def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
     """The engine's tokenizer wrapper for the checkpoint in `model_path`,
     from its vocabulary files alone; `vocabulary.VocabularyError` when they
@@ -102,7 +121,7 @@ def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
         eos_token_ids=eos_token_ids,
         # No template names the parser; the format's call is the one this
         # parser reads, and the two markers are one control token each.
-        tool_parser=qwen3_coder.parse_tool_call,
+        tool_parser=parse_tool_call,
         tool_call_start=qwen3_coder.tool_call_start,
         tool_call_end=qwen3_coder.tool_call_end,
     )

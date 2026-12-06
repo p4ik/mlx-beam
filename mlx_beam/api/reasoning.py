@@ -89,11 +89,14 @@ def _template_source(tokenizer) -> str:
         except (OSError, TypeError):
             return ""
     template = getattr(tokenizer, "chat_template", None)
-    if isinstance(template, str):
-        return template
-    # A renderer in Python that is the tokenizer's own method names its source.
-    source = getattr(tokenizer, "renderer_source", None)
-    return source if isinstance(source, str) else ""
+    return template if isinstance(template, str) else ""
+
+
+def _declared(tokenizer, name: str, kind: type):
+    """What a renderer of the engine's own declares it reads (Qwen4's
+    format): its effort kwarg, its reasoning keys. None for a template."""
+    value = getattr(tokenizer, name, None)
+    return value if isinstance(value, kind) else None
 
 
 def probe_effort(tokenizer) -> EffortCapability:
@@ -103,7 +106,9 @@ def probe_effort(tokenizer) -> EffortCapability:
     A template that rejects nothing does not check; its accepted set says
     nothing about the model and is not reported as levels."""
     source = _template_source(tokenizer)
-    kwarg = next((k for k in EFFORT_KWARGS if k in source), None)
+    kwarg = _declared(tokenizer, "effort_kwarg", str) or next(
+        (k for k in EFFORT_KWARGS if k in source), None
+    )
     if kwarg is None:
         # Another reasoning_* name read as a variable, not a message key
         # (`message.reasoning_content` is the turn's own field).
@@ -188,6 +193,10 @@ def translate_effort(word: str, cap: EffortCapability) -> str | None:
 
 def is_effort_rejection(error: BaseException) -> bool:
     text = str(error).lower()
+    # Qwen4's error for a switch and a word that contradict each other: no
+    # other rung renders the pair, the request fails.
+    if "conflict thinking settings" in text:
+        return False
     return "reasoning effort" in text or "reasoning_effort" in text
 
 
@@ -195,53 +204,80 @@ def effort_candidates(level: str) -> tuple[str, ...]:
     return EFFORT_LADDER.get(level, (level,))
 
 
+def effort_contradiction(
+    switch,
+    word,
+    switch_field: str = "enable_thinking",
+    effort_field: str = "reasoning_effort",
+) -> str | None:
+    """Why a thinking switch and an effort word say both ways at once, or
+    None when they agree or one is missing. An unknown word is a 400."""
+    if switch is None or word is None:
+        return None
+    level = normalise_effort(word, effort_field)
+    if switch is False and level is not None:
+        return (
+            f"{switch_field}: false and {effort_field}: {str(word).lower()} "
+            f"contradict each other; send one of them ({effort_field}: off "
+            "also switches the reasoning off)"
+        )
+    if switch is True and level is None:
+        return (
+            f"{switch_field}: true and {effort_field}: {str(word).lower()} "
+            "contradict each other; send one of them"
+        )
+    return None
+
+
 def settle_effort_switch(
     kwargs: dict,
-    level: str | None,
-    requested: bool | None,
+    switch,
+    word,
     cap: EffortCapability,
     switch_field: str = "enable_thinking",
     effort_field: str = "reasoning_effort",
-    said_off: str | None = None,
-) -> None:
-    """For a format whose effort word `off` is its switch, and in which any
-    other word contradicts a switch that is off (Qwen4): the template
-    arguments `kwargs`, changed in place, so that the render gets a pair
-    the format takes. A word that means off becomes `enable_thinking`
-    false; another word becomes the level the format accepts for it.
-    `level` is the request's own word, `requested` what the request said
-    about thinking, `said_off` its own word when that word meant off. A
-    request that says both ways at once is a 400 that names both fields:
-    nothing runs at another level than the one asked."""
-    if said_off is not None and requested is True:
-        raise ApiError(
-            f"{switch_field}: true and {effort_field}: {said_off} contradict "
-            "each other; send one of them",
-            param=effort_field,
-        )
-    word = kwargs.get("reasoning_effort")
+) -> bool | None:
+    """For a format whose effort word `off` is its switch and in which any
+    other word contradicts a switch that is off (Qwen4): `kwargs`, changed
+    in place, end with one pair the format takes. `switch` and `word` are
+    what the request itself sent; a server default in `kwargs` yields to
+    either, and a request that says both ways at once is a 400 naming both
+    fields. Returns whether the request asked for thinking (None: it said
+    nothing)."""
+    if switch is not None and not isinstance(switch, bool):
+        return None  # the format refuses such a value with its own words
+    conflict = effort_contradiction(switch, word, switch_field, effort_field)
+    if conflict:
+        raise ApiError(conflict, param=effort_field)
     if word is not None:
-        named = normalise_effort(word, effort_field)
-        if named is None:
-            if kwargs.get("enable_thinking") is True and requested is True:
-                raise ApiError(
-                    f"{switch_field}: true and {effort_field}: {word} contradict "
-                    "each other; send one of them",
-                    param=effort_field,
-                )
-            del kwargs["reasoning_effort"]
-            kwargs["enable_thinking"] = False
-            return
-        kwargs["reasoning_effort"] = translate_effort(named, cap) or named
-    elif level is None:
-        return
-    if kwargs.get("enable_thinking") is False:
-        raise ApiError(
-            f"{switch_field}: false and {effort_field}: {word or level} contradict "
-            f"each other; send one of them ({effort_field}: off also switches "
-            "the reasoning off)",
-            param=effort_field,
-        )
+        level = normalise_effort(word, effort_field)
+        on, asked = level is not None, level is not None
+    elif switch is not None:
+        on = asked = switch
+        level = None
+        default = kwargs.get("reasoning_effort")
+        if on and default is not None:
+            # The server's level stands under the request's switch; its off yields.
+            level = normalise_effort(default, effort_field)
+    else:
+        asked = None
+        default_switch = kwargs.get("enable_thinking")
+        default_word = kwargs.get("reasoning_effort")
+        if default_switch is not None and not isinstance(default_switch, bool):
+            return None  # refused at start; the format would refuse it too
+        conflict = effort_contradiction(default_switch, default_word)
+        if conflict:
+            # The start refuses such a pair (renderer.check_flags).
+            raise ApiError(
+                f"--chat-template-args: {conflict}", status=500, type="server_error"
+            )
+        level = None if default_word is None else normalise_effort(default_word)
+        on = default_switch is not False and (default_word is None or level is not None)
+    kwargs.pop("reasoning_effort", None)
+    kwargs["enable_thinking"] = on
+    if on and level is not None:
+        kwargs["reasoning_effort"] = translate_effort(level, cap) or level
+    return asked
 
 
 def read_aliases(body: dict) -> dict:
@@ -277,7 +313,11 @@ def _keys_in_source(source: str) -> tuple[str, ...]:
 
 def renderer_reasoning_keys(tokenizer) -> tuple[str, ...]:
     """Which of the reasoning keys the chat template reads from a message:
-    looked up in the Jinja text, or in the source of a Python renderer."""
+    looked up in the Jinja text or the source of a Python renderer, or as
+    a renderer of the engine's own declares them."""
+    declared = _declared(tokenizer, "reasoning_keys_read", tuple)
+    if declared is not None:
+        return declared
     return _keys_in_source(_template_source(tokenizer))
 
 
