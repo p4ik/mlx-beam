@@ -144,6 +144,7 @@ def same_bits(a: mx.array, b: mx.array) -> bool:
     )
 
 
+@pytest.mark.exactness
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_the_streamed_table_gives_the_resident_bits(checkpoints, layout, device):
