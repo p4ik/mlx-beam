@@ -2,6 +2,7 @@
 VENDORED.md hold on tiny random-weight models and on the caches alone."""
 
 import ast
+import contextlib
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,11 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor import mlx_lm as vendored
-from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, _cache_arrays
+from mlx_beam._vendor.mlx_lm.generate import (
+    BatchGenerator,
+    PromptProcessingBatch,
+    _cache_arrays,
+)
 from mlx_beam._vendor.mlx_lm.models import qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 
@@ -353,97 +358,164 @@ def test_decode_burst_ends_when_a_row_finishes():
     )
 
 
+READY = [3]
+SHORT = [3, 5, 7, 9, 11, 13, 15, 17]
+# Ids stay inside the 64-row table: a lookup past it reads foreign memory.
+LONG = [1 + i % 60 for i in range(600)]
+
+
+def scheduler(concurrency, **kw):
+    """The generator of the starvation tests, with one decode step per
+    decode turn: a share makes a burst last part of the last prefill call's
+    wall time, and which call does what would depend on the machine."""
+    return BatchGenerator(
+        tiny_hybrid(),
+        max_tokens=2,
+        stop_tokens=[],
+        prefill_slice=64,
+        prefill_batch_size=concurrency,
+        decode_share=0,
+        **kw,
+    )
+
+
+def beside_newcomers(gen, long_, kinds, calls):
+    """Row `long_` prefills beside newcomers of `kinds`, one queued in turn
+    whenever the queue is empty, until its first token; the newcomers left
+    are then served. A wait counts the prefill calls (the calls that return
+    prompt progress) from a newcomer's insertion to its first token: under
+    `waits` while the long row prefills, under `tail` after it."""
+    run = dict(first=None, waits={}, tail={}, guarded=[], after_relief=[], gap=0)
+    sent, done, prefills, gap, inserted = {}, 0, 0, 0, 0
+    relieved, prefilling = False, True
+    for call in range(1, calls + 1):
+        if run["first"] is None and not gen._unprocessed_sequences:
+            kind = kinds[inserted % len(kinds)]
+            inserted += 1
+            (uid,) = gen.insert([list(kind)])
+            sent[uid] = (prefills, "ready" if len(kind) == 1 else "short")
+        queued = len(gen._unprocessed_sequences)
+        room = min(gen.prefill_batch_size - len(gen._prompt_batch), queued)
+        starved = gen.starved_calls
+        prompt, generated = gen.next()
+        if prompt:
+            prefills += 1
+            if relieved and room:
+                run["after_relief"].append(queued - len(gen._unprocessed_sequences))
+            step = [r.progress[0] - done for r in prompt if r.uid == long_]
+            relieved = gen.starved_calls > starved
+            if relieved:
+                run["guarded"].append(step[0] if step else 0)
+            if prefilling:
+                gap = 0 if step else gap + 1
+                run["gap"] = max(run["gap"], gap)
+                done += step[0] if step else 0
+                prefilling = not any(r.uid == long_ and r.end_of_prompt for r in prompt)
+        for r in generated:
+            if r.uid in sent:
+                at, key = sent.pop(r.uid)
+                run["waits" if prefilling else "tail"].setdefault(key, []).append(
+                    prefills - at
+                )
+            if r.uid == long_ and run["first"] is None:
+                run["first"] = call
+        if run["first"] is not None and not sent:
+            break
+    run["unanswered"] = len(sent)
+    return run
+
+
 @pytest.mark.parametrize("concurrency", [2, 3, 4, 8])
 def test_a_trickle_of_short_prompts_cannot_starve_a_long_prefill(concurrency):
     """Width is the shortest row's segment, so one short newcomer per call
     would hold a long prompt at a few tokens per call for as long as the
     trickle lasts. After two such calls the next one admits nobody, and the
-    long row gets a whole slice; the newcomers still wait at most one call
-    more than usual, at any prompt concurrency."""
-    model = tiny_hybrid()
-    gen = BatchGenerator(
-        model,
-        max_tokens=2,
-        stop_tokens=[],
-        prefill_slice=64,
-        prefill_batch_size=concurrency,
-    )
-    # Ids stay inside the 64-row table: a lookup past it reads foreign memory.
-    (long_,) = gen.insert([[1 + i % 63 for i in range(600)]])
-    waited = {}
-    calls, done, guarded = 0, 0, []
-    while True:
-        # A fresh eight-token newcomer whenever the previous one is admitted.
-        if not gen._unprocessed_sequences:
-            (uid,) = gen.insert([[3, 5, 7, 9, 11, 13, 15, 17]])
-            waited[uid] = calls
-        starved = gen.starved_calls
-        prompt, generated = gen.next()
-        calls += 1
-        step = next((r.progress[0] for r in prompt if r.uid == long_), done) - done
-        done += step
-        if gen.starved_calls > starved:
-            guarded.append(step)
-        for r in generated:
-            if r.uid in waited and isinstance(waited[r.uid], int):
-                waited[r.uid] = ("done", calls - waited[r.uid])
-        if any(r.uid == long_ for r in generated):
-            break
-        assert calls < 200, "the long prompt is starving"
+    long row gets a whole slice; the call after it admits again, and a
+    newcomer waits at most one prefill call more than without the guard."""
+    gen = scheduler(concurrency)
+    (long_,) = gen.insert([list(LONG)])
+    run = beside_newcomers(gen, long_, [SHORT], calls=400)
     gen.close()
-    # Without the guard this takes ~295 calls (measured); decode turns for
-    # the newcomers alternate with the prefill calls, hence the margin.
-    assert calls < 150 and gen.starved_calls >= 3
-    # A newcomer waits at most one call more than without the guard (7).
-    delays = [v[1] for v in waited.values() if isinstance(v, tuple)]
-    assert delays and max(delays) <= 8, delays
-    # A call counts for the guard only when it ran the long row's slice.
-    assert all(s == 64 for s in guarded), guarded
+    # Its first token at call 94, at call 308 without the guard (2026-12-06,
+    # M4 Pro, mlx 0.32.5).
+    assert run["first"] is not None, "the long prompt is starving"
+    assert run["first"] < 150 and gen.starved_calls >= 3
+    assert run["unanswered"] == 0 and run["gap"] <= 1
+    # Without the guard 3, and 5 beside the long row's last, narrow slice.
+    assert max(run["waits"]["short"]) <= 4, run["waits"]
+    assert max(run["tail"]["short"]) <= 5, run["tail"]
+    # A counted call ran the long row's whole slice, and the next one admitted.
+    assert run["guarded"] and all(s == 64 for s in run["guarded"]), run["guarded"]
+    assert run["after_relief"] and all(run["after_relief"]), run["after_relief"]
 
 
 @pytest.mark.parametrize("concurrency", [2, 3, 4, 8])
 def test_rows_ready_on_arrival_cannot_starve_a_prefill(concurrency):
     """A row with one token left goes to decoding, and the call returns
     before the prefill round. One such newcomer per call must not keep a
-    row that still needs its prefill waiting for as long as they arrive."""
-    model = tiny_hybrid()
-    gen = BatchGenerator(
-        model,
-        max_tokens=2,
-        stop_tokens=[],
-        prefill_slice=64,
-        prefill_batch_size=concurrency,
-    )
-    # Four slices. It is queued at the first call, so no newcomer is inserted
-    # before that call, and the call runs its first slice.
-    (waiting,) = gen.insert([[1 + i % 60 for i in range(200)]])
-    sent, delays, calls = {}, [], 0
-    while True:
-        if not gen._unprocessed_sequences:
-            (uid,) = gen.insert([[3]])
-            sent[uid] = calls
-        _, generated = gen.next()
-        calls += 1
-        for r in generated:
-            if r.uid in sent:
-                delays.append(calls - sent.pop(r.uid))
-        if any(r.uid == waiting for r in generated):
-            break
-        # Its first token at call 18 with the guard, none in 400 calls
-        # without (2026-12-06, M4 Pro, mlx 0.32.5).
-        assert calls < 60, "the prompt is starving"
+    row that still needs its prefill waiting for as long as they arrive:
+    the guarded call runs it, the call after it admits again, and a
+    newcomer waits at most one prefill call more than without the guard."""
+    gen = scheduler(concurrency)
+    # Four slices; queued before the first call, which runs its first slice.
+    (waiting,) = gen.insert([LONG[:200]])
+    run = beside_newcomers(gen, waiting, [READY], calls=120)
     gen.close()
-    assert gen.starved_calls >= 2
-    # A ready row waits at most one call more than without the guard (3).
-    assert delays and max(delays) <= 4, delays
+    # Its first token at call 21, none in 400 calls without the guard
+    # (2026-12-06, M4 Pro, mlx 0.32.5).
+    assert run["first"] is not None, "the prompt is starving"
+    assert gen.starved_calls >= 2 and run["unanswered"] == 0 and run["gap"] <= 2
+    # One prefill call without the guard.
+    waits = run["waits"]["ready"] + run["tail"].get("ready", [])
+    assert max(waits) <= 2, run
+    assert run["guarded"] and all(run["guarded"]), run["guarded"]
+    assert run["after_relief"] and all(run["after_relief"]), run["after_relief"]
+
+
+@pytest.mark.parametrize("concurrency", [3, 4, 8])
+@pytest.mark.parametrize(
+    "kinds, ready, short",
+    [([SHORT, SHORT, READY], 2, 7), ([READY, SHORT], 3, 4)],
+    ids=["SSR", "RS"],
+)
+def test_mixed_newcomers_keep_the_long_prompt_going_at_a_bounded_cost(
+    kinds, ready, short, concurrency
+):
+    """Short and ready newcomers in turn, at prompt concurrency 3 and more:
+    a ready row's handover counts while a short newcomer still waits for
+    its round, so a guarded call can run at the short row's width, and the
+    call after it can hand that row over and run nothing. The long row
+    still gets a call in every third prefill call; a ready newcomer waits
+    up to two prefill calls more than without the guard."""
+    gen = scheduler(concurrency)
+    (long_,) = gen.insert([list(LONG)])
+    run = beside_newcomers(gen, long_, kinds, calls=800)
+    gen.close()
+    assert run["first"] is not None, "the long prompt is starving"
+    assert run["unanswered"] == 0 and run["gap"] <= 2
+    waits = {k: v + run["tail"].get(k, []) for k, v in run["waits"].items()}
+    # Without the guard a ready newcomer waits 1 prefill call, a short one
+    # up to 7 (SSR) and 4 (RS) as here (2026-12-06, M4 Pro, mlx 0.32.5).
+    assert max(waits["ready"]) <= ready, run
+    assert max(waits["short"]) <= short, run
+
+
+def until_handed(gen, uid):
+    """Calls next() until row `uid` goes to decoding; returns that call's
+    prompt responses."""
+    for _ in range(20):
+        prompt, _ = gen.next()
+        if any(r.uid == uid and r.end_of_prompt for r in prompt):
+            return prompt
+    raise AssertionError("the row never went to decoding")
 
 
 def ready_rows_before_its_call(gen, uid):
-    """Rows ready on arrival handed over before row `uid` gets a prefill call."""
+    """Ready rows handed over before row `uid` gets its next prefill call."""
     handed = 0
     for _ in range(60):
         if not gen._unprocessed_sequences:
-            gen.insert([[3]])
+            gen.insert([list(READY)])
         prompt, _ = gen.next()
         if any(r.uid == uid for r in prompt):
             return handed
@@ -451,39 +523,150 @@ def ready_rows_before_its_call(gen, uid):
     raise AssertionError("the prompt is starving")
 
 
+def beside_ready_rows(gen, uid, n):
+    """Hands `n` ready rows over beside row `uid`; the queue is empty after."""
+    for _ in range(n):
+        (ready,) = gen.insert([list(READY)])
+        until_handed(gen, ready)
+
+
 def test_a_cancelled_prefill_takes_its_starvation_count_along():
     """The guard counts the calls that the rows waiting now went without. A
-    cancelled row takes that count along: a prompt that comes later waits
-    as long before its call as on a fresh generator."""
-    model = tiny_hybrid()
-    long_prompt = [1 + i % 60 for i in range(200)]
-
-    def generator():
-        return BatchGenerator(
-            model, max_tokens=2, stop_tokens=[], prefill_slice=64, prefill_batch_size=2
-        )
-
-    gen = generator()
-    (first,) = gen.insert([long_prompt])
+    cancelled row takes that count along, also while newcomers queue: a
+    prompt queued right after it waits as long before its call as on a
+    fresh generator, where the ready row admitted with it does not count."""
+    gen = scheduler(2)
+    (first,) = gen.insert([LONG[:200]])
     gen.next()
-    # Two ready rows go over beside it; it is cancelled before its next call.
-    handed = 0
-    while handed < 2:
-        if not gen._unprocessed_sequences:
-            gen.insert([[3]])
-        prompt, _ = gen.next()
-        handed += sum(r.uid != first for r in prompt)
+    beside_ready_rows(gen, first, 2)
     gen.remove([first])
-    # The prompt batch stays empty while the last ready rows decode.
-    for _ in range(10):
-        gen.next()
-    (later, _) = gen.insert([long_prompt, [3]])
+    (later, _) = gen.insert([LONG[:200], list(READY)])
     reused = ready_rows_before_its_call(gen, later)
     gen.close()
 
-    gen = generator()
-    (later, _) = gen.insert([long_prompt, [3]])
-    assert reused == ready_rows_before_its_call(gen, later)
+    gen = scheduler(2)
+    (later, _) = gen.insert([LONG[:200], list(READY)])
+    # The ready row admitted with it, then the two that arm the guard.
+    assert reused == ready_rows_before_its_call(gen, later) == 3
+    gen.close()
+
+
+def test_a_cancelled_prefill_does_not_pass_its_count_to_a_newer_one():
+    """A second long prompt admitted beside the first while ready rows go
+    over has not waited through those calls. Cancelling the first ends the
+    count: the second waits as long before its call as a prompt that
+    prefilled alone."""
+    gen = scheduler(3)
+    (first,) = gen.insert([LONG[:200]])
+    gen.next()
+    beside_ready_rows(gen, first, 1)
+    (second, ready) = gen.insert([LONG[:200], list(READY)])
+    until_handed(gen, ready)
+    gen.remove([first])
+    reused = ready_rows_before_its_call(gen, second)
+    gen.close()
+
+    gen = scheduler(3)
+    (alone,) = gen.insert([LONG[:200]])
+    gen.next()
+    assert reused == ready_rows_before_its_call(gen, alone) == 2
+    gen.close()
+
+
+def test_an_old_row_handed_over_beside_a_newcomer_does_not_count():
+    """A short row's own prefill ends in the call that admits a ready
+    newcomer, and both go over: the call returns before the round with or
+    without the newcomer, so it does not count. Only the narrow call before
+    it counted, and one more ready row goes over before the long row's call."""
+    gen = scheduler(3)
+    (long_,) = gen.insert([LONG[:200]])
+    gen.next()
+    (short,) = gen.insert([list(SHORT)])
+    gen.next()
+    (ready,) = gen.insert([list(READY)])
+    prompt = until_handed(gen, ready)
+    assert {r.uid for r in prompt} == {short, ready}
+    assert ready_rows_before_its_call(gen, long_) == 1
+    gen.close()
+
+
+class Gate:
+    """A prefill valve that holds every round back while closed."""
+
+    closed = False
+
+    def width(self, wanted):
+        return None if self.closed else wanted
+
+    def peek(self, wanted):
+        return None if self.closed else wanted
+
+    def observe(self, tokens):
+        pass
+
+    def round(self):
+        return contextlib.nullcontext()
+
+
+def until_called(gen, uid):
+    """Calls next(), a ready row queued whenever the queue is empty, until
+    row `uid` gets a prefill call; returns that call's prompt responses."""
+    for _ in range(20):
+        if not gen._unprocessed_sequences:
+            gen.insert([list(READY)])
+        prompt, _ = gen.next()
+        if any(r.uid == uid for r in prompt):
+            return prompt
+    raise AssertionError("the row never got its call")
+
+
+def test_a_guarded_call_the_valve_holds_back_is_not_counted():
+    """starved_calls counts the guarded calls that ran. While the valve
+    holds every round back, the guard stays armed and nothing is counted;
+    the first round it lets through runs the waiting row alone, once."""
+    gate = Gate()
+    gen = scheduler(2, prefill_valve=gate)
+    (long_,) = gen.insert([LONG[:200]])
+    gen.next()
+    beside_ready_rows(gen, long_, 2)
+    gate.closed = True
+    for _ in range(6):
+        if not gen._unprocessed_sequences:
+            gen.insert([list(READY)])
+        prompt, _ = gen.next()
+        assert not any(r.uid == long_ for r in prompt)
+    assert gen.stalled_calls >= 2 and gen.starved_calls == 0
+    gate.closed = False
+    prompt = until_called(gen, long_)
+    assert [r.uid for r in prompt] == [long_] and gen.starved_calls == 1
+    gen.close()
+
+
+class Blockless(PromptProcessingBatch):
+    """A prompt batch without image blocks; its rows can park all the same."""
+
+    def block_widths(self, width, rows=None):
+        return width, width, {}
+
+
+def test_a_parked_row_keeps_its_starvation_count():
+    """A row that went without its call twice and then waits in the lot
+    for room keeps its count: brought back, its call is the guard's and is
+    counted, as it would be had it not waited."""
+    gate = Gate()
+    gen = scheduler(2, prefill_valve=gate, prompt_batch=Blockless)
+    (long_,) = gen.insert([LONG[:200]])
+    gen.next()
+    beside_ready_rows(gen, long_, 2)
+    # As a round parks a row whose block does not fit beside the others.
+    gen._park([0])
+    gate.closed = True
+    stalled = gen.stalled_calls
+    while gen.stalled_calls == stalled:
+        gen.next()
+    gate.closed = False
+    prompt = until_called(gen, long_)
+    assert [r.uid for r in prompt] == [long_] and gen.starved_calls == 1
     gen.close()
 
 
