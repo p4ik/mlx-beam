@@ -33,7 +33,7 @@ class Qwen4Tokenizer:
         self.eos_token_id = self._controls[vocab.eos_token]
         self.pad_token = vocab.pad_token
         self.pad_token_id = self._controls.get(vocab.pad_token)
-        # transformers' field: mlx-lm's loader reads the parser and template type here.
+        # A transformers processor reads its tokenizer's settings here.
         self.init_kwargs = dict(vocab.config)
         self._vocab: dict[str, int] | None = None
         self._pieces: list[str] | None = None
