@@ -919,11 +919,11 @@ def plain(tok, text: str) -> list[int]:
 
 TOOL_CALL, TOOL_CALL_END = CONTROL["<tool_call>"], CONTROL["</tool_call>"]
 SHOWN_CALL = (
-    "So sieht ein Aufruf aus:\n```\n<tool_call>\n<function=get_weather>\n"
+    "A call looks like this:\n```\n<tool_call>\n<function=get_weather>\n"
     "<parameter=city>\nKöln\n</parameter>\n</function>\n</tool_call>\n```\n"
 )
-THOUGHT = "Das Ende heißt </think>, ich denke weiter."
-REPLY = "Ein Block beginnt mit <think> im Text."
+THOUGHT = "The end is spelled </think>, a naïve thought goes on."
+REPLY = "A block begins with <think> in the text."
 
 
 def test_call_markup_written_as_text_is_content_and_runs_no_call(tok):
@@ -1070,10 +1070,10 @@ def test_markers_spelled_out_are_text_on_every_surface(tok, surface, stream):
         "end": ENDS[surface],
     }
     # The control tokens still end the block and open a call.
-    ids = [*plain(tok, "denke"), THINK_END, TOOL_CALL]
+    ids = [*plain(tok, "plan"), THINK_END, TOOL_CALL]
     ids += [*plain(tok, WEATHER_BODY), TOOL_CALL_END]
     assert on_surface_answer(tok, surface, stream, ids) == {
-        "reasoning": "denke",
+        "reasoning": "plan",
         "content": "",
         "calls": ["get_weather"],
         "end": CALL_ENDS[surface],
@@ -1088,9 +1088,7 @@ def test_the_budget_and_the_text_end_the_block_at_the_same_token(tok):
     events = tracked_events(limits, ids, eos=IM_END)
     assembler = TextAssembler(tok, prompt_tokens=prompt, tools=TOOLS)
     deltas = [assembler.feed(event) for event in events]
-    # Token by token: the text a token releases is reasoning where the
-    # budget counts the token, the spelled-out end marker inside the block
-    # too. A token held for a character still forming releases nothing.
+    # A token held for a character still forming releases nothing.
     pairs = zip(events, deltas, strict=True)
     released = [(e, d) for e, d in pairs if d.reasoning or d.content]
     assert [e.reasoning_counted > 0 for e, _ in released] == [
@@ -1208,21 +1206,21 @@ def piece(tok, text: str) -> int:
 # The engine stops where the ids are the stop string's encoded ones; where
 # the model wrote other tokens, only the text finds it.
 STOPS = [
-    ("call-opener-then-text-tools-off", ["<tool_call>x"], False, "denke", "Hallo "),
-    ("call-opener-then-text", ["<tool_call>x"], True, "denke", "Hallo "),
-    ("call-opener-then-other-token", ["<tool_call>x"], False, "denke", "Hallo "),
-    ("head-of-the-call-opener", ["<tool"], True, "denke", "Hallo "),
-    ("end-marker", ["</think>"], True, "denke", ""),
-    ("text-and-end-marker", ["ke</think>"], True, "den", ""),
-    ("text-and-end-marker-other-tokens", ["ke</think>"], True, "Dan", ""),
-    ("end-marker-and-text", ["</think>\n\nAnt"], True, "denke", ""),
-    ("inside-the-end-marker", ["think>"], True, "denke", ""),
-    ("end-marker-written-out", ["</think>"], True, "Das Ende heißt ", ""),
+    ("call-opener-then-text-tools-off", ["<tool_call>x"], False, "plan", "Hello "),
+    ("call-opener-then-text", ["<tool_call>x"], True, "plan", "Hello "),
+    ("call-opener-then-other-token", ["<tool_call>x"], False, "plan", "Hello "),
+    ("head-of-the-call-opener", ["<tool"], True, "plan", "Hello "),
+    ("end-marker", ["</think>"], True, "plan", ""),
+    ("text-and-end-marker", ["ns</think>"], True, "begi", ""),
+    ("text-and-end-marker-other-tokens", ["ns</think>"], True, "begi", ""),
+    ("end-marker-and-text", ["</think>\n\nAns"], True, "plan", ""),
+    ("inside-the-end-marker", ["think>"], True, "plan", ""),
+    ("end-marker-written-out", ["</think>"], True, "The end is spelled ", ""),
 ]
 
 
 def stop_case_ids(tok, name: str) -> list[int]:
-    head = [*plain(tok, "denke"), THINK_END, *plain(tok, "Hallo ")]
+    head = [*plain(tok, "plan"), THINK_END, *plain(tok, "Hello ")]
     return {
         "call-opener-then-text-tools-off": [*head, TOOL_CALL, *plain(tok, "x y")],
         "call-opener-then-text": [*head, TOOL_CALL, *plain(tok, "x y")],
@@ -1233,22 +1231,22 @@ def stop_case_ids(tok, name: str) -> list[int]:
             *plain(tok, WEATHER_BODY),
             TOOL_CALL_END,
         ],
-        "end-marker": [*plain(tok, "denke"), THINK_END, *plain(tok, "Antwort")],
-        "text-and-end-marker": [*plain(tok, "denke"), THINK_END, *plain(tok, "Ja")],
+        "end-marker": [*plain(tok, "plan"), THINK_END, *plain(tok, "Answer")],
+        "text-and-end-marker": [*plain(tok, "begins"), THINK_END, *plain(tok, "Yes")],
         "text-and-end-marker-other-tokens": [
-            *plain(tok, "D"),
-            piece(tok, "ank"),
-            *plain(tok, "e"),
+            *plain(tok, "begi"),
+            piece(tok, "n"),
+            piece(tok, "s"),
             THINK_END,
-            *plain(tok, "Ja"),
+            *plain(tok, "Yes"),
         ],
         "end-marker-and-text": [
-            *plain(tok, "denke"),
+            *plain(tok, "plan"),
             THINK_END,
-            *plain(tok, "\n\nAntwort"),
+            *plain(tok, "\n\nAnswer"),
         ],
-        "inside-the-end-marker": [*plain(tok, "denke"), THINK_END, *plain(tok, "Ja")],
-        "end-marker-written-out": [*plain(tok, THOUGHT), THINK_END, *plain(tok, "Ja")],
+        "inside-the-end-marker": [*plain(tok, "plan"), THINK_END, *plain(tok, "Yes")],
+        "end-marker-written-out": [*plain(tok, THOUGHT), THINK_END, *plain(tok, "Yes")],
     }[name]
 
 
@@ -1261,8 +1259,6 @@ def test_a_stop_string_matches_the_text_across_a_marker_s_control_token(
     tok, surface, stream, name, stop, tools, reasoning, content
 ):
     got = stopped_answer(tok, surface, stream, stop_case_ids(tok, name), stop, tools)
-    # The client sees the text before the stop string, nothing of it: no
-    # head of it in the reasoning or the answer, and no call it cut.
     assert got == {
         "reasoning": reasoning,
         "content": content,
@@ -1311,7 +1307,7 @@ def test_a_marker_token_that_does_not_end_in_its_marker_fails_the_answer(tok):
     assembler = TextAssembler(
         _WithMarkerWrittenOtherwise(tok), prompt_tokens=prompt, tools=TOOLS
     )
-    events = [TokenEvent(t, -0.1) for t in [*plain(tok, "denke"), THINK_END]]
+    events = [TokenEvent(t, -0.1) for t in [*plain(tok, "plan"), THINK_END]]
     # Read as text it would leave the block open: the answer fails instead.
     with pytest.raises(RuntimeError, match="does not end in '</think>'"):
         for event in events:
@@ -1344,8 +1340,6 @@ def g_call(**values) -> str:
 
 def test_a_value_is_typed_as_the_family_s_serving_parser_types_it():
     markup = g_call(n="9007199254740993", flag="unknown", s="null")
-    # An integer keeps every digit, a word that is no boolean stays its
-    # text, and a string parameter keeps the text null.
     assert serving.parse_tool_call(markup, VALUE_TOOLS)["arguments"] == {
         "n": 9007199254740993,
         "flag": "unknown",
@@ -1360,8 +1354,6 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
     assert got["tool_calls"] == [
         {"name": "g", "arguments": {"n": 9007199254740993, "s": "null"}}
     ]
-    # The schema validation refuses the text where a boolean belongs: the
-    # call goes back as text, no value is made up for it.
     markup = g_call(flag="unknown")
     ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
     got = answer(tok, ids, tools=VALUE_TOOLS)
@@ -1372,8 +1364,7 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
 @pytest.mark.parametrize(
     "raw, schema, value",
     [
-        # The format writes a None value as null: where the schema takes null,
-        # null is None, a nullable string's too; a plain string keeps the text.
+        # The format writes a None value as null, a nullable string's too.
         ("null", {"type": ["string", "null"]}, None),
         ("null", {"type": ["integer", "null"]}, None),
         ("null", {"anyOf": [{"type": "integer"}, {"type": "null"}]}, None),
@@ -1431,7 +1422,7 @@ def test_null_for_a_parameter_that_admits_null_reaches_the_client_as_null(tok, s
     markup = "\n<function=h>\n" + "".join(
         f"<parameter={k}>\nnull\n</parameter>\n" for k in "nst"
     )
-    ids = [*plain(tok, "denke"), THINK_END, TOOL_CALL]
+    ids = [*plain(tok, "plan"), THINK_END, TOOL_CALL]
     ids += [*plain(tok, markup + "</function>\n"), TOOL_CALL_END, IM_END]
     events = [TokenEvent(t, -0.1) for t in ids[:-1]] + [
         TokenEvent(IM_END, -0.1, "stop")
@@ -1452,7 +1443,6 @@ def test_null_for_a_parameter_that_admits_null_reaches_the_client_as_null(tok, s
         final = messages.MessagesResponder(tok, req, prompt).complete(iter(events), 0)
         (call,) = [b for b in final["content"] if b["type"] == "tool_use"]
         arguments = call["input"]
-    # A string that does not admit null keeps the text the model wrote.
     assert arguments == {"n": None, "s": None, "t": "null"}
 
 

@@ -1705,10 +1705,10 @@ def test_a_stop_word_inside_a_tool_call_keeps_the_text_before_it():
 @pytest.mark.parametrize(
     "stop, words, content, stopped",
     [
-        # Its first character came with an earlier token: no part of it shows.
-        ("\n\n", ["Absatz\n", "\n", "Rest"], "Absatz", True),
+        # Its first character came with an earlier token.
+        ("\n\n", ["Paragraph\n", "\n", "rest"], "Paragraph", True),
         ("###", ["a #", "#", "#"], "a ", True),
-        # A held character does not count twice: no stop where none is.
+        # A held character counts once.
         ("aab", ["xa", "b", "c"], "xabc", False),
         ("  x", ["a ", "x"], "a x", False),
     ],
