@@ -1204,9 +1204,9 @@ def piece(tok, text: str) -> int:
     return token
 
 
-# Name, generated ids, stop string, tools, reasoning, content. The engine
-# stops at a stop string where its ids are the encoded ones; where the model
-# wrote other tokens the text finds it alone.
+# Name (its ids in stop_case_ids), stop string, tools, reasoning, content.
+# The engine stops where the ids are the stop string's encoded ones; where
+# the model wrote other tokens, only the text finds it.
 STOPS = [
     ("call-opener-then-text-tools-off", ["<tool_call>x"], False, "denke", "Hallo "),
     ("call-opener-then-text", ["<tool_call>x"], True, "denke", "Hallo "),
@@ -1292,7 +1292,9 @@ class _MarkerWrittenOtherwise:
         return text + " " if self._token == THINK_END else text
 
 
-class _OtherDetokenizer:
+class _WithMarkerWrittenOtherwise:
+    """The family's tokenizer with that detokenizer."""
+
     def __init__(self, tok):
         self._tok = tok
 
@@ -1306,7 +1308,9 @@ class _OtherDetokenizer:
 
 def test_a_marker_token_that_does_not_end_in_its_marker_fails_the_answer(tok):
     prompt = reference_ids(tok, USER, enable_thinking=True)
-    assembler = TextAssembler(_OtherDetokenizer(tok), prompt_tokens=prompt, tools=TOOLS)
+    assembler = TextAssembler(
+        _WithMarkerWrittenOtherwise(tok), prompt_tokens=prompt, tools=TOOLS
+    )
     events = [TokenEvent(t, -0.1) for t in [*plain(tok, "denke"), THINK_END]]
     # Read as text it would leave the block open: the answer fails instead.
     with pytest.raises(RuntimeError, match="does not end in '</think>'"):
