@@ -22,7 +22,7 @@ from mlx_beam.engine.proposer import trunk
 from mlx_beam.engine.request import ImageSpan
 from tests import test_mrope as mrope
 from tests.test_qwen4_moe import MOE
-from tests.test_speculative import FixedDraftProposer, tiny_qwen35
+from tests.test_speculative import FixedDraftProposer, submit_together, tiny_qwen35
 from tests.test_vendor_optiq_kv import tiny_llama
 
 # Eight rotary frequencies: time, height, width in turn.
@@ -296,27 +296,45 @@ def test_the_ngram_layer_reads_the_placeholder_id_at_image_positions(monkeypatch
     )
 
 
-def test_an_image_row_beside_a_text_row_decodes_as_each_alone():
+def test_an_image_row_beside_a_text_row_decodes_as_each_alone(monkeypatch):
+    """Both rows in one batch: prefill chunks with the positions of both and
+    decode steps at each row's own shift give each row's tokens and
+    logprobs alone."""
     model = tiny()
     s = span(model)
     text = list(range(20, 45))
     want, want_lp = greedy(model, PROMPT, [s], POSITIONS, DELTA, 6)
     index = np.tile(np.arange(len(text), dtype=np.int32), (3, 1))
     want_text, want_text_lp = greedy(model, text, [], index, 0, 6)
-    with Engine(model, prefill_step_size=5, prefill_slice=5) as engine:
-        streams = [
-            engine.submit(
-                GenerationRequest(
-                    PROMPT,
-                    max_tokens=6,
-                    spans=(s,),
-                    positions=mx.array(POSITIONS),
-                    rope_delta=DELTA,
+    both = []
+    call = Qwen4ExpModel.__call__
+
+    @functools.wraps(call)
+    def recording(self, ids, *args, **kwargs):
+        if ids.shape[0] == 2:
+            shift = kwargs.get("rope_offset")
+            both.append(
+                (
+                    kwargs.get("position_ids") is not None,
+                    None if shift is None else sorted(shift.tolist()),
                 )
-            ),
-            engine.submit(GenerationRequest(text, max_tokens=6)),
-        ]
-        events = [list(st) for st in streams]
+            )
+        return call(self, ids, *args, **kwargs)
+
+    monkeypatch.setattr(Qwen4ExpModel, "__call__", recording)
+    requests = [
+        GenerationRequest(
+            PROMPT,
+            max_tokens=6,
+            spans=(s,),
+            positions=mx.array(POSITIONS),
+            rope_delta=DELTA,
+        ),
+        GenerationRequest(text, max_tokens=6),
+    ]
+    with Engine(model, prefill_step_size=5, prefill_slice=5) as engine:
+        events = [list(st) for st in submit_together(engine, requests)]
+    assert (True, None) in both and (False, sorted([DELTA, 0])) in both, both
     assert [e.token for e in events[0]] == want
     np.testing.assert_allclose([e.logprob for e in events[0]], want_lp, atol=CLOSE)
     assert [e.token for e in events[1]] == want_text
