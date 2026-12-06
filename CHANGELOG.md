@@ -91,26 +91,31 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     token. A client's stop string is matched on the text as written: it may
     begin, end or lie inside a marker's control token or run across one,
     and no part of it shows. Of a marker it covers in part, the part before
-    it stays where the client sees that marker as text (on the completions
-    endpoint, a call marker in a request without tools, the block's
-    markers where the server does not split the reasoning out); a marker
-    that is a boundary goes whole. Text held back for a stop string that
-    does not complete comes out as it would without one, its logprobs too.
+    it stays where the client sees that marker as text (for example on the
+    completions endpoint, a call marker in a request without tools, the
+    block's markers where the server does not split the reasoning out); a
+    marker that is a boundary goes whole. A stop string that lies wholly
+    inside a marker's text ends the answer at that marker's control token.
+    Where only the text finds a stop string, the tokens held for it count
+    as not shown: the completions endpoint lists them in its logprobs, as
+    it does when the stop string's own ids end the answer. Text held back
+    for a stop string that does not complete comes out as it would without
+    one, its logprobs too.
   - Tool calls are read in the `qwen3_coder` markup by the family's own
     parser (`/health.tools.parser` says `qwen4`), also with `\r\n` line
     ends; a value keeps its own line ends and any end tag written in it.
-    A value is typed as the family's own serving parser types it: `null`
-    is null where the parameter's schema admits null, a nullable string's
-    too; a string parameter keeps its text (`null` too where it does not
-    admit null), another type takes the text's JSON value when it is of
-    that type, the text otherwise. An integer keeps every digit; a word
-    where a boolean belongs stays text, and where the parameter's own
-    `type` names `boolean` the schema check refuses it and the call goes
-    back as text. A call written inside the think block is reasoning,
-    for the answer and for the reasoning budget, as the family's own
-    parser reads it. A call that names a parameter twice goes back as
-    text (the family's parser keeps the last value). An answer that ends
-    at either of the two stop ids is complete.
+    A value is typed by the engine's own rule: `null` is null where the
+    parameter's schema admits null, a nullable string's too, as the format
+    writes a missing value; a string parameter keeps its text (`null` too
+    where it does not admit null), another type takes the text's JSON
+    value when it is of that type, the text otherwise. An integer keeps
+    every digit; a word where a boolean belongs stays text, and where the
+    parameter's own `type` names `boolean` the schema check refuses it and
+    the call goes back as text. A call written inside the think block is
+    reasoning, for the answer and for the reasoning budget, as the
+    family's own parser reads it. A call that names a parameter twice goes
+    back as text (the family's parser keeps the last value). An answer
+    that ends at either of the two stop ids is complete.
   - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
     format writes one vision-start, image-pad and vision-end per image
     part, and the pad grows to the image's token count; the pixels come
