@@ -336,13 +336,30 @@ def _replay_mamba2(stash: dict, keep: int, rows: mx.array | None = None):
     return state
 
 
+def _rollback_windows(cache: ArraysCache, windows: dict, keep, total: int) -> None:
+    """Slots that hold the last few inputs of a layer (Qwen4's n-gram
+    context and short conv), put back to `keep` of the `total` tokens: a
+    slice of the input the forward stashed, the slot's state before it
+    followed by the block, as the slot keeps the last of them."""
+    for slot, window in windows.items():
+        n = window.shape[1] - total
+        if isinstance(keep, int):
+            cache[slot] = mx.contiguous(window[:, keep : keep + n])
+            continue
+        positions = mx.array(keep)[:, None] + mx.arange(n)
+        if window.ndim == 3:
+            positions = positions[..., None]
+        cache[slot] = mx.take_along_axis(window, positions, axis=1)
+
+
 def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) -> None:
     """Put a recurrent layer back to the state after `keep` of the `total`
     tokens the last forward ran, from what the layer stashed; a list keeps a
     count per row. The conv window is a slice of the conv input, the state
-    is the recurrence over the kept prefix. Exact with respect to that
-    forward: the kernel advances one token at a time, so the state equals
-    the forward's own state after `keep` tokens (bit for bit, measured
+    is the recurrence over the kept prefix, any further window slot the
+    layer stashed (`windows`) a slice of its input too. Exact with respect
+    to that forward: the kernel advances one token at a time, so the state
+    equals the forward's own state after `keep` tokens (bit for bit, measured
     2026-09-24). A separate forward of just those tokens can differ by its
     projections' rounding at another width; see the module docstring. A row
     that keeps all `total` tokens keeps the forward's own state."""
@@ -361,6 +378,7 @@ def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) ->
             "the forward ran with per-row lengths; the Mamba-2 replay "
             "over a kept prefix has no value for them"
         )
+    _rollback_windows(cache, stash.get("windows", {}), keep, total)
     if isinstance(keep, int):
         cache[0] = mx.contiguous(stash["conv_input"][:, keep : keep + n_keep, :])
         replay = _replay_gated_delta if kind == "gated_delta" else _replay_mamba2
