@@ -464,6 +464,30 @@ class ToolCallParser:
         return out
 
 
+@dataclass
+class _Part:
+    """Text a stop string may begin: a token's, or a marker's (`stand_in`).
+    `owners` are booked once all of it is out; `out` counts what is,
+    `shown` says whether that went to the content."""
+
+    text: str
+    stand_in: str | None
+    owners: list[TokenEvent] = field(default_factory=list)
+    out: int = 0
+    shown: bool = False
+
+
+@dataclass
+class _Unit:
+    """One step of the automaton: text, then at most one marker or a stop
+    match. `parts` are what the step releases (None: no stop match runs,
+    `_book` decides), `dropped` what a match cut."""
+
+    segment: str
+    parts: list[_Part] | None = None
+    dropped: list[_Part] = field(default_factory=list)
+
+
 class TextAssembler:
     def __init__(
         self,
@@ -496,8 +520,9 @@ class TextAssembler:
         if stand_in and stop_words:
             stops = TextStateMachine({"text": [(w, None) for w in stop_words]})
             self._stops = stops.make_state("text")
-        # Text the stop match holds, as (text, stand-in of a marker or None).
-        self._unreleased: list[tuple[str, str | None]] = []
+        # What the stop match holds, and tokens whose bytes are not text yet.
+        self._unreleased: list[_Part] = []
+        self._waiting: list[TokenEvent] = []
         start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._prev = self._state[0]
@@ -578,44 +603,71 @@ class TextAssembler:
         delta = TextDelta()
         booked = len(self.pending_events)
 
-        if event.finish_reason == "stop":
-            # An eos token is never shown. The last token of a stop
-            # sequence is: it goes through the detokenizer so the automaton
-            # sees the whole word and cuts there - held back as a prefix,
-            # its start would otherwise come out as text. What the
-            # detokenizer and the automaton still hold is text - a marker
-            # that never completed is what the model said.
-            if event.token not in self._eos:
-                self._detok.add_token(event.token)
-            self._detok.finalize()
-            written = self._detok.last_segment
-            self._tail = self._tail[-self._tail_len() :] + written
-            # An eos is no marker, whatever its id: its text was not written.
-            unread = event.token in self._eos
-            segment = self._for_automaton(event.token, written, True, unread)
-            clean, before, after, markers, current = self._step(segment)
-            if current is not None:
-                clean, before, after = self._flush(clean, before, after, markers)
-        else:
+        # An eos token is never shown, nor read as a marker. The last token
+        # of a stop sequence is: it goes through the detokenizer so the
+        # automaton sees the whole word and cuts there - held back as a
+        # prefix, its start would otherwise come out as text. What the
+        # detokenizer and the automaton still hold is text - a marker that
+        # never completed is what the model said.
+        stop = event.finish_reason == "stop"
+        unread = stop and event.token in self._eos
+        if not stop:
             if event.forced and not self._fragment_checked:
                 # The budget may cut a byte-level tokenizer mid-character:
                 # the detokenizer then flushes the fragment as U+FFFD with
                 # the first forced token. Only a real fragment is dropped.
                 self._fragment = holds_incomplete_bytes(self._detok)
             self._fragment_checked = event.forced
+        if not unread:
             self._detok.add_token(event.token)
-            if event.finish_reason == "length":
-                self._detok.finalize()
-            written = self._detok.last_segment
-            self._tail = self._tail[-self._tail_len() :] + written
-            end = event.finish_reason is not None
-            segment = self._for_automaton(event.token, written, end)
-            clean, before, after, markers, current = self._step(segment)
+        if stop or event.finish_reason == "length":
+            self._detok.finalize()
+        written = self._detok.last_segment
+        self._tail = self._tail[-self._tail_len() :] + written
+        end = event.finish_reason is not None
+        kept = ""
+        units = self._units(event, written, end, unread)
+        for i, unit in enumerate(units):
+            part, unit_kept = self._assemble(event, unit, i == len(units) - 1)
+            delta.content += part.content
+            delta.reasoning += part.reasoning
+            delta.tool_calls += part.tool_calls
+            kept += unit_kept
+            if self.stopped:
+                delta.finish_reason = part.finish_reason
+                return self._hide(event, delta, booked)
+
+        if event.finish_reason is not None:
+            if self._prev == "tool" and self._tool_text:
+                self._pending_tools.append((self._tool_text, False, self._tool_opener))
+                self._tool_text = ""
+            delta.finish_reason = event.finish_reason
+            if self._pending_tools:
+                self._flush_tools(delta)
+        if stop and self._made_tool_call:
+            # Only calls that really parsed make this a tool-call turn; a
+            # cut-off one keeps the engine's reason and its text.
+            delta.finish_reason = "tool_calls"
+        return self._hide(event, delta, booked, kept)
+
+    def _assemble(
+        self, event: TokenEvent, unit: _Unit, last: bool
+    ) -> tuple[TextDelta, str]:
+        """One step of the automaton over `unit`: its text routed by the
+        state it was written in, the events it releases booked. The delta
+        of the step and the text kept before a block's opener (`_hide`)."""
+        delta = TextDelta()
+        segment = unit.segment
+        clean, before, after, markers, current = self._step(segment)
+        if event.finish_reason == "stop":
+            if last and current is not None:
+                clean, before, after = self._flush(clean, before, after, markers)
+        else:
             if event.forced and self._fragment:
                 clean = clean.replace("\ufffd", "", 1)
                 before = before.replace("\ufffd", "", 1)
                 self._fragment = False
-            if event.finish_reason == "length" and current is not None:
+            if last and event.finish_reason == "length" and current is not None:
                 # A stop word already matched leaves its tail in the buffer;
                 # that tail is not output.
                 clean, before, after = self._flush(clean, before, after, markers)
@@ -666,7 +718,10 @@ class TextAssembler:
                     tail = self._take_lead() + self._think_end + tail
                 delta.content += tail
             self.stopped = True
-            self._book(event, "", bool(delta.content), own=False)
+            if unit.parts is None:
+                self._book(event, "", bool(delta.content), own=False)
+            else:
+                self._settle(unit, bool(delta.content), bool(delta.content))
             self._prev = "normal"
             delta.finish_reason = "stop"
             if self._tool_text:
@@ -675,7 +730,7 @@ class TextAssembler:
             self._flush_tools(delta)
             if self._made_tool_call:
                 delta.finish_reason = "tool_calls"
-            return self._hide(event, delta, booked)
+            return delta, ""
         if current == "label":
             # The label is the opener's, not text (routing off shows it);
             # text held back before the opener is the old state's.
@@ -825,29 +880,21 @@ class TextAssembler:
         else:
             own = parts if parts is not None else [(current, clean)]
             held = own_text = any(self._shown(st, tx) for st, tx in own)
-        self._book(
-            event,
-            segment,
-            own_text,
-            held=held,
-            released=bool(clean),
-            own=False if event.finish_reason == "stop" else None,
-        )
+        if unit.parts is None:
+            self._book(
+                event,
+                segment,
+                own_text,
+                held=held,
+                released=bool(clean),
+                own=False if event.finish_reason == "stop" else None,
+            )
+        else:
+            self._settle(unit, held, own_text)
         self._prev = current
-
-        if event.finish_reason is not None:
-            if current == "tool" and self._tool_text:
-                self._pending_tools.append((self._tool_text, False, self._tool_opener))
-                self._tool_text = ""
-            delta.finish_reason = event.finish_reason
-
-        if self._pending_tools and (current != "tool" or delta.finish_reason):
+        if self._pending_tools and current != "tool":
             self._flush_tools(delta)
-        if event.finish_reason == "stop" and self._made_tool_call:
-            # Only calls that really parsed make this a tool-call turn; a
-            # cut-off one keeps the engine's reason and its text.
-            delta.finish_reason = "tool_calls"
-        return self._hide(event, delta, booked, kept)
+        return delta, kept
 
     def _hide(
         self, event: TokenEvent, delta: TextDelta, booked: int, kept: str = ""
@@ -974,54 +1021,88 @@ class TextAssembler:
         """The segment as the model wrote it: text and markers in order."""
         return "".join(text for text, _, _ in self._pieces)
 
-    def _for_automaton(
-        self, token: int, written: str, end: bool, unread: bool = False
-    ) -> str:
+    def _units(
+        self, event: TokenEvent, written: str, end: bool, unread: bool
+    ) -> list[_Unit]:
         """What the token's text `written` gives the automaton: a marker's
-        control token as its stand-in (`marker_stand_ins`). With stand-ins,
-        the client's stop strings are matched here on the text as written:
-        what may begin one is held, and a match is `STOPPED`, a marker it
-        covers in part gone whole. `end`: the last token, nothing is held."""
+        control token as its stand-in (`marker_stand_ins`; not an eos, whose
+        text was not written). With stand-ins, the client's stop strings
+        are matched here on the text as written: what may begin one is held,
+        and what comes out is cut after each marker, so each marker steps
+        the automaton alone. `end`: the last token, nothing is held."""
         parts = [(written, None)]
-        stand_in = None if unread else self._stand_in.get(token)
+        stand_in = None if unread else self._stand_in.get(event.token)
         if stand_in is not None:
             marker = self._marker_text[stand_in]
             # Bytes of a cut character the detokenizer held come out before it.
             if not written.endswith(marker):
                 raise RuntimeError(
-                    f"the control token {token} decoded as {written!r}, "
+                    f"the control token {event.token} decoded as {written!r}, "
                     f"which does not end in {marker!r}"
                 )
             parts = [(written[: len(written) - len(marker)], None), (marker, stand_in)]
         if self._stops is None:
-            return "".join(char or text for text, char in parts)
-        self._unreleased += [part for part in parts if part[0]]
+            return [_Unit("".join(char or text for text, char in parts))]
+        held = [_Part(text, char) for text, char in parts if text]
+        owners, self._waiting = [*self._waiting, event], []
+        if held:
+            # Bytes the detokenizer held for earlier tokens come first.
+            held[0].owners += owners[:-1]
+            held[-1].owners.append(event)
+            self._unreleased += held
+        else:
+            self._waiting = owners
         self._stops, pieces, state = TextStateMachine.step_pieces(self._stops, written)
-        out = self._release(sum(len(t) for t, kind, _ in pieces if kind == "text"))
-        if state is None:
-            self._unreleased = []
-            return out + STOPPED
-        if end:
-            self._stops, held, _ = TextStateMachine.flush(self._stops)
-            out += self._release(len(held))
-        return out
+        n = sum(len(t) for t, kind, _ in pieces if kind == "text")
+        if state is not None and end:
+            self._stops, rest, _ = TextStateMachine.flush(self._stops)
+            n += len(rest)
+        units = self._release(n)
+        if state is None or end:
+            last = units[-1]
+            if state is None:
+                last.segment += STOPPED
+            # What a match cut, and tokens whose bytes never formed text.
+            last.dropped = [*self._unreleased, _Part("", None, self._waiting)]
+            self._unreleased, self._waiting = [], []
+        return units
 
-    def _release(self, n: int) -> str:
-        """The first `n` characters the stop match held, for the automaton:
-        a marker as its stand-in once all of its text is out."""
-        out = []
+    def _release(self, n: int) -> list[_Unit]:
+        """The first `n` characters the stop match held, cut after each
+        marker: a marker goes in as its stand-in once all its text is out."""
+        units = [_Unit("", [])]
         while n:
-            text, char = self._unreleased[0]
-            taken = min(n, len(text))
+            part = self._unreleased[0]
+            taken = min(n, len(part.text) - part.out)
             n -= taken
-            if char is None:
-                out.append(text[:taken])
-            if taken < len(text):
-                self._unreleased[0] = (text[taken:], char)
-            else:
-                out.append(char or "")
+            if part.stand_in is None:
+                units[-1].segment += part.text[part.out : part.out + taken]
+                units[-1].parts.append(part)
+            part.out += taken
+            if part.out == len(part.text):
                 self._unreleased.pop(0)
-        return "".join(out)
+                if part.stand_in is not None:
+                    units[-1].segment += part.stand_in
+                    units[-1].parts.append(part)
+                    units.append(_Unit("", []))
+        return units
+
+    def _settle(self, unit: _Unit, held: bool, own: bool) -> None:
+        """The verdicts of the unit's parts - `held` for text, `own` for a
+        whole marker - and the events of each part all out, booked in
+        order; then what a stop match cut, by what of it came out."""
+        for part in unit.parts:
+            whole = part.out == len(part.text)
+            part.shown |= own if part.stand_in and whole else held
+            if whole:
+                self._book_part(part)
+        for part in unit.dropped:
+            self._book_part(part)
+
+    def _book_part(self, part: _Part) -> None:
+        for e in part.owners:
+            # The stop token is never content (`_book`).
+            self.pending_events.append((e, part.shown and e.finish_reason != "stop"))
 
     def _spelled(self, text: str) -> str:
         """`text` with each stand-in as the marker's own text."""
