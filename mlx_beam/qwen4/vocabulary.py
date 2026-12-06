@@ -215,13 +215,16 @@ def _read_tokenizer_json(path: Path) -> tuple[list[bytes], dict[int, str]]:
         and not split.get("invert")
     ):
         raise _Unusable("its Split is not the family's expression, isolated")
+    # Named and false: the tokenizers library reads a missing `use_regex` as
+    # true (0.23.3), which splits text the family's tokenizer keeps whole.
     if not (
         byte_level.get("type") == "ByteLevel"
-        and not byte_level.get("add_prefix_space")
-        and not byte_level.get("use_regex")
+        and byte_level.get("add_prefix_space") is False
+        and byte_level.get("use_regex") is False
     ):
         raise _Unusable(
-            "its second pre_tokenizer is not ByteLevel without prefix space and regex"
+            "its second pre_tokenizer is not ByteLevel without prefix space and "
+            "regex: add_prefix_space and use_regex must both be false"
         )
     model = _object(data.get("model"))
     if model.get("type") != "BPE" or model.get("ignore_merges") is not True:
