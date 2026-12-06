@@ -33,6 +33,7 @@ from mlx_beam.engine.lookup import (
 from mlx_beam.engine.proposer import BundledHeadProposer, load_bundled_head
 from mlx_beam.engine.request import SamplingParams
 from tests.test_engine import persistent, wait_loaded
+from tests.test_qwen4_moe import serve_until_started
 from tests.test_speculative import (
     assert_head_histories_whole,
     collect,
@@ -95,11 +96,11 @@ def drafted(ctx, min_match=3, cap=16):
     return out.tolist(), lookup
 
 
-def chain_engine(tmp_path, model, **kw):
+def chain_engine(tmp_path, model, lookup=16, **kw):
     path = synthetic_head_checkpoint(tmp_path, model, "beam")
     module, info = load_bundled_head(model, path)
     head = BundledHeadProposer(model, module, 3, info)
-    chain = ChainedProposer(LookupProposer(3, 16), head)
+    chain = ChainedProposer(LookupProposer(3, lookup), head)
     return Engine(model, proposer=chain, max_draft_tokens=3, **kw), chain, head, path
 
 
@@ -482,27 +483,42 @@ def test_the_head_history_holds_through_a_change_of_the_drafting_part(tmp_path, 
     assert drafted[0] == "mtp" and turns[:2] == ["lookup", "mtp"]
 
 
-def test_chain_depth_is_the_lookups_and_the_cap_stays_the_heads(tmp_path):
-    engine, chain, head, _ = chain_engine(tmp_path, tiny_qwen35())
-    assert chain.depth == 16 and head.depth == 3
+@pytest.mark.parametrize("lookup,widest", [(16, 16), (2, 3)])
+def test_chain_depth_is_the_lookups_and_the_cap_stays_the_heads(
+    tmp_path, lookup, widest
+):
+    """The chain's own depth is the lookup's, above the head's or below it;
+    the widest block is the larger of it and the head's cap."""
+    engine, chain, head, _ = chain_engine(tmp_path, tiny_qwen35(), lookup=lookup)
+    assert chain.depth == lookup and head.depth == 3
     with started(engine):
         spec = engine.speculator
-        assert (spec.cap, spec.max_width, head.depth) == (3, 16, 3)
+        assert (spec.cap, spec.max_width, head.depth) == (3, widest, 3)
         described = spec.describe()
     assert len(described["regulator"]["acceptance_by_position"]) == 3
-    # The warm-up checked the widest block a copy can take.
-    assert described["exact"]["width"] == 17
+    # The warm-up checked the widest block a cycle can run.
+    assert described["exact"]["width"] == widest + 1
 
 
+@pytest.mark.parametrize("own", [16, 2])
 @pytest.mark.parametrize("lookup", [None, 4])
-def test_the_widest_block_is_what_runs_under_the_cap(tmp_path, lookup):
-    """A head built for 16 drafts under a cap of 3 is asked for 3 at most:
-    the widest block, the one the warm-up checks and /health reports, is
-    the cap's, or the lookup's beside it."""
+def test_the_widest_block_is_what_runs_under_the_cap(tmp_path, lookup, own):
+    """A head is asked for the cap of 3 at most and drafts as deep as asked,
+    whatever depth it was built with: /health gives its depth as the cap,
+    and the widest block, the one the warm-up checks and /health reports,
+    is the cap's, or the lookup's beside it."""
     model = tiny_qwen35()
     path = synthetic_head_checkpoint(tmp_path, model, "beam")
     module, info = load_bundled_head(model, path)
-    head = BundledHeadProposer(model, module, 16, info)
+    head = BundledHeadProposer(model, module, own, info)
+    drafted, propose = [], head.propose
+
+    def proposing(*args, **kwargs):
+        drafts = propose(*args, **kwargs)
+        drafted.append(drafts.shape[0])
+        return drafts
+
+    head.propose = proposing
     proposer = (
         head if lookup is None else ChainedProposer(LookupProposer(3, lookup), head)
     )
@@ -511,6 +527,8 @@ def test_the_widest_block_is_what_runs_under_the_cap(tmp_path, lookup):
         h = engine.health()["speculative"]
     widest = 3 if lookup is None else lookup
     assert (h["max_depth"], h["exact"]["width"]) == (widest, widest + 1)
+    described = h["proposer"] if lookup is None else h["proposer"]["proposers"][1]
+    assert max(drafted) == described["depth"] == 3
 
 
 def test_a_proposer_is_set_before_the_start_not_after():
@@ -550,6 +568,25 @@ def test_the_start_takes_a_draft_back_at_two_rows_too(monkeypatch):
     engine = Engine(tiny_qwen35(), proposer=LookupProposer(3, 16), max_draft_tokens=3)
     with pytest.raises(EngineDead, match="rows with different counts"):
         engine.start()
+
+
+@pytest.mark.parametrize("n,cap", [(16, 2), (8, 1)])
+def test_serve_sizes_the_warm_up_prompt_for_the_match(tmp_path, monkeypatch, n, cap):
+    """`beam serve --lookup` with a match longer than the warm-up row reaches
+    under a short cap: the serve path sizes the prompt of zeros for the
+    match, and the start runs a lookup cycle."""
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3_5"}')
+    flags = ("--min-lookup-match", str(n), "--max-lookup-tokens", str(cap))
+    engine = serve_until_started(
+        monkeypatch, tmp_path, tiny_qwen35(), "--lookup", *flags
+    )
+    assert isinstance(engine, Engine), f"exit {engine}"
+    try:
+        spec = engine.health()["speculative"]
+    finally:
+        engine.stop()
+    assert spec["active"] and spec["proposer"]["min_match"] == n
+    assert spec["max_depth"] == cap and spec["cycles"] >= 1
 
 
 def test_a_lookup_that_never_drafts_fails_the_warm_up():
@@ -805,6 +842,58 @@ def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
     # The lookup comes back after the head ran alone.
     assert ("lookup", "mtp") in seen[alone:] and not chain.regulated_only
     assert costs["cycle"].get(2) and costs.get("copies", {}).get(2)
+
+
+@pytest.mark.parametrize("alone", [0, 1], ids=["nothing", "shallower"])
+def test_a_head_that_drafts_nothing_alone_does_not_hold_the_lookup_back(
+    tmp_path, forced, alone
+):
+    """Two rows decode together, one copying a period of 3. The head drafts
+    beside the copy, but in the cycles it runs alone it drafts nothing, or
+    one draft where three were asked: such a cycle prices nothing at the
+    depth asked, counts as measured for PRICE_EVERY steps, and the lookup
+    drafts again in between."""
+
+    def rows(context, logits):
+        t = context.size
+        token = 1 + t % 3 if context[0].item() == 1 else 20 + t
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    forced(rows)
+    engine, chain, head, _ = chain_engine(tmp_path, tiny_qwen35())
+    copying, counting = stream(0, 6, 3), list(range(20, 26))
+    seen = []
+    with started(engine):
+        reg = engine.speculator.regulator
+        pick, observe, propose = reg.choose, reg.observe_cycle, head.propose
+
+        def deepest(width):
+            # Three drafts whenever the head is asked: the depth one draft misses.
+            k, plain = pick(width)
+            return (3 if k else 0), plain
+
+        def recording(width, k, accepted, seconds, rejected, *rest):
+            if width == 2:
+                seen.append(tuple(rest[0]))
+            return observe(width, k, accepted, seconds, rejected, *rest)
+
+        def shy(uid, hidden, token, choose=None, depth=None):
+            if not chain.regulated_only:
+                return propose(uid, hidden, token, choose, depth)
+            seen.append("alone")
+            if alone:
+                return propose(uid, hidden, token, choose, alone)
+            return mx.array([], dtype=mx.uint32)
+
+        reg.choose, reg.observe_cycle, head.propose = deepest, recording, shy
+        requests = [
+            GenerationRequest(copying, max_tokens=120),
+            GenerationRequest(counting, max_tokens=30),
+        ]
+        a, b = (collect(s) for s in submit_together(engine, requests))
+    assert a == stream(6, 120, 3) and b == list(range(26, 56))
+    first = seen.index("alone")
+    assert ("lookup", "mtp") in seen[first:] and not chain.regulated_only
 
 
 def test_chain_head_history_survives_a_restart(tmp_path, forced):
