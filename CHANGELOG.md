@@ -273,6 +273,21 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   position. Only the drafts a request commits count as accepted now, and
   the regulator takes no verdict on the position after its last token; a
   draft verified after a request's end still counts as drafted.
+- Muse at a reasoning budget that holds no block wrote its reasoning as
+  the answer (since 0.1.0a12): the budget closed the head at once and set
+  the model at the answer's opener, where this family keeps reasoning.
+  Before 0.1.0a12 the opener was masked and the model answered, but
+  called no tool. The smallest block takes 3 tokens, and a budget below
+  that came from a bound of 0, 1 or 2 in the request, from such a server
+  default, or from the answer's reserve when it left the request's limit
+  no room. Such a request is now refused with a 400, as
+  `enable_thinking: false` is on this family. The error names the way
+  out under the surface's own field: the bound to give, the switch that
+  lifts a server default of 0, or the limit (`max_tokens`,
+  `max_output_tokens`) that holds the reserve, the close and a block; when
+  the context is what leaves no room, its code is
+  `context_length_exceeded`. On a server with `--min-response-tokens 512`
+  that is every request to such a model with a limit below 519.
 
 ## [0.1.0a12] - 2026-11-05
 
