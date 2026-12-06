@@ -824,6 +824,28 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
+# Families whose verify block cannot be taken back: on qwen4_moe's recurrent
+# layers it dies with RollbackUnsupported (tiny model, 2026-12-06, M4 Pro).
+POSITIONS_VERIFY_ONLY = ("qwen4_moe",)
+
+
+def check_verify_family(config_dir: Path, args) -> None:
+    """`StartupError` for speculative decoding on a family that verifies one
+    position at a time only, without `--exact-verify positions`. Reads
+    config.json alone, before the load."""
+    if not (args.lookup or args.draft_model) or args.exact_verify == "positions":
+        return
+    try:
+        model_type = json.loads((config_dir / "config.json").read_text())["model_type"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if model_type in POSITIONS_VERIFY_ONLY:
+        raise StartupError(
+            f"{model_type}: a verify block cannot be taken back on this family's "
+            "recurrent layers; speculative decoding needs --exact-verify positions"
+        )
+
+
 def default_flags(args) -> dict:
     """The request defaults the flags set (None: not set)."""
     return {
@@ -919,6 +941,7 @@ def serve(args) -> int:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
         renderer.check_flags(config_folder, template, args.chat_template_args)
+        check_verify_family(config_folder, args)
         if args.stream_ngram_table:
             from mlx_beam.qwen4 import ngram
 

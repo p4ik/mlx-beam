@@ -20,10 +20,12 @@ of it. The first cycle of a (width, depth) runs shapes no cycle ran before:
 its time is held apart, the second replaces it, and it is not a loss.
 
 The regulator picks the depth of one part, `applies_to` (the draft head);
-rows another part drafted (a lookup, on its own depth) feed the cost of the
-block that ran but neither the acceptance table nor the losses - that part
-has a gate of its own. With no part to regulate it picks no depth and only
-measures.
+rows another part drafted (a lookup, on its own depth, with a gate of its
+own) feed the cost of the block that ran but not the acceptance table. In a
+cycle with such rows the head's rows - those it drafted and those nobody
+drafted - are judged on their own, at the cost of a cycle at the head's
+depth: a lookup's wide block is not the head's loss. With no part to
+regulate (cap None) it picks no depth and only measures.
 """
 
 from __future__ import annotations
@@ -55,9 +57,10 @@ PARKED = (
 
 
 class Regulator:
-    def __init__(self, cap: int, measure: bool = True):
-        if cap < 1:
+    def __init__(self, cap: int | None, measure: bool = True):
+        if cap is not None and cap < 1:
             raise ValueError("the draft cap must be at least 1")
+        # None: no part takes a depth (a lookup alone), no table to keep.
         self.cap = cap
         # Whether observed wall times update the cost model; off, the costs
         # stay what a test set them to.
@@ -65,12 +68,10 @@ class Regulator:
         # A depth that runs every cycle, no regulation and no parking - for
         # tests that want a known shape of every cycle.
         self.fixed: int | None = None
-        self.acceptance = [
-            PRIOR_ACCEPTANCE[min(i, len(PRIOR_ACCEPTANCE) - 1)] for i in range(cap)
-        ]
+        self.acceptance = self._priors()
         # Positions reached so far, per position: an unreached position keeps
         # its prior, a reached one its EMA.
-        self._seen = [0] * cap
+        self._seen = [0] * (cap or 0)
         # Per batch width: the plain step, the cycle at each depth, the park
         # state. A width appears at its first step.
         self.plain_cost: dict[int, float] = {}
@@ -79,7 +80,7 @@ class Regulator:
         # replaces it (one cold sample: placeholder).
         self._cold: set[tuple[int, int]] = set()
         self.depth: dict[int, int] = {}
-        self.depth_last = cap
+        self.depth_last = cap or 0
         self.losses: dict[int, int] = defaultdict(int)
         self.parked: dict[int, bool] = defaultdict(bool)
         self.cooldown: dict[int, int] = defaultdict(int)
@@ -89,11 +90,17 @@ class Regulator:
         self._cycles: dict[int, int] = defaultdict(int)
         # The kind of the drafts this regulator judges; None: no part takes
         # a depth (a lookup alone).
-        self.applies_to: str | None = "mtp"
+        self.applies_to: str | None = None if cap is None else "mtp"
         # Per batch width: cycles in which a row was drafted by each kind.
         self.sources: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
     # -- the model --------------------------------------------------------------
+
+    def _priors(self) -> list[float]:
+        return [
+            PRIOR_ACCEPTANCE[min(i, len(PRIOR_ACCEPTANCE) - 1)]
+            for i in range(self.cap or 0)
+        ]
 
     def expected_committed(self, k: int) -> float:
         total, chain = 1.0, 1.0
@@ -176,15 +183,14 @@ class Regulator:
         few tokens, and its acceptance is greedy rows' - none of it is this
         machine's steady state. The priors come back; the first real cycles
         measure."""
-        self.acceptance = [
-            PRIOR_ACCEPTANCE[min(i, len(PRIOR_ACCEPTANCE) - 1)] for i in range(self.cap)
-        ]
-        self._seen = [0] * self.cap
+        self.acceptance = self._priors()
+        self._seen = [0] * (self.cap or 0)
         self.plain_cost = {}
         self.cycle_cost = {}
         self._cold = set()
         self.depth = {}
-        self.depth_last = self.cap
+        # Without a part to regulate no depth is chosen: 0, not the cap.
+        self.depth_last = (self.cap or 0) if self.applies_to is not None else 0
         for per_width in (
             self.losses,
             self.parked,
@@ -214,7 +220,8 @@ class Regulator:
         position after them was compared and refused (false when the row's
         limit ended the cycle first, or the row had no draft there).
         `sources[i]` is the kind that drafted row i (None: no draft; all
-        `applies_to` when not given)."""
+        `applies_to` when not given), `lengths[i]` its drafts (k when not
+        given)."""
         if sources is None:
             sources = [self.applies_to] * len(accepted)
         for kind in set(sources) - {None}:
@@ -248,15 +255,24 @@ class Regulator:
                 self._cold.discard(key)
             else:
                 self.cycle_cost[key] = old + EMA * (seconds - old)
-        plain, cost = self.plain_cost.get(width), self.cost(width, k)
-        if plain is None or not cost or cold or self.fixed is not None:
+        plain = self.plain_cost.get(width)
+        if plain is None or cold or self.fixed is not None or self.applies_to is None:
             return
-        if any(kind not in (None, self.applies_to) for kind in sources):
-            return  # another part's rows: its gate judges them
+        # The head's rows: those it drafted and those nobody drafted; another
+        # part's rows are its gate's to judge.
+        mine = [i for i, kind in enumerate(sources) if kind in (None, self.applies_to)]
+        if not any(sources[i] == self.applies_to for i in mine):
+            return
+        drafted = lengths or [k] * len(sources)
+        # Priced at the head's own depth: a copy that makes the block wider
+        # is no loss of the head's, which drafts the same either way.
+        cost = self.cost(width, max(drafted[i] for i in mine))
+        if not cost:
+            return
         # Against the depth's smoothed cost, not this one sample: a loss is
-        # a cycle that committed fewer tokens than its price in plain steps
-        # of the same width, each of which commits one token per row.
-        if sum(1 + m for m in accepted) / cost < width / plain:
+        # a cycle whose rows committed fewer tokens than their price in
+        # plain steps of the same width, each of which commits one per row.
+        if sum(1 + accepted[i] for i in mine) / cost < len(mine) / plain:
             self.losses[width] += 1
             if self.losses[width] >= PARK_AFTER:
                 self._park(width)
@@ -300,7 +316,7 @@ class Regulator:
             "cap": self.cap if regulated else None,
             "applies_to": self.applies_to,
             "depth_last": self.depth_last,
-            "depth": {w: depth.get(w, self.cap) for w in widths},
+            "depth": {w: depth.get(w, self.cap or 0) for w in widths},
             # None without a part to regulate: no table, no rates.
             "acceptance_by_position": (
                 [round(p, 3) for p in self.acceptance] if regulated else None

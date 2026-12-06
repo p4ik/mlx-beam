@@ -244,10 +244,10 @@ def test_lookup_sees_the_covered_prefix(forced):
             self.drop(uid)
 
         def prime(self, uid, hidden, tokens, start):
-            self._extend(self._row(uid), tokens)
+            self._row(uid).ctx.extend(tokens)
 
         def follow(self, uid, hidden, token):
-            self._extend(self._row(uid), [int(token.item())])
+            self._row(uid).ctx.append(int(token.item()))
 
     found = {}
     for lookup in (LookupProposer(3, 16), PrimedOnly(3, 16)):

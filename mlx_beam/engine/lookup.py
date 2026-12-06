@@ -1,16 +1,6 @@
-"""Prompt lookup: drafts copied from the row's own context.
-
-A row's context is its prompt - the part the prefix store covered included -
-and every token it went through since. When the last `min_match` tokens, the
-newest being the token the target just sampled, occurred before, the tokens
-that followed that occurrence are the draft (prompt lookup, Saxena 2023): no
-forward, no head, a copy the verify keeps where the target writes the same.
-Agent loops repeat tool output, JSON and code nearly verbatim; prose rarely
-repeats, and a gate per row stops the copies there.
-
-`ChainedProposer` asks the lookup first and the draft head where it finds
-nothing: per row and cycle one of them drafts, and the other is handed the
-pair it did not draft from, so the head's history stays what it is alone.
+"""Prompt lookup (Saxena 2023): drafts copied from a row's own context, and
+the chain that asks it before the draft head. How a copy is found, how long
+it runs and when a row stops drafting: the configuration page, `--lookup`.
 """
 
 from __future__ import annotations
@@ -25,6 +15,9 @@ from mlx_beam.engine.proposer import takes_tokens
 # Earlier start positions kept per n-gram, the newest; the longest match
 # among them wins (placeholder).
 OCCURRENCES = 3
+# A match of m tokens drafts this many times m, within the cap (mlx-dspark's
+# scale; placeholder).
+DRAFT_PER_MATCH = 2
 # Drafts past this length need the row's copies to hold (placeholder).
 GATE_BASE = 8
 # Long drafts in a row that held under half before a row's drafts are cut
@@ -66,14 +59,8 @@ class _GateRow:
 
 
 class LookupGate:
-    """Per row, in tokens held - 8 of 16 held are 9 tokens from one forward,
-    a gain: after GATE_LONG_MISSES long drafts in a row that held under
-    half the row's drafts are cut to GATE_BASE, and a long probe every
-    GATE_PROBE_EVERY cycles that holds half lifts the cut; after
-    GATE_MIN_CYCLES cycles in a row that held nothing the row drafts
-    nothing, and a probe at GATE_BASE every GATE_PROBE_EVERY calls that
-    holds a token lifts the park. Copies hold near all or near nothing, and
-    one row's prose must not stop another row's repetition."""
+    """Per row, in tokens held: how long a row's copy runs (`length`), and
+    whether the row looks for one at all (`open`)."""
 
     def __init__(self):
         self._rows: dict[int, _GateRow] = {}
@@ -150,22 +137,22 @@ class LookupGate:
 
 
 class _Row:
-    __slots__ = ("ctx", "index")
+    __slots__ = ("ctx", "index", "indexed")
 
     def __init__(self):
         self.ctx: list[int] = []
-        # n-gram -> its newest start positions in ctx
-        self.index: dict[tuple[int, ...], deque] = {}
+        # n-gram -> its newest start positions in ctx; built at the row's
+        # first draft, so a row that waits for a slot holds its tokens only.
+        self.index: dict[tuple[int, ...], deque] | None = None
+        # The end of the next n-gram to index.
+        self.indexed = 0
 
 
 class LookupProposer:
-    """Drafts copies from the row's context (module docstring). `depth` is
-    its own cap, `--max-lookup-tokens`: it drafts up to that many whatever
-    depth a cycle asks for, at depth 0 too. A match of m tokens drafts 2m,
-    within the cap and the context. Nothing to do with the model: no
-    forward, nothing in the prefix store. The engine's warm-up makes the
-    target write zeros, on `engine.warmup_tokens` - zeros, 4 by default;
-    with `min_match` above 3 set `[0] * (min_match + 1)` before `start()`."""
+    """Drafts copies from the row's context. `depth` is its own cap: up to
+    that many drafts whatever depth a cycle asks, 0 included. The warm-up
+    needs `engine.warmup_tokens` of `min_match + 1` zeros (the default 4
+    serve a `min_match` up to 3)."""
 
     kind = "lookup"
     # The regulator picks no depth for it, and the cycle asks it at depth 0.
@@ -195,26 +182,28 @@ class LookupProposer:
             row = self._rows[uid] = _Row()
         return row
 
-    def _extend(self, row: _Row, tokens) -> None:
-        n, ctx, index = self.min_match, row.ctx, row.index
-        for t in tokens:
-            ctx.append(t)
-            if len(ctx) >= n:
-                key = tuple(ctx[-n:])
-                starts = index.get(key)
-                if starts is None:
-                    starts = index[key] = deque(maxlen=OCCURRENCES)
-                starts.append(len(ctx) - n)
+    def _index(self, row: _Row) -> dict:
+        """The row's index, brought up to its context."""
+        n, ctx = self.min_match, row.ctx
+        if row.index is None:
+            row.index = {}
+        index = row.index
+        for end in range(max(row.indexed, n), len(ctx) + 1):
+            key = tuple(ctx[end - n : end])
+            starts = index.get(key)
+            if starts is None:
+                starts = index[key] = deque(maxlen=OCCURRENCES)
+            starts.append(end - n)
+        row.indexed = len(ctx) + 1
+        return index
 
     def _copy(self, row: _Row, y: int) -> tuple[int, int] | None:
         """(where the copy starts, match length) for the context plus `y`, or
-        None. Searched before `y` joins the context, so the needle's own
-        occurrence is not a candidate; the longest match wins, the newer on
-        a tie."""
+        None; the needle's own occurrence is no candidate."""
         n, ctx = self.min_match, row.ctx
         if len(ctx) < n - 1:
             return None
-        starts = row.index.get((*ctx[len(ctx) - n + 1 :], y))
+        starts = self._index(row).get((*ctx[len(ctx) - n + 1 :], y))
         if not starts:
             return None
         needle = len(ctx) + 1 - n
@@ -245,7 +234,7 @@ class LookupProposer:
         start, m = found
         ctx = row.ctx
         # The copy may run on into the needle, y included.
-        n = min(self.depth, 2 * m, len(ctx) + 1 - start)
+        n = min(self.depth, DRAFT_PER_MATCH * m, len(ctx) + 1 - start)
         n = self.gate.length(uid, n)
         draft = ctx[start : start + n]
         if len(draft) < n:
@@ -254,7 +243,7 @@ class LookupProposer:
         self.drafted += n
         self._drafted[uid] = n
         # y joins the context only with a draft; without one `follow` brings it.
-        self._extend(row, [y])
+        row.ctx.append(y)
         return mx.array(draft, dtype=mx.uint32)
 
     def cut(self, uid: int, n: int) -> None:
@@ -270,16 +259,16 @@ class LookupProposer:
         if drafted is not None:
             self.accepted += len(tokens)
             self.gate.held(uid, drafted, len(tokens))
-        self._extend(self._row(uid), [int(t) for t in tokens])
+        self._row(uid).ctx.extend(int(t) for t in tokens)
 
     def follow(self, uid: int, hidden, token: mx.array) -> None:
         # None: the prompt's last token, which `begin` brought already.
         if hidden is not None:
-            self._extend(self._row(uid), [int(token.item())])
+            self._row(uid).ctx.append(int(token.item()))
 
     def begin(self, uid, prompt_len, snapshot, tokens=None):
         self.drop(uid)
-        self._extend(self._row(uid), tokens or ())
+        self._row(uid).ctx.extend(tokens or ())
 
     def prime(self, uid, hidden, tokens, start):
         pass  # the prompt came whole with `begin`
@@ -308,11 +297,9 @@ class LookupProposer:
 
 class ChainedProposer:
     """`first` (the lookup) before `second` (the draft head), per row and
-    cycle: the head drafts where the lookup finds nothing, and never at
-    depth 0 (a parked regulator), where the lookup alone is asked. The part
-    that did not draft is handed the pair it would have drafted from, then
-    both take the verify's outcome - the head's history stays the one it
-    builds alone, and the lookup sees every token."""
+    cycle; the head is never asked at depth 0. The part that did not draft
+    gets the pair through `follow`, so the head's history is the one it
+    builds alone."""
 
     kind = "chain"
     free_depth = True

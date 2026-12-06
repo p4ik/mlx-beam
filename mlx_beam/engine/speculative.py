@@ -75,8 +75,8 @@ class Speculator:
         coupling: Callable[[int], Any] = lambda uid: None,
     ):
         # The regulator picks each cycle's depth for the draft head below it.
-        self.cap = cap
-        self.regulator = Regulator(cap)
+        self._draft_cap = cap
+        self.regulator: Regulator | None = None
         self.proposer = proposer
         # eligible(uid, tokens_this_cycle): no logits processor whose state
         # could change within the cycle.
@@ -118,20 +118,23 @@ class Speculator:
         kind = getattr(proposer, "kind", None)
         # The part whose depth the regulator picks: a chain's head, none for
         # a lookup alone, else the proposer itself.
-        self.regulator.applies_to = getattr(proposer, "regulated", kind)
+        applies_to = getattr(proposer, "regulated", kind)
         # A part that drafts on its own depth (a lookup) is asked where the
         # regulator picks depth 0 without a measured plain step.
         self.free = bool(getattr(proposer, "free_depth", False))
-        if self.regulator.applies_to is None and not self.free:
+        if applies_to is None and not self.free:
             raise ValueError(
                 f"proposer {type(proposer).__name__} has no kind for the "
                 "regulator to pick a depth for and does not draft on its own "
                 "depth (free_depth): no cycle would ask it"
             )
-        # The widest block a cycle verifies and the warm-up checks; the cap
-        # is the regulated part's, none without one.
-        cap = self.cap if self.regulator.applies_to is not None else 0
-        self.max_width = max(cap, getattr(proposer, "depth", 0) or 0)
+        # The regulated part's cap; without one the draft cap sizes nothing.
+        self.cap = self._draft_cap if applies_to is not None else None
+        if self.regulator is None or self.regulator.cap != self.cap:
+            self.regulator = Regulator(self.cap)
+        self.regulator.applies_to = applies_to
+        # The widest block a cycle verifies and the warm-up checks.
+        self.max_width = max(self.cap or 0, getattr(proposer, "depth", 0) or 0)
         self.begin_takes_tokens = takes_tokens(proposer)
 
     def source(self, uid: int) -> str | None:
@@ -595,10 +598,16 @@ class SpeculativeGenerationBatch(GenerationBatch):
             if k:
                 spec.regulator.skipped(width)
             return self._plain(width)
-        responses, depth, accepted, rejected, sources = cycle
+        responses, lengths, accepted, rejected, sources = cycle
         # The block as it ran: the longest draft, not the depth asked for.
         spec.regulator.observe_cycle(
-            width, depth, accepted, time.perf_counter() - tic, rejected, sources
+            width,
+            max(lengths),
+            accepted,
+            time.perf_counter() - tic,
+            rejected,
+            sources,
+            lengths,
         )
         if k == 0:
             # No plain step was taken, the park counts down all the same.
@@ -715,7 +724,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
             [m],
             [drafts],
         )
-        return out, k, [m], [compared]
+        return out, [k], [m], [compared]
 
     def _limit(self, i: int, token: int) -> str | None:
         """One emitted token against row i's limits: the count and the stop
@@ -739,10 +748,10 @@ class SpeculativeGenerationBatch(GenerationBatch):
         return responses, finish
 
     def _cycle(self, k: int, asked: list[bool]):
-        """One verify cycle over every row: (responses, the block's depth,
-        accepted, refused and the drafting kind per row), or None when
-        nobody drafted - then no proposer saw its row's pair, and a plain
-        step delivers it."""
+        """One verify cycle over every row: (responses, and per row the
+        drafts verified, accepted, refused and the drafting kind), or None
+        when nobody drafted - then no proposer saw its row's pair, and a
+        plain step delivers it."""
         spec = self.speculator
         uids = self.uids
         rows = range(len(uids))
@@ -846,7 +855,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         out = self._finish_cycle(
             responses, finishes, sampled, logprobs, hidden, accepted, drafts
         )
-        return out, depth, accepted, rejected, sources
+        return out, [len(d) for d in drafts], accepted, rejected, sources
 
     def _cleared(self, uid: int, drafts: list[int], cleared: int) -> list[int]:
         """A row's drafts as far as they may run: under an exact mode no

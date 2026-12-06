@@ -397,9 +397,9 @@ def test_a_row_its_limit_ends_counts_the_drafts_it_committed(limit, right):
         regulator.fixed = 3
         observe = regulator.observe_cycle
 
-        def spy(width, k, accepted, seconds, rejected, sources=None):
+        def spy(width, k, accepted, seconds, rejected, *rest):
             observed.append((list(accepted), list(rejected)))
-            observe(width, k, accepted, seconds, rejected, sources)
+            observe(width, k, accepted, seconds, rejected, *rest)
 
         regulator.observe_cycle = spy
         before = engine.speculator.describe()

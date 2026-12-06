@@ -1367,15 +1367,17 @@ class Engine:
         self._last_step = time.monotonic()
 
     def _warmup_cycle(self, gen: BatchGenerator, copies: bool) -> None:
-        """One row through at least one verify cycle. `copies`: the target
-        is made to write zeros on the prompt of zeros, so a lookup finds its
-        copy whatever the weights; else a chain's lookup sits the row out
-        and the head drafts."""
+        """One row up to its first verify cycle. `copies`: the target is made
+        to write zeros on the prompt of zeros, so a lookup finds its copy
+        whatever the weights; else a chain's lookup sits the row out and the
+        head drafts."""
         spec = self.speculator
         tokens = list(self.warmup_tokens)
         (uid,) = gen.insert(
             [tokens],
-            max_tokens=[spec.cap + 2],
+            # Room for the plain step a new width takes first and a cycle
+            # as wide as the widest draft (how much is a placeholder).
+            max_tokens=[spec.max_width + 2],
             caches=[make_request_cache(self.model, self.kv_policy)],
             logits_processors=[[_force_zero]] if copies else None,
         )
@@ -1384,10 +1386,12 @@ class Engine:
         if not copies and hasattr(spec.proposer, "skip_lookup"):
             spec.proposer.skip_lookup(uid)
         cycles = spec.cycles
-        while True:
+        live = True
+        while live and spec.cycles == cycles:
             _, generated = gen.next()
-            if any(r.uid == uid and r.finish_reason for r in generated):
-                break
+            live = not any(r.uid == uid and r.finish_reason for r in generated)
+        if live:
+            gen.remove([uid])
         self._forget_row(uid)
         if spec.cycles == cycles:
             raise RuntimeError(
@@ -1435,7 +1439,7 @@ class Engine:
             # after it (how much is a placeholder).
             uids = gen.insert(
                 [list(self.warmup_tokens)] * 2,
-                max_tokens=[16 * (spec.cap + 2)] * 2,
+                max_tokens=[16 * (spec.max_width + 2)] * 2,
                 caches=[
                     make_request_cache(self.model, self.kv_policy) for _ in range(2)
                 ],
