@@ -1,0 +1,185 @@
+"""The vendored towers: what their files may import, and the upstream
+behaviour the families rest on, held on tiny towers against the reference."""
+
+import ast
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+from mlx.utils import tree_flatten
+from mlx_beam_vision._vendor import mlx_vlm as vendored
+from mlx_beam_vision.families import qwen3_vl
+
+TREE = Path(vendored.__file__).parent
+
+QWEN = {
+    "model_type": "qwen3_5",
+    "image_token_id": 62,
+    "vision_config": {
+        "depth": 2,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "out_hidden_size": 32,
+        "num_heads": 2,
+        "patch_size": 14,
+        "spatial_patch_size": 14,
+        "spatial_merge_size": 2,
+        "temporal_patch_size": 2,
+        "num_position_embeddings": 64,
+        "fullatt_block_indexes": [1],
+        "deepstack_visual_indexes": [0],
+        "in_channels": 3,
+    },
+}
+
+
+def qwen_pixels(grid):
+    n = grid[0] * grid[1] * grid[2]
+    return np.random.RandomState(n).randn(n, 3 * 2 * 14 * 14).astype(np.float32)
+
+
+def test_the_vendored_towers_import_only_mlx_numpy_and_their_own_tree():
+    """A tower file that reaches for a module the tree does not carry fails
+    only when its family loads: no installed mlx-vlm answers, and Pillow is
+    the processors' business, not the towers'."""
+    allowed = sys.stdlib_module_names | {"mlx", "numpy"}
+    foreign, missing = [], []
+    for file in sorted(TREE.rglob("*.py")):
+        for node in ast.walk(ast.parse(file.read_text())):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            place = f"{file.relative_to(TREE)}:{node.lineno}"
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif node.level == 0:
+                names = [node.module]
+            else:
+                base = file.parents[node.level - 1]
+                target = base.joinpath(*(node.module or "").split("."))
+                if not (
+                    target.with_suffix(".py").is_file()
+                    or (target / "__init__.py").is_file()
+                ):
+                    missing.append(place)
+                continue
+            foreign += [place for n in names if n.split(".")[0] not in allowed]
+    assert foreign == [] and missing == []
+
+
+def test_the_tower_takes_the_vision_type_names_of_qwen4():
+    """Qwen4 and Qwen4-MoE carry the Qwen3-VL tower under their own type
+    names, by the family (`qwen4_moe`) or by transformers' class
+    (`qwen4_moe_vision`); the tower builds for each."""
+    refused = []
+    for name in (
+        "qwen4",
+        "qwen4_vision",
+        "qwen4_moe",
+        "qwen4_moe_vision",
+        "qwen4_exp",
+        "qwen4_exp_vision",
+    ):
+        config = {
+            **QWEN,
+            "vision_config": {**QWEN["vision_config"], "model_type": name},
+        }
+        try:
+            qwen3_vl.Tower(config, None, dtype=mx.float32)
+        except ValueError:
+            refused.append(name)
+    assert refused == []
+
+
+def test_a_packed_position_table_keeps_its_fractional_weights(tmp_path):
+    """A conversion can pack the tower's position table. A patch that lies
+    between four rows of the table reads all four by their weights, as
+    with the same rows in floating point - not only a row it hits."""
+    mx.random.seed(2)
+    source = qwen3_vl.Tower(QWEN, None, dtype=mx.float32)
+    nn.quantize(
+        source.model,
+        group_size=32,
+        bits=8,
+        class_predicate=lambda p, m: isinstance(m, nn.Embedding),
+    )
+    mx.eval(source.model.parameters())
+    weights = dict(tree_flatten(source.model.parameters()))
+    assert "pos_embed.scales" in weights
+    stored = {
+        f"model.visual.{k}": (
+            v.transpose(0, 4, 1, 2, 3) if k == "patch_embed.proj.weight" else v
+        )
+        for k, v in weights.items()
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), stored)
+    config = {**QWEN, "quantization": {"group_size": 32, "bits": 8}}
+    packed = qwen3_vl.Tower(config, tmp_path, dtype=mx.float32)
+    table = packed.model.pos_embed
+    assert isinstance(table, nn.QuantizedEmbedding)
+
+    plain = qwen3_vl.Tower(QWEN, None, dtype=mx.float32)
+    floats = {k: v for k, v in weights.items() if not k.startswith("pos_embed.")}
+    floats["pos_embed.weight"] = mx.dequantize(
+        table.weight, table.scales, table.biases, table.group_size, table.bits
+    )
+    plain.model.load_weights(list(floats.items()), strict=True)
+    # Six columns over the 8 x 8 table: no patch sits on a row of it.
+    grid = (1, 2, 6)
+    pv, grids = mx.array(qwen_pixels(grid)), mx.array([grid])
+    want = plain.encode(pv, grids)[0].features
+    assert mx.allclose(packed.encode(pv, grids)[0].features, want, atol=1e-5)
+
+
+def test_muse_glimmer_reads_its_position_table_as_the_reference_does():
+    """The reference resamples the position table with height and width
+    in each other's place, which shows on every image that is not square;
+    the checkpoint is trained that way. Patch embedding plus positions
+    against transformers' embedder, same weights."""
+    torch = pytest.importorskip("torch")
+    reference = pytest.importorskip(
+        "transformers.models.muse_glimmer.modeling_muse_glimmer"
+    )
+    from mlx_beam_vision._vendor.mlx_vlm.muse_glimmer.config import VisionConfig
+    from mlx_beam_vision._vendor.mlx_vlm.muse_glimmer.vision import PatchEmbedder
+    from transformers.models.muse_glimmer.configuration_muse_glimmer import (
+        MuseGlimmerVisionConfig,
+    )
+
+    sizes = {
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 2,
+        "num_hidden_layers": 1,
+        "patch_size": 14,
+        "patch_temporal": 2,
+        "pos_emb_height": 4,
+        "pos_emb_width": 4,
+    }
+    rng = np.random.RandomState(0)
+    patch = rng.randn(32, 2 * 3 * 14 * 14).astype(np.float32) * 0.02
+    table = rng.randn(16, 32).astype(np.float32)
+    ours = PatchEmbedder(VisionConfig.from_dict(sizes))
+    ours.load_weights(
+        [
+            ("patch_embedding.weight", mx.array(patch)),
+            ("position_embedding_table.weight", mx.array(table)),
+        ],
+        strict=True,
+    )
+    theirs = reference.MuseGlimmerVisionPatchEmbedder(MuseGlimmerVisionConfig(**sizes))
+    with torch.no_grad():
+        theirs.patch_embedding.weight.copy_(torch.tensor(patch))
+        theirs.position_embedding_table.weight.copy_(torch.tensor(table))
+    differing = []
+    for grid in ((1, 4, 4), (1, 2, 6), (1, 6, 2), (2, 4, 2)):
+        n = grid[0] * grid[1] * grid[2]
+        pixels = rng.randn(n, 2 * 3 * 14 * 14).astype(np.float32)
+        with torch.no_grad():
+            want = theirs(torch.tensor(pixels), grid_thw=torch.tensor([grid])).numpy()
+        got = np.array(ours(mx.array(pixels), [grid]))
+        if not np.allclose(got, want, atol=1e-5):
+            differing.append(grid)
+    assert differing == []
