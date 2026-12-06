@@ -77,10 +77,9 @@ class ServedTokenizer(Qwen4Tokenizer):
         preserve_thinking: bool | None = True,
         **kwargs,
     ) -> list[int]:
-        """The ids of a conversation whose `{"type": "image"}` parts are one
-        vision-start, image-pad and vision-end each; the vision frontend
-        expands the pad to the image's token count. Not reachable through
-        `apply_chat_template`, so no request argument renders a bare pad."""
+        """The ids of `conversation` with one vision-start, image-pad and
+        vision-end per `{"type": "image"}` part, the pads in `image_order`;
+        a video or audio part raises `ValueError`."""
         conversation = list(conversation)
         _refuse_media(conversation, ("image",), "only images are served")
         return super().apply_chat_template(

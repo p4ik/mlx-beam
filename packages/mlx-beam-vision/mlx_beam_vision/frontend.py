@@ -181,12 +181,9 @@ def _image_parts(messages) -> int:
 
 
 class NativePrompt:
-    """The prompt of a family whose format the engine encodes itself
-    (Qwen4): the engine's encoder writes one vision-start, image-pad and
-    vision-end per image part, the image processor transformers ships for
-    the checkpoint's preprocessor_config.json prepares the pixels in the
-    order the pads are written, and each pad becomes as many as the image
-    has tokens (grid / merge^2)."""
+    """The prompt of a family whose format the engine encodes (Qwen4): one
+    image pad per image part, grown to grid / merge^2 pads. `ValueError`
+    at load when the format's image ids are not config.json's."""
 
     def __init__(self, tokenizer, image_processor, config: dict):
         self.tokenizer = tokenizer
@@ -638,11 +635,10 @@ def load_processor(
 
 
 def load_image_processor(model_path: Path, tower) -> tuple[object, dict]:
-    """The image processor transformers ships for the class the checkpoint's
-    preprocessor_config.json names, and where it came from. Never the
-    checkpoint's own code, whatever the server allows: the file's
-    `auto_map` names a processor class only the checkpoint's Python
-    defines. Its patch, merge and temporal sizes must be the tower's."""
+    """(processor, its health entry): transformers' image processor for the
+    class preprocessor_config.json names, never the checkpoint's code.
+    `ValueError` without the file or when its patch, merge or temporal size
+    is not the tower's."""
     from transformers import AutoImageProcessor
 
     if not (model_path / "preprocessor_config.json").is_file():
