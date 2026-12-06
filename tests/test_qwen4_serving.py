@@ -5,6 +5,7 @@ answer split against the reference's cases, and the HTTP entry points -
 on a tiny model with a small vocabulary in the checkpoint's file format."""
 
 import copy
+import importlib.util
 import json
 import os
 import socket
@@ -1003,22 +1004,19 @@ def test_responses_and_messages_render_through_the_same_format(server, tok):
     )
 
 
-def test_an_image_part_is_refused_with_the_family_s_reason(server):
+def test_an_image_part_without_a_frontend_is_refused_with_the_extra(server):
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
     body = {"messages": [{"role": "user", "content": [image]}], "max_tokens": 4}
     status, _, raw = call(server, "POST", "/v1/chat/completions", body)
     assert status == 400
-    message = json.loads(raw)["error"]["message"]
-    # The checkpoint has a tower: the reason is the family, not the extra.
-    assert "Qwen4 MoE" in message and "not built yet" in message
-    assert "extra" not in message
+    assert "'vision' extra" in json.loads(raw)["error"]["message"]
     source = {"type": "base64", "media_type": "image/png", "data": "AA=="}
     block = {"type": "image", "source": source}
     body = {"messages": [{"role": "user", "content": [block]}], "max_tokens": 4}
     status, _, raw = call(server, "POST", "/v1/messages", body)
-    assert status == 400 and "not built yet" in raw.decode()
+    assert status == 400 and "'vision' extra" in raw.decode()
     _, _, raw = call(server, "GET", "/health")
-    assert "not built yet" in json.loads(raw)["vision"]["refused"]
+    assert json.loads(raw)["vision"] is None
 
 
 def test_health_reads_the_format_and_its_vocabulary_from_the_tokenizer(server, tok):
@@ -1151,9 +1149,13 @@ def test_a_start_with_remote_code_allowed_runs_none_of_it(folder, monkeypatch, c
     assert health["template"]["source"] == "qwen4"
     assert health["template"]["detokenizer"] == "BytePieceStreamingDetokenizer"
     assert health["capabilities"]["tools"] and health["capabilities"]["thinking"]
-    # Text only: no frontend, whether or not a vision package is installed.
+    # The folder has no tower: no frontend, and with the vision package the
+    # reason is that, after nothing of the checkpoint's code was imported.
     assert health["capabilities"]["vision"] is False
-    assert "text only" in health["vision"]["refused"]
+    if importlib.util.find_spec("mlx_beam_vision") is None:
+        assert health["vision"] is None
+    else:
+        assert "no vision tower" in health["vision"]["refused"]
     described = health["api"]["defaults"]
     assert described["temperature"] == {
         "value": 1.0,

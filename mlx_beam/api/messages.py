@@ -230,11 +230,9 @@ def parse_messages_request(
     default_model: str,
     defaults: RequestDefaults = DEFAULTS,
     vision: bool = False,
-    images_refused: str | None = None,
 ) -> MessagesRequest:
     """`vision` says a frontend serves images: image blocks are decoded
-    and kept; without one an image block is a 400 (as for chat, with
-    `images_refused` as the reason when there is one)."""
+    and kept; without one an image block is a 400 (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     for key in ("mcp_servers", "container", "context_management"):
@@ -302,7 +300,7 @@ def parse_messages_request(
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     chat = ChatRequest(
-        messages=_normalise_messages(messages, images, parts, images_refused),
+        messages=_normalise_messages(messages, images, parts),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),

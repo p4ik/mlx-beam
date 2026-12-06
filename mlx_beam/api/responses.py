@@ -211,9 +211,8 @@ def parse_responses_request(
     default_model: str,
     defaults: RequestDefaults = DEFAULTS,
     vision: bool = False,
-    images_refused: str | None = None,
 ) -> ResponsesRequest:
-    """`vision` and `images_refused` say how images are served (as for chat)."""
+    """`vision` says a frontend serves images (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     for key in ("previous_response_id", "conversation"):
@@ -265,7 +264,6 @@ def parse_responses_request(
             items_to_messages(body.get("input"), body.get("instructions")),
             images,
             parts,
-            images_refused,
         ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
