@@ -142,6 +142,29 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   classes of the loaded model that `--prompt-cache-dir` does not write.
   When there is one, the start logs a warning; until now only the save at
   stop counted what it had skipped.
+- `--lookup` drafts from the request's own context: when its last
+  `--min-lookup-match` tokens (default 3, at least 2) occurred before - in
+  the prompt, the part the prompt cache covered included, or in what the
+  row wrote since - the tokens that followed them are proposed, a match of
+  m tokens 2m of them, up to `--max-lookup-tokens` (default 16) whatever
+  depth the regulator picks for a draft head. It needs no draft head and
+  serves any model the verify path serves. Beside `--draft-model bundled`
+  the lookup goes first and the head drafts where it finds nothing; the
+  head's history stays whole either way, and the regulator's acceptance
+  table, losses and park are the head's alone: a parked head leaves the
+  lookup drafting. A row whose long copies fail is cut to 8 drafts, a row
+  whose copies keep failing drafts nothing; both probe again. A copy
+  longer than the depth a row was asked for runs as far as the row's
+  logits processors hold still, under `--exact-verify positions` or
+  `kernels` no wider than the warm-up checked; the warm-up checks up to
+  the lookup's cap and runs a cycle for the lookup and one for the head.
+  `/health.speculative.proposer` reports both proposers, what each drafted
+  and what held, `cap` the head's cap and `max_depth` the widest block;
+  `regulator.applies_to` names what the regulator judges (`null` for a
+  lookup alone, with `rate` and `acceptance_by_position` `null`), and
+  `regulator.sources` the cycles each kind drafted in, per batch width.
+  A proposer's `begin` may take the prompt's tokens (`tokens=`); one
+  written without the argument is called as before.
 
 ### Changed
 - `/health.speculative` reports per batch width, which changes the form of
@@ -272,6 +295,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
   backend it could end the test process with a segmentation fault.
+- The engine no longer sets a proposer's `depth` to `max_draft_tokens`: a
+  proposer keeps its own, and the cycle asks the draft head for the depth
+  the regulator picks below the cap, as before.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the

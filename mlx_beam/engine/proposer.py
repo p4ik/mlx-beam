@@ -7,11 +7,14 @@ cache) stays in step with the target. The target's own logits decide every
 committed token, the proposer only saves forward passes: for a greedy row it
 drafts its argmax, for a sampled row it draws through the row's `choose`,
 the same filtered Gumbel-max under the same position key the verify uses -
-the draft then agrees with the target exactly when both argmaxes agree.
+the draft then agrees with the target exactly when both argmaxes agree. A
+proposer without a head (`lookup.LookupProposer`) proposes copies from the
+row's own context instead.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -52,9 +55,13 @@ class Proposer(Protocol):
         own depth) following `token` (shape (1,)), given the target's hidden
         state at that position ((1, 1, H)). `choose(logits, i)` turns the
         (1, V) logits of draft i into its token ((1,)); None means argmax.
-        An empty array means: nothing to draft, decode this step plainly -
-        and the pair (hidden, token) was not consumed: the cycle delivers it
-        through `follow`."""
+        A proposer with `free_depth` true (a lookup, a chain that holds one)
+        drafts up to its own `depth` whatever `depth` it is asked, 0
+        included: the cycle verifies a longer draft only as far as the
+        row's processors hold still and, under an exact mode, the warm-up
+        checked. An empty array means: nothing to draft, decode this step
+        plainly - and the pair (hidden, token) was not consumed: the cycle
+        delivers it through `follow`."""
 
     def commit(self, uid: int, hidden: mx.array, tokens: list[int]) -> None:
         """The verify's outcome: `tokens` are the drafts that held (in order),
@@ -75,8 +82,11 @@ class Proposer(Protocol):
         tokens: list[int] | None = None,
     ) -> None:
         """A row starts: its prompt length (for a proposer that bounds its
-        history) and the history to resume from, if the prefix store had one
-        at the position the prefill starts."""
+        history), the history to resume from, if the prefix store had one
+        at the position the prefill starts, and the request's prompt tokens,
+        the covered prefix included; a proposer that keeps no context
+        ignores them, one written without the argument is called without
+        it (`takes_tokens`)."""
 
     def prime(self, uid: int, hidden: mx.array, tokens: list[int], start: int) -> None:
         """A prefill chunk: `hidden` ((1, L, H)) the target's hidden state at
@@ -92,6 +102,16 @@ class Proposer(Protocol):
         """The row left the batch."""
 
     def describe(self) -> dict: ...
+
+
+def takes_tokens(proposer: Any) -> bool:
+    """Whether `proposer.begin` takes the prompt's tokens: a parameter
+    `tokens` or `**kwargs`."""
+    try:
+        params = inspect.signature(proposer.begin).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "tokens" or p.kind is p.VAR_KEYWORD for p in params)
 
 
 # -- the bundled MTP head -------------------------------------------------
@@ -717,13 +737,12 @@ class BundledHeadProposer:
         return mx.concatenate(drafts)
 
     def commit(self, uid: int, hidden: mx.array, tokens: list[int]) -> None:
-        cache = self._cache.get(uid)
-        if cache is None:
-            return
         # The chained draft calls wrote entries the target did not confirm.
         chained = self._chain.pop(uid, 0)
         if chained:
-            cache[0].trim(chained)
+            self._cache[uid][0].trim(chained)
+        # Queued without a cache too: a row whose prefill primed nothing can
+        # have its first drafts from a lookup.
         if tokens:
             self._queue(uid, [hidden], list(tokens))
 

@@ -304,15 +304,35 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--max-draft-tokens",
         type=_positive_int,
         default=3,
-        help="cap on the drafts verified per cycle and row; the regulator "
+        help="cap on the draft head's drafts per cycle and row; the regulator "
         "picks each cycle's depth below it from the acceptance and the cycle "
-        "cost it measures per batch width (default: 3)",
+        "cost it measures per batch width, a lookup's copies run to "
+        "--max-lookup-tokens (default: 3)",
     )
-    spec.add_argument("--lookup", action="store_true", help="not built yet")
     spec.add_argument(
-        "--max-lookup-tokens", type=_positive_int, default=16, help="not built yet"
+        "--lookup",
+        action="store_true",
+        help="draft from the request's own context: when its last "
+        "--min-lookup-match tokens occurred before, the tokens that followed "
+        "are proposed, for any model the verify path serves, no draft head "
+        "needed; beside --draft-model bundled the lookup goes first and the "
+        "head drafts where it finds nothing",
     )
-    spec.add_argument("--min-lookup-match", type=int, default=3, help="not built yet")
+    spec.add_argument(
+        "--max-lookup-tokens",
+        type=_positive_int,
+        default=16,
+        help="most drafts a lookup hands out per cycle and row, whatever depth "
+        "the regulator picks for the head; a row whose long copies fail is cut "
+        "to 8 and probes again (default: 16)",
+    )
+    spec.add_argument(
+        "--min-lookup-match",
+        type=int,
+        default=3,
+        help="tokens that must match before the lookup drafts, at least 2 "
+        "(default: 3)",
+    )
     cache = p.add_argument_group("prompt cache")
     cache.add_argument(
         "--prompt-cache-size",
@@ -744,14 +764,19 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
 
 
 def proposer_from_args(args, model, model_path: Path, log):
-    """The proposer `--draft-model` names, or None. A checkpoint that ships
-    a head but was started without the flag gets a hint, not a default."""
+    """The proposer the flags name, or None: the bundled head
+    (`--draft-model bundled`), the lookup (`--lookup`), or both chained,
+    the lookup first. A checkpoint that ships a head but was started
+    without the flag gets a hint, not a default."""
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
     from mlx_beam.engine.proposer import (
         BundledHeadProposer,
         bundled_head_files,
         load_bundled_head,
     )
 
+    check_speculative_flags(args)
+    head = None
     if not args.draft_model:
         try:
             files, _ = bundled_head_files(model_path, verify=False)
@@ -764,20 +789,31 @@ def proposer_from_args(args, model, model_path: Path, log):
             pass
         if args.max_draft_tokens != 3:
             log.info("--max-draft-tokens has no effect without --draft-model")
-        return None
-    check_draft_flags(args)
-    head, info = load_bundled_head(model, model_path)
-    return BundledHeadProposer(model, head, args.max_draft_tokens, info)
+    else:
+        module, info = load_bundled_head(model, model_path)
+        head = BundledHeadProposer(model, module, args.max_draft_tokens, info)
+    if not args.lookup:
+        if args.max_lookup_tokens != 16 or args.min_lookup_match != 3:
+            log.info(
+                "--max-lookup-tokens and --min-lookup-match have no effect "
+                "without --lookup"
+            )
+        return head
+    lookup = LookupProposer(args.min_lookup_match, args.max_lookup_tokens)
+    return lookup if head is None else ChainedProposer(lookup, head)
 
 
-def check_draft_flags(args) -> None:
-    """What --draft-model may name, checked before the load."""
+def check_speculative_flags(args) -> None:
+    """What the speculative flags may say, checked before the load."""
     if args.draft_model and args.draft_model != "bundled":
         raise StartupError(
             "only --draft-model bundled (the checkpoint's own draft head) is "
             "supported at this stage; an external drafter comes with a later "
             "release"
         )
+    # One token matches almost anywhere; two is the least that copies.
+    if args.min_lookup_match < 2:
+        raise StartupError("--min-lookup-match must be at least 2")
 
 
 def default_flags(args) -> dict:
@@ -846,7 +882,7 @@ def serve(args) -> int:
     try:
         policy = kv_policy_from_args(args)
         template = chat_template_from_args(args)
-        check_draft_flags(args)
+        check_speculative_flags(args)
         RequestDefaults.resolve(None, flags=default_flags(args))
         access = Access.resolve(
             args.host, args.api_key, args.skip_api_key, args.allowed_hosts
@@ -1012,6 +1048,9 @@ def serve(args) -> int:
         cache_identity=identity,
         streamed=streamed or None,
     )
+    if args.lookup:
+        # A prompt of zeros the warm-up's lookup rows find their copy in.
+        engine.warmup_tokens = [0] * (args.min_lookup_match + 1)
     try:
         engine.start()
     except EngineDead as e:

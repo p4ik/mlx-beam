@@ -13,11 +13,17 @@ with E[committed] = 1 + p1 + p1 p2 + ... (the chain holds while every
 earlier position held). The depth with the best rate runs. A cycle that
 commits fewer tokens than its depth's smoothed cost in plain steps of the
 same width is a loss; after `PARK_AFTER` losses in a row the width parks
-for a cooldown of plain steps that doubles each time it parks again without
+for a cooldown of steps that doubles each time it parks again without
 a winning cycle in between (MTPLX's rule: 128 to 4096), then cycles again.
 A depth never measured is priced from the plain step and the head's share
 of it. The first cycle of a (width, depth) runs shapes no cycle ran before:
 its time is held apart, the second replaces it, and it is not a loss.
+
+The regulator picks the depth of one part, `applies_to` (the draft head);
+rows another part drafted (a lookup, on its own depth) feed the cost of the
+block that ran but neither the acceptance table nor the losses - that part
+has a gate of its own. With no part to regulate it picks no depth and only
+measures.
 """
 
 from __future__ import annotations
@@ -81,6 +87,11 @@ class Regulator:
         self.parks: dict[int, int] = defaultdict(int)
         self.tokens_saved = 0
         self._cycles: dict[int, int] = defaultdict(int)
+        # The kind of the drafts this regulator judges; None: no part takes
+        # a depth (a lookup alone).
+        self.applies_to: str | None = "mtp"
+        # Per batch width: cycles in which a row was drafted by each kind.
+        self.sources: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
     # -- the model --------------------------------------------------------------
 
@@ -116,37 +127,41 @@ class Regulator:
         return k
 
     def choose(self, width: int) -> tuple[int, bool]:
-        k = self._choose(width)
-        return k, k == 0
-
-    def tick(self, width: int) -> None:
-        pass
-
-    def _choose(self, width: int) -> int:
-        """The depth for the next cycle of `width` rows: 0 while the width
-        is parked, else the depth with the best expected rate - with a probe
-        of a neighbour now and then so its cost does not go stale, and a
-        measured plain step now and then so the plain cost follows the
-        context the cycles run in."""
+        """(depth, plain) for the next step of `width` rows. `plain`: a
+        measured plain step is due - the first at a width, the price every
+        cycle is held against, and one now and then so that price follows
+        the context the cycles run in. Depth 0 without it: the width is
+        parked, or nothing takes a depth; a part that drafts on its own
+        depth may still be asked. Else the depth with the best expected
+        rate, with a probe of a neighbour now and then so its cost does not
+        go stale."""
         if self.fixed is not None:
-            return self._chosen(width, self.fixed)
+            return self._chosen(width, self.fixed), self.fixed == 0
         if self.parked[width]:
-            return self._chosen(width, 0)
+            return self._chosen(width, 0), False
         if width not in self.plain_cost:
-            # Nothing measured at this width: one plain step first, the
-            # price every cycle is held against; the cap follows.
-            return self._chosen(width, 0)
+            return self._chosen(width, 0), True
+        if self.applies_to is None:
+            return self._chosen(width, 0), False
         self._cycles[width] += 1
         cycles = self._cycles[width]
         if cycles % PLAIN_EVERY == 0:
-            return self._chosen(width, 0)
+            return self._chosen(width, 0), True
         rates = {k: self.rate(width, k) for k in range(1, self.cap + 1)}
         best = max(rates, key=lambda k: rates[k])
         if cycles % PROBE_EVERY == 0:
             neighbours = [k for k in (best - 1, best + 1) if 1 <= k <= self.cap]
             if neighbours:
                 best = neighbours[(cycles // PROBE_EVERY) % len(neighbours)]
-        return self._chosen(width, best)
+        return self._chosen(width, best), False
+
+    def tick(self, width: int) -> None:
+        """A step of `width` rows went by: one step of a park's cooldown."""
+        if self.parked[width]:
+            self.cooldown[width] -= 1
+            if self.cooldown[width] <= 0:
+                self.parked[width] = False
+                self.losses[width] = 0
 
     def skipped(self, width: int) -> None:
         """The chosen cycle did not run (no row was eligible, or nobody
@@ -177,6 +192,7 @@ class Regulator:
             self._next_cooldown,
             self.parks,
             self._cycles,
+            self.sources,
         ):
             per_width.clear()
         self.tokens_saved = 0
@@ -195,8 +211,16 @@ class Regulator:
         """A cycle of `width` rows over a block of k drafts took `seconds`;
         row i committed `accepted[i]` drafts, and `rejected[i]` says the
         position after them was compared and refused (false when the row's
-        limit ended the cycle first, or the row had no draft there)."""
-        for m, refused in zip(accepted, rejected, strict=True):
+        limit ended the cycle first, or the row had no draft there).
+        `sources[i]` is the kind that drafted row i (None: no draft; all
+        `applies_to` when not given)."""
+        if sources is None:
+            sources = [self.applies_to] * len(accepted)
+        for kind in set(sources) - {None}:
+            self.sources[width][kind] += 1
+        for m, refused, kind in zip(accepted, rejected, sources, strict=True):
+            if kind is None or kind != self.applies_to:
+                continue
             # A block may be wider than the cap; the table ends at the cap.
             for i in range(min(k, self.cap)):
                 if i >= m and not refused:
@@ -226,6 +250,8 @@ class Regulator:
         plain, cost = self.plain_cost.get(width), self.cost(width, k)
         if plain is None or not cost or cold or self.fixed is not None:
             return
+        if any(kind not in (None, self.applies_to) for kind in sources):
+            return  # another part's rows: its gate judges them
         # Against the depth's smoothed cost, not this one sample: a loss is
         # a cycle that committed fewer tokens than its price in plain steps
         # of the same width, each of which commits one token per row.
@@ -245,11 +271,7 @@ class Regulator:
             self.plain_cost[width] = (
                 seconds if old is None else old + EMA * (seconds - old)
             )
-        if self.parked[width]:
-            self.cooldown[width] -= 1
-            if self.cooldown[width] <= 0:
-                self.parked[width] = False
-                self.losses[width] = 0
+        self.tick(width)
 
     def _park(self, width: int) -> None:
         self.parked[width] = True
@@ -270,12 +292,18 @@ class Regulator:
         )
         parked, cooldown = dict(self.parked), dict(self.cooldown)
         parks, losses = dict(self.parks), dict(self.losses)
+        sources = {w: dict(c) for w, c in sorted(dict(self.sources).items())}
         widths = sorted(set(plain) | set(depth))
+        regulated = self.applies_to is not None
         return {
             "cap": self.cap,
+            "applies_to": self.applies_to,
             "depth_last": self.depth_last,
             "depth": {w: depth.get(w, self.cap) for w in widths},
-            "acceptance_by_position": [round(p, 3) for p in self.acceptance],
+            # None without a part to regulate: no table, no rates.
+            "acceptance_by_position": (
+                [round(p, 3) for p in self.acceptance] if regulated else None
+            ),
             "positions_seen": list(self._seen),
             "cost_ms": {
                 "plain": {w: round(c * 1e3, 3) for w, c in sorted(plain.items())},
@@ -288,14 +316,19 @@ class Regulator:
                     for w in sorted({cw for cw, _ in cycle})
                 },
             },
-            "rate": {
-                w: {
-                    k: (None if r is None else round(r, 3))
-                    for k in range(self.cap + 1)
-                    for r in (self.rate(w, k),)
+            "rate": (
+                {
+                    w: {
+                        k: (None if r is None else round(r, 3))
+                        for k in range(self.cap + 1)
+                        for r in (self.rate(w, k),)
+                    }
+                    for w in widths
                 }
-                for w in widths
-            },
+                if regulated
+                else None
+            ),
+            "sources": sources,
             "tokens_saved": self.tokens_saved,
             "parked": {w: parked.get(w, False) for w in widths},
             "cooldown_left": {

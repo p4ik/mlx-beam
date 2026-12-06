@@ -2,10 +2,11 @@
 call when a proposer drafts them.
 
 One cycle, per row of the batch: the proposer drafts up to k tokens after the
-token the target just sampled; the target runs one forward over a block of
-k + 1 tokens for every row; the longest prefix of a row's drafts the target's
-own argmax reproduces is committed, plus the target's token after it;
-everything the forward wrote past that point is rolled back, per row -
+token the target just sampled (a lookup copies up to its own cap, whatever
+k); the target runs one forward over a block of k + 1 tokens for every row;
+the longest prefix of a row's drafts the target's own argmax reproduces is
+committed, plus the target's token after it; everything the forward wrote
+past that point is rolled back, per row -
 attention caches trim (and roll, where rows keep different counts), recurrent
 layers redo their recurrence over the accepted prefix from what the layer
 stashed. Every committed token is the target's own: its argmax over the
@@ -30,11 +31,12 @@ padded to the longest, acceptance, limits and rollback per row. The
 regulator measures the plain step and the cycle per batch width and parks a
 width that loses. `positions` verifies one row at a time: a batch decodes
 plainly under it. `kernels` cycles a batch only at two rows, where its
-warm-up check held; a wider batch decodes plainly. Logits processors run
-per row and verify position over the context that position would have seen
-in a plain step; a thinking budget only while its state cannot change
-within the cycle (`ThinkingBudget.stable_for`) - such a row gets no drafts
-and commits its one token inside the block.
+warm-up check held; a wider batch decodes plainly. Under either no block runs
+wider than the warm-up checked. Logits processors run per row and verify
+position over the context that position would have seen in a plain step; a
+thinking budget only while its state cannot change within the cycle
+(`ThinkingBudget.stable_for`) - such a row gets no drafts and commits its one
+token inside the block.
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ from mlx_beam._vendor.mlx_lm.generate import (
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 from mlx_beam.engine.exact import exact_forward
-from mlx_beam.engine.proposer import Proposer, trunk
+from mlx_beam.engine.proposer import Proposer, takes_tokens, trunk
 from mlx_beam.engine.regulator import Regulator
 
 
@@ -62,21 +64,20 @@ class RollbackUnsupported(RuntimeError):
 
 
 class Speculator:
-    """What the engine hands the batch: the proposer, the depth, who may
+    """What the engine hands the batch: the proposer, the cap, who may
     speculate, and the counters `/health` reports."""
 
     def __init__(
         self,
         proposer: Proposer,
-        depth: int,
+        cap: int,
         eligible: Callable[[int, int], bool],
         coupling: Callable[[int], Any] = lambda uid: None,
     ):
+        # The regulator picks each cycle's depth for the draft head below it.
+        self.cap = cap
+        self.regulator = Regulator(cap)
         self.proposer = proposer
-        # The cap; the regulator picks the depth of each cycle below it.
-        self.depth = depth
-        self.cap = self.max_width = depth
-        self.regulator = Regulator(depth)
         # eligible(uid, tokens_this_cycle): no logits processor whose state
         # could change within the cycle.
         self.eligible = eligible
@@ -105,6 +106,30 @@ class Speculator:
         self.row_cycles = 0
         # Batch width -> the same counters for steps of that width.
         self.by_width: dict[int, dict] = {}
+
+    @property
+    def proposer(self) -> Proposer:
+        return self._proposer
+
+    @proposer.setter
+    def proposer(self, proposer: Proposer) -> None:
+        """What follows from the proposer, read again when it changes."""
+        self._proposer = proposer
+        kind = getattr(proposer, "kind", None)
+        # The part whose depth the regulator picks: a chain's head, none for
+        # a lookup alone, else the proposer itself.
+        self.regulator.applies_to = getattr(proposer, "regulated", kind)
+        # A part that drafts on its own depth (a lookup) is asked where the
+        # regulator picks depth 0 without a measured plain step.
+        self.free = bool(getattr(proposer, "free_depth", False))
+        # The widest block a cycle verifies and the warm-up checks.
+        self.max_width = max(self.cap, getattr(proposer, "depth", 0) or 0)
+        self.begin_takes_tokens = takes_tokens(proposer)
+
+    def source(self, uid: int) -> str | None:
+        """The kind that drafted the row's last proposal."""
+        of = getattr(self._proposer, "source_of", None)
+        return of(uid) if of is not None else getattr(self._proposer, "kind", None)
 
     def held_back(self, rows: int) -> str | None:
         """Why a batch of `rows` rows decodes plainly under this mode, or
@@ -150,7 +175,8 @@ class Speculator:
             # The regulator's last choice: a chosen cycle that did not run,
             # or a batch the mode holds back, leaves it.
             "depth": reg["depth_last"],
-            "max_depth": self.depth,
+            # The widest block, a lookup's copies included; the head's cap.
+            "max_depth": self.max_width,
             "cap": self.cap,
             "mode": self.mode,
             "exact": self.exact,
@@ -543,25 +569,31 @@ class SpeculativeGenerationBatch(GenerationBatch):
             return super().next()
         spec = self.speculator
         width = len(self.uids)
-        k, _ = spec.regulator.choose(width)
-        if k == 0:
+        k, plain = spec.regulator.choose(width)
+        if plain or (k == 0 and not spec.free):
             return self._plain(width)
         # A row whose processors could change state within the cycle is not
-        # asked; it commits its one token inside the block.
-        asked = [spec.eligible(uid, k + 1) for uid in self.uids]
+        # asked; it commits its one token inside the block. At depth 0 only
+        # a part on its own depth drafts, one token at least.
+        asked = [spec.eligible(uid, max(k, 1) + 1) for uid in self.uids]
         if not any(asked):
-            spec.regulator.skipped(width)
+            if k:
+                spec.regulator.skipped(width)
             return self._plain(width)
         tic = time.perf_counter()
         cycle = self._cycle(k, asked)
         if cycle is None:
-            spec.regulator.skipped(width)
+            if k:
+                spec.regulator.skipped(width)
             return self._plain(width)
-        responses, depth, accepted, rejected = cycle
+        responses, depth, accepted, rejected, sources = cycle
         # The block as it ran: the longest draft, not the depth asked for.
         spec.regulator.observe_cycle(
-            width, depth, accepted, time.perf_counter() - tic, rejected
+            width, depth, accepted, time.perf_counter() - tic, rejected, sources
         )
+        if k == 0:
+            # No plain step was taken, the park counts down all the same.
+            spec.regulator.tick(width)
         return responses
 
     def _arm(self) -> list[ArraysCache]:
@@ -699,8 +731,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def _cycle(self, k: int, asked: list[bool]):
         """One verify cycle over every row: (responses, the block's depth,
-        accepted and refused per row), or None when nobody drafted - then
-        no proposer saw its row's pair, and a plain step delivers it."""
+        accepted, refused and the drafting kind per row), or None when
+        nobody drafted - then no proposer saw its row's pair, and a plain
+        step delivers it."""
         spec = self.speculator
         uids = self.uids
         rows = range(len(uids))
@@ -721,11 +754,12 @@ class SpeculativeGenerationBatch(GenerationBatch):
         mx.eval(y, *[d for d in proposals if d is not None])
         y_l = y.tolist()
         drafts = [d.tolist() if d is not None and d.ndim else [] for d in proposals]
-        # The row was cleared for k drafts: a longer draft stays whole only
-        # where its processors hold still for all of it.
         drafts = [
-            d if len(d) <= k or spec.eligible(uid, 1 + len(d)) else d[:k]
+            self._cleared(uid, d, max(k, 1))
             for uid, d in zip(uids, drafts, strict=True)
+        ]
+        sources = [
+            spec.source(uid) if d else None for uid, d in zip(uids, drafts, strict=True)
         ]
         # A proposer may draft fewer than asked, or more: the block is as
         # deep as the longest draft.
@@ -733,7 +767,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         if depth == 0:
             return None
         if spec.mode == "positions":
-            return self._cycle_by_position(y_l[0], lp_y[0], drafts[0])
+            return (*self._cycle_by_position(y_l[0], lp_y[0], drafts[0]), sources)
         for i, uid in enumerate(uids):
             if not drafts[i]:
                 # An empty draft did not consume the pair (hidden, y).
@@ -796,7 +830,18 @@ class SpeculativeGenerationBatch(GenerationBatch):
         out = self._finish_cycle(
             responses, finishes, sampled, logprobs, hidden, accepted, drafts
         )
-        return out, depth, accepted, rejected
+        return out, depth, accepted, rejected, sources
+
+    def _cleared(self, uid: int, drafts: list[int], cleared: int) -> list[int]:
+        """A row's drafts as far as they may run: under an exact mode no
+        wider than the warm-up checked, and past the `cleared` drafts the
+        row was asked for only while its processors hold still - never cut
+        below them, the proposer has taken the row's token."""
+        spec = self.speculator
+        n = len(drafts) if spec.mode == "block" else min(len(drafts), spec.max_width)
+        while n > cleared and not spec.eligible(uid, 1 + n):
+            n -= 1
+        return drafts[:n]
 
     def _rollback(self, keep: list[int], total: int) -> None:
         """Take back what the block wrote past each row's `keep` tokens."""
