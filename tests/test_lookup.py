@@ -13,7 +13,14 @@ import pytest
 
 from mlx_beam.api.metrics import render
 from mlx_beam.cli import _head_digest, cache_identity
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core, regulator
+from mlx_beam.engine import (
+    Engine,
+    EngineDead,
+    GenerationRequest,
+    core,
+    regulator,
+    speculative,
+)
 from mlx_beam.engine.lookup import (
     GATE_BASE,
     GATE_LONG_MISSES,
@@ -535,6 +542,23 @@ def test_lookup_warm_up_runs_a_cycle_for_any_min_match(n):
     engine.warmup_tokens = [0] * (n + 1)
     with started(engine):
         assert engine.speculator.cycles >= 1 and lookup.drafted >= 1
+
+
+def test_the_start_takes_a_draft_back_at_two_rows_too(monkeypatch):
+    """The warm-up's copies all hold, at one row and at two: a recurrent
+    layer that takes back a row alone but not rows that keep different
+    counts is refused at start all the same."""
+    real = speculative.rollback_recurrent
+
+    def one_count_only(cache, keep, total):
+        if isinstance(keep, list):
+            raise speculative.RollbackUnsupported("rows with different counts")
+        return real(cache, keep, total)
+
+    monkeypatch.setattr(speculative, "rollback_recurrent", one_count_only)
+    engine = Engine(tiny_qwen35(), proposer=LookupProposer(3, 16), max_draft_tokens=3)
+    with pytest.raises(EngineDead, match="rows with different counts"):
+        engine.start()
 
 
 def test_a_lookup_that_never_drafts_fails_the_warm_up():
