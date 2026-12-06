@@ -39,10 +39,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   only at two rows, where its width check held too (a wider batch decodes
   plainly, with the reason in `/health`).
 - `/health.speculative.image_rows` says whether a row with an image may
-  draft, on a server whose text model takes image positions (the Qwen
-  vision families): `{"draft": true, "reason": null}` where image rows
-  draft as before, `false` with the reason for Qwen4 MoE. A text model
-  without image positions has no such field.
+  draft: `{"draft": true, "reason": null}` where image rows draft as
+  before, `false` with the reason for Qwen4 MoE. The field is there only
+  where an image row can be served: the text model takes `position_ids`
+  and its rope parameters name the interleaved MRoPE section it rotates
+  them by (the text models of the Qwen vision checkpoints). A Qwen3 text
+  model without that section has no such field, as any other model.
 - Qwen4 MoE checkpoints (`model_type` `qwen4_moe`, for example
   Qwen4-35B-A3B and its MLX conversions) are served, text and, with
   `mlx-beam[vision]`, images.

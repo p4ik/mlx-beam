@@ -68,6 +68,19 @@ def mrope_layout(model) -> bool | None:
     return getattr(inner, "mrope", None)
 
 
+def rotates_by_positions(model) -> bool:
+    """Whether a layer of the trunk holds the interleaved MRoPE selector
+    that explicit positions rotate by (`models/mrope.py`): without one no
+    image row can be served, whatever the signature takes."""
+    try:
+        inner, _, _ = trunk(model)
+    except ValueError:
+        return False
+    return any(
+        getattr(m, "_mrope_selector", None) is not None for m in inner.modules()
+    )
+
+
 def positions_before(model) -> int:
     """How many tokens ahead of a call the trunk reads the positions of
     (`positions_before` on the trunk; 0 for a trunk without it)."""

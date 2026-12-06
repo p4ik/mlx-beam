@@ -42,6 +42,7 @@ from mlx_beam.engine.priming import (
     PrimingPromptBatch,
     image_capabilities,
     positions_before,
+    rotates_by_positions,
 )
 from mlx_beam.engine.proposer import check_head, trunk
 from mlx_beam.engine.request import (
@@ -222,6 +223,10 @@ class Engine:
         # frontend the model cannot serve is a 400, not a dead worker.
         self.image_capabilities = image_capabilities(model)
         self._positions_before = positions_before(model)
+        # Image rows exist only where the trunk has the layout to rotate them.
+        self._image_rows = (
+            self.image_capabilities["position_ids"] and rotates_by_positions(model)
+        )
         self.speculator: Speculator | None = None
         if proposer is not None:
             if max_draft_tokens < 1:
@@ -607,8 +612,8 @@ class Engine:
     def _speculative_health(self) -> dict:
         out = dict(self.speculator.describe())
         # Whether a row with image positions may draft; only a trunk that
-        # takes such positions has rows the rule decides on.
-        if self.image_capabilities["position_ids"]:
+        # can rotate by such positions has rows the rule decides on.
+        if self._image_rows:
             out["image_rows"] = (
                 {"draft": False, "reason": IMAGE_ROWS_PLAIN}
                 if self._positions_before
