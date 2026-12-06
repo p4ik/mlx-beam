@@ -365,6 +365,59 @@ def test_length_limit_inside_a_block():
     assert [e.token for e in events] == truth and events[-1].finish_reason == "length"
 
 
+@pytest.mark.parametrize("right", [3, 0])
+@pytest.mark.parametrize("limit", ["stop", "length"])
+def test_a_row_its_limit_ends_counts_the_drafts_it_committed(limit, right):
+    """A row that ends on its stop or length limit inside a block, with
+    drafts after that token, right ones or wrong ones: health and the
+    regulator count the drafts the row committed, and the position after
+    its last token gets no verdict - the row never got there."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11]
+    script = plain_transcript(model, prompt, 32)
+    # Depth 3 and every draft right: a cycle starts on every fourth token,
+    # and one that ends there leaves three right drafts behind. Every draft
+    # wrong: a cycle starts on every token.
+    every = 4 if right else 1
+    if limit == "stop":
+        end = next(s for s in range(every, 24, every) if script[s] not in script[:s])
+        request = GenerationRequest(
+            prompt, max_tokens=32, stop_sequences=[[script[end]]]
+        )
+    else:
+        end = 2 * every
+        request = GenerationRequest(prompt, max_tokens=end + 1)
+    oracle = OracleProposer(lambda call: right)
+    engine = run_speculative(model, oracle)
+    observed = []
+    with engine:
+        regulator = engine.speculator.regulator
+        regulator.fixed = 3
+        observe = regulator.observe_cycle
+
+        def spy(width, k, accepted, seconds, rejected):
+            observed.append((list(accepted), list(rejected)))
+            observe(width, k, accepted, seconds, rejected)
+
+        regulator.observe_cycle = spy
+        before = engine.speculator.describe()
+        oracle.start(script)
+        events = list(engine.submit(request))
+        after = engine.speculator.describe()
+    tokens = tokens_of(events)
+    assert tokens == script[: end + 1] and events[-1].finish_reason == limit
+    cycles = after["cycles"] - before["cycles"]
+    accepted = after["accepted"] - before["accepted"]
+    # Every token came out of a cycle: the one it started on and the drafts
+    # it committed.
+    assert len(observed) == cycles > 0
+    assert accepted == len(tokens) - cycles
+    assert sum(1 + m for row, _ in observed for m in row) == len(tokens)
+    saved = after["regulator"]["tokens_saved"] - before["regulator"]["tokens_saved"]
+    assert saved == accepted
+    assert observed[-1][1] == [False]
+
+
 def two_rows(n=16, **kw):
     a, b = [3, 7, 11, 13], [5, 9, 13, 17]
     return a, b, [GenerationRequest(p, max_tokens=n, **kw) for p in (a, b)]
