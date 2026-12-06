@@ -907,11 +907,12 @@ def serve(args) -> int:
     if args.stream_ngram_table:
         import mlx.core as mx
 
+        from mlx_beam.engine.records import ReadError
         from mlx_beam.qwen4 import ngram
 
         try:
             streamed["ngram_table"] = ngram.stream_tables(model, model_path)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, ReadError) as e:
             log.error("--stream-ngram-table: %s", e)
             return 3
         mx.eval(model.parameters())

@@ -31,7 +31,7 @@ from mlx_beam.engine.records import (
 )
 
 ROW_SHARDS = "row shards"
-PER_HEAD = "per head"
+PER_HEAD = "head tables"
 
 # Scales and biases as stored: the dtype the bytes are read as, and the
 # MLX dtype they are reinterpreted to (bfloat16 never passes float32).

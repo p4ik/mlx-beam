@@ -5,6 +5,7 @@ engine decodes, reports the reads, fails on a read error and closes the
 files."""
 
 import copy
+import errno
 import json
 import os
 import re
@@ -376,7 +377,9 @@ class Past(Exception):
     """The start went on beyond the load."""
 
 
-def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
+def served_checkpoint(folder):
+    """A checkpoint the server starts on: the tiny model with a vocabulary
+    in the family's files."""
     from tests import qwen4_stub as stub
     from tests.test_qwen4_serving import END_OF_TEXT, IM_END, TOKENS, write_format_files
 
@@ -384,8 +387,11 @@ def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
     config["eos_token_id"] = [IM_END, END_OF_TEXT]
     config["text_config"]["vocab_size"] = len(TOKENS) + stub.CONTROL_SLOTS
     config["text_config"]["eos_token_id"] = IM_END
-    folder = write_format_files(tmp_path / "ck")
-    write_checkpoint(folder, ngram.ROW_SHARDS, config)
+    return write_checkpoint(write_format_files(folder), ngram.ROW_SHARDS, config)
+
+
+def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
+    folder = served_checkpoint(tmp_path / "ck")
     started = {}
 
     def past(model, *a, **k):
@@ -402,6 +408,24 @@ def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
     with pytest.raises(Past):
         cli.main(argv)
     assert type(started["model"].model.layers[1].ple.ple_embedding) is NGramEmbedding
+
+
+def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
+    """The table's scale is read when the table is swapped in; a failed read
+    is the start's error, not a traceback."""
+    folder = served_checkpoint(tmp_path / "ck")
+
+    def failing(fd, buffers, offset):
+        raise OSError(errno.EIO, "Input/output error")
+
+    def past(*a, **k):
+        raise Past
+
+    monkeypatch.setattr(os, "preadv", failing)
+    monkeypatch.setattr(modalities, "load_frontend", past)
+    argv = ["serve", "--model", str(folder), "--port", free_port()]
+    assert cli.main([*argv, "--stream-ngram-table"]) == 3
+    assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
 
 
 def test_the_flag_on_a_model_without_the_table_stops_the_start(
