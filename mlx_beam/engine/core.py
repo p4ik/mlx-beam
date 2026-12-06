@@ -41,6 +41,7 @@ from mlx_beam.engine.prefix import (
 from mlx_beam.engine.priming import (
     PrimingPromptBatch,
     image_capabilities,
+    mrope_layout,
     positions_before,
     rotates_by_positions,
 )
@@ -523,9 +524,13 @@ class Engine:
             request.positions is not None
             and not self.image_capabilities["position_ids"]
         ):
+            why = (
+                "this model's rope parameters name no interleaved MRoPE section"
+                if mrope_layout(self.model) is False
+                else "this model takes no position ids"
+            )
             raise InvalidRequest(
-                "this model takes no position ids; the frontend's multimodal "
-                "positions cannot be applied"
+                f"{why}; the frontend's multimodal positions cannot be applied"
             )
         if request.positions is not None and self._positions_before:
             # The decode reads the key blocks of the prompt's last tokens at
