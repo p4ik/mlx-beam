@@ -76,6 +76,12 @@ logger = logging.getLogger(__name__)
 STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
 
+# An image row of a trunk that reads positions ahead of a call (Qwen4's key
+# blocks) decodes without drafts until a head's positions for it are proven.
+IMAGE_ROWS_PLAIN = (
+    "a draft head's positions for an image row of this model are not proven"
+)
+
 
 class EngineDead(RuntimeError):
     """The worker thread has ended; the engine answers nothing any more."""
@@ -593,8 +599,16 @@ class Engine:
         skipped over. A row that may not commits one token of the block."""
         if uid not in self._spec_coupling:
             return False
+        if self._positions_before and uid in self._positions:
+            return False  # see IMAGE_ROWS_PLAIN
         thinking = self._budgets.get(uid)
         return thinking is None or thinking.stable_for(tokens)
+
+    def _image_rows(self) -> dict:
+        """Whether a row with image positions may draft, and why not."""
+        if self._positions_before:
+            return {"draft": False, "reason": IMAGE_ROWS_PLAIN}
+        return {"draft": True, "reason": None}
 
     def _death_message(self) -> str:
         if self._error is not None:
@@ -668,7 +682,9 @@ class Engine:
             "sampling": self._samplers.describe(),
             # None: no proposer configured, every row decodes plainly.
             "speculative": (
-                self.speculator.describe() if self.speculator is not None else None
+                {**self.speculator.describe(), "image_rows": self._image_rows()}
+                if self.speculator is not None
+                else None
             ),
             # None: every weight is in memory.
             "streamed": (
