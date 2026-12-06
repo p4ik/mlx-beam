@@ -589,6 +589,32 @@ def test_a_draft_longer_than_k_widens_the_block():
     assert len(spec["regulator"]["acceptance_by_position"]) == 3
 
 
+def test_a_draft_longer_than_asked_is_cut_where_a_budget_could_arm():
+    """The row was cleared for the depth asked, not for a longer draft: one
+    that reaches past the point where its budget could arm is cut to the
+    depth asked, and the forced close comes where the plain run has it."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    request = budget_that_arms(model, prompt, n)
+    with Engine(model) as plain:
+        truth = list(plain.submit(request))
+    assert any(e.forced for e in truth)
+    # What the model writes with no budget: every draft holds until the close.
+    proposer = UncappedDraftProposer(plain_transcript(model, prompt, n)[1:9])
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        out = list(engine.submit(request))
+        spec = engine.speculator.describe()
+    assert spec["cycles"] > before["cycles"]
+    assert _flags(out) == _flags(truth)
+    # The first cycle verified three of the eight drafts.
+    assert (spec["drafted"] - before["drafted"]) % 8 == 3
+
+
 @pytest.mark.parametrize("settings", [{}, {"prompt_concurrency": 1}])
 def test_warm_up_runs_a_two_row_cycle_then_resets(settings):
     """A batch can form (also where prompts prefill one at a time): the
