@@ -133,6 +133,16 @@ NORM_KEYS = (
 )
 
 
+class _BoundTrunk(functools.partial):
+    """The trunk with a keyword bound; its attributes read the model's."""
+
+    def __getattr__(self, name: str):
+        # Dunders stay the partial's own: inspect reads them for the signature.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.func, name)
+
+
 def trunk(model: Any) -> tuple[Any, Any, Any]:
     """(inner model returning the post-norm hidden state, lm_head callable,
     embedding) of a checkpoint, wherever its class keeps the text model
@@ -147,7 +157,7 @@ def trunk(model: Any) -> tuple[Any, Any, Any]:
     def head(streams):
         return project(mixer(streams))
 
-    return functools.partial(inner, streams=True), head, embed
+    return _BoundTrunk(inner, streams=True), head, embed
 
 
 def projection(model: Any) -> Callable[[mx.array], mx.array]:
