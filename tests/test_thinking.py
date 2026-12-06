@@ -10,7 +10,14 @@ from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, route_label
 from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest, ReasoningLimits
-from mlx_beam.engine.thinking import ThinkingBudget, budget
+from mlx_beam.engine.thinking import (
+    ThinkingBudget,
+    budget,
+    close_tail,
+    entry_cost,
+    min_block,
+    outside_budget,
+)
 from tests.stub_tokenizer import (
     ASST,
     CHANNEL_CLOSE,
@@ -654,6 +661,28 @@ def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
         # eight tokens close it.
         assert served(None, reserve=5) is not None
         assert served(None, reserve=6) is None
+
+
+def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
+    """An opener the budget does not count (Muse's ` to`) and the close's
+    tail are neither reasoning nor answer: the engine cuts the budget by
+    both, as the API does - by the tail alone where the opener counts or
+    the prompt holds it."""
+    assert outside_budget(MUSE) == len(MUSE.start) + close_tail(MUSE) == 5
+    assert outside_budget(replace(MUSE, seeded=True)) == close_tail(MUSE)
+    for limits in (LIMITS, CHANNEL):
+        assert outside_budget(limits) == close_tail(limits)
+    with Engine(tiny_hybrid()) as engine:
+
+        def cap(limits):
+            request = GenerationRequest(
+                [3, 7, 11], max_tokens=100, reasoning=limits, min_response_tokens=60
+            )
+            return engine.admit(request)[1]
+
+        assert cap(MUSE) == 100 - 60 - 5
+        assert cap(replace(MUSE, seeded=True)) == 100 - 60 - 4
+        assert cap(LIMITS) == 100 - 60 - close_tail(LIMITS)
 
 
 def test_flags_are_right_without_a_budget():
@@ -1528,7 +1557,9 @@ def test_small_budgets_at_the_frame(head, limit, counted, free):
 def test_entry_per_family():
     """What a block costs before its first free token: the opener alone
     for <think>, XTML and the channel; opener, label and label end for
-    Harmony; the shortest head and its end for Muse, the opener not."""
+    Harmony; the shortest head and its end for Muse, the opener not. The
+    smallest budget that admits a block adds a free token and the counted
+    part of the close - the bound the tracker judges a block by."""
     think = ReasoningLimits(start=(START,), end=(END,), close=(NL, END, NL2))
     xtml = ReasoningLimits(start=(44, 45, 46), end=(END,), close=(NL, END, NL2))
     harmony = ReasoningLimits(
@@ -1538,11 +1569,18 @@ def test_entry_per_family():
         labels=((40,),),
         label_end=(42,),
     )
-    assert ThinkingBudget(think)._entry == 1
-    assert ThinkingBudget(xtml)._entry == 1
-    assert ThinkingBudget(CHANNEL)._entry == 1
-    assert ThinkingBudget(harmony)._entry == 3
-    assert ThinkingBudget(MUSE)._entry == 2
+    costs = [
+        (think, 1, 3),
+        (xtml, 1, 3),
+        (CHANNEL, 1, 3),
+        (harmony, 3, 4),
+        (MUSE, 2, 3),
+    ]
+    for limits, entry, smallest in costs:
+        assert entry_cost(limits) == entry
+        assert min_block(limits) == smallest
+        assert ThinkingBudget(replace(limits, max_tokens=smallest - 1))._no_room()
+        assert not ThinkingBudget(replace(limits, max_tokens=smallest))._no_room()
 
 
 def test_the_head_counts_like_the_assembler():

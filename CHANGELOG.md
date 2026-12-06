@@ -273,6 +273,31 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   position. Only the drafts a request commits count as accepted now, and
   the regulator takes no verdict on the position after its last token; a
   draft verified after a request's end still counts as drafted.
+- Muse at a reasoning budget that holds no block wrote its reasoning as
+  the answer (since 0.1.0a12): the budget closed the head at once and set
+  the model at the answer's opener, where this family keeps reasoning.
+  The smallest block takes 3 tokens; a budget below that came from a
+  bound of 0, 1 or 2 in the request, from such a server default, or from
+  the answer's reserve when it left the request's limit no room. Such a
+  request is now refused with a 400, as `enable_thinking: false` is on
+  this family; a server default of 1 or 2, which no switch lifts, is
+  refused at start unless the template opens the block itself. The error
+  names every cause and a change for each, under the name the surface
+  reads first (`max_completion_tokens`, and `max_reasoning_tokens` on
+  chat and Responses); a request with the changes made is served. When
+  the context is what leaves no room, also a context too short for the
+  reserve alone, its code is `context_length_exceeded`; a server context
+  in which no prompt leaves that room is named with the server's
+  `--max-context` and `--min-response-tokens`. The refusal of thinking
+  off names the same bound, at 3 or more. On a server with
+  `--min-response-tokens 512`, a request to Muse that sets no
+  `min_response_tokens` of its own needs a limit of at least 520.
+- Muse's answer could get one token less than its reserve (since
+  0.1.0a12): the opener ` to` of a reasoning block counts as neither
+  reasoning nor answer and was not set aside, so under a reserve, a
+  budget the reserve set was one token too large. The reserve now begins
+  after the opener and the close's tail, in the request's check and the
+  engine's admission alike.
 
 ## [0.1.0a12] - 2026-11-05
 

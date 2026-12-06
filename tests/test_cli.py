@@ -442,6 +442,42 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
         assert exc.value.code == 2
 
 
+def test_a_default_budget_without_room_for_a_block_stops_the_start(
+    tmp_path, monkeypatch, caplog
+):
+    """After the load, serve checks the default budget against the model:
+    on Muse 2 is exit 3 with the reason in the log, 0 and 3 go on."""
+    import socket
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+    from mlx_beam import modalities
+    from tests.test_families import MUSE
+
+    class Past(Exception):
+        """The start went on beyond the checks of the request defaults."""
+
+    def past(*a, **k):
+        raise Past
+
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    monkeypatch.setattr(utils, "load", lambda *a, **k: (None, MUSE))
+    monkeypatch.setattr(modalities, "load_frontend", past)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+
+    def start(budget):
+        argv = ["serve", "--model", str(tmp_path), "--port", port]
+        try:
+            return main([*argv, "--max-reasoning-tokens", budget])
+        except Past:
+            return "past"
+
+    assert start("2") == 3
+    assert "request defaults: max_reasoning_tokens from flag is 2" in caplog.text
+    assert start("0") == "past" and start("3") == "past"
+
+
 def test_a_flag_beats_the_kv_config_file(tmp_path):
     """The help text says so: --kv-bits and --kv-group-size win over what
     the checkpoint's kv_config carries; only an unset flag takes the file's."""

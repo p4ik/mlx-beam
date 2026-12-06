@@ -114,8 +114,16 @@ def close_counted(limits: ReasoningLimits) -> int:
 
 def close_tail(limits: ReasoningLimits) -> int:
     """Tokens the forced close spends after the block: the marker's last
-    token and what follows it. The answer's reserve begins after them."""
+    token and what follows it."""
     return len(limits.close) - close_counted(limits)
+
+
+def outside_budget(limits: ReasoningLimits) -> int:
+    """Tokens a block spends that are neither reasoning nor answer: an
+    opener the budget does not count, unless the prompt holds it, and the
+    close's tail. The answer's reserve begins after them."""
+    opener = 0 if limits.opener_counted or limits.seeded else len(limits.start)
+    return opener + close_tail(limits)
 
 
 def close_cost(limits: ReasoningLimits) -> int:
@@ -123,6 +131,25 @@ def close_cost(limits: ReasoningLimits) -> int:
     close, and before it the label's end when the prompt stops in the head."""
     head_end = len(limits.label_end) if limits.head is not None else 0
     return head_end + len(limits.close)
+
+
+def entry_cost(limits: ReasoningLimits) -> int:
+    """What a block costs before its first free token: the opener when it
+    counts, and for a labelled family the shortest head with its end -
+    Harmony's header is three counted tokens, Muse's two, the channel's one."""
+    cost = 1 if limits.opener_counted else 0
+    if limits.labels:
+        return cost + len(limits.labels[0]) + len(limits.label_end)
+    if limits.label_end:
+        return cost + 1 + len(limits.label_end)
+    return cost
+
+
+def min_block(limits: ReasoningLimits) -> int:
+    """The smallest budget that admits a block with the canonical head:
+    entry, one free token, the counted part of the close. A longer form of
+    the head (Muse's `=` `self`) leaves no free token at this budget."""
+    return entry_cost(limits) + 1 + close_counted(limits)
 
 
 def _means_reasoning(limits: ReasoningLimits, label: tuple[int, ...]) -> bool:
@@ -249,10 +276,8 @@ class ThinkingBudget:
         self._tool_guard = -1
         self._called = None
         self._close_counted = close_counted(limits)
-        # What a block costs before its first free token: the opener when
-        # it counts, and for a labelled family the shortest head with its
-        # end - Harmony's header is three counted tokens, Muse's two, the
-        # channel's one (observe books them together).
+        self._min_block = min_block(limits)
+        # The opener's share of a head; observe books opener and head together.
         self._opener_cost = 1 if limits.opener_counted else 0
         if limits.seeded and limits.head is not None and limits.label_end:
             # The prompt ends inside a head: read on from there, as the
@@ -263,11 +288,6 @@ class ThinkingBudget:
                 self._label_end.feed(token)
             self._head_paid = self._opener_cost + len(limits.head)
             self._seeded_head = True
-        self._entry = self._opener_cost
-        if limits.labels:
-            self._entry += len(limits.labels[0]) + len(limits.label_end)
-        elif limits.label_end:
-            self._entry += 1 + len(limits.label_end)
         self._one_hot: dict[int, mx.array] = {}
         # What the mask cuts to keep a block from forming: the opener's last
         # token - or, for a family whose opener is shared by every channel
@@ -525,10 +545,7 @@ class ThinkingBudget:
         """Another block - its entry (opener, label and label end), a free
         token and the counted part of the close - does not fit what is left."""
         limit = self.limits.max_tokens
-        return (
-            limit is not None
-            and limit - self.reasoning_tokens < self._entry + 1 + self._close_counted
-        )
+        return limit is not None and limit - self.reasoning_tokens < self._min_block
 
     def _overflows(self, cost: int) -> bool:
         """A head of `cost` counted tokens and the close's counted part
