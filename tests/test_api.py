@@ -701,6 +701,73 @@ def test_a_stray_end_marker_after_a_call_is_shown_when_the_opener_was():
     assert asm.pending_events[6] == (evs[6], True)
 
 
+@pytest.mark.parametrize(
+    "ids, content",
+    [
+        (
+            [CHANNEL_OPEN, LABEL, NEWLINE, 10, TOOL_START, 20, TOOL_END, 11]
+            + [CHANNEL_CLOSE, 12],
+            "<|channel>thought\nw10 w11 <channel|>w12 ",
+        ),
+        (
+            [CHANNEL_OPEN, LABEL, TOOL_START, 20, TOOL_END, 11, CHANNEL_CLOSE, 12],
+            "<|channel>thoughtw11 <channel|>w12 ",
+        ),
+    ],
+)
+def test_a_channels_end_marker_after_a_call_is_shown_when_the_opener_was(
+    ids, content
+):
+    """The channel's opener goes out with its label: the end marker the
+    model writes after a call that ended the block balances it too."""
+    tok = ChannelStubTokenizer()
+    asm = TextAssembler(
+        tok, prompt_tokens=[6, 1, 7], tools=[{"type": "function"}], route_thinking=False
+    )
+    evs = tracked_events(limits_for(tok, [6, 1, 7], tools=True), ids)
+    deltas = [asm.feed(e) for e in evs]
+    assert [c["function"]["name"] for d in deltas for c in d.tool_calls] == ["w20"]
+    assert "".join(d.content for d in deltas) == content
+    end = ids.index(CHANNEL_CLOSE)
+    assert asm.pending_events[end] == (evs[end], True)
+
+
+@pytest.mark.parametrize(
+    "tok, prompt, ids, content",
+    [
+        (StubTokenizer, [THINK_START], [11, 21, 22], "w11 "),
+        (ChannelStubTokenizer, [CHANNEL_OPEN], [11, 21, 22], "w11 "),
+        (
+            ChannelStubTokenizer,
+            [CHANNEL_OPEN, LABEL],
+            [CHANNEL_OPEN, LABEL, NEWLINE, 10, CHANNEL_CLOSE, 12],
+            "<|channel>thought\nw10 <channel|>w12 ",
+        ),
+    ],
+)
+def test_a_block_the_prompt_opened_and_a_call_ended_at_once_stays_unshown(
+    tok, prompt, ids, content
+):
+    """Reasoning not routed apart: the opener the prompt wrote goes out
+    with the block's first text. A call as the first token leaves no block
+    to show - the opener does not come out at a stop word or a later block."""
+    tok = tok()
+    prompt = [6, 1, 7] + prompt
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        tools=[{"type": "function"}],
+        route_thinking=False,
+        stop_words=["w21"],
+    )
+    ids = [TOOL_START, 20, TOOL_END] + ids
+    evs = tracked_events(limits_for(tok, prompt, tools=True), ids)
+    deltas = [asm.feed(e) for e in evs]
+    assert [c["function"]["name"] for d in deltas for c in d.tool_calls] == ["w20"]
+    assert "".join(d.content for d in deltas) == content
+    assert not any(d.reasoning for d in deltas)
+
+
 class _BracketThinkTokenizer(StubTokenizer):
     """A marker pair that does not begin with `<`."""
 

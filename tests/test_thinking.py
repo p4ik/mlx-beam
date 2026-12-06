@@ -574,6 +574,30 @@ def test_a_tool_call_in_place_of_a_channels_label_is_a_call(budget):
     assert not any(d.reasoning for d in deltas)
 
 
+@pytest.mark.parametrize("route", [True, False])
+def test_what_stood_in_a_channels_label_before_a_call_is_the_labels(route):
+    """A label and a `<` the automaton held back, then the tool opener:
+    both are the label's - no text with the reasoning routed apart, shown
+    behind the opener without."""
+    tok = ChannelStubTokenizer()
+    tok._words[30] = "<"
+    ids = [CHANNEL_OPEN, LABEL, 30, TOOL_START, 20, TOOL_END, 11, 12]
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=[6, 1, 7],
+        tools=[{"type": "function"}],
+        route_thinking=route,
+    )
+    evs = tracked_events(limits_for(tok, [6, 1, 7], tools=True), ids)
+    deltas = [asm.feed(e) for e in evs]
+    assert [c["function"]["name"] for d in deltas for c in d.tool_calls] == ["w20"]
+    content = "w11 w12 " if route else "<|channel>thought<w11 w12 "
+    assert "".join(d.content for d in deltas) == content
+    assert not any(d.reasoning for d in deltas)
+    # Logprobs follow the text: the label's tokens are content only then.
+    assert asm.pending_events[:3] == [(e, not route) for e in evs[:3]]
+
+
 def test_the_limits_carry_the_tool_opener_only_with_tools_on():
     """The condition under which the automaton has the transition from a
     block into a call: tools on offer, a tool marker of the family's own."""
@@ -603,11 +627,11 @@ def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
             label_end=(label_end,),
         )
 
-        def served(head, reserve=6):
+        def served(head, reserve=6, max_tokens=8, budget=None):
             request = GenerationRequest(
                 [3, 7, 11],
-                max_tokens=8,
-                reasoning=replace(limits, head=head),
+                max_tokens=max_tokens,
+                reasoning=replace(limits, head=head, max_tokens=budget),
                 min_response_tokens=reserve,
             )
             try:
@@ -622,6 +646,14 @@ def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
         # close (four tokens of eight): the reserve is kept after both.
         assert served((thought,), reserve=4) is not None
         assert served((thought,), reserve=5) is None
+        # No reserve, a budget the head's end and the close overrun, and a
+        # limit below the four tokens they take: the close cannot finish.
+        assert served((thought,), reserve=0, max_tokens=3, budget=2) is None
+        assert served((thought,), reserve=0, max_tokens=4, budget=2) is not None
+        # A block open past its head has no label's end to pay: three of
+        # eight tokens close it.
+        assert served(None, reserve=5) is not None
+        assert served(None, reserve=6) is None
 
 
 def test_flags_are_right_without_a_budget():
