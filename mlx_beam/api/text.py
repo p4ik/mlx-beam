@@ -481,11 +481,13 @@ class _Part:
 class _Unit:
     """One step of the automaton: text, then at most one marker or a stop
     match. `parts` are what the step releases (None: no stop match runs,
-    `_book` decides), `dropped` what a match cut."""
+    `_book` decides), `dropped` what a match cut, `cut` a marker it cut
+    inside."""
 
     segment: str
     parts: list[_Part] | None = None
     dropped: list[_Part] = field(default_factory=list)
+    cut: _Part | None = None
 
 
 class TextAssembler:
@@ -658,6 +660,12 @@ class TextAssembler:
         of the step and the text kept before a block's opener (`_hide`)."""
         delta = TextDelta()
         segment = unit.segment
+        cut = unit.cut
+        if cut is not None and self._shows(cut.stand_in):
+            # The client sees this marker as text: what the stop string
+            # left of it is text too.
+            segment = segment[:-1] + cut.text[: cut.out] + STOPPED
+            unit.parts.append(cut)
         clean, before, after, markers, current = self._step(segment)
         if event.finish_reason == "stop":
             if last and current is not None:
@@ -1062,6 +1070,9 @@ class TextAssembler:
             last = units[-1]
             if state is None:
                 last.segment += STOPPED
+                first = self._unreleased[0] if self._unreleased else None
+                if first is not None and first.stand_in and first.out:
+                    last.cut = first
             # What a match cut, and tokens whose bytes never formed text.
             last.dropped = [*self._unreleased, _Part("", None, self._waiting)]
             self._unreleased, self._waiting = [], []
@@ -1103,6 +1114,17 @@ class TextAssembler:
         for e in part.owners:
             # The stop token is never content (`_book`).
             self.pending_events.append((e, part.shown and e.finish_reason != "stop"))
+
+    def _shows(self, stand_in: str) -> bool:
+        """Whether a marker reaches the client as text where the automaton
+        stands: no transition here, or one the raw endpoint or an unrouted
+        block gives back (`_markers_shown`)."""
+        if self._raw:
+            return True
+        _, pieces, current = TextStateMachine.step_pieces(self._state, stand_in)
+        if all(kind == "text" for _, kind, _ in pieces):
+            return True
+        return self._markers_shown([self._marker_text[stand_in]], current)
 
     def _spelled(self, text: str) -> str:
         """`text` with each stand-in as the marker's own text."""
