@@ -377,6 +377,10 @@ def test_two_rows_speculate_together_and_match_plain():
     assert spec["cycles"] > cycles
     assert (oa, ob) == (ta, tb) and not oracle.diverged
     assert spec["by_width"][2]["cycles"] > 1  # more than the warm-up's
+    # Tokens per cycle count per row: a block over two rows is two of them.
+    row_cycles = sum(w * c["cycles"] for w, c in spec["by_width"].items())
+    assert spec["tokens_per_cycle"] == round(1 + spec["accepted"] / row_cycles, 2)
+    assert 1 < spec["tokens_per_cycle"] <= 1 + spec["max_depth"]
 
 
 def entry_of(engine, prompt, out):
