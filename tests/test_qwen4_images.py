@@ -18,9 +18,12 @@ from mlx_beam._vendor.mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
 from mlx_beam.engine import Engine, GenerationRequest
 from mlx_beam.engine.core import InvalidRequest
 from mlx_beam.engine.priming import image_capabilities, positions_before
+from mlx_beam.engine.proposer import trunk
 from mlx_beam.engine.request import ImageSpan
+from tests import test_mrope as mrope
 from tests.test_qwen4_moe import MOE
-from tests.test_speculative import FixedDraftProposer
+from tests.test_speculative import FixedDraftProposer, tiny_qwen35
+from tests.test_vendor_optiq_kv import tiny_llama
 
 # Eight rotary frequencies: time, height, width in turn.
 CONFIG = copy.deepcopy(MOE)
@@ -464,6 +467,48 @@ def test_an_image_row_decodes_plainly_beside_a_proposer_a_text_row_drafts():
     assert after_text["cycles"] > after_image["cycles"]
     assert health["image_rows"]["draft"] is False
     assert "not proven" in health["image_rows"]["reason"]
+
+
+def test_an_image_row_of_a_trunk_that_reads_no_positions_ahead_drafts():
+    """The rule is this trunk's: an image row of another positioned trunk
+    (Qwen3.5) cycles, and its health says it may draft."""
+    model = tiny_qwen35()
+    assert image_capabilities(model)["position_ids"] and not positions_before(model)
+    _, _, embed = trunk(model)
+    s = ImageSpan(2, 6, embed(mx.array(mrope.TOKENS[2:6])), "cd" * 32)
+    want, _ = mrope._reference_greedy(model, mrope.TOKENS, mrope.POSITIONS, 6)
+    engine = Engine(
+        model,
+        proposer=FixedDraftProposer(want[1:4]),
+        max_draft_tokens=3,
+        exact_verify="positions",
+    )
+    engine.speculator.regulator.fixed = 3
+    with engine:
+        before = engine.speculator.describe()
+        image = engine.submit(
+            GenerationRequest(
+                mrope.TOKENS,
+                max_tokens=6,
+                spans=(s,),
+                positions=mx.array(mrope.POSITIONS),
+                rope_delta=mrope.DELTA,
+            )
+        )
+        got = [e.token for e in image]
+        after = engine.speculator.describe()
+        health = engine.health()["speculative"]
+    assert got == want
+    assert after["cycles"] > before["cycles"]
+    assert health["image_rows"] == {"draft": True, "reason": None}
+
+
+def test_a_trunk_that_takes_no_image_positions_has_no_image_rows_field():
+    with Engine(
+        tiny_llama(), proposer=FixedDraftProposer([1, 2, 3]), max_draft_tokens=3
+    ) as engine:
+        health = engine.health()["speculative"]
+    assert health is not None and "image_rows" not in health
 
 
 def test_an_image_too_near_the_prompt_end_is_refused():
