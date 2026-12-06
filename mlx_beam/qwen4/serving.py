@@ -219,6 +219,8 @@ def decode_value(raw: str, schema=None):
         return raw
     try:
         value = json.loads(raw)
+        # The arguments go out as JSON, which has no NaN or Infinity.
+        json.dumps(value, allow_nan=False)
     except ValueError:
         return raw
     if kind is None:

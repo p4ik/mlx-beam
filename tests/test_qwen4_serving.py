@@ -1172,6 +1172,9 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
         ('"x"', None, "x"),
         ("x", None, "x"),
         ("007", {"type": "str"}, "007"),
+        ("NaN", {"type": "number"}, "NaN"),
+        ("[1e999]", {"type": "array"}, "[1e999]"),
+        ("Infinity", None, "Infinity"),
     ],
 )
 def test_the_schema_forms_a_value_is_typed_by(raw, schema, value):
