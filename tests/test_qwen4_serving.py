@@ -26,7 +26,7 @@ from mlx_beam.api.reasoning import (
     is_effort_rejection,
     renderer_reasoning_keys,
 )
-from mlx_beam.api.text import TextAssembler
+from mlx_beam.api.text import TextAssembler, stop_sequence_ids
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.qwen4 import chat as chat_format
@@ -218,7 +218,9 @@ def test_the_wrapper_carries_what_no_template_names(tok):
     assert (tok.think_start_tokens, tok.think_end_tokens) == ((THINK,), (THINK_END,))
     # A forced close is the end marker alone: the format has no line break.
     assert tok.think_close_tokens == (THINK_END,)
-    assert tok.has_tool_calling and tok.tool_parser_type == "qwen3_coder"
+    # The family's own parser reads the calls, not the vendored qwen3_coder.
+    assert tok.has_tool_calling and tok.tool_parser_type == "qwen4"
+    assert tok.tool_parser is serving.parse_tool_call
     assert tok.tool_call_start_tokens == (CONTROL["<tool_call>"],)
     assert tok.tool_call_end_tokens == (CONTROL["</tool_call>"],)
     assert tok.eos_token_ids == {IM_END, END_OF_TEXT}
@@ -1095,9 +1097,221 @@ def test_the_budget_and_the_text_end_the_block_at_the_same_token(tok):
         bool(d.reasoning) and not d.content for _, d in released
     ]
     assert sum(e.reasoning_counted for e in events) == len(inside)
-    assert assembler.reasoning_tokens == len(inside)
     assert "".join(d.reasoning for d in deltas) == THOUGHT
     assert "".join(d.content for d in deltas) == REPLY
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_logprobs_cover_the_content_where_markers_are_spelled_out(tok, stream):
+    ids = [*plain(tok, THOUGHT), THINK_END, *plain(tok, SHOWN_CALL + REPLY)]
+    events = [TokenEvent(t, -0.1) for t in ids] + [TokenEvent(IM_END, -0.1, "stop")]
+    body = {"messages": USER, "tools": TOOLS, "stream": stream, "logprobs": True}
+    req = chat.parse_chat_request(body, "m")
+    responder = chat.ChatResponder(
+        tok, req, chat.to_generation_request(tok, req).tokens
+    )
+    if stream:
+        choices = [c["choices"][0] for c in responder.stream(iter(events), 0)]
+        content = "".join(c["delta"].get("content", "") for c in choices)
+        entries = [e for c in choices for e in c["logprobs"]["content"]]
+    else:
+        choice = responder.complete(iter(events), 0)["choices"][0]
+        content = choice["message"]["content"]
+        entries = choice["logprobs"]["content"]
+    assert bytes(b for entry in entries for b in entry["bytes"]) == content.encode()
+    assert content == SHOWN_CALL + REPLY
+
+
+def engine_events(tok, ids: list[int], stop: list[str]) -> list[TokenEvent]:
+    """The events of the generated `ids` as the engine gives them: it stops
+    at the last id of an encoded stop string, else at the stop id after them."""
+    sequences = stop_sequence_ids(tok, stop)
+    out = []
+    for token in [*ids, IM_END]:
+        out.append(token)
+        if any(tuple(out[-len(s) :]) == s for s in sequences if len(s) <= len(out)):
+            break
+    return [TokenEvent(t, -0.1) for t in out[:-1]] + [TokenEvent(out[-1], -0.1, "stop")]
+
+
+def stopped_answer(tok, surface, stream, ids, stop, tools) -> dict:
+    """What chat or messages gives for the generated `ids` (the prompt
+    opened the block) under the client's stop strings."""
+    events = engine_events(tok, ids, stop)
+    if surface == "chat":
+        body = {"messages": USER, "stream": stream, "stop": stop}
+        body.update({"tools": TOOLS} if tools else {})
+        req = chat.parse_chat_request(body, "m")
+        prompt = chat.to_generation_request(tok, req).tokens
+        responder = chat.ChatResponder(tok, req, prompt)
+        if stream:
+            out = [c["choices"][0] for c in responder.stream(iter(events), 0)]
+            deltas = [c["delta"] for c in out]
+            calls = [c for d in deltas for c in d.get("tool_calls", [])]
+            return {
+                "reasoning": "".join(d.get("reasoning", "") for d in deltas),
+                "content": "".join(d.get("content", "") for d in deltas),
+                "calls": [c["function"]["name"] for c in calls],
+                "end": out[-1]["finish_reason"],
+            }
+        choice = responder.complete(iter(events), 0)["choices"][0]
+        message = choice["message"]
+        return {
+            "reasoning": message.get("reasoning", ""),
+            "content": message["content"] or "",
+            "calls": [c["function"]["name"] for c in message.get("tool_calls", [])],
+            "end": choice["finish_reason"],
+        }
+    weather = TOOLS[0]["function"]
+    body = {"messages": USER, "max_tokens": 64, "stop_sequences": stop}
+    if tools:
+        body["tools"] = [
+            {"name": weather["name"], "input_schema": weather["parameters"]}
+        ]
+    req = messages.parse_messages_request(body, "m")
+    prompt = messages.to_generation_request(tok, req).tokens
+    responder = messages.MessagesResponder(tok, req, prompt)
+    if stream:
+        evs = list(responder.stream(iter(events), 0))
+        deltas = [e["delta"] for e in evs if e["type"] == "content_block_delta"]
+        end = next(e for e in evs if e["type"] == "message_delta")["delta"]
+        return {
+            "reasoning": "".join(d.get("thinking", "") for d in deltas),
+            "content": "".join(d.get("text", "") for d in deltas),
+            "calls": [
+                e["content_block"]["name"]
+                for e in evs
+                if e["type"] == "content_block_start"
+                and e["content_block"]["type"] == "tool_use"
+            ],
+            "end": (end["stop_reason"], end["stop_sequence"]),
+        }
+    final = responder.complete(iter(events), 0)
+    blocks = final["content"]
+    return {
+        "reasoning": "".join(b["thinking"] for b in blocks if b["type"] == "thinking"),
+        "content": "".join(b["text"] for b in blocks if b["type"] == "text"),
+        "calls": [b["name"] for b in blocks if b["type"] == "tool_use"],
+        "end": (final["stop_reason"], final["stop_sequence"]),
+    }
+
+
+def piece(tok, text: str) -> int:
+    """The id of one token of the vocabulary, a model's choice where the
+    encoder would cut the text into others."""
+    token = tok.convert_tokens_to_ids(text)
+    assert tok.decode([token]) == text
+    return token
+
+
+# Name, generated ids, stop string, tools, reasoning, content. The engine
+# stops at a stop string where its ids are the encoded ones; where the model
+# wrote other tokens the text finds it alone.
+STOPS = [
+    ("call-opener-then-text-tools-off", ["<tool_call>x"], False, "denke", "Hallo "),
+    ("call-opener-then-text", ["<tool_call>x"], True, "denke", "Hallo "),
+    ("call-opener-then-other-token", ["<tool_call>x"], False, "denke", "Hallo "),
+    ("head-of-the-call-opener", ["<tool"], True, "denke", "Hallo "),
+    ("end-marker", ["</think>"], True, "denke", ""),
+    ("text-and-end-marker", ["ke</think>"], True, "den", ""),
+    ("text-and-end-marker-other-tokens", ["ke</think>"], True, "Dan", ""),
+    ("end-marker-and-text", ["</think>\n\nAnt"], True, "denke", ""),
+    ("inside-the-end-marker", ["think>"], True, "denke", ""),
+    ("end-marker-written-out", ["</think>"], True, "Das Ende heißt ", ""),
+]
+
+
+def stop_case_ids(tok, name: str) -> list[int]:
+    head = [*plain(tok, "denke"), THINK_END, *plain(tok, "Hallo ")]
+    return {
+        "call-opener-then-text-tools-off": [*head, TOOL_CALL, *plain(tok, "x y")],
+        "call-opener-then-text": [*head, TOOL_CALL, *plain(tok, "x y")],
+        "call-opener-then-other-token": [*head, TOOL_CALL, piece(tok, "x1")],
+        "head-of-the-call-opener": [
+            *head,
+            TOOL_CALL,
+            *plain(tok, WEATHER_BODY),
+            TOOL_CALL_END,
+        ],
+        "end-marker": [*plain(tok, "denke"), THINK_END, *plain(tok, "Antwort")],
+        "text-and-end-marker": [*plain(tok, "denke"), THINK_END, *plain(tok, "Ja")],
+        "text-and-end-marker-other-tokens": [
+            *plain(tok, "D"),
+            piece(tok, "ank"),
+            *plain(tok, "e"),
+            THINK_END,
+            *plain(tok, "Ja"),
+        ],
+        "end-marker-and-text": [
+            *plain(tok, "denke"),
+            THINK_END,
+            *plain(tok, "\n\nAntwort"),
+        ],
+        "inside-the-end-marker": [*plain(tok, "denke"), THINK_END, *plain(tok, "Ja")],
+        "end-marker-written-out": [*plain(tok, THOUGHT), THINK_END, *plain(tok, "Ja")],
+    }[name]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize(
+    "name, stop, tools, reasoning, content", STOPS, ids=[s[0] for s in STOPS]
+)
+def test_a_stop_string_matches_the_text_across_a_marker_s_control_token(
+    tok, surface, stream, name, stop, tools, reasoning, content
+):
+    got = stopped_answer(tok, surface, stream, stop_case_ids(tok, name), stop, tools)
+    # The client sees the text before the stop string, nothing of it: no
+    # head of it in the reasoning or the answer, and no call it cut.
+    assert got == {
+        "reasoning": reasoning,
+        "content": content,
+        "calls": [],
+        "end": "stop" if surface == "chat" else ("stop_sequence", stop[0]),
+    }
+
+
+class _MarkerWrittenOtherwise:
+    """A detokenizer whose text for the end marker's control token does
+    not end in the marker."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._token = None
+
+    def add_token(self, token):
+        self._token = token
+        self._inner.add_token(token)
+
+    def finalize(self):
+        self._inner.finalize()
+
+    @property
+    def last_segment(self):
+        text = self._inner.last_segment
+        return text + " " if self._token == THINK_END else text
+
+
+class _OtherDetokenizer:
+    def __init__(self, tok):
+        self._tok = tok
+
+    def __getattr__(self, name):
+        return getattr(self._tok, name)
+
+    @property
+    def detokenizer(self):
+        return _MarkerWrittenOtherwise(self._tok.detokenizer)
+
+
+def test_a_marker_token_that_does_not_end_in_its_marker_fails_the_answer(tok):
+    prompt = reference_ids(tok, USER, enable_thinking=True)
+    assembler = TextAssembler(_OtherDetokenizer(tok), prompt_tokens=prompt, tools=TOOLS)
+    events = [TokenEvent(t, -0.1) for t in [*plain(tok, "denke"), THINK_END]]
+    # Read as text it would leave the block open: the answer fails instead.
+    with pytest.raises(RuntimeError, match="does not end in '</think>'"):
+        for event in events:
+            assembler.feed(event)
 
 
 VALUE_TOOLS = [
@@ -1154,8 +1368,15 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
 @pytest.mark.parametrize(
     "raw, schema, value",
     [
-        ("null", {"type": ["string", "null"]}, "null"),
-        ("null", {"type": ["integer", "null"]}, "null"),
+        # The format writes a None value as null: where the schema takes null,
+        # null is None, a nullable string's too; a plain string keeps the text.
+        ("null", {"type": ["string", "null"]}, None),
+        ("null", {"type": ["integer", "null"]}, None),
+        ("null", {"anyOf": [{"type": "integer"}, {"type": "null"}]}, None),
+        ("null", {"oneOf": [{"type": "string"}, {"type": "null"}]}, None),
+        ("null", {"enum": ["a", None]}, None),
+        ("null", {"type": "string"}, "null"),
+        ("null", {"anyOf": [{"type": "string"}]}, "null"),
         ("null", {"type": "null"}, None),
         ("3", {"anyOf": [{"type": "null"}, {"type": "string"}]}, "3"),
         ("3.0", {"type": "integer"}, 3),
@@ -1180,6 +1401,79 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
 def test_the_schema_forms_a_value_is_typed_by(raw, schema, value):
     decoded = serving.decode_value(raw, schema)
     assert decoded == value and type(decoded) is type(value)
+
+
+# Pydantic's form of an optional parameter: the types in `anyOf`, no `type`.
+OPTIONAL_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "h",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "n": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    "s": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "t": {"type": "string"},
+                },
+            },
+        },
+    }
+]
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+def test_null_for_a_parameter_that_admits_null_reaches_the_client_as_null(tok, surface):
+    markup = "\n<function=h>\n" + "".join(
+        f"<parameter={k}>\nnull\n</parameter>\n" for k in "nst"
+    )
+    ids = [*plain(tok, "denke"), THINK_END, TOOL_CALL]
+    ids += [*plain(tok, markup + "</function>\n"), TOOL_CALL_END, IM_END]
+    events = [TokenEvent(t, -0.1) for t in ids[:-1]] + [
+        TokenEvent(IM_END, -0.1, "stop")
+    ]
+    function = OPTIONAL_TOOLS[0]["function"]
+    if surface == "chat":
+        body = {"messages": USER, "tools": OPTIONAL_TOOLS}
+        req = chat.parse_chat_request(body, "m")
+        prompt = chat.to_generation_request(tok, req).tokens
+        message = chat.ChatResponder(tok, req, prompt).complete(iter(events), 0)
+        (call,) = message["choices"][0]["message"]["tool_calls"]
+        arguments = json.loads(call["function"]["arguments"])
+    else:
+        tools = [{"name": "h", "input_schema": function["parameters"]}]
+        body = {"messages": USER, "max_tokens": 64, "tools": tools}
+        req = messages.parse_messages_request(body, "m")
+        prompt = messages.to_generation_request(tok, req).tokens
+        final = messages.MessagesResponder(tok, req, prompt).complete(iter(events), 0)
+        (call,) = [b for b in final["content"] if b["type"] == "tool_use"]
+        arguments = call["input"]
+    # A string that does not admit null keeps the text the model wrote.
+    assert arguments == {"n": None, "s": None, "t": "null"}
+
+
+@pytest.mark.parametrize(
+    "schema, raw",
+    [
+        ({"type": "number"}, "1e999"),
+        ({"type": "integer"}, "-1e999"),
+        ({"type": "array"}, "[1, 1e999]"),
+        ({"type": "object"}, '{"a": {"b": [1e999]}}'),
+        ({"type": "number"}, "NaN"),
+    ],
+    ids=["number", "integer", "array", "nested-object", "nan"],
+)
+def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(tok, schema, raw):
+    tools = [{"type": "function", "function": {"name": "g", "parameters": {}}}]
+    tools[0]["function"]["parameters"] = {"type": "object", "properties": {"v": schema}}
+    markup = g_call(v=raw)
+    ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
+    # JSON has no NaN or infinity: such arguments are no JSON a client reads.
+    assert answer(tok, ids, tools=tools) == {
+        "reasoning_content": "",
+        "content": "<tool_call>" + markup + "</tool_call>",
+        "tool_calls": [],
+    }
 
 
 def test_request_defaults_come_from_the_checkpoint_s_generation_config(folder):
@@ -1219,7 +1513,7 @@ def test_health_reports_the_native_renderer(server):
     assert health["reasoning"]["family"] == "think"
     assert health["reasoning"]["switch"] == "template"
     assert health["reasoning"]["close_tokens"] == [THINK_END]
-    assert health["tools"]["parser"] == "qwen3_coder"
+    assert health["tools"]["parser"] == "qwen4"
     assert health["kv"]["quantizable_layers"] == 0
 
 

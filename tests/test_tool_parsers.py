@@ -6,6 +6,7 @@ import json
 import pytest
 
 from mlx_beam._vendor.mlx_lm.tool_parsers import (
+    json_tools,
     minimax_m2,
     mistral,
     pythonic,
@@ -261,3 +262,33 @@ def test_pythonic_reads_every_call_of_a_list():
         ("weather", {"city": "Paris, France"}),
         ("clock", {"zone": "CET"}),
     ]
+
+
+def xml_call(value: str) -> str:
+    return f"<function=f><parameter=x>{value}</parameter></function>"
+
+
+@pytest.mark.parametrize(
+    "module, text, kind",
+    [
+        (json_tools, '{"name": "f", "arguments": {"x": NaN}}', "number"),
+        (json_tools, '{"name": "f", "arguments": {"x": [1, -Infinity]}}', "array"),
+        (qwen3_coder, xml_call("1e999"), "number"),
+        (qwen3_coder, xml_call("1e999"), "integer"),
+        (qwen3_coder, xml_call('{"a": [1e999]}'), "object"),
+    ],
+    ids=["json-nan", "json-infinity-nested", "xml-number", "xml-integer", "xml-nested"],
+)
+def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(module, text, kind):
+    from mlx_beam.api.text import ToolCallParser
+
+    ladder = ToolCallParser(
+        module.parse_tool_call,
+        [function("f", x={"type": kind})],
+        streaming=False,
+        start=module.tool_call_start,
+        end=module.tool_call_end,
+        dialect=module.__name__.rsplit(".", 1)[-1],
+    )
+    # JSON has no NaN or infinity: arguments that hold one are no JSON.
+    assert ladder([(text, True)]) == ([], ["<tool_call>" + text + "</tool_call>"])
