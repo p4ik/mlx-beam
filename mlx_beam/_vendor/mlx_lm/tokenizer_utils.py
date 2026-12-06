@@ -1021,6 +1021,13 @@ def load(
 
     ``defaults`` are the model's settings for checkpoints without them.
     """
+    # A format the caller carries itself: its loader builds the wrapper, and
+    # no tokenizer code of the checkpoint runs (VENDORED.md, native loader).
+    tokenizer_config_extra = dict(tokenizer_config_extra or {})
+    native_loader = tokenizer_config_extra.pop("native_loader", None)
+    if native_loader is not None:
+        return native_loader(model_path, eos_token_ids=eos_token_ids)
+
     detokenizer_class = NaiveStreamingDetokenizer
 
     tokenizer_file = model_path / "tokenizer.json"

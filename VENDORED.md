@@ -699,6 +699,19 @@ its merge. Tests: `tests/test_qwen4_moe.py` (upstream's layout test with
 the table scale, one test for each other part of the diff, and
 `test_a_checkpoint_packed_per_module_loads_by_its_tensors`).
 
+`native loader` - `tokenizer_utils.py`, `load`: a key `native_loader` in the
+tokenizer arguments names a callable `(model_path, eos_token_ids=...)` that
+returns the finished `TokenizerWrapper`. The key is taken out before
+anything else is read; with it, `AutoTokenizer.from_pretrained` is not
+called and no argument is passed on, `trust_remote_code` included. Upstream
+loads every tokenizer through `AutoTokenizer`; a Qwen4 MoE checkpoint
+ships its tokenizer and prompt format as Python (`auto_map`), which this
+tree never runs - `mlx_beam/qwen4` reads the vocabulary files and encodes
+itself, and `mlx_beam.renderer.choose` hands its loader in under the key.
+Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
+(`test_no_code_of_the_checkpoint_runs_at_load`,
+`test_a_start_with_remote_code_allowed_runs_none_of_it`).
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`
