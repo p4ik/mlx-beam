@@ -590,7 +590,9 @@ class TextAssembler:
             self._detok.finalize()
             written = self._detok.last_segment
             self._tail = self._tail[-self._tail_len() :] + written
-            segment = self._for_automaton(event.token, written, end=True)
+            # An eos is no marker, whatever its id: its text was not written.
+            unread = event.token in self._eos
+            segment = self._for_automaton(event.token, written, True, unread)
             clean, before, after, markers, current = self._step(segment)
             if current is not None:
                 clean, before, after = self._flush(clean, before, after, markers)
@@ -607,7 +609,7 @@ class TextAssembler:
             written = self._detok.last_segment
             self._tail = self._tail[-self._tail_len() :] + written
             end = event.finish_reason is not None
-            segment = self._for_automaton(event.token, written, end=end)
+            segment = self._for_automaton(event.token, written, end)
             clean, before, after, markers, current = self._step(segment)
             if event.forced and self._fragment:
                 clean = clean.replace("\ufffd", "", 1)
@@ -972,14 +974,16 @@ class TextAssembler:
         """The segment as the model wrote it: text and markers in order."""
         return "".join(text for text, _, _ in self._pieces)
 
-    def _for_automaton(self, token: int, written: str, end: bool) -> str:
+    def _for_automaton(
+        self, token: int, written: str, end: bool, unread: bool = False
+    ) -> str:
         """What the token's text `written` gives the automaton: a marker's
         control token as its stand-in (`marker_stand_ins`). With stand-ins,
         the client's stop strings are matched here on the text as written:
         what may begin one is held, and a match is `STOPPED`, a marker it
         covers in part gone whole. `end`: the last token, nothing is held."""
         parts = [(written, None)]
-        stand_in = self._stand_in.get(token)
+        stand_in = None if unread else self._stand_in.get(token)
         if stand_in is not None:
             marker = self._marker_text[stand_in]
             # Bytes of a cut character the detokenizer held come out before it.
