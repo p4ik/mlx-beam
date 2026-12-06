@@ -44,7 +44,12 @@ FAMILIES: dict[str, str] = {
 
 # Model types with images this package knows and does not serve, and why;
 # the reason reaches /health.vision.refused instead of a wrong tower.
-UNSERVED: dict[str, str] = {}
+UNSERVED: dict[str, str] = {
+    "qwen4_moe": (
+        "the tower and the processor of this family are not built yet; "
+        "the checkpoint is served as text only"
+    ),
+}
 
 
 def module_for(family: str) -> ModuleType:

@@ -25,13 +25,24 @@ def family_for(config: dict) -> str | None:
     return FAMILIES.get(config.get("model_type", ""))
 
 
+def unserved(config: dict) -> str | None:
+    """Why a checkpoint with a tower is not served, for a type that is
+    known and not built; None for every other checkpoint."""
+    if not config.get("vision_config"):
+        return None
+    return UNSERVED.get(config.get("model_type", ""))
+
+
 def supports(config: dict) -> bool:
-    return family_for(config) is not None or config.get("model_type") in UNSERVED
+    return family_for(config) is not None or unserved(config) is not None
 
 
 def needs(config: dict) -> tuple[str, ...]:
     """What the family's tower asks of the prefill, known before any
     weight is read - so a trunk that cannot serve it is refused first."""
+    if unserved(config) is not None:
+        # Nothing to ask of the trunk: the refusal is the stated reason.
+        return ()
     family = family_for(config)
     if family is None:
         return ("input_embeddings",)
@@ -40,8 +51,10 @@ def needs(config: dict) -> tuple[str, ...]:
 
 def load(model, model_path, config: dict, tokenizer, *, trust_remote_code=False):
     kind = config.get("model_type")
-    if kind in UNSERVED:
-        raise ValueError(f"{kind}: {UNSERVED[kind]}")
+    reason = unserved(config)
+    if reason is not None:
+        # Before any processor or tokenizer of the checkpoint is touched.
+        raise ValueError(f"{kind}: {reason}")
     family = family_for(config)
     if family is None:
         raise ValueError(f"no tower family for model type {kind!r}")
