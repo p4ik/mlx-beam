@@ -148,13 +148,23 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     built outside the chat API whose image ends fewer than four tokens
     before its end is refused: the decode reads those tokens at their
     index plus the delta.
+  - `--draft-model bundled` drafts with the checkpoint's own draft head
+    (its `mtp.*` tensors): one decoder layer with hyper-connections that
+    reads the trunk's streams before their final mix, packed module by
+    module as its tensors are; a tensor of the head that no module takes,
+    or a module without its tensor, stops the start. Both verify modes
+    serve it: `--exact-verify positions`, one row at a time as for every
+    family, and the block verify, for every row of a batch, which puts the
+    recurrent state, the n-gram context and the short convolution window
+    back to the accepted drafts and trims both caches of every attention
+    layer. The head keeps its whole history (its indexer cache stays in
+    step with its attention cache) and the entries of chained drafts that
+    held. `/health.speculative.proposer` names the form (`qwen4_mtp`), the
+    packings found (`packings`, `unpacked`) and the norm the head takes the
+    streams with (`hidden_norm`).
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache).
-    `--prompt-cache-dir` writes nothing of this model.
-  - Speculative decoding: the bundled draft head has a form the engine
-    does not build yet, so with `--draft-model bundled` the start is
-    refused, or the server starts without speculative decoding. Whether
-    the family speculates with `--lookup` depends on `--exact-verify`
-    (see under Changed).
+    `--prompt-cache-dir` writes nothing of this model, the draft head's
+    history included.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
     reads the rows of its tokens in one pass, from the row shards the
