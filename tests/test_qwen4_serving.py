@@ -560,6 +560,8 @@ OWN_CONTRACT = {
     "think-not-first": {"reasoning_content": "denke", "content": "xAntwort"},
     # A block that never closes is reasoning to its end, not an error.
     "missing-close": {"reasoning_content": "denke ohne Ende", "content": ""},
+    # An end marker with no block open is not part of the answer.
+    "close-only": {"content": "Antwort"},
     # The second stop id ends the answer like the first and is not text.
     "endoftext-end": {"content": "Antwort"},
     # Text between and after calls is the answer's; the reference drops it.
@@ -577,7 +579,7 @@ OWN_CONTRACT = {
     # A call inside the block is a call, and the block ends with it.
     "call-in-think": {
         "reasoning_content": "",
-        "content": "</think>Antwort",
+        "content": "Antwort",
         "tool_calls": [WEATHER],
     },
     # The markers are matched in the text: written out as plain characters
