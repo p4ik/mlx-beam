@@ -688,6 +688,10 @@ def no_room(
     )
 
 
+def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
+    return None
+
+
 def _assistant_start(render, tokens: list[int], extra: dict) -> int:
     """Where the generation prompt begins: the prompt rendered without it is
     a prefix of the one with it, and what follows that prefix is the

@@ -10,7 +10,14 @@ from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, route_label
 from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest, ReasoningLimits
-from mlx_beam.engine.thinking import ThinkingBudget, budget, entry_cost, min_block
+from mlx_beam.engine.thinking import (
+    ThinkingBudget,
+    budget,
+    close_tail,
+    entry_cost,
+    min_block,
+    outside_budget,
+)
 from tests.stub_tokenizer import (
     ASST,
     CHANNEL_CLOSE,
@@ -654,6 +661,28 @@ def test_a_prompt_in_an_answer_head_is_admitted_without_a_close():
         # eight tokens close it.
         assert served(None, reserve=5) is not None
         assert served(None, reserve=6) is None
+
+
+def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
+    """An opener the budget does not count (Muse's ` to`) and the close's
+    tail are neither reasoning nor answer: the engine cuts the budget by
+    both, as the API does - by the tail alone where the opener counts or
+    the prompt holds it."""
+    assert outside_budget(MUSE) == len(MUSE.start) + close_tail(MUSE) == 5
+    assert outside_budget(replace(MUSE, seeded=True)) == close_tail(MUSE)
+    for limits in (LIMITS, CHANNEL):
+        assert outside_budget(limits) == close_tail(limits)
+    with Engine(tiny_hybrid()) as engine:
+
+        def cap(limits):
+            request = GenerationRequest(
+                [3, 7, 11], max_tokens=100, reasoning=limits, min_response_tokens=60
+            )
+            return engine.admit(request)[1]
+
+        assert cap(MUSE) == 100 - 60 - 5
+        assert cap(replace(MUSE, seeded=True)) == 100 - 60 - 4
+        assert cap(LIMITS) == 100 - 60 - close_tail(LIMITS)
 
 
 def test_flags_are_right_without_a_budget():

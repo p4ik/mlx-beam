@@ -931,14 +931,16 @@ def test_a_family_without_a_switch_refuses_thinking_off():
     # Thinking on, and an effort word, render as before.
     on = chat.parse_chat_request({"messages": [{"role": "user", "content": "hi"}]}, "m")
     assert initial_state(MUSE, chat.build_prompt(MUSE, on)) == ("frame", "")
-    # A budget of zero asks for the same and is refused too, no re-render.
+    # A budget of zero is refused too, no re-render; an effort word added
+    # to it would leave the budget as it is, so the hint names the bound.
     zero = chat.parse_chat_request(
         {"messages": [{"role": "user", "content": "hi"}], "max_reasoning_tokens": 0},
         "m",
     )
     with pytest.raises(ApiError) as e:
         chat.to_generation_request(MUSE, zero)
-    assert e.value.status == 400 and "reasoning_effort: low" in str(e.value)
+    assert e.value.status == 400 and "max_reasoning_tokens at least 3" in str(e.value)
+    assert "effort" not in str(e.value)
     assert zero.template_kwargs.get("enable_thinking") is not False
 
 
@@ -1277,6 +1279,15 @@ def test_a_refusal_from_the_server_default_names_the_switch():
 HI = [{"role": "user", "content": "hi"}]
 DEFAULTS = chat.DEFAULTS
 RESERVE = RequestDefaults.resolve(flags={"min_response_tokens": 512})
+# The first limit a reserve of 512 leaves a block on Muse: the reserve, the
+# opener and the close's four tokens beside the budget, the block's three.
+ROOM = 512 + 1 + 4 + 3
+# The answer's limit under the name each surface reads first.
+ANSWER = {
+    "chat": "max_completion_tokens",
+    "messages": "max_tokens",
+    "responses": "max_output_tokens",
+}
 
 
 def _generation(tok, surface, fields, defaults=DEFAULTS, max_context=None):
@@ -1301,29 +1312,68 @@ def _no_block(tok, surface, fields, defaults=DEFAULTS, max_context=None):
     return e.value
 
 
+def _follow(surface, fields, err, prompt=None, lower_reserve=False):
+    """(fields, context) as the refusal says to change them: every 'at
+    least' and the prompt; with `lower_reserve` the reserve's 'at most'
+    in place of the answer's limit and the prompt."""
+    fields = json.loads(json.dumps(fields))
+    text = str(err)
+    changes = re.findall(r"give (\S+) at least (\d+)", text)
+    if lower_reserve:
+        changes = [c for c in changes if c[0] != ANSWER[surface]]
+        changes += re.findall(r"give (\S+) at most (\d+)", text)
+    for name, value in changes:
+        *outer, last = name.split(".")
+        target = fields
+        for key in outer:
+            target = target.setdefault(key, {})
+        target[last] = int(value)
+    shorter = re.search(r"shorten the prompt to leave (\d+) tokens", text)
+    context = None
+    if shorter and not lower_reserve:
+        context = prompt + int(shorter.group(1))
+    return fields, context
+
+
+def _served(surface, fields, err, defaults=DEFAULTS, max_context=None, prompt=None):
+    """The budget of the request with the refusal's changes made, both ways
+    where the reserve can be lowered instead."""
+    limits = []
+    for lower in (False, True):
+        if lower and "at most" not in str(err):
+            continue
+        fixed, context = _follow(surface, fields, err, prompt, lower)
+        gen = _generation(MUSE, surface, fixed, defaults, context or max_context)
+        limits.append(gen.reasoning.max_tokens)
+    return limits
+
+
 @pytest.mark.parametrize("bound", [0, 1, 2])
 def test_a_bound_below_the_smallest_block_is_refused_without_a_switch(bound):
-    """Muse cannot switch its reasoning off, and its smallest block takes
-    three tokens (the head's two and a free one). Below that the budget
-    closes the head at once and sets the model at the answer's opener,
-    where it reasons on: refused on every surface, under the field that
-    carried the bound, with and without tools."""
-    for fields in ({}, {"tools": TOOLS}):
-        err = _no_block(MUSE, "chat", {"max_reasoning_tokens": bound, **fields})
-        assert err.param == "max_reasoning_tokens"
+    """Refused on every surface, with and without tools, whichever alias
+    carried the bound; the hint names the bound as the surface reads it
+    first, and the request with that bound is served. An effort word is
+    no way out: added, it leaves the bound as it is."""
+    cases = [
+        ("chat", {"max_reasoning_tokens": bound}),
+        ("chat", {"max_reasoning_tokens": bound, "tools": TOOLS}),
+        ("chat", {"thinking_token_budget": bound}),
+        ("messages", {"thinking": {"type": "enabled", "budget_tokens": bound}}),
+        ("responses", {"reasoning": {"max_tokens": bound}}),
+        ("responses", {"max_reasoning_tokens": bound}),
+    ]
+    for surface, fields in cases:
+        err = _no_block(MUSE, surface, fields)
+        name = (
+            "thinking.budget_tokens"
+            if surface == "messages"
+            else "max_reasoning_tokens"
+        )
+        assert err.param == name, fields
         assert f"takes 3 tokens: a budget of {bound} holds none" in str(err)
-        assert "give max_reasoning_tokens at least 3" in str(err)
-        assert "reasoning_effort: low" in str(err)
-    thinking = {"type": "enabled", "budget_tokens": bound}
-    err = _no_block(MUSE, "messages", {"thinking": thinking})
-    assert err.param == "thinking.budget_tokens"
-    assert "give thinking.budget_tokens at least 3" in str(err)
-    assert "effort" not in str(err)
-    err = _no_block(MUSE, "responses", {"reasoning": {"max_tokens": bound}})
-    assert err.param == "reasoning.max_tokens"
-    assert "give reasoning.max_tokens at least 3" in str(err)
-    assert "reasoning.effort: low" in str(err)
-    assert "max_reasoning_tokens" not in str(err)
+        assert f"give {name} at least 3" in str(err)
+        assert "effort" not in str(err), fields
+        assert _served(surface, fields, err) == [3], fields
 
 
 def test_a_bound_that_holds_the_smallest_block_is_served():
@@ -1341,49 +1391,68 @@ def test_a_bound_that_holds_the_smallest_block_is_served():
 
 
 def test_a_reserve_that_leaves_no_block_is_refused_without_a_switch():
-    """The answer's reserve cuts the budget below the smallest block: the
-    same refusal, under the answer's limit, with the limit that leaves
-    room - the reserve, the four tokens the close spends after the block,
-    and the block's three."""
-    err = _no_block(MUSE, "chat", {"max_tokens": 64}, RESERVE)
-    assert err.param == "max_tokens"
-    assert "the answer's reserve of 512 tokens leaves max_tokens 64 no room" in str(err)
-    assert "give max_tokens at least 519 or lower min_response_tokens" in str(err)
-    for max_tokens in (516, 517, 518):
-        _no_block(MUSE, "chat", {"max_tokens": max_tokens}, RESERVE)
-    gen = _generation(MUSE, "chat", {"max_tokens": 519}, RESERVE)
+    """The reserve, with the opener and the close's tail beside the budget,
+    cuts it below the smallest block: refused under the answer's limit as
+    chat reads it first, whichever name the client sent, with a reserve
+    that leaves a block as the other way; either change is served."""
+    for fields in (
+        {"max_completion_tokens": 64},
+        {"max_tokens": 64},
+        {"max_completion_tokens": 64, "tools": TOOLS},
+        # An effort word bounds nothing; the reserve still takes the room.
+        {"max_completion_tokens": 64, "reasoning_effort": "low"},
+        # A bound of the request's own that holds a block does not help.
+        {"max_completion_tokens": 64, "max_reasoning_tokens": 100},
+    ):
+        err = _no_block(MUSE, "chat", fields, RESERVE)
+        assert err.param == "max_completion_tokens" and err.code is None
+        assert (
+            "the answer's reserve of 512 tokens leaves max_completion_tokens 64 "
+            "no room for one" in str(err)
+        )
+        assert f"give max_completion_tokens at least {ROOM}" in str(err)
+        assert "(or give min_response_tokens at most 56)" in str(err)
+        assert _served("chat", fields, err, RESERVE) == [3, 3], fields
+    for max_tokens in (516, 517, 518, ROOM - 1):
+        _no_block(MUSE, "chat", {"max_completion_tokens": max_tokens}, RESERVE)
+    gen = _generation(MUSE, "chat", {"max_completion_tokens": ROOM}, RESERVE)
     assert gen.reasoning.max_tokens == 3
-    # Tools on offer change nothing: no budget of zero keeps this block out.
-    err = _no_block(MUSE, "chat", {"max_tokens": 64, "tools": TOOLS}, RESERVE)
-    assert err.param == "max_tokens"
-    # An effort word bounds nothing; the reserve still takes the room.
-    fields = {"max_tokens": 64, "reasoning_effort": "low"}
-    assert _no_block(MUSE, "chat", fields, RESERVE).param == "max_tokens"
     # The request's own reserve, and one that beats the server's.
     err = _no_block(MUSE, "chat", {"max_tokens": 64, "min_response_tokens": 60})
-    assert "reserve of 60 tokens" in str(err) and "at least 67" in str(err)
+    assert "reserve of 60 tokens" in str(err) and "at least 68" in str(err)
     fields = {"max_tokens": 600, "min_response_tokens": 64}
-    assert _generation(MUSE, "chat", fields, RESERVE).reasoning.max_tokens == 532
-    # A bound of the request's own that holds a block does not help, one
-    # that holds none is named first.
-    fields = {"max_tokens": 64, "max_reasoning_tokens": 100}
-    assert _no_block(MUSE, "chat", fields, RESERVE).param == "max_tokens"
-    fields = {"max_tokens": 64, "max_reasoning_tokens": 0}
-    assert _no_block(MUSE, "chat", fields, RESERVE).param == "max_reasoning_tokens"
+    assert _generation(MUSE, "chat", fields, RESERVE).reasoning.max_tokens == 531
+
+
+def test_a_bound_and_a_reserve_that_hold_no_block_are_named_together():
+    """Both causes in one refusal: the client that makes both changes is
+    served, not sent to a second 400."""
+    fields = {"max_completion_tokens": 64, "max_reasoning_tokens": 0}
+    err = _no_block(MUSE, "chat", fields, RESERVE)
+    assert err.param == "max_reasoning_tokens"
+    assert "a budget of 0 holds none, and the answer's reserve" in str(err)
+    assert _served("chat", fields, err, RESERVE) == [3, 3]
 
 
 def test_the_reserve_refusal_names_the_fields_of_the_surface():
     """Responses calls the answer's limit max_output_tokens; Messages has
     no field for the reserve, so its hint names the limit alone."""
-    err = _no_block(MUSE, "responses", {"max_output_tokens": 64}, RESERVE)
+    fields = {"max_output_tokens": 64}
+    err = _no_block(MUSE, "responses", fields, RESERVE)
     assert err.param == "max_output_tokens"
     assert "leaves max_output_tokens 64 no room" in str(err)
-    assert "max_output_tokens at least 519 or lower min_response_tokens" in str(err)
-    err = _no_block(MUSE, "messages", {"max_tokens": 64}, RESERVE)
+    assert (
+        f"give max_output_tokens at least {ROOM} "
+        "(or give min_response_tokens at most 56)" in str(err)
+    )
+    assert _served("responses", fields, err, RESERVE) == [3, 3]
+    fields = {"max_tokens": 64}
+    err = _no_block(MUSE, "messages", fields, RESERVE)
     assert err.param == "max_tokens"
     assert "the server's reserve of 512 tokens" in str(err)
-    assert "give max_tokens at least 519" in str(err)
+    assert f"give max_tokens at least {ROOM}" in str(err)
     assert "min_response_tokens" not in str(err)
+    assert _served("messages", fields, err, RESERVE) == [3]
     thinking = {"type": "enabled", "budget_tokens": 64}
     fields = {"max_tokens": 600, "thinking": thinking}
     assert _generation(MUSE, "messages", fields, RESERVE).reasoning.max_tokens == 64
@@ -1391,53 +1460,131 @@ def test_the_reserve_refusal_names_the_fields_of_the_surface():
 
 def test_a_context_that_leaves_no_block_is_refused_as_too_long():
     """The context, not the request's limit, is what the reserve leaves no
-    room in: the refusal says so and carries the code of a prompt that is
-    too long."""
+    room in: the refusal says so with the code of a prompt that is too
+    long, and names no limit the request already has - also when the
+    limit is exactly the room. A limit that is short too is named beside
+    the context; making the changes named is served."""
     prompt = len(
         chat.build_prompt(MUSE, chat.parse_chat_request({"messages": HI}, "m"))
     )
-    fields = {"max_tokens": 4000}
-    err = _no_block(MUSE, "chat", fields, RESERVE, max_context=prompt + 518)
-    assert err.code == "context_length_exceeded" and err.param is None
-    assert "the context leaves this request 518 tokens" in str(err)
-    assert "519 are needed" in str(err) and "4000" not in str(err)
-    assert "shorten the prompt or lower min_response_tokens" in str(err)
-    gen = _generation(MUSE, "chat", fields, RESERVE, max_context=prompt + 519)
+    for max_tokens in (4000, ROOM):
+        fields = {"max_completion_tokens": max_tokens}
+        err = _no_block(MUSE, "chat", fields, RESERVE, max_context=prompt + ROOM - 1)
+        assert err.code == "context_length_exceeded" and err.param is None
+        assert f"leaves the {ROOM - 1} tokens left in the context no room" in str(err)
+        assert "max_completion_tokens" not in str(err)
+        assert f"shorten the prompt to leave {ROOM} tokens in the context" in str(err)
+        assert "(or give min_response_tokens at most 511)" in str(err)
+        served = _served("chat", fields, err, RESERVE, prompt + ROOM - 1, prompt)
+        assert served == [3, 3]
+    gen = _generation(MUSE, "chat", fields, RESERVE, max_context=prompt + ROOM)
     assert gen.reasoning.max_tokens == 3
-    # A limit that is too small by itself is named before the context.
-    fields = {"max_tokens": 518}
-    err = _no_block(MUSE, "chat", fields, RESERVE, max_context=prompt + 515)
-    assert err.param == "max_tokens" and err.code is None
+    fields = {"max_completion_tokens": 64}
+    err = _no_block(MUSE, "chat", fields, RESERVE, max_context=prompt + 100)
+    assert err.code == "context_length_exceeded"
+    assert err.param == "max_completion_tokens"
+    assert "max_completion_tokens 64 and the 100 tokens left in the context" in str(err)
+    assert _served("chat", fields, err, RESERVE, prompt + 100, prompt) == [3, 3]
 
 
 def test_a_server_budget_that_holds_no_block_is_refused_without_a_switch():
     """A server default of 0 is thinking switched off by default, which
-    this model cannot do: the refusal names the switch that lifts it. A
+    this model cannot do: the refusal names the switch and the effort word,
+    each of which lifts it, and a reserve that leaves no block beside it. A
     default of 1 or 2 is lifted by nothing but a bound of the request's
     own, so the hint names the bound."""
     zero = RequestDefaults.resolve(flags={"max_reasoning_tokens": 0})
-    for surface, switch, param in (
-        ("chat", "enable_thinking: true", "enable_thinking"),
-        ("messages", "thinking: {type: enabled}", "thinking"),
-        ("responses", "enable_thinking: true", "reasoning.effort"),
+    for surface, switch, param, ways in (
+        (
+            "chat",
+            "enable_thinking: true",
+            "enable_thinking",
+            [{"enable_thinking": True}, {"reasoning_effort": "low"}],
+        ),
+        (
+            "messages",
+            "thinking: {type: enabled}",
+            "thinking",
+            [{"thinking": {"type": "enabled"}}],
+        ),
+        (
+            "responses",
+            "enable_thinking: true",
+            "reasoning.effort",
+            [{"enable_thinking": True}, {"reasoning": {"effort": "low"}}],
+        ),
     ):
         err = _no_block(MUSE, surface, {}, zero)
         assert "the server's default switches it off" in str(err)
         assert f"switch it on with {switch}" in str(err) and err.param == param
-    for fields in ({"reasoning_effort": "low"}, {"enable_thinking": True}):
-        assert _generation(MUSE, "chat", fields, zero).reasoning.max_tokens is None
+        assert ("effort: low" in str(err)) is (surface != "messages")
+        for fields in ways:
+            gen = _generation(MUSE, surface, fields, zero)
+            assert gen.reasoning.max_tokens is None, fields
     gen = _generation(MUSE, "chat", {"max_reasoning_tokens": 3}, zero)
     assert gen.reasoning.max_tokens == 3
+    both = RequestDefaults.resolve(
+        flags={"max_reasoning_tokens": 0, "min_response_tokens": 512}
+    )
+    fields = {"max_completion_tokens": 64}
+    err = _no_block(MUSE, "chat", fields, both)
+    assert "the server's default switches it off, and the answer's reserve" in str(err)
+    switched, _ = _follow("chat", {**fields, "enable_thinking": True}, err)
+    assert _generation(MUSE, "chat", switched, both).reasoning.max_tokens == 3
     for default in (1, 2):
         d = RequestDefaults.resolve(flags={"max_reasoning_tokens": default})
         for fields in ({}, {"enable_thinking": True}, {"reasoning_effort": "low"}):
             err = _no_block(MUSE, "chat", fields, d)
             assert err.param == "max_reasoning_tokens"
-            assert f"the server's default budget of {default}" in str(err)
+            assert f"the server's default budget of {default} holds none" in str(err)
             assert "give max_reasoning_tokens at least 3" in str(err)
-            assert "switch it on" not in str(err)
-        gen = _generation(MUSE, "chat", {"max_reasoning_tokens": 3}, d)
-        assert gen.reasoning.max_tokens == 3
+            assert "switch it on" not in str(err) and "effort" not in str(err)
+            assert _served("chat", fields, err, d) == [3]
+
+
+def test_a_default_budget_that_holds_no_block_is_refused_at_start():
+    """A default of 1 or 2 is lifted by no switch: every request that names
+    no budget would be refused, so the server refuses the default at start,
+    as it does one out of range. 0 is thinking off until a request asks."""
+
+    def check(tok, value):
+        flags = {"max_reasoning_tokens": value}
+        chat.check_default_budget(tok, RequestDefaults.resolve(flags=flags))
+
+    for value in (1, 2):
+        with pytest.raises(
+            ValueError, match=f"max_reasoning_tokens from flag is {value}"
+        ):
+            check(MUSE, value)
+    for value in (None, 0, 3):
+        check(MUSE, value)
+
+    class NoSwitch(Seeding):
+        thinking_switch = None
+
+    switched = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja")
+    switched._thinking_switch = "template"
+    for tok in (HARMONY, Seeding(), NoSwitch(), switched):
+        check(tok, 1)
+
+
+def test_the_answer_keeps_its_reserve_after_the_smallest_block():
+    """The opener ` to` counts as neither reasoning nor answer, as the
+    close's tail does not: generated through the close, the block leaves
+    the answer the whole reserve."""
+    head = MUSE.encode(" to=self<|message|>", add_special_tokens=False)
+    for max_tokens in (ROOM, 600):
+        gen = _generation(MUSE, "chat", {"max_completion_tokens": max_tokens}, RESERVE)
+        limit, close = gen.reasoning.max_tokens, list(gen.reasoning.close)
+        steps = Steps(
+            ThinkingBudget(gen.reasoning),
+            head + [40] * max_tokens,
+            prompt=gen.tokens[-4:],
+        )
+        out = steps.run(len(head) + limit + len(close) + 2)
+        end = next(i for i in range(len(out)) if out[i : i + len(close)] == close)
+        assert steps.tracker.reasoning_tokens == limit
+        assert max_tokens - (end + len(close)) == 512, max_tokens
 
 
 def test_a_family_that_can_leave_the_block_out_keeps_a_budget_of_zero():
@@ -1491,9 +1638,10 @@ def test_a_family_that_can_leave_the_block_out_keeps_a_budget_of_zero():
 
 
 def test_a_block_the_prompt_opened_is_closed_as_before(monkeypatch):
-    """A guard: the refusal is for a block the model would open. One the
-    prompt holds already (a prompt that ends after the recipient's head) is
-    closed from the first token under a budget of zero, as in every family."""
+    """A guard on the refusal's scope, not a wanted outcome for Muse: a
+    block the prompt holds already (a prompt that ends after the
+    recipient's head, which the shipped template never renders) is closed
+    from the first token under a budget of zero, as in every family."""
     head = MUSE.encode(" to=self<|message|>", add_special_tokens=False)
     build = chat.build_prompt
     monkeypatch.setattr(

@@ -118,6 +118,10 @@ def close_tail(limits: ReasoningLimits) -> int:
     return len(limits.close) - close_counted(limits)
 
 
+def outside_budget(limits: ReasoningLimits) -> int:
+    return close_tail(limits)
+
+
 def close_cost(limits: ReasoningLimits) -> int:
     """Tokens that close a block the prompt opened, at the least: the
     close, and before it the label's end when the prompt stops in the head."""
