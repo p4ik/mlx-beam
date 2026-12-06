@@ -579,8 +579,9 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
 
 def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
     """--lookup alone drafts copies, beside --draft-model bundled it goes
-    first; a match under two tokens is refused before the load, a cap of 0
-    by argparse, and a lookup flag without --lookup is a hint."""
+    first; a match under two tokens or over sixteen and a cap over 32 are
+    refused before the load, a cap of 0 by argparse, and a lookup flag
+    without --lookup is a hint."""
     import logging
 
     import mlx_beam._vendor.mlx_lm.utils as utils
@@ -605,6 +606,13 @@ def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
     assert isinstance(both, ChainedProposer)
     assert both.first.depth == 12 and both.second.kind == "mtp"
     assert both.second.depth == 3
+    widest = proposer_from_args(
+        serve_args("--lookup", "--max-lookup-tokens", "32", "--min-lookup-match", "16"),
+        model,
+        path,
+        log,
+    )
+    assert (widest.min_match, widest.depth) == (16, 32)
     with caplog.at_level(logging.INFO, logger="beam-test"):
         quiet = proposer_from_args(
             serve_args("--max-lookup-tokens", "8"), model, path, log
@@ -620,7 +628,12 @@ def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
         s.bind(("127.0.0.1", 0))
         port = str(s.getsockname()[1])
     refused = ["serve", "--model", "x", "--host", "127.0.0.1", "--port", port]
-    assert main([*refused, "--lookup", "--min-lookup-match", "1"]) == 3
+    for flags in (
+        ["--min-lookup-match", "1"],
+        ["--min-lookup-match", "17"],
+        ["--max-lookup-tokens", "33"],
+    ):
+        assert main([*refused, "--lookup", *flags]) == 3
     with pytest.raises(SystemExit) as exc:
         main(["serve", "--model", "x", "--max-lookup-tokens", "0"])
     assert exc.value.code == 2

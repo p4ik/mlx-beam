@@ -20,6 +20,7 @@ from mlx_beam.engine.lookup import (
     GATE_MIN_CYCLES,
     GATE_PROBE_EVERY,
     ChainedProposer,
+    LookupGate,
     LookupProposer,
 )
 from mlx_beam.engine.proposer import BundledHeadProposer, load_bundled_head
@@ -178,15 +179,25 @@ def test_lookup_drafts_from_a_periodic_transcript_and_matches_plain(forced):
     assert out == truth
     assert spec["drafted"] > before["drafted"] and spec["accepted"] > before["accepted"]
     assert spec["proposer"]["matches"] > 0 and spec["proposer"]["kind"] == "lookup"
-    # The cap of 3 is the head's: the copies run deeper, and each cycle's
-    # cost is booked at the block that ran.
-    assert spec["max_depth"] == 16 and spec["cap"] == 3
+    # No head, no cap: the copies run deeper than 3, and each cycle's cost
+    # is booked at the block that ran.
+    assert spec["max_depth"] == 16 and spec["cap"] is None
     assert max(spec["regulator"]["cost_ms"]["cycle"][1]) > 3
     # No head: the regulator picks no depth and holds no acceptance.
     reg = spec["regulator"]
-    assert reg.get("applies_to", "mtp") is None
+    assert reg.get("applies_to", "mtp") is None and reg["cap"] is None
     assert reg["acceptance_by_position"] is None and reg["rate"] is None
     assert "mlx_beam_speculative_acceptance" not in render(health, "m")
+
+
+def test_without_a_head_the_widest_block_is_the_lookups():
+    """A lookup alone below the head's cap: its own cap is the widest block,
+    the one the warm-up checks."""
+    lookup = LookupProposer(3, 2)
+    with started(Engine(tiny_qwen35(), proposer=lookup, max_draft_tokens=3)) as engine:
+        spec = engine.speculator.describe()
+    assert spec["max_depth"] == 2 and spec["cap"] is None
+    assert spec["exact"]["width"] == 3
 
 
 def test_lookup_sees_the_covered_prefix(forced):
@@ -308,6 +319,70 @@ def test_gate_unscales_then_parks_a_row_and_probes():
     assert lookup.describe()["gate"]["rows_unscaled"] == 0
 
 
+def test_a_long_probe_the_cycle_cut_short_lifts_nothing():
+    """A cut row's long probe that the cycle verified at GATE_BASE or less
+    tested no long copy: the cut stays, and nothing counts as lifted."""
+    gate = LookupGate()
+    for _ in range(GATE_LONG_MISSES):
+        assert gate.length(1, 16) == 16
+        gate.held(1, 16, 0)
+    lengths = [gate.length(1, 16)]
+    while lengths[-1] == GATE_BASE:
+        gate.held(1, GATE_BASE, GATE_BASE)
+        lengths.append(gate.length(1, 16))
+    assert lengths[-1] == 16 and len(lengths) == GATE_PROBE_EVERY
+    gate.held(1, 4, 4)  # four of the probe ran, all held
+    assert gate.describe()["rows_unscaled"] == 1 and gate.lifted == 0
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_cut_copy_is_counted_and_judged_at_the_length_that_ran(
+    tmp_path, forced, chained
+):
+    """A row whose processors hold still for five positions runs four of
+    each copy of sixteen, and all four hold: the gate is told four, so it
+    never cuts the row, and what the lookup counts as drafted is what the
+    verify ran."""
+    forced(periodic(20))
+    model = tiny_qwen35()
+    if chained:
+        engine, chain, _, _ = chain_engine(tmp_path, model)
+        lookup = chain.first
+    else:
+        engine = Engine(model, proposer=LookupProposer(3, 16), max_draft_tokens=3)
+        lookup = engine.speculator.proposer
+    told, proposed = [], []
+    held, propose = lookup.gate.held, lookup.propose
+
+    def telling(uid, drafted, accepted):
+        told.append(drafted)
+        held(uid, drafted, accepted)
+
+    def proposing(uid, *args):
+        out = propose(uid, *args)
+        proposed.append(out.shape[0])
+        return out
+
+    with started(engine):
+        lookup.gate.held, lookup.propose = telling, proposing
+        spec = engine.speculator
+        cleared = spec.eligible
+        spec.eligible = lambda uid, tokens: tokens <= 5 and cleared(uid, tokens)
+        before, counted_before = spec.describe(), spec.proposer.describe()
+        prompt = stream(0, 40, 20)
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=64)))
+        after, counted_after = spec.describe(), spec.proposer.describe()
+    assert out == stream(40, 64, 20)
+    assert set(proposed) == {16} and set(told) == {4}
+    verified = after["drafted"] - before["drafted"]
+    if chained:
+        by = counted_after["drafted_by"], counted_before["drafted_by"]
+        assert by[0]["lookup"] - by[1]["lookup"] == verified
+        assert by[0]["mtp"] == by[1]["mtp"]
+    else:
+        assert counted_after["drafted"] - counted_before["drafted"] == verified
+
+
 def test_chain_keeps_the_head_history_whole(tmp_path, forced):
     """The head drafts where the lookup finds nothing, the lookup where it
     finds a copy; either way the head's history holds every pair once."""
@@ -356,15 +431,41 @@ def test_a_lookup_that_never_drafts_fails_the_warm_up():
         engine.start()
 
 
-def test_chain_warm_up_runs_the_head_and_the_lookup(tmp_path):
+def test_chain_warm_up_runs_the_head_and_the_lookup(tmp_path, monkeypatch):
     """The warm-up's lookup rows find their copy at once; the head drafts in
     a row of its own, so a head that cannot fails at start, not at the
-    first request."""
+    first request. Here every warm-up row writes zeros, the head's too: its
+    lookup would find a copy there, and only the lookup sitting the row out
+    lets the head draft."""
+    insert = core.BatchGenerator.insert
+
+    def zeros(self, prompts, *args, logits_processors=None, **kwargs):
+        if logits_processors is None:
+            logits_processors = [[core._force_zero] for _ in prompts]
+        return insert(
+            self, prompts, *args, logits_processors=logits_processors, **kwargs
+        )
+
+    monkeypatch.setattr(core.BatchGenerator, "insert", zeros)
     engine, chain, head, _ = chain_engine(tmp_path, tiny_qwen35())
     asked = counted(head, "propose")
     with started(engine):
         assert asked
         assert chain.drafted_by["mtp"] >= 1 and chain.drafted_by["lookup"] >= 1
+
+
+def test_a_chain_whose_lookup_never_drafts_fails_the_warm_up(tmp_path):
+    """A lookup that finds no copy in the warm-up: the head drafts its row's
+    cycles in its place, and the start is refused for the lookup by name."""
+    model = tiny_qwen35()
+    path = synthetic_head_checkpoint(tmp_path, model, "beam")
+    module, info = load_bundled_head(model, path)
+    chain = ChainedProposer(
+        LookupProposer(64, 16), BundledHeadProposer(model, module, 3, info)
+    )
+    engine = Engine(model, proposer=chain, max_draft_tokens=3)
+    with pytest.raises(EngineDead, match="ran no lookup draft"):
+        engine.start()
 
 
 def test_health_reports_both_proposers(tmp_path):

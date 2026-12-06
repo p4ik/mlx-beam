@@ -671,7 +671,8 @@ def test_a_draft_longer_than_k_widens_the_block():
 def test_a_draft_longer_than_asked_is_cut_where_a_budget_could_arm():
     """The row was cleared for the depth asked, not for a longer draft: one
     that reaches past the point where its budget could arm is cut to the
-    depth asked, and the forced close comes where the plain run has it."""
+    longest block the budget leaves room for, never below the depth asked,
+    and the forced close comes where the plain run has it."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
     n = 24
@@ -690,9 +691,9 @@ def test_a_draft_longer_than_asked_is_cut_where_a_budget_could_arm():
         spec = engine.speculator.describe()
     assert spec["cycles"] > before["cycles"]
     assert _flags(out) == _flags(truth)
-    # One cycle verified fewer than the eight drafts: as many as the budget
-    # allowed, at least the three asked for.
-    assert 3 <= (spec["drafted"] - before["drafted"]) % 8 <= 7
+    # One cycle verified six of the eight drafts, the most the budget left
+    # room for: more than the three asked for.
+    assert (spec["drafted"] - before["drafted"]) % 8 == 6
 
 
 @pytest.mark.parametrize("room,blocks", [(8, {7}), (9, {8})])
@@ -773,6 +774,17 @@ def test_a_parked_regulator_still_asks_a_proposer_that_drafts_on_its_own(room, b
     assert set(described["cost_ms"]["cycle"].get(1, {})) == blocks
     assert set(proposer.depths[asked:]) <= {0} and described["parked"][1]
     assert proposer.seen[uid] == len(out)
+
+
+@pytest.mark.parametrize("unasked", [{"kind": None}, {"regulated": None}])
+def test_a_proposer_no_cycle_would_ask_is_refused_by_name(unasked):
+    """No kind for the regulator to pick a depth for and no depth of its
+    own: no cycle would ever ask the proposer. It is refused where it is
+    set, by its name, not by a warm-up that finds no cycle - nor started
+    without a word where the batch holds one row and no warm-up cycle runs."""
+    proposer = type("Unasked", (FixedDraftProposer,), unasked)([1, 2, 3])
+    with pytest.raises(ValueError, match="Unasked"):
+        Engine(tiny_qwen35(), proposer=proposer, max_draft_tokens=3)
 
 
 @pytest.mark.parametrize("mode", ["positions", "kernels"])
