@@ -24,9 +24,10 @@ quantized matmul from two rows on, the multi-query attention; the warm-up
 width check in /health says whether this machine rounds the same). The two
 exact modes close that gap: `positions` runs one forward per token and is
 exact by construction, `kernels` runs the block through per-row kernels and
-keeps them only where its own check finds them bit-equal (exact.py). A
-model whose block forward is farther from single steps than a rounding
-(`block_refused`) is served by position only.
+keeps them only where its own check finds them bit-equal (exact.py). On a
+family whose block forward is farther from single steps than a rounding
+(`INEXACT_BLOCK`) the server leaves `auto` and `kernels` without
+speculative decoding; a block runs there only under `off`.
 
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
@@ -57,7 +58,6 @@ from mlx_beam._vendor.mlx_lm.generate import (
 )
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
-from mlx_beam._vendor.mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
 from mlx_beam.engine.exact import exact_forward
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, takes_tokens, trunk
@@ -68,22 +68,21 @@ class RollbackUnsupported(RuntimeError):
     """A cache layer the verify path cannot take back."""
 
 
-# Not this server's measurement (that is `exact`): on Qwen4-35B-A3B-oQ4e-mtp the
-# width check gave 1.055 at a block of 2, argmax not equal (2026-12-06, M4 Pro 64 GB).
-QWEN4_BLOCK_RULE = (
-    "family rule: a Qwen4 MoE trunk's forward over a block of tokens is not "
-    "the forward of single steps (Qwen4-35B-A3B oQ4e, 2026-12-06, M4 Pro 64 GB: "
-    "a block of two tokens gave logits 1.05 apart, with another argmax, and "
-    "the block verify committed tokens 0.375 to 1.5 below plain decoding's best)"
+# Packages, by the loader's mapping, whose block forward is farther from single
+# steps than a rounding: on Qwen4-35B-A3B oQ4e a block of two tokens gave logits
+# 1.05 apart, another argmax (2026-12-06, M4 Pro 64 GB).
+INEXACT_BLOCK = ("qwen4_exp",)
+INEXACT_BLOCK_WHY = (
+    "this family's forward over a verify block is not lossless up to "
+    "rounding; --exact-verify positions verifies one position per forward, "
+    "--exact-verify off forces the block verify"
 )
 
 
-def block_refused(model) -> str | None:
-    """Why the block verify is not served for this model, or None: a
-    verified block could commit other tokens than plain decoding."""
-    if isinstance(text_model(model).inner, Qwen4ExpModel):
-        return QWEN4_BLOCK_RULE
-    return None
+def inexact_block(model) -> bool:
+    """Whether the model's trunk comes from a package in `INEXACT_BLOCK`."""
+    parts = type(text_model(model).inner).__module__.split(".")
+    return len(parts) > 1 and parts[-2] in INEXACT_BLOCK
 
 
 class Speculator:
@@ -119,9 +118,6 @@ class Speculator:
         # rejected draft - exact by construction, plain decoding's cost, the
         # reference the other two are measured against.
         self.mode = "block"
-        # Why the engine does not serve the block verify for this model
-        # (`block_refused`); None where it does.
-        self.block_refused: str | None = None
         # The warm-up's width check: the block forward against single
         # forwards from the same state, logits compared bit for bit;
         # `rows` holds it per row count (1, and 2 where a batch can form).
@@ -249,7 +245,6 @@ class Speculator:
             "max_depth": self.max_width,
             "cap": reg["cap"],
             "mode": self.mode,
-            "block_refused": self.block_refused,
             "exact": self.exact,
             "cycles": self.cycles,
             "plain_steps": self.plain_steps,
@@ -607,8 +602,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
     def __init__(self, model, *args, **kwargs):
         self._inner, self._lm_head, _ = trunk(model)
         # Read here, not from the speculator: one set up outside the engine
-        # meets the model's rule too (`_cycle`).
-        self._block_refused = block_refused(model)
+        # meets the family's check too (`_cycle`).
+        self._inexact_block = inexact_block(model)
         # The post-norm hidden state of every row at the position that
         # produced `_next_tokens`; what the proposer drafts from.
         self._hidden_slot: mx.array | None = None
@@ -898,9 +893,10 @@ class SpeculativeGenerationBatch(GenerationBatch):
         when nobody drafted - then no proposer saw its row's pair, and a
         plain step delivers it."""
         spec = self.speculator
-        if spec.mode != "positions" and self._block_refused:
+        if spec.mode == "kernels" and self._inexact_block:
+            # `kernels` falls back to what `auto` does: no verify block here.
             raise RuntimeError(
-                f"the block verify is not served for this model: {self._block_refused}"
+                f"no verify block under --exact-verify kernels: {INEXACT_BLOCK_WHY}"
             )
         uids = self.uids
         rows = range(len(uids))

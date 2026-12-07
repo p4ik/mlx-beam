@@ -287,17 +287,16 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         choices=("auto", "off", "kernels", "positions"),
         default="auto",
         help="how the verify runs: 'auto' speculates only where the verify is "
-        "exact or lossless up to rounding - with the block verify, lossless up "
-        "to rounding, except on a "
-        "model the checkpoint's configuration shows needs one position per "
-        "forward: there the server starts without speculative decoding, and "
-        "the log and /health.speculative name the reason and the ways out (a "
-        "model whose recurrent layers the warm-up finds cannot take a verify "
-        "block back is refused at start, as under 'off', and the refusal "
-        "names 'positions'); 'off' forces the block verify, a cycle's drafts "
-        "in one forward (the fast path; /health.speculative.exact says whether "
-        "that forward gives the same logits as one-token forwards on this "
-        "machine); "
+        "exact or lossless up to rounding - the block verify, unless the "
+        "checkpoint's configuration shows a model whose block forward is not; "
+        "otherwise it starts without speculation, and the log and "
+        "/health.speculative name the reason and the ways out (a model whose "
+        "recurrent layers the warm-up finds cannot take a verify block back is "
+        "refused at start, as under 'off', and the refusal names "
+        "'positions'); 'off' forces the block verify, a cycle's drafts in one "
+        "forward (the fast path); /health.speculative.exact then reports false "
+        "where the block forward does not give the same logits as one-token "
+        "forwards on this machine; "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
@@ -838,33 +837,28 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
-# Packages, by the loader's mapping (qwen4_moe too), whose recurrent layers take
-# no verify block back (RollbackUnsupported on tiny models, 2026-12-06, M4 Pro).
-POSITIONS_VERIFY_ONLY = ("qwen4_exp",)
-
-
 def check_verify_family(config_dir: Path, args) -> str | None:
     """Why the server starts without speculative decoding, or None: a
-    proposer asked for on a family that verifies one position at a time
-    only, under `--exact-verify auto` or `kernels`. Reads config.json alone,
-    before the load."""
+    proposer asked for on a family whose verify block is not lossless up to
+    rounding (`INEXACT_BLOCK`, by the loader's mapping: qwen4_moe too), under
+    `--exact-verify auto` or `kernels`. Reads config.json alone, before the
+    load."""
     proposing = getattr(args, "lookup", False) or args.draft_model
     if not proposing or args.exact_verify not in ("auto", "kernels"):
         return None
     from mlx_beam._vendor.mlx_lm.utils import model_package
+    from mlx_beam.engine.speculative import INEXACT_BLOCK, INEXACT_BLOCK_WHY
 
     try:
         config = json.loads((config_dir / "config.json").read_text())
         package = model_package(config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    if package not in POSITIONS_VERIFY_ONLY:
+    if package not in INEXACT_BLOCK:
         return None
     return (
         f"{config['model_type']}: speculative decoding is off under "
-        f"--exact-verify {args.exact_verify}, this family's recurrent layers "
-        "cannot take a verify block back; --exact-verify positions verifies "
-        "one position per forward, --exact-verify off asks for the block verify"
+        f"--exact-verify {args.exact_verify}, {INEXACT_BLOCK_WHY}"
     )
 
 
@@ -1081,36 +1075,31 @@ def serve(args) -> int:
         except (StartupError, OSError) as e:
             log.error("--prompt-cache-dir %s: %s", args.prompt_cache_dir, e)
             return 3
-    try:
-        engine = Engine(
-            model,
-            model_key=args.model,
-            kv_policy=policy,
-            decode_concurrency=args.decode_concurrency,
-            prompt_concurrency=args.prompt_concurrency,
-            prefill_step_size=args.prefill_step_size,
-            prefill_slice=args.prefill_slice,
-            decode_share=args.decode_share,
-            prompt_cache_size=args.prompt_cache_size,
-            prompt_cache_bytes=args.prompt_cache_bytes or None,
-            max_context=args.max_context,
-            max_prompt_tokens=args.max_prompt_tokens,
-            max_queued=args.max_queued,
-            proposer=proposer,
-            # `auto` on every other family is the block verify.
-            exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
-            speculative_off=plain,
-            max_draft_tokens=args.max_draft_tokens,
-            prompt_cache_dir=args.prompt_cache_dir or None,
-            prompt_cache_save_seconds=args.prompt_cache_save_seconds,
-            prompt_cache_disk_bytes=args.prompt_cache_disk_bytes,
-            cache_identity=identity,
-            streamed=streamed or None,
-        )
-    except ValueError as e:
-        # A verify mode the model is not served with.
-        log.error("%s", e)
-        return 3
+    engine = Engine(
+        model,
+        model_key=args.model,
+        kv_policy=policy,
+        decode_concurrency=args.decode_concurrency,
+        prompt_concurrency=args.prompt_concurrency,
+        prefill_step_size=args.prefill_step_size,
+        prefill_slice=args.prefill_slice,
+        decode_share=args.decode_share,
+        prompt_cache_size=args.prompt_cache_size,
+        prompt_cache_bytes=args.prompt_cache_bytes or None,
+        max_context=args.max_context,
+        max_prompt_tokens=args.max_prompt_tokens,
+        max_queued=args.max_queued,
+        proposer=proposer,
+        # `auto` on every other family is the block verify.
+        exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
+        speculative_off=plain,
+        max_draft_tokens=args.max_draft_tokens,
+        prompt_cache_dir=args.prompt_cache_dir or None,
+        prompt_cache_save_seconds=args.prompt_cache_save_seconds,
+        prompt_cache_disk_bytes=args.prompt_cache_disk_bytes,
+        cache_identity=identity,
+        streamed=streamed or None,
+    )
     if args.lookup and proposer is not None:
         # A prompt of zeros the warm-up's lookup rows find their copy in.
         engine.warmup_tokens = [0] * (args.min_lookup_match + 1)

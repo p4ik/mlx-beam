@@ -58,7 +58,6 @@ from mlx_beam.engine.speculative import (
     RollbackUnsupported,
     SpeculativeGenerationBatch,
     Speculator,
-    block_refused,
     rollback_check,
     width_check,
 )
@@ -259,14 +258,6 @@ class Engine:
             # finds it bit-equal; "off": the block verify, whose width check
             # /health reports either way.
             self.speculator.mode = "block" if exact_verify == "off" else exact_verify
-            # Whatever the proposer: the refusal belongs to the model.
-            self.speculator.block_refused = block_refused(model)
-            if self.speculator.block_refused and exact_verify != "positions":
-                raise ValueError(
-                    "a draft proposer on this model needs --exact-verify "
-                    "positions; the block verify is not served: "
-                    f"{self.speculator.block_refused}"
-                )
             if exact_verify == "kernels":
                 self._exact_installed = exact.install(model)
         # The prefill valve: the next call's peak estimated from the calls
