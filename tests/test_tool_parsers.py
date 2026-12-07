@@ -2,6 +2,7 @@
 
 import copy
 import json
+import sys
 
 import pytest
 
@@ -291,4 +292,36 @@ def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(module, text, k
         dialect=module.__name__.rsplit(".", 1)[-1],
     )
     # JSON has no NaN or infinity: arguments that hold one are no JSON.
+    assert ladder([(text, True)]) == ([], ["<tool_call>" + text + "</tool_call>"])
+
+
+# One digit more than Python converts between text and an integer.
+DIGITS = "1" * (sys.get_int_max_str_digits() + 1)
+
+
+@pytest.mark.parametrize(
+    "module, text, schema",
+    [
+        (qwen3_coder, xml_call(DIGITS), {"type": ["integer", "null"]}),
+        (
+            json_tools,
+            json.dumps({"name": "f", "arguments": {"x": DIGITS}}),
+            {"type": "integer"},
+        ),
+    ],
+    ids=["xml-integer-or-null", "json-integer-as-text"],
+)
+def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(
+    module, text, schema
+):
+    from mlx_beam.api.text import ToolCallParser
+
+    ladder = ToolCallParser(
+        module.parse_tool_call,
+        [function("f", x=schema)],
+        streaming=False,
+        start=module.tool_call_start,
+        end=module.tool_call_end,
+        dialect=module.__name__.rsplit(".", 1)[-1],
+    )
     assert ladder([(text, True)]) == ([], ["<tool_call>" + text + "</tool_call>"])
