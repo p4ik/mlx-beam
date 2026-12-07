@@ -402,8 +402,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   whose recurrent layers the warm-up finds cannot take a verify block
   back is refused at start under `auto` as under `off`, and the refusal
   names `--exact-verify positions`. `off` forces the block verify;
-  `/health.speculative.exact` then reports false where the block forward
-  does not give the same logits as one-token forwards.
+  `/health.speculative.exact` reports the warm-up's measurement; its
+  `block_equals_positions` is false where the block forward differs from
+  one-token forwards.
   `--exact-verify kernels` starts without speculative decoding where
   `auto` does; elsewhere, where its kernels are not kept, it falls back to
   what `auto` does, the block verify, as before. An engine built for such
