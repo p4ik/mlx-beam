@@ -584,25 +584,21 @@ def lookup_and(model, kind):
     return lookup if kind == "lookup" else ChainedProposer(lookup, proposer_of(model))
 
 
-def assert_head_history(engine, head, model, seen, kept=()):
+def assert_head_history(engine, head, model, seen, fed=None):
     """The head's history the store keeps for `seen` is the one a head fed
     the trunk's streams of `seen` in one call holds: one entry per pair the
     rows committed, none of a rejected draft. A chained draft that held
-    keeps the entry the head wrote from its own streams: at the positions
-    `kept` the reference is fed the head's output at the position before."""
+    keeps the entry the head wrote from its own streams: with `fed` (the
+    streams each position was fed) the reference takes those."""
     entry = engine.prefix_store._trie.get(engine.model_key, seen)
     *arrays, _ = entry.checkpoints[len(seen)][HEAD]
     inner, _, embed = trunk(model)
-    streams = inner(mx.array([seen]))
-    reference = head.head.make_cache()
-    if kept:
-        out = None
-        for p in range(len(seen) - 1):
-            h = out if p in kept else streams[:, p : p + 1]
-            out = head.head(h, mx.array([seen[p + 1 : p + 2]]), embed, reference)
-            mx.eval(out)
+    if fed is None:
+        streams = inner(mx.array([seen]))[:, :-1]
     else:
-        mx.eval(head.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
+        streams = mx.concatenate([fed[p] for p in range(len(seen) - 1)], axis=1)
+    reference = head.head.make_cache()
+    mx.eval(head.head(streams, mx.array([seen[1:]]), embed, reference))
     want = [a for c in reference[0].caches for a in c.keys_and_values()]
     # Gaps up to 2.3e-6 over the chain's two rows (2026-12-07, M4 Pro 64 GB).
     for got, ref in zip(arrays, want, strict=True):
@@ -677,6 +673,27 @@ def test_the_chain_s_rows_keep_the_head_s_history_to_their_committed_tokens(
 RIGHT = {0: [3, 1, 0, 2, 3, 3, 1], 1: [0, 3, 2, 1, 3, 0, 2], 2: [2, 2, 3, 0, 1, 3, 3]}
 
 
+class Recorded:
+    """The head, with the streams each call fed and gave at each position of
+    a row (`row_of(cache)`, None for a row not watched); the last call wins."""
+
+    def __init__(self, head, row_of):
+        self.inner, self.row_of, self.fed, self.gave = head, row_of, {}, {}
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def __call__(self, hidden, ids, embed, cache):
+        first = cache[0].caches[0].offset
+        out = self.inner(hidden, ids, embed, cache)
+        row = self.row_of(cache)
+        if row is not None:
+            for j in range(hidden.shape[1]):
+                self.fed.setdefault(row, {})[first + j] = hidden[:, j : j + 1]
+                self.gave.setdefault(row, {})[first + j] = out[:, j : j + 1]
+        return out
+
+
 @pytest.mark.parametrize("mode,rows", [("block", 1), ("block", 3), ("positions", 1)])
 def test_chained_drafts_that_hold_keep_their_entries_through_the_engine(
     mode, rows, monkeypatch
@@ -684,13 +701,22 @@ def test_chained_drafts_that_hold_keep_their_entries_through_the_engine(
     """The head's own `choose` scripted: per row and cycle the plain tokens
     for the first j drafts and a wrong one after, j differing by row and
     cycle. Every row commits its plain tokens, its caches hold exactly them,
-    and its stored history keeps the entries of the chained drafts that held."""
+    and its stored history keeps the entries of the chained drafts that held:
+    those were fed the head's own streams of the position before, every
+    other entry the trunk's."""
     model = trunk_model()
     prompts = [SYSTEM[6:18] + A] if rows == 1 else [ROW_A, ROW_B, SYSTEM[3:20]]
     requests = [GenerationRequest(p, max_tokens=40) for p in prompts]
     truth = [tokens_of(e) for e in plain_rows(model, requests)]
     proposer = proposer_of(model)
     row_of, cycles, kept = {}, {}, {r: set() for r in range(rows)}
+
+    def watched(cache):
+        uids = [u for u, c in proposer._cache.items() if c is cache and u in row_of]
+        return row_of[uids[0]] if uids else None
+
+    head = Recorded(proposer.head, watched)
+    monkeypatch.setattr(proposer, "head", head)
     begin, propose, commit = proposer.begin, proposer.propose, proposer.commit
 
     def begin_spy(uid, prompt_len, snapshot, tokens=None):
@@ -731,10 +757,22 @@ def test_chained_drafts_that_hold_keep_their_entries_through_the_engine(
         out = [collect(s) for s in submit_together(engine, requests)]
         spec = engine.speculator.describe()
     assert out == truth and spec["mode"] == mode and spec["accepted"] > 0
+    inner, _, _ = trunk(model)
     for r, (prompt, o) in enumerate(zip(prompts, out, strict=True)):
-        assert kept[r]
+        seen = prompt + o
+        streams = inner(mx.array([seen]))
+        fed, gave = head.fed[r], head.gave[r]
+        assert kept[r] and set(range(len(seen) - 1)) <= set(fed)
+        for p in range(len(seen) - 1):
+            if p in kept[r]:
+                assert mx.array_equal(fed[p], gave[p - 1]), p
+            else:
+                # Gaps up to placeholder (2026-12-07, M4 Pro 64 GB).
+                assert mx.allclose(
+                    fed[p], streams[:, p : p + 1], atol=1e-4, rtol=1e-3
+                ), p
         assert_caches_hold_exactly(model, engine, prompt, o)
-        assert_head_history(engine, proposer, model, prompt + o, kept[r])
+        assert_head_history(engine, proposer, model, seen, fed)
 
 
 @pytest.mark.parametrize("kind", ["head", "chain"])
