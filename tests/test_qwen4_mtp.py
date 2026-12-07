@@ -688,9 +688,13 @@ class Recorded:
         out = self.inner(hidden, ids, embed, cache)
         row = self.row_of(cache)
         if row is not None:
-            for j in range(hidden.shape[1]):
-                self.fed.setdefault(row, {})[first + j] = hidden[:, j : j + 1]
-                self.gave.setdefault(row, {})[first + j] = out[:, j : j + 1]
+            fed = [hidden[:, j : j + 1] for j in range(hidden.shape[1])]
+            gave = [out[:, j : j + 1] for j in range(out.shape[1])]
+            # Evaluated here, on the engine's thread: its stream ends with the run.
+            mx.eval(fed, gave)
+            for j, (h, o) in enumerate(zip(fed, gave, strict=True)):
+                self.fed.setdefault(row, {})[first + j] = h
+                self.gave.setdefault(row, {})[first + j] = o
         return out
 
 
