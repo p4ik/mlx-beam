@@ -321,8 +321,23 @@ DIGITS = "1" * (sys.get_int_max_str_digits() + 1)
             json.dumps({"name": "f", "arguments": {"x": DIGITS}}),
             {"type": "integer"},
         ),
+        (
+            json_tools,
+            json.dumps({"name": "f", "arguments": {"x": "[" + DIGITS + "]"}}),
+            {"type": "array"},
+        ),
+        (
+            json_tools,
+            json.dumps({"name": "f", "arguments": {"x": '{"k": ' + DIGITS + "}"}}),
+            {"type": "object"},
+        ),
     ],
-    ids=["xml-integer-or-null", "json-integer-as-text"],
+    ids=[
+        "xml-integer-or-null",
+        "json-integer-as-text",
+        "json-array-as-text",
+        "json-object-as-text",
+    ],
 )
 def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(
     module, text, schema
