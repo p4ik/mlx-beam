@@ -219,7 +219,8 @@ def test_the_wrapper_carries_what_no_template_names(tok):
     assert (tok.think_start_tokens, tok.think_end_tokens) == ((THINK,), (THINK_END,))
     # A forced close is the end marker alone: the format has no line break.
     assert tok.think_close_tokens == (THINK_END,)
-    # The family's own parser reads the calls, not the vendored qwen3_coder.
+    # The engine's parser for this family reads the calls, not the vendored
+    # qwen3_coder.
     assert tok.has_tool_calling and tok.tool_parser_type == "qwen4"
     assert tok.tool_parser is serving.parse_tool_call
     assert tok.tool_call_start_tokens == (CONTROL["<tool_call>"],)
@@ -836,8 +837,8 @@ OWN_CONTRACT = {
 @pytest.mark.parametrize(
     "case",
     # As the reference: a call written with `\r\n` (call-crlf), and a call
-    # inside the think block, which is reasoning (call-in-think) - the
-    # family's parser reads the block first, and the budget reads it so too.
+    # inside the think block, which is reasoning (call-in-think) - the family's
+    # reference parser reads the block first, and the budget reads it so too.
     # The case that names one parameter twice has its own test below.
     [case for case in FIXTURE["parse"] if case["name"] != "call-value-typing"],
     ids=lambda case: case["name"],

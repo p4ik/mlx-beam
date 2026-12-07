@@ -38,14 +38,14 @@ class ServedTokenizer(Qwen4Tokenizer):
     # What the format reads, for the API: no template text to search.
     effort_kwarg = "reasoning_effort"
     reasoning_keys_read = ("reasoning_content",)
-    # A tool call inside the think block is reasoning: the family's parser
-    # reads the block first. The text and the budget both follow this.
+    # A tool call inside the think block is reasoning: the family's reference
+    # parser reads the block first. The text and the budget both follow this.
     calls_end_reasoning = False
 
     @property
     def marker_tokens(self) -> dict[int, str]:
-        """The format's markers by control-token id. The family's parser
-        finds its boundaries by these ids: the same text written with
+        """The format's markers by control-token id. The family's reference
+        parser finds its boundaries by these ids: the same text written with
         ordinary tokens is text."""
         markers = (chat.THINK_OPEN, chat.THINK_CLOSE)
         markers += (chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE)
