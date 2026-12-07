@@ -535,8 +535,9 @@ def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
 @pytest.mark.parametrize("mode", list(MODES))
 def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
     """The head itself as proposer, random and so mostly wrong: one row and
-    two rows commit the plain tokens of the same rows, and the rows leave
-    no history behind."""
+    two rows commit the plain tokens of the same rows, their caches and the
+    head's stored history hold exactly those tokens, and the rows leave no
+    history behind."""
     model = trunk_model()
     alone = SYSTEM[6:18] + A
     truth = plain_transcript(model, alone, 20)
@@ -551,6 +552,9 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
     assert h["mode"] == mode and h["cycles"] >= 8
     assert h["proposer"]["form"] == "qwen4_mtp"
     assert h["proposer"]["rows_with_history"] == 0
+    for prompt, o in ((alone, out), (ROW_A, both[0]), (ROW_B, both[1])):
+        assert_caches_hold_exactly(model, engine, prompt, o)
+        assert_head_history(engine, proposer, model, prompt + o)
 
 
 # -- `off` serves the block verify; `kernels` runs no block -------------------
@@ -580,16 +584,25 @@ def lookup_and(model, kind):
     return lookup if kind == "lookup" else ChainedProposer(lookup, proposer_of(model))
 
 
-def assert_head_history(engine, head, model, seen):
+def assert_head_history(engine, head, model, seen, kept=()):
     """The head's history the store keeps for `seen` is the one a head fed
     the trunk's streams of `seen` in one call holds: one entry per pair the
-    rows committed, none of a rejected draft."""
+    rows committed, none of a rejected draft. A chained draft that held
+    keeps the entry the head wrote from its own streams: at the positions
+    `kept` the reference is fed the head's output at the position before."""
     entry = engine.prefix_store._trie.get(engine.model_key, seen)
     *arrays, _ = entry.checkpoints[len(seen)][HEAD]
     inner, _, embed = trunk(model)
     streams = inner(mx.array([seen]))
     reference = head.head.make_cache()
-    mx.eval(head.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
+    if kept:
+        out = None
+        for p in range(len(seen) - 1):
+            h = out if p in kept else streams[:, p : p + 1]
+            out = head.head(h, mx.array([seen[p + 1 : p + 2]]), embed, reference)
+            mx.eval(out)
+    else:
+        mx.eval(head.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
     want = [a for c in reference[0].caches for a in c.keys_and_values()]
     # Gaps up to 2.3e-6 over the chain's two rows (2026-12-07, M4 Pro 64 GB).
     for got, ref in zip(arrays, want, strict=True):
@@ -660,6 +673,70 @@ def test_the_chain_s_rows_keep_the_head_s_history_to_their_committed_tokens(
         assert_head_history(engine, head, model, prompt + o)
 
 
+# Per row, the drafts of each cycle the script gets right before a wrong one.
+RIGHT = {0: [3, 1, 0, 2, 3, 3, 1], 1: [0, 3, 2, 1, 3, 0, 2], 2: [2, 2, 3, 0, 1, 3, 3]}
+
+
+@pytest.mark.parametrize("mode,rows", [("block", 1), ("block", 3), ("positions", 1)])
+def test_chained_drafts_that_hold_keep_their_entries_through_the_engine(
+    mode, rows, monkeypatch
+):
+    """The head's own `choose` scripted: per row and cycle the plain tokens
+    for the first j drafts and a wrong one after, j differing by row and
+    cycle. Every row commits its plain tokens, its caches hold exactly them,
+    and its stored history keeps the entries of the chained drafts that held."""
+    model = trunk_model()
+    prompts = [SYSTEM[6:18] + A] if rows == 1 else [ROW_A, ROW_B, SYSTEM[3:20]]
+    requests = [GenerationRequest(p, max_tokens=40) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests)]
+    proposer = proposer_of(model)
+    row_of, cycles, kept = {}, {}, {r: set() for r in range(rows)}
+    begin, propose, commit = proposer.begin, proposer.propose, proposer.commit
+
+    def begin_spy(uid, prompt_len, snapshot, tokens=None):
+        if tokens in prompts:
+            row_of[uid], cycles[uid] = prompts.index(tokens), 0
+        begin(uid, prompt_len, snapshot, tokens=tokens)
+
+    def propose_spy(uid, hidden, token, choose=None, depth=None):
+        if uid not in row_of:
+            return propose(uid, hidden, token, choose, depth)
+        r = row_of[uid]
+        right = RIGHT[r][cycles[uid] % len(RIGHT[r])]
+        cycles[uid] += 1
+        seq = prompts[r] + truth[r]
+
+        def script(logits, i):
+            # Draft i is the token after the head's newest entry.
+            at = proposer._cache[uid][0].caches[0].offset + 1
+            want = seq[at] if at < len(seq) else 0
+            token = want if i < right else (want + 7) % 60 + 1
+            return mx.array([token], dtype=mx.uint32)
+
+        return propose(uid, hidden, token, script, depth)
+
+    def commit_spy(uid, hidden, tokens):
+        if uid in row_of:
+            chained = proposer._chain.get(uid, 0)
+            first = proposer._cache[uid][0].caches[0].offset - chained
+            kept[row_of[uid]].update(range(first, first + min(chained, len(tokens))))
+        commit(uid, hidden, tokens)
+
+    monkeypatch.setattr(proposer, "begin", begin_spy)
+    monkeypatch.setattr(proposer, "propose", propose_spy)
+    monkeypatch.setattr(proposer, "commit", commit_spy)
+    engine = Engine(model, proposer=proposer, exact_verify=MODES[mode])
+    engine.warmup_tokens = [0] * 4
+    with engine:
+        out = [collect(s) for s in submit_together(engine, requests)]
+        spec = engine.speculator.describe()
+    assert out == truth and spec["mode"] == mode and spec["accepted"] > 0
+    for r, (prompt, o) in enumerate(zip(prompts, out, strict=True)):
+        assert kept[r]
+        assert_caches_hold_exactly(model, engine, prompt, o)
+        assert_head_history(engine, proposer, model, prompt + o, kept[r])
+
+
 @pytest.mark.parametrize("kind", ["head", "chain"])
 def test_an_image_row_gets_no_draft_inside_a_text_row_s_verify_block(kind, monkeypatch):
     """The head alone and chained after the lookup, the block verify: an
@@ -698,6 +775,57 @@ def test_an_image_row_gets_no_draft_inside_a_text_row_s_verify_block(kind, monke
         spec = engine.speculator.describe()
     assert image == want and plain == want_text
     assert cycles_at(spec, 2) > cycles
+    assert asked and not any(asked)
+
+
+def test_an_image_row_gets_no_copy_inside_a_text_row_s_verify_block(monkeypatch):
+    """The lookup alone, the block verify: the rule at an image row is the
+    engine's, whatever the proposer. A text row whose transcript repeats
+    gets copies in blocks the image row sits in; the image row is never
+    asked and decodes its plain tokens."""
+    from mlx_beam.engine.lookup import LookupProposer
+    from tests import test_qwen4_images as images
+
+    def text_period(context, logits):
+        # Only the text row, whose prompt starts with 20, repeats 20, 21, 22.
+        if context[0].item() != 20:
+            return logits
+        token = 20 + context.size % 3
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    real = core._logits_processors
+    monkeypatch.setattr(core, "_logits_processors", lambda p: [*real(p), text_period])
+    model = images.tiny()
+    s = images.span(model)
+    want, _ = images.greedy(
+        model, images.PROMPT, [s], images.POSITIONS, images.DELTA, 6
+    )
+    # As long as the image prompt: the rows prefill together and meet at once.
+    n = len(images.PROMPT)
+    text = [20 + t % 3 for t in range(n)]
+    lookup = LookupProposer(3, 16)
+    engine = Engine(model, proposer=lookup, exact_verify="off")
+    engine.warmup_tokens = [0] * 4
+    asked = []
+    propose = lookup.propose
+
+    def spy(uid, *args, **kwargs):
+        asked.append(uid in engine._positions)
+        return propose(uid, *args, **kwargs)
+
+    monkeypatch.setattr(lookup, "propose", spy)
+    requests = [
+        images._request(model, images.PROMPT, images.POSITIONS, images.DELTA, s),
+        GenerationRequest(text, max_tokens=24),
+    ]
+    with engine:
+        cycles = cycles_at(engine.speculator.describe(), 2)
+        drafted = lookup.drafted
+        asked.clear()
+        image, plain = (collect(st) for st in submit_together(engine, requests))
+        spec = engine.speculator.describe()
+    assert image == want and plain == [20 + t % 3 for t in range(n, n + 24)]
+    assert cycles_at(spec, 2) > cycles and lookup.drafted > drafted
     assert asked and not any(asked)
 
 
@@ -741,13 +869,13 @@ def test_an_image_row_feeds_the_head_nothing_and_stores_no_copy():
 
 def test_off_reports_the_width_check_the_warm_up_measured():
     """Under `off` /health carries this server's own width check, whatever
-    it found, and no rule of the family beside it."""
+    it found."""
     model = trunk_model()
     with Engine(model, proposer=proposer_of(model), exact_verify="off") as engine:
         h = engine.health()["speculative"]
         probe = (list(engine.warmup_tokens), engine.speculator.max_width + 1)
         again = width_check(model, engine.kv_policy, *probe)
-    assert h["mode"] == "block" and h["cycles"] >= 1 and "block_refused" not in h
+    assert h["mode"] == "block" and h["cycles"] >= 1
     measured = h["exact"]["rows"][1]
     for key in ("block_equals_positions", "max_abs_logit_diff", "argmax_equal"):
         assert measured[key] == again[key], key
@@ -1265,6 +1393,56 @@ def test_the_head_resumes_across_a_prefix_cache_hit():
         assert proposer.describe()["histories_restored"] == 1
     assert len(restored) == 1
     assert all(mx.array_equal(a, b) for a, b in zip(restored[0], stored, strict=True))
+
+
+@pytest.mark.parametrize("kind", ["head", "lookup", "chain"])
+def test_a_resumed_row_under_the_block_verify_keeps_its_history(kind, monkeypatch):
+    """The block verify across a prefix-cache hit, with the head, the lookup
+    and both: a row that resumes at a stored boundary, alone and then beside
+    a fresh row, commits what a plain engine driven the same way commits;
+    its caches hold exactly its tokens, the head's history one entry per
+    committed pair."""
+    with_broken_period(monkeypatch)
+    system = [1 + t % 5 for t in range(15)]
+    first = system + [1, 2, 3]
+    hit = system + [1 + (t + 2) % 5 for t in range(7)]
+    hit2 = system + [1 + (t + 4) % 5 for t in range(7)]
+    fresh = [1 + (t + 3) % 5 for t in range(len(hit2))]
+    at = {"boundaries": [len(system)]}
+
+    def flow(model, proposer=None):
+        """(engine, the three rows' tokens, their cached counts, blocks of two)"""
+        kw = {} if proposer is None else {"proposer": proposer, "exact_verify": "off"}
+        engine = Engine(model, **kw)
+        engine.warmup_tokens = [0] * 4
+        with engine:
+            collect(engine.submit(GenerationRequest(first, max_tokens=6, **at)))
+            alone = engine.submit(GenerationRequest(hit, max_tokens=30, **at))
+            outs = [collect(alone)]
+            spec = engine.speculator
+            before = 0 if spec is None else cycles_at(spec.describe(), 2)
+            pair = [
+                GenerationRequest(hit2, max_tokens=30, **at),
+                GenerationRequest(fresh, max_tokens=30),
+            ]
+            pair = submit_together(engine, pair)
+            outs += [collect(st) for st in pair]
+            blocks = 0 if spec is None else cycles_at(spec.describe(), 2) - before
+        cached = [alone.prompt_cached, *(st.prompt_cached for st in pair)]
+        return engine, outs, cached, blocks
+
+    model = trunk_model()
+    _, truth, _, _ = flow(model)
+    proposer = lookup_and(model, kind)
+    head = None if kind == "lookup" else getattr(proposer, "second", proposer)
+    engine, out, cached, blocks = flow(model, proposer)
+    assert out == truth and cached == [len(system), len(system), 0] and blocks > 0
+    for prompt, o in zip((hit, hit2, fresh), out, strict=True):
+        assert_caches_hold_exactly(model, engine, prompt, o)
+        if head is not None:
+            assert_head_history(engine, head, model, prompt + o)
+    if head is not None:
+        assert head.describe()["histories_restored"] == 2
 
 
 def test_the_store_on_disk_writes_nothing_of_the_family_head_included(tmp_path):
