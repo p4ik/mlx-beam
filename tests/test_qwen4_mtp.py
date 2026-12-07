@@ -589,6 +589,7 @@ def assert_head_history(engine, head, model, seen):
     reference = head.head.make_cache()
     mx.eval(head.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
     want = [a for c in reference[0].caches for a in c.keys_and_values()]
+    # Gaps up to 2.3e-6 over the chain's two rows (2026-12-07, M4 Pro 64 GB).
     for got, ref in zip(arrays, want, strict=True):
         assert got.shape == ref.shape
         assert mx.allclose(got, ref, atol=1e-4, rtol=1e-3)
