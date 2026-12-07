@@ -424,10 +424,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A client's stop string whose start repeats (`\n\n`, `###`, `  x`), or
   that begins where another stop string or a marker ends, could leave
   part of itself in the answer (`\n\n` as two line breaks left one
-  behind) or all of itself and text after it, repeat text, and end the
-  answer or a reasoning block where the text did not hold a stop string
-  or a marker: the text held back for it at the end of a token was
-  matched twice.
+  behind) or all of itself and the next character, repeat text, and end
+  the answer or a reasoning block where the text did not hold a stop
+  string or a marker: the text held back for it at the end of a token
+  was matched twice.
 - A conversation with a past tool call was refused with "the chat
   template rejected the messages" for a checkpoint rendered by mlx-lm's
   DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
