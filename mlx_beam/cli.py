@@ -790,16 +790,22 @@ def proposer_from_args(args, model, model_path: Path, log):
         bundled_head_files,
         load_bundled_head,
     )
+    from mlx_beam.engine.speculative import inexact_block
 
     check_speculative_flags(args)
     head = None
     if not args.draft_model:
         try:
             files, _ = bundled_head_files(model_path, verify=False)
+            # Under `auto` such a family starts without speculative decoding.
+            verify = (
+                " with --exact-verify positions or off" if inexact_block(model) else ""
+            )
             log.info(
-                "%s bundles a draft head (%s); pass --draft-model bundled to use it",
+                "%s bundles a draft head (%s); pass --draft-model bundled%s to use it",
                 args.model,
                 ", ".join(str(f.relative_to(model_path)) for f in files),
+                verify,
             )
         except (OSError, ValueError):
             pass
