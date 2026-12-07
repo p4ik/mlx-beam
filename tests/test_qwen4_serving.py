@@ -1420,6 +1420,7 @@ def test_a_stop_string_that_never_completes_changes_nothing(
 SPLIT = ["Hi", THINK, "r", THINK_END, "X"]
 TEXT_CALL_TEXT = ["plan", THINK_END, "Hello ", TOOL_CALL, WEATHER_BODY]
 TEXT_CALL_TEXT += [TOOL_CALL_END, "bye"]
+CUT_CALL = "\n<function=get_weather>\n<parameter=city>\nK"
 
 # Name, ids (chat_ids), thinking, stop strings, and the blocks with the stop
 # reason: one release of held text wrote text before and after a marker.
@@ -1460,6 +1461,14 @@ ORDER = [
             ("text", "bye"),
         ],
         ("tool_use", None),
+    ),
+    (
+        "call-cut-at-the-end",
+        ["Hi", TOOL_CALL, CUT_CALL],
+        False,
+        ["i<tool_call>" + CUT_CALL + "Q"],
+        [("text", "Hi<tool_call>" + CUT_CALL)],
+        ("end_turn", None),
     ),
     (
         "completes-after-held-text",
