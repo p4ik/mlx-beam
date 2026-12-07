@@ -1,16 +1,17 @@
 """Qwen4 MoE's bundled draft head (form `qwen4_mtp`) on tiny random models:
 the form, the head read from a checkpoint in the family's layout, the
 fuse, the streams the trunk hands out, the prefill, the verify by position
-and the block verify's refusal, the rollback of the trunk's caches the
-block verify would need, and the head's history across cycles and the
-prefix store."""
+and the block verify with the head, the lookup and both, no block under
+`kernels`, the rollback of the trunk's caches, the start under each
+verify, and the head's history across cycles and the prefix store."""
 
 import copy
 import json
-from types import SimpleNamespace
+import re
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
@@ -21,7 +22,7 @@ from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import GatedDeltaNet
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core, speculative
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
 from mlx_beam.engine.proposer import (
@@ -37,11 +38,20 @@ from mlx_beam.engine.speculative import (
     SpeculativeGenerationBatch,
     Speculator,
     rollback_recurrent,
+    width_check,
 )
 from tests.test_cli import serve_args
 from tests.test_engine import IDENTITY, wait_loaded
 from tests.test_model_classes import SYSTEM, A, B
-from tests.test_qwen4_moe import MOE, as_checkpoint, flat, packed, packing, tiny
+from tests.test_qwen4_moe import (
+    MOE,
+    as_checkpoint,
+    flat,
+    packed,
+    packing,
+    serve_until_started,
+    tiny,
+)
 from tests.test_speculative import (
     OracleProposer,
     collect,
@@ -51,9 +61,7 @@ from tests.test_speculative import (
     run_speculative,
     stash_of_rows,
     submit_together,
-    tiny_qwen35,
     tokens_of,
-    warm_script,
 )
 
 TEXT = MOE["text_config"]
@@ -445,20 +453,6 @@ MODES = {"positions": "positions", "block": "off"}
 ROW_A, ROW_B = SYSTEM[:12] + A, SYSTEM[12:24] + B
 
 
-@pytest.fixture
-def block_served(monkeypatch):
-    """The block verify, which the engine refuses for the family, served
-    anyway: the rollback it needs stays held to the plain tokens."""
-    monkeypatch.setattr(core, "block_refused", lambda model: None)
-    monkeypatch.setattr(speculative, "block_refused", lambda model: None)
-
-
-def exact_verify_of(mode, request):
-    if mode == "block":
-        request.getfixturevalue("block_served")
-    return MODES[mode]
-
-
 def assert_caches_hold_exactly(model, engine, prompt, out):
     """The stored caches of a finished row cover prompt + emitted tokens and
     nothing else: both caches of every attention layer at that length, the
@@ -486,7 +480,7 @@ def assert_caches_hold_exactly(model, engine, prompt, out):
 
 @pytest.mark.parametrize("mode", list(MODES))
 @pytest.mark.parametrize("plan", list(PLANS))
-def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode, request):
+def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode):
     """Nothing, everything or a ragged mix of the drafts right, through a
     history past the indexer's budget: the row commits the plain tokens and
     its caches hold exactly them - in block mode after a rollback of every
@@ -495,7 +489,7 @@ def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode, request):
     prompt, n = SYSTEM + A, 24
     truth = plain_transcript(model, prompt, n)
     oracle = OracleProposer(PLANS[plan])
-    engine = run_speculative(model, oracle, exact_verify=exact_verify_of(mode, request))
+    engine = run_speculative(model, oracle, exact_verify=MODES[mode])
     with engine:
         engine.speculator.regulator.fixed = 3
         oracle.start(truth)
@@ -514,7 +508,7 @@ def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode, request):
 
 @pytest.mark.parametrize("mode", list(MODES))
 @pytest.mark.parametrize("plan", list(PLANS))
-def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode, request):
+def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
     """Two rows that step together are held to the plain tokens of the same
     two rows; block mode verifies them in one forward and rolls each back to
     its own count, `positions` decodes the batch plainly."""
@@ -522,7 +516,7 @@ def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode, request):
     requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
     ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
     oracle = OracleProposer(PLANS[plan])
-    engine = run_speculative(model, oracle, exact_verify=exact_verify_of(mode, request))
+    engine = run_speculative(model, oracle, exact_verify=MODES[mode])
     with engine:
         engine.speculator.regulator.fixed = 3
         oracle.start({ROW_A[-1]: [ta], ROW_B[-1]: [tb]})
@@ -537,7 +531,7 @@ def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode, request):
 
 
 @pytest.mark.parametrize("mode", list(MODES))
-def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode, request):
+def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
     """The head itself as proposer, random and so mostly wrong: one row and
     two rows commit the plain tokens of the same rows, and the rows leave
     no history behind."""
@@ -547,8 +541,7 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode, request):
     requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
     rows = [tokens_of(e) for e in plain_rows(model, requests)]
     proposer = proposer_of(model)
-    exact_verify = exact_verify_of(mode, request)
-    with Engine(model, proposer=proposer, exact_verify=exact_verify) as engine:
+    with Engine(model, proposer=proposer, exact_verify=MODES[mode]) as engine:
         out = collect(engine.submit(GenerationRequest(alone, max_tokens=20)))
         both = [collect(s) for s in submit_together(engine, requests)]
         h = engine.health()["speculative"]
@@ -558,69 +551,191 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode, request):
     assert h["proposer"]["rows_with_history"] == 0
 
 
-# -- the block verify is not served for the family ---------------------------
+# -- `off` serves the block verify; `kernels` runs no block -------------------
 
 
-@pytest.mark.parametrize("exact_verify", ["off", "kernels"])
-def test_a_draft_proposer_is_refused_without_the_verify_by_position(exact_verify):
-    """On the real checkpoint the family's forward over a block gives other
-    logits than single steps, beyond a tie: the engine refuses the block
-    verify for any proposer and names the flag that serves the family."""
+def broken_period(context, logits):
+    """A period of 5 the model breaks every 23rd token: copies that hold
+    and copies it refuses."""
+    t = context.size
+    token = 9 if t % 23 == 0 else 1 + t % 5
+    return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+
+def with_broken_period(monkeypatch):
+    real = core._logits_processors
+    monkeypatch.setattr(core, "_logits_processors", lambda p: [*real(p), broken_period])
+
+
+def lookup_and(model, kind):
+    """The proposer of a kind the server builds: the head, the lookup, or
+    both chained, the lookup first."""
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
+
+    if kind == "head":
+        return proposer_of(model)
+    lookup = LookupProposer(3, 16)
+    return lookup if kind == "lookup" else ChainedProposer(lookup, proposer_of(model))
+
+
+def assert_head_history(engine, head, model, seen):
+    """The head's history the store keeps for `seen` is the one a head fed
+    the trunk's streams of `seen` in one call holds: one entry per pair the
+    rows committed, none of a rejected draft."""
+    entry = engine.prefix_store._trie.get(engine.model_key, seen)
+    *arrays, _ = entry.checkpoints[len(seen)][HEAD]
+    inner, _, embed = trunk(model)
+    streams = inner(mx.array([seen]))
+    reference = head.head.make_cache()
+    mx.eval(head.head(streams[:, :-1], mx.array([seen[1:]]), embed, reference))
+    want = [a for c in reference[0].caches for a in c.keys_and_values()]
+    for got, ref in zip(arrays, want, strict=True):
+        assert got.shape == ref.shape
+        assert mx.allclose(got, ref, atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_the_lookup_s_copies_are_taken_back_under_the_block_verify(rows, monkeypatch):
+    """Copies of up to 16 tokens, past the indexer's budget, that the model
+    keeps and copies it refuses, at one row and at two: every row commits
+    the plain tokens and its caches hold exactly them."""
+    from mlx_beam.engine.lookup import LookupProposer
+
+    with_broken_period(monkeypatch)
     model = trunk_model()
-    for proposer in (OracleProposer(lambda call: 1), proposer_of(model)):
-        with pytest.raises(ValueError, match="--exact-verify positions") as refused:
-            Engine(model, proposer=proposer, exact_verify=exact_verify)
-        assert "single steps" in str(refused.value)
+    prompts = [[1 + (t + r) % 5 for t in range(20)] for r in range(rows)]
+    requests = [GenerationRequest(p, max_tokens=40) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests)]
+    lookup = LookupProposer(3, 16)
+    engine = Engine(model, proposer=lookup, max_draft_tokens=3, exact_verify="off")
+    engine.warmup_tokens = [0] * 4
+    with engine:
+        before = engine.speculator.describe()
+        drafted, accepted = lookup.drafted, lookup.accepted
+        out = [collect(s) for s in submit_together(engine, requests)]
+        after = engine.speculator.describe()
+    assert out == truth and all(9 in o for o in out)
+    assert after["mode"] == "block"
+    assert cycles_at(after, rows) > cycles_at(before, rows)
+    assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
+    for prompt, o in zip(prompts, out, strict=True):
+        assert_caches_hold_exactly(model, engine, prompt, o)
 
 
-def test_health_says_why_the_block_verify_is_off():
-    """The verify by position serves the family and /health says why the
-    block verify does not; a family whose block verify holds says nothing."""
+def test_the_chain_s_rows_keep_the_head_s_history_to_their_committed_tokens(
+    monkeypatch,
+):
+    """The lookup and the head chained, two rows in one block verify: copies
+    the model keeps and refuses, head drafts mostly wrong. Every row commits
+    the plain tokens, its caches hold exactly them, and the head's history
+    holds each committed pair once - the lookup's cycles included."""
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
+
+    with_broken_period(monkeypatch)
     model = trunk_model()
-    with Engine(model, proposer=proposer_of(model), exact_verify="positions") as engine:
-        h = engine.health()["speculative"]
-    assert h["mode"] == "positions" and h["cycles"] >= 1
-    assert "single steps" in (h.get("block_refused") or "")
-    with run_speculative(tiny_qwen35(), OracleProposer(lambda call: 1)) as other:
-        h = other.health()["speculative"]
-    assert h["mode"] == "block" and "block_refused" in h and h["block_refused"] is None
-
-
-def test_the_refusal_names_its_source_beside_this_server_s_own_check():
-    """The refusal is the family's rule with the measurement it rests on;
-    this server's own width check stays in `exact`, here far from it."""
-    model = trunk_model()
-    with Engine(model, proposer=proposer_of(model), exact_verify="positions") as engine:
-        h = engine.health()["speculative"]
-    refused = h["block_refused"] or ""
-    assert refused.startswith("family rule") and "warm-up" not in refused
-    assert "Qwen4-35B-A3B oQ4e, 2026-12-06, M4 Pro 64 GB" in refused
-    # 4.0e-7 on this float32 trunk (2026-12-06, M4 Pro 64 GB).
-    assert h["exact"]["max_abs_logit_diff"] < 1e-3
-
-
-def test_a_speculator_attached_after_the_build_meets_the_refusal():
-    """A library caller that sets the engine's speculator after the build,
-    in the block verify: the batch refuses the cycle and the start fails."""
-    model = trunk_model()
-    oracle = OracleProposer(lambda call: 1)
-    engine = Engine(model)
-    engine.warmup_tokens = [1]
-    oracle.start(warm_script(model))
-    engine.speculator = Speculator(
-        oracle, oracle.depth, engine._may_speculate, engine._spec_coupling.get
+    requests = [GenerationRequest(p, max_tokens=48) for p in (ROW_A, ROW_B)]
+    truth = [tokens_of(e) for e in plain_rows(model, requests)]
+    head = proposer_of(model)
+    chain = ChainedProposer(LookupProposer(3, 16), head)
+    engine = Engine(model, proposer=chain, exact_verify="off")
+    engine.warmup_tokens = [0] * 4
+    with engine:
+        cycles = cycles_at(engine.speculator.describe(), 2)
+        before = chain.describe()
+        out = [collect(s) for s in submit_together(engine, requests)]
+        after = chain.describe()
+        spec = engine.speculator.describe()
+    assert out == truth and cycles_at(spec, 2) > cycles
+    drafted, held = (
+        {k: after[n][k] - before[n][k] for k in ("lookup", "mtp")}
+        for n in ("drafted_by", "accepted_by")
     )
+    assert drafted["lookup"] > held["lookup"] > 0
+    assert drafted["mtp"] > held["mtp"]
+    for prompt, o in zip((ROW_A, ROW_B), out, strict=True):
+        assert_caches_hold_exactly(model, engine, prompt, o)
+        assert_head_history(engine, head, model, prompt + o)
+
+
+@pytest.mark.parametrize("kind", ["head", "chain"])
+def test_an_image_row_gets_no_draft_inside_a_text_row_s_verify_block(kind, monkeypatch):
+    """The head alone and chained after the lookup, the block verify: an
+    image row beside a text row that drafts is never asked for a draft and
+    decodes its plain tokens inside the text row's blocks; the text row
+    keeps its own."""
+    from tests import test_qwen4_images as images
+
+    model = images.tiny()
+    s = images.span(model)
+    want, _ = images.greedy(
+        model, images.PROMPT, [s], images.POSITIONS, images.DELTA, 6
+    )
+    text = list(range(20, 45))
+    index = np.tile(np.arange(len(text), dtype=np.int32), (3, 1))
+    want_text, _ = images.greedy(model, text, [], index, 0, 12)
+    proposer = lookup_and(model, kind)
+    engine = Engine(model, proposer=proposer, exact_verify="off")
+    engine.warmup_tokens = [0] * 4
+    asked = []
+    propose = proposer.propose
+
+    def spy(uid, *args, **kwargs):
+        asked.append(uid in engine._positions)
+        return propose(uid, *args, **kwargs)
+
+    monkeypatch.setattr(proposer, "propose", spy)
+    requests = [
+        images._request(model, images.PROMPT, images.POSITIONS, images.DELTA, s),
+        GenerationRequest(text, max_tokens=12),
+    ]
+    with engine:
+        cycles = cycles_at(engine.speculator.describe(), 2)
+        asked.clear()
+        image, plain = (collect(st) for st in submit_together(engine, requests))
+        spec = engine.speculator.describe()
+    assert image == want and plain == want_text
+    assert cycles_at(spec, 2) > cycles
+    assert asked and not any(asked)
+
+
+def test_off_reports_the_width_check_the_warm_up_measured():
+    """Under `off` /health carries this server's own width check, whatever
+    it found, and no rule of the family beside it."""
+    model = trunk_model()
+    with Engine(model, proposer=proposer_of(model), exact_verify="off") as engine:
+        h = engine.health()["speculative"]
+        probe = (list(engine.warmup_tokens), engine.speculator.max_width + 1)
+        again = width_check(model, engine.kv_policy, *probe)
+    assert h["mode"] == "block" and h["cycles"] >= 1 and "block_refused" not in h
+    measured = h["exact"]["rows"][1]
+    for key in ("block_equals_positions", "max_abs_logit_diff", "argmax_equal"):
+        assert measured[key] == again[key], key
+    assert measured["block_equals_positions"] == (measured["max_abs_logit_diff"] == 0)
+
+
+@pytest.mark.parametrize("kind", ["head", "lookup", "chain"])
+def test_kernels_stop_the_start_at_the_first_verify_block(kind):
+    """A library caller that asks this family for the exact kernels: the
+    warm-up's first verify block stops the start and names the ways that
+    serve it; no cycle runs, none falls back to the block verify."""
+    model = trunk_model()
+    engine = Engine(model, proposer=lookup_and(model, kind), exact_verify="kernels")
+    engine.warmup_tokens = [0] * 4
     try:
-        with pytest.raises(EngineDead, match="block verify is not served"):
+        with pytest.raises(EngineDead) as stopped:
             engine.start()
     finally:
         engine.stop()
+    assert "--exact-verify positions" in str(stopped.value)
+    assert "--exact-verify off" in str(stopped.value)
+    assert engine.speculator.cycles == 0 and engine.speculator.mode == "kernels"
 
 
 @pytest.mark.parametrize("mode", ["block", "kernels"])
-def test_a_batch_driven_directly_does_not_verify_a_block(mode):
+def test_a_batch_driven_directly_runs_a_block_only_outside_kernels(mode):
     """A generation batch bound to a speculator outside the engine: the
-    family's rule holds where the verify is dispatched."""
+    block verify runs and holds its drafts; `kernels` meets the family's
+    check where the block is dispatched."""
     model = trunk_model()
     oracle = OracleProposer(lambda call: 3)
     oracle.start(plain_transcript(model, PROMPT, 8))
@@ -632,12 +747,20 @@ def test_a_batch_driven_directly_does_not_verify_a_block(mode):
         generation_batch=SpeculativeGenerationBatch.bound(spec),
     )
     gen.insert([PROMPT], max_tokens=[8])
-    with pytest.raises(RuntimeError, match="block verify is not served"):
+
+    def run():
         for _ in range(16):
             _, generated = gen.next()
             if any(r.finish_reason for r in generated):
-                break
-    assert spec.cycles == 0
+                return
+
+    if mode == "kernels":
+        with pytest.raises(RuntimeError, match="--exact-verify off"):
+            run()
+        assert spec.cycles == 0
+        return
+    run()
+    assert spec.cycles > 0 and spec.accepted == spec.drafted > 0
 
 
 # -- the rollback of the trunk's caches, on the Metal kernels -----------------
@@ -1064,92 +1187,45 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
     assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "per_stream"
     assert p["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
     assert p["unpacked"] == ["layers.0.mlp.gate"] and p["history_window"] is None
-    assert "single steps" in (h.get("block_refused") or "")
+    assert "block_refused" not in h
 
 
-def free_port() -> str:
-    import socket
+PROPOSING = {
+    "head": ["--draft-model", "bundled"],
+    "lookup": ["--lookup"],
+    "both": ["--draft-model", "bundled", "--lookup"],
+}
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
-        free.bind(("127.0.0.1", 0))
-        return str(free.getsockname()[1])
 
-
-@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_exp"])
-def test_the_family_s_start_without_the_verify_by_position_stops_before_the_load(
-    model_type, tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("verify", ["auto", "kernels", "positions", "off"])
+@pytest.mark.parametrize("proposing", list(PROPOSING))
+def test_each_verify_starts_with_the_head_the_lookup_and_both(
+    checkpoint, proposing, verify, monkeypatch, caplog
 ):
-    """config.json names the family, under either name the loader takes:
-    exit 3 before the weights are read, under the default verify and
-    `kernels`; `positions` goes on to the load."""
-    import mlx_beam._vendor.mlx_lm.utils as utils
-    from mlx_beam.cli import main
-
-    def no_load(*args, **kwargs):
-        raise AssertionError("the model was loaded")
-
-    (tmp_path / "config.json").write_text(json.dumps({**MOE, "model_type": model_type}))
-    monkeypatch.setattr(utils, "_download", no_load)
-    monkeypatch.setattr(utils, "load", no_load)
-    argv = ["serve", "--model", str(tmp_path), "--port", free_port()]
-    for verify in ([], ["--exact-verify", "kernels"]):
-        caplog.clear()
-        assert main([*argv, "--draft-model", "bundled", *verify]) == 3
-        assert "needs --exact-verify positions" in caplog.text
-    with pytest.raises(AssertionError, match="the model was loaded"):
-        main([*argv, "--draft-model", "bundled", "--exact-verify", "positions"])
-
-
-def test_the_start_check_holds_for_any_proposer_flag(tmp_path):
-    """A proposer named by another flag (`lookup`) meets the same check; a
-    namespace without that flag and without a proposer passes."""
-    from mlx_beam.cli import check_verify_family
-
-    (tmp_path / "config.json").write_text(json.dumps(MOE))
-    lookup = SimpleNamespace(lookup=True, draft_model=None, exact_verify="off")
-    with pytest.raises(ValueError, match="needs --exact-verify positions"):
-        check_verify_family(tmp_path, lookup)
-    check_verify_family(tmp_path, SimpleNamespace(draft_model=None, exact_verify="off"))
-
-
-def test_a_start_without_the_verify_by_position_is_exit_3(
-    tmp_path, monkeypatch, caplog
-):
-    """A checkpoint of the class under a name the start does not list: the
-    engine refuses after the load, exit 3 and the reason in the log under
-    the default verify and `kernels`; `positions` goes on to the warm-up."""
-
-    import mlx_beam._vendor.mlx_lm.utils as utils
-    from mlx_beam import cli, modalities
-    from tests.test_families import MUSE
-
-    class Started(Exception):
-        """The start reached the engine's warm-up."""
-
-    def started(self, *args, **kwargs):
-        raise Started
-
-    model = trunk_model()
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(utils, "load", lambda *a, **k: (model, MUSE))
-    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
-    monkeypatch.setattr(
-        cli, "proposer_from_args", lambda *a: OracleProposer(lambda call: 1)
-    )
-    monkeypatch.setattr(Engine, "start", started)
-    port = free_port()
-
-    def start(*flags):
-        argv = ["serve", "--model", str(tmp_path), "--port", port]
-        try:
-            return cli.main([*argv, "--draft-model", "bundled", *flags])
-        except Started:
-            return "started"
-
-    assert start() == 3
-    assert "needs --exact-verify positions" in caplog.text
-    assert start("--exact-verify", "kernels") == 3
-    assert start("--exact-verify", "positions") == "started"
+    """`auto` and `kernels` start without speculative decoding, the reason in
+    the log and in /health naming `positions` and `off` as the ways out and
+    no other; each way out starts and speculates with the same proposer -
+    `positions` one position per forward, `off` the block verify."""
+    folder, _, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+    flags = [*PROPOSING[proposing], "--exact-verify", verify]
+    engine = serve_until_started(monkeypatch, folder, loaded, *flags)
+    assert isinstance(engine, Engine), engine
+    try:
+        h = engine.health()["speculative"]
+    finally:
+        engine.stop()
+    if verify in ("auto", "kernels"):
+        reason = h["reason"]
+        assert engine.speculator is None and h == {"active": False, "reason": reason}
+        assert reason in caplog.text and "cannot take" not in reason
+        ways = set(re.findall(r"--exact-verify (\w+)", reason)) - {verify}
+        assert ways == {"positions", "off"}
+        return
+    assert h["active"] and h["cycles"] >= 1
+    assert h["mode"] == {"positions": "positions", "off": "block"}[verify]
+    kind = {"head": "mtp", "lookup": "lookup", "both": "chain"}[proposing]
+    assert h["proposer"]["kind"] == kind
 
 
 def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):

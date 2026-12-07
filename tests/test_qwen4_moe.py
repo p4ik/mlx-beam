@@ -445,29 +445,22 @@ def test_auto_starts_this_family_without_speculation(
     """`--lookup` on this family: under `auto`, the default, and under
     `kernels` the server starts without speculative decoding, says why in
     the log and in /health with the ways out - `--draft-model bundled` too;
-    `off` asks for the block verify, which the start refuses, naming
-    `positions`; `positions` speculates one position per forward."""
+    `off` serves the block verify, `positions` one position per forward."""
     from mlx_beam.api.metrics import render
 
     folder, _ = checkpoint
     loaded, _ = utils.load_model(folder)
     flags = ["--lookup"] + ([] if verify == "auto" else ["--exact-verify", verify])
     engine = serve_until_started(monkeypatch, folder, loaded, *flags)
-    if verify == "off":
-        assert engine == 3
-        assert (
-            "the positions verify (--exact-verify positions) takes nothing back"
-            in caplog.text
-        )
-        return
     assert isinstance(engine, Engine), engine
     try:
         health = engine.health()
     finally:
         engine.stop()
     spec = health["speculative"]
-    if verify == "positions":
-        assert spec.get("active") and spec["mode"] == "positions"
+    if verify in ("positions", "off"):
+        mode = "block" if verify == "off" else verify
+        assert spec.get("active") and spec["mode"] == mode and spec["cycles"] >= 1
         assert "speculative decoding is off" not in caplog.text
         return
     assert engine.speculator is None and spec == {
@@ -478,7 +471,7 @@ def test_auto_starts_this_family_without_speculation(
         assert named in spec["reason"]
     assert spec["reason"] in caplog.text
     assert "mlx_beam_speculative" not in render(health, "m")
-    # The draft head alike, and it is not loaded (its form is not built).
+    # The draft head alike: the start builds no proposer, so none is loaded.
     flags = ["--draft-model", "bundled", "--exact-verify", verify]
     engine = serve_until_started(monkeypatch, folder, loaded, *flags)
     assert isinstance(engine, Engine), engine
