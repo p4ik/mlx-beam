@@ -1307,6 +1307,7 @@ def test_a_cut_history_is_the_one_a_head_started_at_the_window_holds(monkeypatch
         want = [a for c in fresh[0].caches for a in c.keys_and_values()]
         # Rows of the indexer's values before its first block end are never read.
         got[3], want[3] = got[3][:, :, r - 1 :], want[3][:, :, r - 1 :]
+        # Gaps up to 1.4e-6 over 48 cuts (2026-12-07, M4 Pro 64 GB).
         for g, w in zip(got, want, strict=True):
             assert g.shape == w.shape and mx.allclose(g, w, atol=1e-5, rtol=1e-4)
         return fresh
@@ -1321,6 +1322,7 @@ def test_a_cut_history_is_the_one_a_head_started_at_the_window_holds(monkeypatch
     fresh = from_scratch(2, 17, 31)
     got = proposer._feed(2, hidden[:, 31:], ids[:, 31:])[0]
     want = proposer.head(hidden[:, 31:], ids[:, 31:], embed, fresh)
+    # Gaps up to 2.4e-7 after a cut (2026-12-07, M4 Pro 64 GB).
     assert mx.allclose(got, want, atol=1e-4, rtol=1e-3)
 
 

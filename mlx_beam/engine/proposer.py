@@ -489,8 +489,9 @@ HYPER_HEAD_NORMS = (
     "layers.0.self_attn.indexer.k_layernorm.weight",
 )
 # How the Qwen4 head norms the trunk's streams; no serve option. Default
-# per_stream: Transformers' `MtpLayerHC` norms so, and this form equals it on
-# random weights. The real-run comparison with global: placeholder.
+# per_stream: Transformers' `MtpLayerHC` norms so; on random weights within
+# 7.2e-7 of it except at tied indexer scores (2026-12-07, M4 Pro 64 GB).
+# The real-run comparison with global: placeholder.
 HIDDEN_NORM_ENV = "MLX_BEAM_MTP_HIDDEN_NORM"
 
 
