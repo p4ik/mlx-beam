@@ -447,6 +447,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   could be served with a format chosen for another revision. The prompt
   format, the weights, the tokenizer and every file the start reads after
   the flag checks now come from one resolution.
+- A draft head or another file that a checkpoint names beside its weights
+  was downloaded from the newest revision of the repository, not from the
+  revision of the weights: when the repository changed during the
+  download, the start could fail, because these files and the weights
+  were in two snapshot folders. These files now come from the revision of
+  the weights.
 
 ## [0.1.0a12] - 2026-11-05
 

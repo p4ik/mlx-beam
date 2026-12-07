@@ -66,8 +66,14 @@ those patterns - `mtp_file` in config.json, every `parts.<name>.file` of
 a package manifest, and the weight index's shards outside
 `model*.safetensors`. Without it a Hugging Face repo id loads the trunk
 but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
-(`optiq/…`), and `--draft-model bundled` fails on a fresh machine. Tests:
-`tests/test_cli.py`.
+(`optiq/…`), and `--draft-model bundled` fails on a fresh machine. The
+second pass asks for the commit the first resolved, the name of the Hub
+cache's snapshot folder (`snapshots/<40 hex>`), so a branch that moves
+between the passes cannot put the sidecars in another snapshot than the
+weights. It asks only for the named files that folder does not hold yet,
+so a complete cache makes no second call. A folder not named so keeps the
+revision as given and asks for every named file. Tests:
+`tests/test_cli.py`, `tests/test_qwen4_ngram.py`.
 
 `top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped
 tokens is held under the vocabulary size, so the most likely token always

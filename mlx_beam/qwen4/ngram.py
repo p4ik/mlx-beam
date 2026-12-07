@@ -375,9 +375,7 @@ def stream_tables(model, model_path: str | Path) -> NGramStream:
     reader.close()
     layout = layouts.pop() if len(layouts) == 1 else "mixed"
     stream = NGramStream(reader, tables, layout, groups_total)
-    # The engine evaluates every array its walk reaches from the model,
-    # private attributes included: none of the tables the loader built, and
-    # under the streamed embeddings nothing but the hash's constants.
+    # The engine evaluates every array it reaches, also through private names.
     held = reachable(*(ple.ple_embedding for ple in ples.values()))
     hashing = {
         id(getattr(ple.ple_embedding._hash, name, None))

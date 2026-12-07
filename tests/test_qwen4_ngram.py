@@ -538,22 +538,32 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
 
 
 def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypatch):
-    """A remote that moves gives each resolution another snapshot, with the
-    files that call asked for: the renderer, the weights and the streamed
-    table come from the one download of the weights."""
+    """A remote that moves gives each resolution of a branch another commit,
+    with the files that call asked for: the renderer, the weights, the
+    streamed table and the draft head the checkpoint names come from the
+    commit of the weights."""
     from mlx_beam import renderer
 
     folder = served_checkpoint(tmp_path / "ck")
-    snapshots, used = [], []
+    config = json.loads((folder / "config.json").read_text())
+    config["mtp_file"] = "mtp/weights.safetensors"
+    (folder / "config.json").write_text(json.dumps(config))
+    (folder / "mtp").mkdir()
+    (folder / "mtp" / "weights.safetensors").write_bytes(b"head")
+    asked, used = {}, []
 
-    def resolve(repo, *a, allow_patterns=None, **k):
-        snapshot = tmp_path / f"snapshot-{len(snapshots)}"
+    def resolve(repo, revision=None, allow_patterns=None, **k):
+        # As the Hub cache: a commit names its snapshot folder.
+        commit = revision if revision in asked else f"{len(asked):040x}"
+        snapshot = tmp_path / "snapshots" / commit
+        snapshot.mkdir(parents=True, exist_ok=True)
         for f in folder.rglob("*"):
             name = f.relative_to(folder).as_posix()
             if f.is_file() and any(fnmatch.fnmatch(name, p) for p in allow_patterns):
-                (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
-                (snapshot / name).symlink_to(f)
-        snapshots.append((snapshot, allow_patterns))
+                if not (snapshot / name).exists():
+                    (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+                    (snapshot / name).symlink_to(f)
+        asked.setdefault(commit, []).append(list(allow_patterns))
         return str(snapshot)
 
     def noting(name, real):
@@ -580,11 +590,15 @@ def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypat
     # A load from a snapshot without the weights fails; the folders say which.
     with pytest.raises((Past, FileNotFoundError)) as ended:
         cli.main([*argv, "--stream-ngram-table"])
-    asked = {s.name: patterns for s, patterns in snapshots}
-    assert [(name, asked[path.name]) for name, path in used] == [
-        (name, utils.DEFAULT_ALLOW_PATTERNS) for name in ("render", "load", "stream")
+    assert [name for name, _ in used] == ["render", "load", "stream"]
+    loaded = used[1][1]
+    assert {path for _, path in used} == {loaded}, [(n, p.name) for n, p in used]
+    # `--draft-model bundled` reads the head from the folder of the weights.
+    assert (loaded / "mtp" / "weights.safetensors").is_file(), asked
+    assert asked[loaded.name] == [
+        utils.DEFAULT_ALLOW_PATTERNS,
+        ["mtp/weights.safetensors"],
     ]
-    assert len({path for _, path in used}) == 1, [(n, p.name) for n, p in used]
     assert ended.type is Past
 
 
