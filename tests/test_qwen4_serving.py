@@ -1956,11 +1956,15 @@ def test_null_for_a_parameter_that_admits_null_reaches_the_client_as_null(tok, s
     assert arguments == {"n": None, "s": None, "t": "null"}
 
 
-def g_tool(shape: str, parameters: dict) -> list[dict]:
-    """A tool `g`, in the `function` wrapper or flat beside `type`, as the
-    chat parser admits it too."""
+def g_tool(shape: str, parameters) -> list[dict]:
+    """A tool `g`: in the `function` wrapper, flat beside `type`, or wrapped
+    with its schema as `input_schema`; the chat parser admits all three."""
     if shape == "flat":
         return [{"type": "function", "name": "g", "parameters": parameters}]
+    if shape == "input_schema":
+        return [
+            {"type": "function", "function": {"name": "g", "input_schema": parameters}}
+        ]
     return [{"type": "function", "function": {"name": "g", "parameters": parameters}}]
 
 
@@ -1984,16 +1988,16 @@ def chat_reply(tok, tools, markup: str) -> tuple:
 STRING_PARAMETER = {"type": "object", "properties": {"s": {"type": "string"}}}
 
 
-@pytest.mark.parametrize("shape", ["flat", "wrapped"])
+@pytest.mark.parametrize("shape", ["flat", "wrapped", "input_schema"])
 @pytest.mark.parametrize("value", ['{"a": 1}', '"quoted"', " 12", "1e3"])
-def test_a_string_value_keeps_its_text_in_either_shape_of_its_tool(tok, shape, value):
+def test_a_string_value_keeps_its_text_in_each_shape_of_its_tool(tok, shape, value):
     tools = g_tool(shape, STRING_PARAMETER)
     calls, _, finish = chat_reply(tok, tools, g_call(s=value))
     assert (calls, finish) == ([({"s": value}, None)], "tool_calls")
 
 
-@pytest.mark.parametrize("shape", ["flat", "wrapped"])
-def test_a_closed_schema_refuses_an_unknown_parameter_in_either_shape(tok, shape):
+@pytest.mark.parametrize("shape", ["flat", "wrapped", "input_schema"])
+def test_a_closed_schema_refuses_an_unknown_parameter_in_each_shape(tok, shape):
     tools = g_tool(shape, {**STRING_PARAMETER, "additionalProperties": False})
     markup = g_call(s="x", t="y")
     content = "<tool_call>" + markup + "</tool_call>"
@@ -2001,6 +2005,14 @@ def test_a_closed_schema_refuses_an_unknown_parameter_in_either_shape(tok, shape
     # The parser reads the schema as the ladder does, so it refuses first.
     with pytest.raises(ValueError, match="'t' is not in the schema"):
         serving.parse_tool_call(markup, tools)
+
+
+def test_a_tool_whose_parameters_are_no_object_is_called_without_a_schema(tok):
+    tools = g_tool("wrapped", '{"type": "object"}')
+    markup = g_call(s="12")
+    assert serving.parse_tool_call(markup, tools)["arguments"] == {"s": 12}
+    calls, _, finish = chat_reply(tok, tools, markup)
+    assert (calls, finish) == ([({"s": 12}, None)], "tool_calls")
 
 
 @pytest.mark.parametrize(
@@ -2030,8 +2042,8 @@ def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(tok, schema, ra
 @pytest.mark.parametrize(
     "schema, raw",
     [
-        # Read as strict JSON, as the family's reference parser reads a value:
-        # a raw line break or tab in a string is no JSON.
+        # As in the family's reference parser, a raw line break or tab in a
+        # JSON string is no JSON.
         ({"type": "object"}, '{"a": "l1\nl2"}'),
         ({"type": "object"}, '{"a": "l1\tl2"}'),
         # A scalar for an array stays its text, and the ladder puts no text in a list.
