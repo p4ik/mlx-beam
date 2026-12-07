@@ -776,6 +776,32 @@ def test_a_parked_regulator_still_asks_a_proposer_that_drafts_on_its_own(room, b
     assert proposer.seen[uid] == len(out)
 
 
+class OwnDepthProposer(CopyingProposer):
+    """A library proposer with a kind that drafts on its own depth."""
+
+    def describe(self):
+        return {"kind": self.kind, "depth": self.depth}
+
+
+def test_a_proposer_on_its_own_depth_keeps_it_in_health():
+    """The regulator picks a depth for its kind, and it drafts its own all
+    the same: /health gives its own depth, the block that runs, not the cap."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    truth = plain_transcript(model, prompt, n)
+    engine = Engine(model, proposer=OwnDepthProposer(truth[1:9]), max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
+        spec = engine.health()["speculative"]
+    assert out == truth
+    assert spec["cap"] == 3 and spec["regulator"]["applies_to"] == "fixed"
+    ran = spec["regulator"]["cost_ms"]["cycle"][1]
+    assert spec["proposer"]["depth"] == max(ran) == spec["max_depth"] == 8
+
+
 @pytest.mark.parametrize("unasked", [{"kind": None}, {"regulated": None}])
 def test_a_proposer_no_cycle_would_ask_is_refused_by_name(unasked):
     """A proposer needs a kind for the regulator to pick a depth for, or a

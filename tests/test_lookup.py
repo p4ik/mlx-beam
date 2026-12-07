@@ -35,6 +35,7 @@ from mlx_beam.engine.request import SamplingParams
 from tests.test_engine import persistent, wait_loaded
 from tests.test_qwen4_moe import serve_until_started
 from tests.test_speculative import (
+    FixedDraftProposer,
     assert_head_histories_whole,
     collect,
     plain_transcript,
@@ -542,6 +543,31 @@ def test_a_proposer_is_set_before_the_start_not_after():
         with pytest.raises(ValueError, match="before the engine starts"):
             engine.speculator.proposer = LookupProposer(3, 16)
         assert engine.speculator.proposer.depth == 8
+
+
+def test_a_refused_proposer_leaves_the_one_before_it():
+    """A replacement the setter refuses changes nothing: the proposer before
+    it stays, and so do its regulator, widths and `begin` form."""
+    earlier = ChainedProposer(LookupProposer(3, 16), FixedDraftProposer([1, 2, 3]))
+    spec = speculative.Speculator(earlier, 3, lambda uid, tokens: True)
+
+    def derived():
+        return (
+            spec.free,
+            spec.cap,
+            spec.max_width,
+            spec.regulator,
+            spec.regulator.applies_to,
+            spec.isolates,
+            spec.begin_takes_tokens,
+        )
+
+    before, described = derived(), spec.describe()
+    unasked = type("Unasked", (FixedDraftProposer,), {"kind": None})([1])
+    with pytest.raises(ValueError, match="Unasked"):
+        spec.proposer = unasked
+    assert spec.proposer is earlier
+    assert derived() == before and spec.describe() == described
 
 
 @pytest.mark.parametrize("n", [2, 3, 5])
