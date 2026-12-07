@@ -431,7 +431,14 @@ class ToolCallParser:
             if schema is not None:
                 problems = repair.validate(args, schema)
                 if problems and isinstance(args, dict):
-                    args, coerced = repair.coerce(args, schema)
+                    try:
+                        args, coerced = repair.coerce(args, schema)
+                    except ValueError as e:
+                        # An integer of more digits than Python converts.
+                        logger.warning(
+                            "tool call not parseable (%s): %r", e, text[:200]
+                        )
+                        return None
                     own += coerced
                     problems = repair.validate(args, schema)
                 if problems:
