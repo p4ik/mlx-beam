@@ -894,7 +894,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         plain step delivers it."""
         spec = self.speculator
         if spec.mode == "kernels" and self._inexact_block:
-            # `kernels` falls back to what `auto` does: no verify block here.
+            # The engine stops here; it never falls back to another verify.
             raise RuntimeError(
                 f"no verify block under --exact-verify kernels: {INEXACT_BLOCK_WHY}"
             )

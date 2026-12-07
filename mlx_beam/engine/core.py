@@ -256,7 +256,8 @@ class Engine:
             # decoding's cost, exact by construction); "kernels": the block
             # through the exact projections, kept only if the warm-up check
             # finds it bit-equal; "off": the block verify, whose width check
-            # /health reports either way.
+            # /health reports either way. A library caller on a family in
+            # INEXACT_BLOCK gets the block verify unless it names the verify.
             self.speculator.mode = "block" if exact_verify == "off" else exact_verify
             if exact_verify == "kernels":
                 self._exact_installed = exact.install(model)

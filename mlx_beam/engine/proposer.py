@@ -489,7 +489,8 @@ HYPER_HEAD_NORMS = (
     "layers.0.self_attn.indexer.k_layernorm.weight",
 )
 # How the Qwen4 head norms the trunk's streams; no serve option. Default
-# per_stream: 1.82 tokens per cycle against global's 1.76 (2026-12-06, M4 Pro 64 GB).
+# per_stream: Transformers' `MtpLayerHC` norms so, and this form equals it on
+# random weights. The real-run comparison with global: placeholder.
 HIDDEN_NORM_ENV = "MLX_BEAM_MTP_HIDDEN_NORM"
 
 
