@@ -119,35 +119,44 @@ class Speculator:
     def proposer(self, proposer: Proposer) -> None:
         """What follows from the proposer, read again when it changes -
         before the start: the warm-up's checks, widths and prices are the
-        evidence for the proposer it ran."""
+        evidence for the proposer it ran. A refused proposer changes nothing."""
         if self.checked_width is not None:
             raise ValueError(
                 "the proposer is set before the engine starts; the warm-up "
                 "checked the one it found"
             )
-        self._proposer = proposer
         kind = getattr(proposer, "kind", None)
         # The part whose depth the regulator picks: a chain's head, none for
         # a lookup alone, else the proposer itself.
         applies_to = getattr(proposer, "regulated", kind)
         # A part that drafts on its own depth (a lookup) is asked where the
         # regulator picks depth 0 without a measured plain step.
-        self.free = bool(getattr(proposer, "free_depth", False))
-        if applies_to is None and not self.free:
+        free = bool(getattr(proposer, "free_depth", False))
+        if applies_to is None and not free:
             raise ValueError(
                 f"proposer {type(proposer).__name__} has no kind for the "
                 "regulator to pick a depth for and does not draft on its own "
                 "depth (free_depth): no cycle would ask it"
             )
         # The regulated part's cap; without one the draft cap sizes nothing.
-        self.cap = self._draft_cap if applies_to is not None else None
-        if self.regulator is None or self.regulator.cap != self.cap:
-            self.regulator = Regulator(self.cap)
-        self.regulator.applies_to = applies_to
+        cap = self._draft_cap if applies_to is not None else None
+        regulator = self.regulator
+        if regulator is None or regulator.cap != cap:
+            regulator = Regulator(cap)
         # The widest block the warm-up checks: the regulated part is asked
         # for the cap at most, a part on its own depth drafts up to that.
-        own = (getattr(proposer, "depth", 0) or 0) if self.free else 0
-        self.max_width = max(self.cap or 0, own)
+        own = (getattr(proposer, "depth", 0) or 0) if free else 0
+        max_width = max(cap or 0, own)
+        # The part that drafts as deep as the regulator asks: a chain's head,
+        # or a proposer itself unless it drafts on its own depth.
+        capped = applies_to if applies_to != kind or not free else None
+        regulator.applies_to = applies_to
+        self._proposer = proposer
+        self.regulator = regulator
+        self.free = free
+        self.cap = cap
+        self.max_width = max_width
+        self._capped = capped
         # A chain can leave a cycle to the regulated part alone.
         self.isolates = hasattr(proposer, "regulated_only")
         self.begin_takes_tokens = takes_tokens(proposer)
@@ -197,11 +206,10 @@ class Speculator:
         reg = self.regulator.describe()
         parked = [w for w, p in reg["parked"].items() if p]
         proposer = self.proposer.describe()
-        # The regulated part is asked for up to the cap, whatever depth it
-        # was built with: the cap is the depth that can run.
+        # A part that drafts as deep as asked runs at the cap at most, whatever
+        # depth it was built with; a part on its own depth keeps its own.
         for part in (proposer, *proposer.get("proposers", ())):
-            regulated = self.cap is not None and part.get("kind") == reg["applies_to"]
-            if regulated and "depth" in part:
+            if self._capped and part.get("kind") == self._capped and "depth" in part:
                 part["depth"] = self.cap
         return {
             "active": True,

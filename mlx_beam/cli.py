@@ -1044,7 +1044,7 @@ def serve(args) -> int:
         log.error("package manifest: %s", e)
         return 3
     try:
-        # Off by the family rule: no proposer is built, no draft head loaded.
+        # The engine refuses a proposer beside the reason it starts without one.
         proposer = None if plain else proposer_from_args(args, model, model_path, log)
     except (OSError, KeyError, ValueError) as e:
         log.error("--draft-model %s: %s", args.draft_model, e)
