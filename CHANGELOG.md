@@ -83,40 +83,42 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     effort word or a switch that is not a boolean stops the start. A
     reasoning budget closes the block with `</think>` alone, as the
     format writes it.
-  - `<think>`, `</think>`, `<tool_call>` and `</tool_call>` are
-    boundaries only as their control tokens, as the family's own parser
-    reads them: the same characters written as ordinary text stay text, in
-    the answer and in the reasoning, so a call shown as an example runs no
+  - `<think>`, `</think>`, `<tool_call>` and `</tool_call>` are boundaries
+    only as their control tokens, as the family's reference parser reads
+    them: the same characters written as ordinary text stay text, in the
+    answer and in the reasoning, so a call shown as an example runs no
     call. The reasoning budget and the answer end a block at the same
-    token. A client's stop string is matched on the text as written: it may
-    begin, end or lie inside a marker's control token or run across one,
-    and no part of it shows, but it does not match across the place of a
-    character a forced close cut. Of a marker it covers in part, the part
-    before it stays where the client sees that marker as text (for example
-    on the completions endpoint, a call marker in a request without tools,
-    the block's markers where the server does not split the reasoning out);
-    a marker that is a boundary goes whole. A stop string that lies wholly
-    inside a marker's text ends the answer at that marker's control token.
-    Where only the text finds a stop string, the tokens held for it count
-    as not shown: the completions endpoint lists them in its logprobs, as
-    it does when the stop string's own ids end the answer. Text held back
-    for a stop string that does not complete comes out as it would without
-    one, its logprobs too.
-  - Tool calls are read in the `qwen3_coder` markup by the family's own
-    parser (`/health.tools.parser` says `qwen4`), also with `\r\n` line
-    ends; a value keeps its own line ends and any end tag written in it.
-    A value is typed by the engine's own rule: `null` is null where the
-    parameter's schema admits null, a nullable string's too, as the format
-    writes a missing value; a string parameter keeps its text (`null` too
-    where it does not admit null), another type takes the text's JSON
-    value when it is of that type, the text otherwise. An integer keeps
-    every digit; a word where a boolean belongs stays text, and where the
-    parameter's own `type` names `boolean` the schema check refuses it and
-    the call goes back as text. A call written inside the think block is
-    reasoning, for the answer and for the reasoning budget, as the
-    family's own parser reads it. A call that names a parameter twice goes
-    back as text (the family's parser keeps the last value). An answer
-    that ends at either of the two stop ids is complete.
+    token. A client's stop string is matched on the text as written: it
+    may begin, end or lie inside a marker's control token or run across
+    one, and no part of it shows, but it does not match across the place
+    of a character a forced close cut. Of a marker it covers in part, the
+    part before it stays where the client sees that marker as text (for
+    example on the completions endpoint, a call marker in a request
+    without tools, the block's markers where the server does not split the
+    reasoning out); a marker that is a boundary goes whole. A stop string
+    that lies wholly inside a marker's text ends the answer at that
+    marker's control token. Where only the text finds a stop string, the
+    tokens held for it count as not shown: the completions endpoint lists
+    them in its logprobs, as it does when the stop string's own ids end
+    the answer. Text held back for a stop string that does not complete
+    comes out as it would without one, its logprobs too.
+  - Tool calls are read in the `qwen3_coder` markup by the engine's parser
+    for this family (`/health.tools.parser` says `qwen4`), also with
+    `\r\n` line ends; a value keeps its own line ends and any end tag
+    written in it. A value is typed by the engine's own rule: `null` is
+    null where the parameter's schema admits null, a nullable string's
+    too, as the format writes a missing value; a string parameter keeps
+    its text (`null` too where it does not admit null), another type takes
+    the text's JSON value when it is of that type, the text otherwise, and
+    a parameter whose schema names no type takes the text's JSON value,
+    the text when it is none. An integer keeps every digit; a word where a
+    boolean belongs stays text, and where the parameter's own `type` names
+    `boolean` the schema check refuses it and the call goes back as text.
+    A call written inside the think block is reasoning, for the answer and
+    for the reasoning budget, as the family's reference parser reads it. A
+    call that names a parameter twice goes back as text (the family's
+    reference parser keeps the last value). An answer that ends at either
+    of the two stop ids is complete.
   - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
     format writes one vision-start, image-pad and vision-end per image
     part, and the pad grows to the image's token count; the pixels come
@@ -410,11 +412,16 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   is read.
 - A tool call with a number JSON cannot carry in its arguments (`NaN`,
   an infinity, also inside a list or an object) came out with `NaN` or
-  `Infinity` in them, which is no JSON; for an integer or number
-  parameter of the `qwen3_coder` markup the parser's error ended the
-  request, and in every markup so did an integer parameter whose value
-  came as text of more than 4300 digits (the most Python converts). Such
-  a call goes back as text.
+  `Infinity` in them, which is no JSON. Some values ended the request: a
+  number past a float's range (an infinity too) for an integer or number
+  parameter of the `qwen3_coder` markup or a number parameter of
+  `minimax_m2`; an integer of more than 4300 digits (the most Python
+  converts) as the text of an integer, array or object parameter, in
+  every markup but `atem`, `minimax_m2` and `qwen3_coder` (in `atem` and
+  `qwen3_coder` for a parameter typed integer or null); a value nested
+  deeper than Python's JSON reader goes, as the text of an array or
+  object parameter in every markup, and as JSON in a call's JSON
+  arguments for a parameter of any type. Such a call goes back as text.
 - A client's stop string whose start repeats (`\n\n`, `###`, `  x`) and
   came over several tokens could leave part of itself in the answer
   (`\n\n` as two line breaks left one behind), or all of itself and the
