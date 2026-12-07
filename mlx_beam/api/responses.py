@@ -271,6 +271,8 @@ def parse_responses_request(
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
         stream=bool_field(body, "stream"),
+        # This API has no stop strings; without them a release is one step,
+        # so the responder reads no `TextDelta.steps`.
         stop=[],
         tools=tools,
         reasoning_effort=level,
