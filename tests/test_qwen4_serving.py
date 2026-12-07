@@ -2027,6 +2027,31 @@ def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(tok, schema, ra
     }
 
 
+@pytest.mark.parametrize(
+    "schema, raw",
+    [
+        # Read as strict JSON, as the family's reference parser reads a value:
+        # a raw line break or tab in a string is no JSON.
+        ({"type": "object"}, '{"a": "l1\nl2"}'),
+        ({"type": "object"}, '{"a": "l1\tl2"}'),
+        # A scalar for an array stays its text, and the ladder puts no text in a list.
+        ({"type": "array"}, "1"),
+        ({"type": "array"}, "1.5"),
+        ({"type": "array"}, "true"),
+    ],
+    ids=["line-break", "tab", "array-integer", "array-number", "array-boolean"],
+)
+def test_a_value_its_type_does_not_read_goes_back_as_text(tok, schema, raw):
+    tools = g_tool("wrapped", {"type": "object", "properties": {"v": schema}})
+    markup = g_call(v=raw)
+    ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
+    assert answer(tok, ids, tools=tools) == {
+        "reasoning_content": "",
+        "content": "<tool_call>" + markup + "</tool_call>",
+        "tool_calls": [],
+    }
+
+
 def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(tok):
     tools = [{"type": "function", "function": {"name": "g", "parameters": {}}}]
     schema = {"type": "object", "properties": {"v": {"type": "integer"}}}
