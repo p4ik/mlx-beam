@@ -771,7 +771,7 @@ def test_chained_drafts_that_hold_keep_their_entries_through_the_engine(
             if p in kept[r]:
                 assert mx.array_equal(fed[p], gave[p - 1]), p
             else:
-                # Gaps up to placeholder (2026-12-07, M4 Pro 64 GB).
+                # Gaps up to 1.8e-6 over the three cases (2026-12-07, M4 Pro 64 GB).
                 assert mx.allclose(
                     fed[p], streams[:, p : p + 1], atol=1e-4, rtol=1e-3
                 ), p
