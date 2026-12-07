@@ -1955,6 +1955,53 @@ def test_null_for_a_parameter_that_admits_null_reaches_the_client_as_null(tok, s
     assert arguments == {"n": None, "s": None, "t": "null"}
 
 
+def g_tool(shape: str, parameters: dict) -> list[dict]:
+    """A tool `g`, in the `function` wrapper or flat beside `type`, as the
+    chat parser admits it too."""
+    if shape == "flat":
+        return [{"type": "function", "name": "g", "parameters": parameters}]
+    return [{"type": "function", "function": {"name": "g", "parameters": parameters}}]
+
+
+def chat_reply(tok, tools, markup: str) -> tuple:
+    """The calls (arguments, repair actions), the content and the finish
+    reason of a chat answer that is the one call written as `markup`."""
+    req = chat.parse_chat_request({"messages": USER, "tools": tools}, "m")
+    prompt = chat.to_generation_request(tok, req).tokens
+    ids = [*plain(tok, "plan"), THINK_END, TOOL_CALL, *plain(tok, markup)]
+    events = [TokenEvent(t, -0.1) for t in [*ids, TOOL_CALL_END]]
+    events.append(TokenEvent(IM_END, -0.1, "stop"))
+    reply = chat.ChatResponder(tok, req, prompt).complete(iter(events), 0)
+    message = reply["choices"][0]["message"]
+    calls = [
+        (json.loads(c["function"]["arguments"]), c.get("repair_actions"))
+        for c in message.get("tool_calls") or []
+    ]
+    return calls, message["content"], reply["choices"][0]["finish_reason"]
+
+
+STRING_PARAMETER = {"type": "object", "properties": {"s": {"type": "string"}}}
+
+
+@pytest.mark.parametrize("shape", ["flat", "wrapped"])
+@pytest.mark.parametrize("value", ['{"a": 1}', '"quoted"', " 12", "1e3"])
+def test_a_string_value_keeps_its_text_in_either_shape_of_its_tool(tok, shape, value):
+    tools = g_tool(shape, STRING_PARAMETER)
+    calls, _, finish = chat_reply(tok, tools, g_call(s=value))
+    assert (calls, finish) == ([({"s": value}, None)], "tool_calls")
+
+
+@pytest.mark.parametrize("shape", ["flat", "wrapped"])
+def test_a_closed_schema_refuses_an_unknown_parameter_in_either_shape(tok, shape):
+    tools = g_tool(shape, {**STRING_PARAMETER, "additionalProperties": False})
+    markup = g_call(s="x", t="y")
+    content = "<tool_call>" + markup + "</tool_call>"
+    assert chat_reply(tok, tools, markup) == ([], content, "stop")
+    # The parser reads the schema as the ladder does, so it refuses first.
+    with pytest.raises(ValueError, match="'t' is not in the schema"):
+        serving.parse_tool_call(markup, tools)
+
+
 @pytest.mark.parametrize(
     "schema, raw",
     [
