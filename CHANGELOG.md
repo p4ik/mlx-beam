@@ -102,8 +102,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     The format puts tool results into the order of their calls; an image
     in a tool result moves with its result, also when a client sends the
     results in another order. With speculative decoding an image row of
-    this family decodes without drafts (a draft head's positions for it
-    are not proven), and `/health.speculative.image_rows` says so.
+    this family decodes without drafts, whatever the proposer (a verify
+    cycle over such a row is not proven), and
+    `/health.speculative.image_rows` says so.
     Video and audio parts are a 400. `/health.vision` names the tower
     family `qwen3_vl`, `positions: mrope`, the vendored commit and the
     processor (`source: transformers`, its class and backend). A
@@ -113,9 +114,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     built outside the chat API whose image ends fewer than four tokens
     before its end is refused: the decode reads those tokens at their
     index plus the delta.
-  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache)
-    and `--draft-model bundled` (the head's form is not built).
+  - Refused at start: `--kv-bits` (no layer takes a quantized KV cache).
     `--prompt-cache-dir` writes nothing of this model.
+  - Speculative decoding: the bundled draft head has a form the engine
+    does not build yet, so with `--draft-model bundled` the start is
+    refused, or the server starts without speculative decoding. Whether
+    the family speculates with `--lookup` depends on `--exact-verify`
+    (see under Changed).
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
     files (12.8 of the 35.2 GB of the 4-bit conversion): each forward
     reads the rows of its tokens in one pass, from the row shards the
@@ -142,6 +147,57 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   classes of the loaded model that `--prompt-cache-dir` does not write.
   When there is one, the start logs a warning; until now only the save at
   stop counted what it had skipped.
+- `--lookup` drafts from the request's own context: when its last
+  `--min-lookup-match` tokens (default 3, from 2 to 16) occurred before -
+  in the prompt, the part the prompt cache covered included, or in what the
+  row wrote since - the tokens that followed them are proposed, a match of
+  m tokens 2m of them, up to `--max-lookup-tokens` (default 16, at most 32)
+  whatever depth the regulator picks for a draft head. It needs no draft
+  head and serves any model the verify path serves; one whose recurrent
+  layers cannot take a verify block back it serves only under
+  `--exact-verify positions` (see `--exact-verify` under Changed). Beside
+  `--draft-model bundled` the lookup goes first and the
+  head drafts where it finds nothing; the head's history stays whole
+  either way. The regulator's acceptance table, prices and park are the
+  head's alone: in a cycle beside the lookup's rows the head's rows are
+  judged on their own, against the head's own price at its depth - the
+  median of its last three cycles alone there, so one slow cycle is not
+  the price - and not at all while there is none; where rows copy beside
+  the head, the lookup sits out a cycle whenever that price is missing or
+  32 steps of the width old, the steps of a park included (a cycle alone
+  in which the head drafts nothing at that depth counts as measured), and
+  a park ends with that price measured anew, and with the plain step
+  measured anew when the park measured none: that step's time is the
+  plain price, not smoothed into the one from before the park. A head
+  that loses beside a row that copies still
+  parks; a parked head leaves the lookup drafting, and those cycles count
+  the park down too. A row whose long
+  copies fail is cut to 8 drafts, a row whose copies keep failing drafts
+  nothing; both probe again. A copy longer than the depth a row was asked
+  for runs as far as the row's logits processors hold still, under
+  `--exact-verify positions` or `kernels` no wider than the warm-up
+  checked; what the lookup counts as drafted, and what its gate judges,
+  is the part that ran. A
+  row's index of its context is built at its first draft, not when the
+  request is admitted: a request that waits for a slot holds its tokens
+  only. The warm-up checks up to the lookup's cap
+  and takes one row to its first cycle for the lookup and one for the
+  head; without a head `--max-draft-tokens` sizes nothing. Its copies all
+  hold, so it also takes a rejected draft back under the verify that will
+  serve, whatever was drafted, at one row and at two: a model whose
+  recurrent layers cannot is refused at start, and the refusal names
+  `--exact-verify positions`.
+  `/health.speculative.proposer` reports both proposers, what each drafted
+  and what held, `cap` the head's cap (`null` without a head, here and
+  under `regulator`), `depth` 0 without a head and `max_depth` the widest
+  block - the head's cap, or the lookup's beside it;
+  `regulator.applies_to` names what the regulator judges (`null` for a
+  lookup alone, with `rate` and `acceptance_by_position` `null`),
+  `regulator.sources` the cycles each kind drafted in, per batch width,
+  and `regulator.cost_ms.copies` the cost of the cycles with a copy, by
+  the block that ran (`cost_ms.cycle` holds the head's own cycles).
+  A proposer's `begin` may take the prompt's tokens (`tokens=`); one
+  written without the argument is called as before.
 
 ### Changed
 - `/health.speculative` reports per batch width, which changes the form of
@@ -151,15 +207,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   widths that are not parked, so read its values), and `cost_ms.cycle` and
   `rate` are keyed by width, then depth. `parked` at the top is true while
   any width is parked, and stays true until that width has run its
-  cooldown in plain steps of its own, also while rows of another width
-  cycle; `reason` names the width (`batch width 2: ...`), `by_width` holds
-  the state of each. `depth` at the top and the gauge
-  `mlx_beam_speculative_depth` are the depth the regulator chose last, at
-  whatever width: 0 where it chose a plain step, as on every step of a
-  parked width; a chosen cycle that did not run (no row could draft) and
-  the plain steps of a batch that `--exact-verify` holds back leave it as
-  it was.
-  `mlx_beam_speculative_parked` follows the top `parked`.
+  cooldown in steps of its own - plain steps, and the cycles a lookup
+  drafts while the draft head is parked - also while rows of another
+  width cycle; `reason` names the width (`batch width 2: ...`), `by_width`
+  holds the state of each. `depth` at the top and the gauge
+  `mlx_beam_speculative_depth` are the depth the regulator chose last for
+  the draft head, at whatever width: 0 where it chose none - a plain step,
+  every step of a parked width, and every step without a draft head; a
+  chosen cycle that did not run (no row could draft) and the plain steps
+  of a batch that `--exact-verify` holds back leave it as it was. A lookup
+  drafts up to its own cap at any depth recorded there, 0 included.
+  `mlx_beam_speculative_parked` follows the top `parked`: it is the draft
+  head that parks, a lookup beside it drafts on.
   `tokens_per_cycle` counts per row of a cycle.
 - The repository carries Claude Code project settings
   (`.claude/settings.json`) that switch off the attribution lines and
@@ -272,6 +331,32 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
   backend it could end the test process with a segmentation fault.
+- A proposer keeps its own `depth`; the draft head is asked for the depth
+  the regulator picks, up to `max_draft_tokens`, as before, whatever its
+  own `depth`, and `/health.speculative.proposer` gives the head's
+  `depth` as that cap. A proposer
+  needs a `kind` for the regulator to pick a depth for, or `free_depth` to
+  draft on its own; one with neither is refused by name when the engine
+  is built. The proposer is set before the engine starts: the warm-up's
+  checks are for the one it finds, and setting `speculator.proposer`
+  after the start raises `ValueError`.
+- `--exact-verify` takes `auto`, its new default: speculative decoding
+  runs only where the verify is exact or lossless up to rounding. That is
+  the block verify, lossless up to rounding, except on a model whose checkpoint configuration shows
+  that it needs one position per forward: with `--lookup` or
+  `--draft-model bundled` such a server starts without speculative
+  decoding, loads no proposer, logs a warning, and `/health.speculative`
+  is `{"active": false, "reason": ...}`, the reason and the ways out. A
+  model whose recurrent layers the warm-up finds cannot take a verify
+  block back is refused at start under `auto` as under `off`, and the
+  refusal names `--exact-verify positions`. `--exact-verify off` forces
+  the block verify; `/health.speculative.exact` says whether its forward
+  gives the same logits as one-token forwards on this machine.
+  `--exact-verify kernels` starts without speculative decoding where
+  `auto` does; elsewhere, where its kernels are not kept, it falls back to
+  what `auto` does, the block verify, as before.
+  `/health.speculative.active` is true while a proposer runs, and the
+  `mlx_beam_speculative_*` metrics are rendered only then.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the

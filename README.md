@@ -23,7 +23,7 @@ beam serve --model p4ik/Qwen3.8-27B-MLX-OptiQ-5bit --port 8000 \
   --kv-bits 8
 ```
 
-An OpenAI-compatible server (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`) with Anthropic's Messages API beside it (`/v1/messages`; point `ANTHROPIC_BASE_URL` at it), `/health` reporting what was actually built and `/metrics` as plain-text counters. Flags follow mlx-lm's names where mlx-lm has one; `beam serve --help` lists them, and the [configuration page](https://p4ik.github.io/mlx-beam/configuration/) has the same tables next to the request fields and what a checkpoint brings along. Off loopback the server wants `--api-key`. `--draft-model bundled` turns on speculative decoding with the draft head a checkpoint ships.
+An OpenAI-compatible server (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`) with Anthropic's Messages API beside it (`/v1/messages`; point `ANTHROPIC_BASE_URL` at it), `/health` reporting what was actually built and `/metrics` as plain-text counters. Flags follow mlx-lm's names where mlx-lm has one; `beam serve --help` lists them, and the [configuration page](https://p4ik.github.io/mlx-beam/configuration/) has the same tables next to the request fields and what a checkpoint brings along. Off loopback the server wants `--api-key`. `--draft-model bundled` turns on speculative decoding with the draft head a checkpoint ships; `--lookup` drafts copies from the request's own context, for any model the verify path serves, alone or before that head.
 
 ## Features
 
@@ -42,6 +42,7 @@ Everything the engine does, with where each piece stands.
 | **Mixed-precision KV cache** | Bits per layer come from the conversion; quantized after or during prefill. | built |
 | **Multi-token prediction** | An own draft head predicts ahead, verified exactly, per row of the batch. | built |
 | **Batched MTP** | Several requests speculate at once. | built |
+| **Prompt lookup** | Repeated text is drafted from the request's own context, with no draft head. | built |
 | **Expert streaming** | Models larger than memory run with experts streamed from SSD. | planned |
 | **Reasoning control** | Thinking on or off, a budget per request, effort levels, marker families. | built |
 | **Tool calling** | Parsers per model family and a repair ladder that reports every step. | built |

@@ -55,8 +55,10 @@ from mlx_beam.engine.request import (
 )
 from mlx_beam.engine.sampling import SamplerPool, SeededSampler, is_greedy, top_logprobs
 from mlx_beam.engine.speculative import (
+    RollbackUnsupported,
     SpeculativeGenerationBatch,
     Speculator,
+    rollback_check,
     width_check,
 )
 from mlx_beam.engine.thinking import (
@@ -79,10 +81,8 @@ STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
 
 # An image row of a trunk that reads positions ahead of a call (Qwen4's key
-# blocks) decodes without drafts until a head's positions for it are proven.
-IMAGE_ROWS_PLAIN = (
-    "a draft head's positions for an image row of this model are not proven"
-)
+# blocks) takes drafts from no proposer until a verify cycle over it is proven.
+IMAGE_ROWS_PLAIN = "speculative decoding of an image row of this model is not proven"
 
 
 class EngineDead(RuntimeError):
@@ -154,6 +154,11 @@ def _logits_processors(p: SamplingParams):
     )
 
 
+def _force_zero(tokens: mx.array, logits: mx.array) -> mx.array:
+    """The warm-up's lookup rows write zeros, whatever the weights."""
+    return mx.where(mx.arange(logits.shape[-1]) == 0, logits, -mx.inf)
+
+
 def memory_snapshot() -> dict:
     """Metal allocator counters in bytes. `ps` RSS does not see these buffers,
     so the transient of an exact prefill only shows up here; `peak` holds
@@ -196,6 +201,7 @@ class Engine:
         proposer: Any = None,
         max_draft_tokens: int = 3,
         exact_verify: str = "off",
+        speculative_off: str | None = None,
         prompt_cache_dir: str | None = None,
         prompt_cache_save_seconds: float = 8.0,
         prompt_cache_disk_bytes: int = 100 * 1024**3,
@@ -228,14 +234,19 @@ class Engine:
         takes = self.image_capabilities["position_ids"]
         self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
+        # Why speculative decoding was asked for and is off (the server's
+        # `--exact-verify auto` on a family it leaves plain); /health says it.
+        if speculative_off and proposer is not None:
+            raise ValueError("speculative_off says why no proposer runs; pass none")
+        self.speculative_off = speculative_off
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
             # Default 3: estimated best for one row on a 27B (2.1x; 2026-09-19, M4 Pro);
             # a later one puts 4 ahead (2.60x against 2.46x; 2026-12-06, M4 Pro 64 GB).
-            proposer.depth = max_draft_tokens
+            # The proposer keeps its own depth: a lookup's copies run past it.
             self.speculator = Speculator(
-                proposer, proposer.depth, self._may_speculate, self._spec_coupling.get
+                proposer, max_draft_tokens, self._may_speculate, self._spec_coupling.get
             )
             if exact_verify not in ("off", "positions", "kernels"):
                 raise ValueError(
@@ -695,9 +706,16 @@ class Engine:
                 "persistent": self._persist_health(),
             },
             "sampling": self._samplers.describe(),
-            # None: no proposer configured, every row decodes plainly.
+            # None: no proposer asked for; a reason: asked for and off. Either
+            # way every row decodes plainly.
             "speculative": (
-                self._speculative_health() if self.speculator is not None else None
+                self._speculative_health()
+                if self.speculator is not None
+                else (
+                    {"active": False, "reason": self.speculative_off}
+                    if self.speculative_off
+                    else None
+                )
             ),
             # None: every weight is in memory.
             "streamed": (
@@ -1001,10 +1019,9 @@ class Engine:
                 self._spec_coupling[uid] = coupling
                 # The head's history over the prompt: resumed from the store
                 # when it has one at the position the prefill starts, primed
-                # over the rest by the prefill.
-                self.speculator.proposer.begin(
-                    uid, len(req.tokens), carried.get(covered, {}).get(HEAD)
-                )
+                # over the rest by the prefill. The tokens are the whole
+                # prompt, the covered prefix included.
+                self._begin(uid, list(req.tokens), carried.get(covered, {}).get(HEAD))
             except Exception as e:  # noqa: BLE001 - this row's, not the worker's
                 # Admitted a moment ago: take it back before anything runs.
                 gen.remove([uid])
@@ -1260,6 +1277,11 @@ class Engine:
         if stream is not None:
             stream.put(error)
 
+    def _begin(self, uid: int, tokens: list[int], snapshot) -> None:
+        spec = self.speculator
+        kw = {"tokens": tokens} if spec.begin_takes_tokens else {}
+        spec.proposer.begin(uid, len(tokens), snapshot, **kw)
+
     def _forget_row(self, uid: int) -> None:
         self._spec_coupling.pop(uid, None)
         self._spans.pop(uid, None)
@@ -1293,30 +1315,22 @@ class Engine:
             # without a proposer (its rows carry the rope delta).
             check_head(self.model, list(self.warmup_tokens))
         if self.speculator is not None:
-            # One verify cycle through the model with the configured KV
-            # layout: a head or a cache layer the path cannot carry fails
-            # here, not on the first client request.
-            spec_cache = make_request_cache(self.model, self.kv_policy)
-            (uid,) = gen.insert(
-                [list(self.warmup_tokens)],
-                max_tokens=[self.speculator.depth + 2],
-                caches=[spec_cache],
-            )
-            self._spec_coupling[uid] = None
-            cycles = self.speculator.cycles
-            while True:
-                _, generated = gen.next()
-                if any(r.uid == uid and r.finish_reason for r in generated):
-                    break
-            self._forget_row(uid)
-            if self.speculator.cycles == cycles:
-                raise RuntimeError(
-                    "the speculative warm-up ran no verify cycle; the proposer "
-                    "drafted nothing"
-                )
+            # A verify cycle per kind of drafter at the configured KV layout, so a
+            # head or cache layer the path cannot carry fails at start, not later.
             spec = self.speculator
-            probe = (list(self.warmup_tokens), spec.depth + 1)
+            if spec.regulator.applies_to is not None:
+                self._warmup_cycle(gen, copies=False)
+            if spec.free:
+                self._warmup_cycle(gen, copies=True)
+            drafted_by = spec.proposer.describe().get("drafted_by", {})
+            idle = [kind for kind, n in drafted_by.items() if not n]
+            if idle:
+                raise RuntimeError(
+                    f"the speculative warm-up ran no {', '.join(idle)} draft"
+                )
+            probe = (list(self.warmup_tokens), spec.max_width + 1)
             spec.exact = width_check(self.model, self.kv_policy, *probe)
+            spec.checked_width = spec.max_width
             one_row = dict(spec.exact)
             outside = spec.mode == "kernels" and exact.outside_the_switch(self.model)
             if outside:
@@ -1327,13 +1341,13 @@ class Engine:
                 spec.mode = "block"
                 exact.uninstall(self.model)
             elif spec.mode == "kernels":
-                # Every width a cycle can run (2 .. cap + 1): the kernels are
-                # chosen by width, one that is exact at the cap may not be
-                # at a shallower depth the regulator picks.
+                # Every width a cycle can run (2 .. widest + 1): the kernels
+                # are chosen by width, one that is exact at the widest may
+                # not be at a shallower depth.
                 kernels = width_check(self.model, self.kv_policy, *probe, exact=True)
                 kernels["installed"] = self._exact_installed
                 widths = {}
-                for width in range(2, spec.depth + 2):
+                for width in range(2, spec.max_width + 2):
                     r = width_check(
                         self.model, self.kv_policy, probe[0], width, exact=True
                     )
@@ -1354,6 +1368,12 @@ class Engine:
             if spec.mode == "kernels":
                 one_row = {k: v for k, v in spec.exact.items() if k != "installed"}
             spec.exact["rows"] = {1: one_row}
+            if spec.mode != "positions":
+                # The warm-up's copies all hold: a rejected draft is taken
+                # back here under the mode that serves, whatever was drafted.
+                rollback_check(
+                    self.model, self.kv_policy, *probe, exact=spec.mode == "kernels"
+                )
             if gen.completion_batch_size >= 2:
                 self._warmup_two_rows(gen, probe)
             else:
@@ -1364,6 +1384,44 @@ class Engine:
             # a few tokens): the regulator starts over from its priors.
             spec.regulator.reset()
         self._last_step = time.monotonic()
+
+    def _warmup_cycle(self, gen: BatchGenerator, copies: bool) -> None:
+        """One row up to its first verify cycle. `copies`: the target is made
+        to write zeros on the prompt of zeros, so a lookup finds its copy
+        whatever the weights; else a chain's lookup sits the cycle out and
+        the head drafts."""
+        spec = self.speculator
+        tokens = list(self.warmup_tokens)
+        (uid,) = gen.insert(
+            [tokens],
+            # Room for the plain step a new width takes first and a cycle
+            # as wide as the widest draft (how much is a placeholder).
+            max_tokens=[spec.max_width + 2],
+            caches=[make_request_cache(self.model, self.kv_policy)],
+            logits_processors=[[_force_zero]] if copies else None,
+        )
+        self._spec_coupling[uid] = None
+        self._begin(uid, tokens, None)
+        alone = not copies and spec.isolates
+        if alone:
+            spec.proposer.regulated_only = True
+        cycles = spec.cycles
+        live = True
+        try:
+            while live and spec.cycles == cycles:
+                _, generated = gen.next()
+                live = not any(r.uid == uid and r.finish_reason for r in generated)
+        finally:
+            if alone:
+                spec.proposer.regulated_only = False
+        if live:
+            gen.remove([uid])
+        self._forget_row(uid)
+        if spec.cycles == cycles:
+            raise RuntimeError(
+                "the speculative warm-up ran no verify cycle; the proposer "
+                "drafted nothing"
+            )
 
     def _exact_reason(self, reason: str) -> None:
         report = self.speculator.exact
@@ -1382,7 +1440,7 @@ class Engine:
                 width: width_check(
                     self.model, self.kv_policy, probe[0], width, exact=True, rows=2
                 )["block_equals_positions"]
-                for width in range(2, spec.depth + 2)
+                for width in range(2, spec.max_width + 2)
             }
             two["widths"] = widths
             two["block_equals_positions"] = all(widths.values())
@@ -1391,6 +1449,7 @@ class Engine:
         if held_back is not None:
             self._exact_reason(f"{held_back}; a batch decodes plainly")
             return
+        rollback_check(self.model, self.kv_policy, *probe, exact=kernels, rows=2)
         if kernels and gen.completion_batch_size > 2:
             self._exact_reason(
                 "the exact kernels were checked at 1 and 2 rows; a batch of 3 "
@@ -1405,13 +1464,15 @@ class Engine:
             # after it (how much is a placeholder).
             uids = gen.insert(
                 [list(self.warmup_tokens)] * 2,
-                max_tokens=[16 * (spec.depth + 2)] * 2,
+                max_tokens=[16 * (spec.max_width + 2)] * 2,
                 caches=[
                     make_request_cache(self.model, self.kv_policy) for _ in range(2)
                 ],
+                logits_processors=[[_force_zero]] * 2 if spec.free else None,
             )
             for uid in uids:
                 self._spec_coupling[uid] = None
+                self._begin(uid, list(self.warmup_tokens), None)
             live = set(uids)
             while live and not spec.by_width.get(2, {}).get("cycles"):
                 _, generated = gen.next()
@@ -1448,7 +1509,15 @@ class Engine:
         lock_fd = None
         clean = False
         try:
-            self._warmup(gen)
+            try:
+                self._warmup(gen)
+            except RollbackUnsupported as e:
+                # Only a block verify takes drafts back; such a model serves
+                # under `positions`.
+                raise RollbackUnsupported(
+                    f"{e}; the positions verify (--exact-verify positions) "
+                    "takes nothing back"
+                ) from None
             if self._persist is not None:
                 lock_fd = self._lock_namespace()
             self._ready.set()

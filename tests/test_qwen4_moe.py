@@ -365,6 +365,190 @@ def test_the_bundled_head_is_found_and_refused_for_the_form_it_lacks(checkpoint)
         load_bundled_head(loaded, folder)
 
 
+VERIFY = ("auto", "off", "kernels", "positions")
+
+
+@pytest.mark.parametrize(
+    "model_type,proposing,verify,off",
+    [
+        *[("qwen4_moe", ["--lookup"], v, v in ("auto", "kernels")) for v in VERIFY],
+        ("qwen4_exp", ["--lookup"], "auto", True),
+        ("qwen4_moe", ["--draft-model", "bundled"], "auto", True),
+        ("qwen4_moe", [], "auto", False),
+        ("qwen3_5", ["--lookup"], "auto", False),
+        ("qwen3_5", ["--lookup"], "kernels", False),
+    ],
+)
+def test_the_family_the_start_leaves_plain(
+    tmp_path, model_type, proposing, verify, off
+):
+    """Read before the load, by the loader's package (`qwen4_exp`, under
+    either model type): a proposer asked for on this family under `auto` or
+    `kernels` gets the reason the start goes on without speculative
+    decoding, with the ways to it; every other case none."""
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import check_verify_family
+
+    (tmp_path / "config.json").write_text(json.dumps({**MOE, "model_type": model_type}))
+    args = SimpleNamespace(
+        lookup="--lookup" in proposing,
+        draft_model="bundled" if "--draft-model" in proposing else None,
+        exact_verify=verify,
+    )
+    reason = check_verify_family(tmp_path, args)
+    assert (reason is not None) is off
+    if off:
+        assert f"--exact-verify {verify}" in reason
+        assert "--exact-verify positions" in reason and "--exact-verify off" in reason
+
+
+class Started(Exception):
+    """The engine started; the test holds it."""
+
+
+def serve_until_started(monkeypatch, folder, model, *flags):
+    """`beam serve` on `folder`'s config.json with the load handing `model`:
+    the engine it started, or the exit code."""
+    import socket
+    from types import SimpleNamespace
+
+    from mlx_beam import modalities
+    from mlx_beam.cli import main
+
+    tokenizer = SimpleNamespace(
+        has_chat_template=True, vocabulary_source="test", tool_parser_type=None
+    )
+    monkeypatch.setattr(utils, "load", lambda *a, **k: (model, tokenizer))
+    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
+    start = Engine.start
+
+    def started(engine):
+        start(engine)
+        raise Started(engine)
+
+    monkeypatch.setattr(Engine, "start", started)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = str(s.getsockname()[1])
+    argv = ["serve", "--model", str(folder), "--host", "127.0.0.1", "--port", port]
+    try:
+        return main([*argv, *flags])
+    except Started as e:
+        return e.args[0]
+
+
+@pytest.mark.parametrize("verify", VERIFY)
+def test_auto_starts_this_family_without_speculation(
+    checkpoint, verify, monkeypatch, caplog
+):
+    """`--lookup` on this family: under `auto`, the default, and under
+    `kernels` the server starts without speculative decoding, says why in
+    the log and in /health with the ways out - `--draft-model bundled` too;
+    `off` asks for the block verify, which the start refuses, naming
+    `positions`; `positions` speculates one position per forward."""
+    from mlx_beam.api.metrics import render
+
+    folder, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+    flags = ["--lookup"] + ([] if verify == "auto" else ["--exact-verify", verify])
+    engine = serve_until_started(monkeypatch, folder, loaded, *flags)
+    if verify == "off":
+        assert engine == 3
+        assert (
+            "the positions verify (--exact-verify positions) takes nothing back"
+            in caplog.text
+        )
+        return
+    assert isinstance(engine, Engine), engine
+    try:
+        health = engine.health()
+    finally:
+        engine.stop()
+    spec = health["speculative"]
+    if verify == "positions":
+        assert spec.get("active") and spec["mode"] == "positions"
+        assert "speculative decoding is off" not in caplog.text
+        return
+    assert engine.speculator is None and spec == {
+        "active": False,
+        "reason": spec["reason"],
+    }
+    for named in (f"--exact-verify {verify}", "positions", "--exact-verify off"):
+        assert named in spec["reason"]
+    assert spec["reason"] in caplog.text
+    assert "mlx_beam_speculative" not in render(health, "m")
+    # The draft head alike, and it is not loaded (its form is not built).
+    flags = ["--draft-model", "bundled", "--exact-verify", verify]
+    engine = serve_until_started(monkeypatch, folder, loaded, *flags)
+    assert isinstance(engine, Engine), engine
+    try:
+        head = engine.health()["speculative"]
+    finally:
+        engine.stop()
+    assert engine.speculator is None and head.get("active") is False
+
+
+@pytest.mark.parametrize("verify", VERIFY)
+def test_another_family_under_auto_is_the_block_verify(tmp_path, verify, monkeypatch):
+    """A family whose recurrent layers are taken back: `auto` is `off`, the
+    block verify; `kernels` keeps its kernels or falls back to the same,
+    and `positions` is itself."""
+    from tests.test_speculative import tiny_qwen35
+
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3_5"}')
+    flags = ["--lookup"] + ([] if verify == "auto" else ["--exact-verify", verify])
+    engine = serve_until_started(monkeypatch, tmp_path, tiny_qwen35(), *flags)
+    assert isinstance(engine, Engine), engine
+    try:
+        spec = engine.health()["speculative"]
+    finally:
+        engine.stop()
+    assert spec.get("active") and spec["cycles"] >= 1
+    if verify in ("auto", "off"):
+        assert spec["mode"] == "block"
+    elif verify == "kernels":
+        assert spec["mode"] == "kernels" or spec["exact"]["fallback"] == "block"
+    else:
+        assert spec["mode"] == "positions"
+
+
+def test_the_lookup_serves_this_family_under_the_positions_verify(
+    checkpoint, monkeypatch
+):
+    """One token per forward takes nothing back: copies the model keeps and
+    copies it refuses are served, every token the plain run's."""
+    from mlx_beam.engine import core
+    from mlx_beam.engine.lookup import LookupProposer
+
+    folder, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+
+    def broken_period(context, logits):
+        """A period of 5 the model breaks every 23rd token: copies that
+        hold and copies it refuses."""
+        t = context.size
+        token = 9 if t % 23 == 0 else 1 + t % 5
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    real = core._logits_processors
+    monkeypatch.setattr(core, "_logits_processors", lambda p: [*real(p), broken_period])
+    request = GenerationRequest([1 + t % 5 for t in range(20)], max_tokens=40)
+    with Engine(loaded) as engine:
+        truth = collect(engine.submit(request))
+    lookup = LookupProposer(3, 16)
+    engine = Engine(
+        loaded, proposer=lookup, max_draft_tokens=3, exact_verify="positions"
+    )
+    with engine:
+        spec = engine.speculator
+        cycles, drafted, accepted = spec.cycles, lookup.drafted, lookup.accepted
+        out = collect(engine.submit(request))
+        assert spec.mode == "positions" and spec.cycles > cycles
+    assert out == truth and 9 in out
+    assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
+
+
 def test_prefill_and_steps_equal_a_whole_prefill_past_the_indexer_budget():
     model = tiny()
     a = mx.array([list(range(2, 24))])

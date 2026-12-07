@@ -284,18 +284,28 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     spec.add_argument(
         "--exact-verify",
-        choices=("off", "kernels", "positions"),
-        default="off",
-        help="how the verify runs: 'off' checks the k+1 drafts in one forward "
-        "(the fast path; /health.speculative.exact says whether that forward "
-        "gives the same logits as one-token forwards on this machine); "
+        choices=("auto", "off", "kernels", "positions"),
+        default="auto",
+        help="how the verify runs: 'auto' speculates only where the verify is "
+        "exact or lossless up to rounding - with the block verify, lossless up "
+        "to rounding, except on a "
+        "model the checkpoint's configuration shows needs one position per "
+        "forward: there the server starts without speculative decoding, and "
+        "the log and /health.speculative name the reason and the ways out (a "
+        "model whose recurrent layers the warm-up finds cannot take a verify "
+        "block back is refused at start, as under 'off', and the refusal "
+        "names 'positions'); 'off' forces the block verify, a cycle's drafts "
+        "in one forward (the fast path; /health.speculative.exact says whether "
+        "that forward gives the same logits as one-token forwards on this "
+        "machine); "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
-        "no sparse attention path they do not reach, else falls back "
-        "to 'off' and says so (in a batch they run only at two rows, where "
-        "the check also held; a wider batch, or one where it failed, decodes "
-        "plainly); 'positions' feeds "
+        "no sparse attention path they do not reach, else falls back to what "
+        "'auto' does and says so - where 'auto' starts without speculative "
+        "decoding, it does so at once (in a batch they run only at a number "
+        "of rows the warm-up checked, where the check also held; a wider "
+        "batch, or one where it failed, decodes plainly); 'positions' feeds "
         "one token per forward and stops at the first rejected draft - exact "
         "by construction at plain decoding's cost, the reference for the other "
         "two, one row at a time (a batch decodes plainly)",
@@ -304,9 +314,37 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--max-draft-tokens",
         type=_positive_int,
         default=3,
-        help="cap on the drafts verified per cycle and row; the regulator "
-        "picks each cycle's depth below it from the acceptance and the cycle "
-        "cost it measures per batch width (default: 3)",
+        help="cap on the draft head's drafts per cycle and row; the regulator "
+        "picks each cycle's depth up to it from the acceptance and the cycle "
+        "cost it measures per batch width, a lookup's copies run to "
+        "--max-lookup-tokens (default: 3)",
+    )
+    spec.add_argument(
+        "--lookup",
+        action="store_true",
+        help="draft from the request's own context: when its last "
+        "--min-lookup-match tokens occurred before, the tokens that followed "
+        "are proposed, for any model the verify path serves, no draft head "
+        "needed; beside --draft-model bundled the lookup goes first and the "
+        "head drafts where it finds nothing",
+    )
+    spec.add_argument(
+        "--max-lookup-tokens",
+        type=_positive_int,
+        # Placeholder: a cycle of 16 drafts cost 289 ms, of 15 164 ms, a plain
+        # step 86 ms (27B 5-bit, greedy, 2026-12-06, M4 Pro 64 GB).
+        default=16,
+        help="most drafts a lookup hands out per cycle and row, whatever depth "
+        "the regulator picks for the head, at most 32; a row whose long copies "
+        "fail is cut to 8 and probes again (default: 16)",
+    )
+    spec.add_argument(
+        "--min-lookup-match",
+        type=int,
+        # Placeholder: mlx-dspark's minimum.
+        default=3,
+        help="tokens that must match before the lookup drafts, from 2 to 16 "
+        "(default: 3)",
     )
     cache = p.add_argument_group("prompt cache")
     cache.add_argument(
@@ -739,14 +777,19 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
 
 
 def proposer_from_args(args, model, model_path: Path, log):
-    """The proposer `--draft-model` names, or None. A checkpoint that ships
-    a head but was started without the flag gets a hint, not a default."""
+    """The proposer the flags name, or None: the bundled head
+    (`--draft-model bundled`), the lookup (`--lookup`), or both chained,
+    the lookup first. A checkpoint that ships a head but was started
+    without the flag gets a hint, not a default."""
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
     from mlx_beam.engine.proposer import (
         BundledHeadProposer,
         bundled_head_files,
         load_bundled_head,
     )
 
+    check_speculative_flags(args)
+    head = None
     if not args.draft_model:
         try:
             files, _ = bundled_head_files(model_path, verify=False)
@@ -759,20 +802,66 @@ def proposer_from_args(args, model, model_path: Path, log):
             pass
         if args.max_draft_tokens != 3:
             log.info("--max-draft-tokens has no effect without --draft-model")
-        return None
-    check_draft_flags(args)
-    head, info = load_bundled_head(model, model_path)
-    return BundledHeadProposer(model, head, args.max_draft_tokens, info)
+    else:
+        module, info = load_bundled_head(model, model_path)
+        head = BundledHeadProposer(model, module, args.max_draft_tokens, info)
+    if not args.lookup:
+        if args.max_lookup_tokens != 16 or args.min_lookup_match != 3:
+            log.info(
+                "--max-lookup-tokens and --min-lookup-match have no effect "
+                "without --lookup"
+            )
+        return head
+    lookup = LookupProposer(args.min_lookup_match, args.max_lookup_tokens)
+    return lookup if head is None else ChainedProposer(lookup, head)
 
 
-def check_draft_flags(args) -> None:
-    """What --draft-model may name, checked before the load."""
+def check_speculative_flags(args) -> None:
+    """What the speculative flags may say, checked before the load."""
     if args.draft_model and args.draft_model != "bundled":
         raise StartupError(
             "only --draft-model bundled (the checkpoint's own draft head) is "
             "supported at this stage; an external drafter comes with a later "
             "release"
         )
+    # One token matches almost anywhere, two is the least that copies; every
+    # width check prefills the warm-up's min_match + 1 tokens (placeholder).
+    if not 2 <= args.min_lookup_match <= 16:
+        raise StartupError("--min-lookup-match must be from 2 to 16")
+    # The kernels warm-up checks every width up to the cap + 1, about
+    # 1.5 (cap + 3)(cap + 4) forwards: 570 at 16, 1 890 at 32 (placeholder).
+    if args.max_lookup_tokens > 32:
+        raise StartupError("--max-lookup-tokens must be at most 32")
+
+
+# Packages, by the loader's mapping (qwen4_moe too), whose recurrent layers take
+# no verify block back (RollbackUnsupported on tiny models, 2026-12-06, M4 Pro).
+POSITIONS_VERIFY_ONLY = ("qwen4_exp",)
+
+
+def check_verify_family(config_dir: Path, args) -> str | None:
+    """Why the server starts without speculative decoding, or None: a
+    proposer asked for on a family that verifies one position at a time
+    only, under `--exact-verify auto` or `kernels`. Reads config.json alone,
+    before the load."""
+    proposing = getattr(args, "lookup", False) or args.draft_model
+    if not proposing or args.exact_verify not in ("auto", "kernels"):
+        return None
+    from mlx_beam._vendor.mlx_lm.utils import model_package
+
+    try:
+        config = json.loads((config_dir / "config.json").read_text())
+        package = model_package(config)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if package not in POSITIONS_VERIFY_ONLY:
+        return None
+    return (
+        f"{config['model_type']}: speculative decoding is off under "
+        f"--exact-verify {args.exact_verify}, this family's recurrent layers "
+        "cannot take a verify block back; --exact-verify positions verifies "
+        "one position per forward, --exact-verify off asks for the block verify"
+    )
 
 
 def default_flags(args) -> dict:
@@ -841,7 +930,7 @@ def serve(args) -> int:
     try:
         policy = kv_policy_from_args(args)
         template = chat_template_from_args(args)
-        check_draft_flags(args)
+        check_speculative_flags(args)
         RequestDefaults.resolve(None, flags=default_flags(args))
         access = Access.resolve(
             args.host, args.api_key, args.skip_api_key, args.allowed_hosts
@@ -870,6 +959,7 @@ def serve(args) -> int:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
         renderer.check_flags(config_folder, template, args.chat_template_args)
+        plain = check_verify_family(config_folder, args)
         if args.stream_ngram_table:
             from mlx_beam.qwen4 import ngram
 
@@ -883,6 +973,8 @@ def serve(args) -> int:
         return 3
     if rendering.note:
         log.info("template: %s", rendering.note)
+    if plain:
+        log.warning("%s", plain)
     trust_remote_code = args.trust_remote_code
     if rendering.name == renderer.QWEN4 and trust_remote_code:
         # The family's format and model are the engine's own code.
@@ -952,7 +1044,8 @@ def serve(args) -> int:
         log.error("package manifest: %s", e)
         return 3
     try:
-        proposer = proposer_from_args(args, model, model_path, log)
+        # The engine refuses a proposer beside the reason it starts without one.
+        proposer = None if plain else proposer_from_args(args, model, model_path, log)
     except (OSError, KeyError, ValueError) as e:
         log.error("--draft-model %s: %s", args.draft_model, e)
         return 3
@@ -999,7 +1092,9 @@ def serve(args) -> int:
         max_prompt_tokens=args.max_prompt_tokens,
         max_queued=args.max_queued,
         proposer=proposer,
-        exact_verify=args.exact_verify,
+        # `auto` on every other family is the block verify.
+        exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
+        speculative_off=plain,
         max_draft_tokens=args.max_draft_tokens,
         prompt_cache_dir=args.prompt_cache_dir or None,
         prompt_cache_save_seconds=args.prompt_cache_save_seconds,
@@ -1007,6 +1102,9 @@ def serve(args) -> int:
         cache_identity=identity,
         streamed=streamed or None,
     )
+    if args.lookup and proposer is not None:
+        # A prompt of zeros the warm-up's lookup rows find their copy in.
+        engine.warmup_tokens = [0] * (args.min_lookup_match + 1)
     try:
         engine.start()
     except EngineDead as e:

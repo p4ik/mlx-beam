@@ -20,7 +20,8 @@ from mlx_beam._vendor.mlx_lm.models import (
     spark2_5,
 )
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest
+from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core
+from mlx_beam.engine.lookup import LookupProposer
 from tests.test_layout import MUSE_SPARK, QWEN4_EXP
 from tests.test_model_classes import SYSTEM, A, B, collect
 from tests.test_speculative import OracleProposer, run_speculative
@@ -293,10 +294,63 @@ def test_a_cache_with_no_batch_form_is_refused_at_start(name):
         engine.start()
 
 
-@pytest.mark.parametrize("name", ["olmo_hybrid", "qwen4_exp"])
-def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(name):
+NO_STASH = ["olmo_hybrid", "qwen4_exp"]
+# The engine's own concurrency, and a batch of one row: there only the
+# start's check at one row takes a draft back.
+BATCHES = [{}, {"decode_concurrency": 1, "prompt_concurrency": 1}]
+NOT_TAKEN_BACK = "does not support the speculative verify.*--exact-verify positions"
+
+
+# One right draft a call, or all of them: the start refuses either way.
+@pytest.mark.parametrize("batch", BATCHES)
+@pytest.mark.parametrize("right", [1, 3])
+@pytest.mark.parametrize("name", NO_STASH)
+def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(
+    name, right, batch
+):
     # These classes carry gated delta layers of their own, without the
     # record a partial rollback reads.
-    engine = run_speculative(tiny(name), OracleProposer(lambda call: 1))
-    with pytest.raises(EngineDead, match="does not support the speculative verify"):
+    engine = run_speculative(tiny(name), OracleProposer(lambda call: right), **batch)
+    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
         engine.start()
+
+
+@pytest.mark.parametrize("batch", BATCHES)
+@pytest.mark.parametrize("mode", ["off", "kernels"])
+@pytest.mark.parametrize("name", NO_STASH)
+def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(
+    name, mode, batch
+):
+    """What `--lookup` builds: the warm-up's copies all hold, so its cycles
+    take nothing back. The start takes a rejected draft back all the same,
+    under the verify that will serve, and refuses."""
+    engine = Engine(
+        tiny(name), proposer=LookupProposer(3, 16), exact_verify=mode, **batch
+    )
+    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
+        engine.start()
+
+
+@pytest.mark.parametrize("name", NO_STASH)
+def test_the_positions_verify_serves_a_lookup_on_these_layers(name, monkeypatch):
+    """One token per forward takes nothing back: copies the model keeps and
+    copies it refuses are served, every token the plain run's."""
+
+    def broken_period(context, logits):
+        t = context.size
+        token = 9 if t % 23 == 0 else 1 + t % 5
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    real = core._logits_processors
+    monkeypatch.setattr(core, "_logits_processors", lambda p: [*real(p), broken_period])
+    model = tiny(name)
+    request = GenerationRequest([1 + t % 5 for t in range(20)], max_tokens=40)
+    with Engine(model) as plain:
+        truth = collect(plain.submit(request))
+    lookup = LookupProposer(3, 16)
+    engine = Engine(model, proposer=lookup, exact_verify="positions")
+    with engine:
+        drafted, accepted = lookup.drafted, lookup.accepted
+        out = collect(engine.submit(request))
+    assert out == truth and 9 in out
+    assert 0 < lookup.accepted - accepted < lookup.drafted - drafted

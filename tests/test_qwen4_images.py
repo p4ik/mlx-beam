@@ -15,12 +15,14 @@ import pytest
 from mlx_beam._vendor.mlx_lm.models import qwen3, qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
-from mlx_beam.engine import Engine, GenerationRequest
+from mlx_beam.engine import Engine, GenerationRequest, core
 from mlx_beam.engine.core import InvalidRequest
+from mlx_beam.engine.lookup import LookupProposer
 from mlx_beam.engine.priming import image_capabilities, positions_before
 from mlx_beam.engine.proposer import trunk
 from mlx_beam.engine.request import ImageSpan
 from tests import test_mrope as mrope
+from tests.test_lookup import periodic, stream
 from tests.test_qwen4_moe import MOE
 from tests.test_speculative import FixedDraftProposer, submit_together, tiny_qwen35
 from tests.test_vendor_optiq_kv import tiny_llama
@@ -467,9 +469,9 @@ def test_decode_steps_and_a_verify_block_write_the_keys_of_a_prefill_at_their_po
 
 
 def test_an_image_row_decodes_plainly_beside_a_proposer_a_text_row_drafts():
-    """A draft head's positions for an image row of this trunk are not
-    proven: the row is never asked for drafts, a text row is, and the
-    health says so."""
+    """Speculative decoding of an image row of this trunk is not proven:
+    the row is never asked for drafts, a text row is, and the health says
+    so."""
     model = tiny()
     s = span(model)
     want, _ = greedy(model, PROMPT, [s], POSITIONS, DELTA, 6)
@@ -493,6 +495,38 @@ def test_an_image_row_decodes_plainly_beside_a_proposer_a_text_row_drafts():
     assert after_text["cycles"] > after_image["cycles"]
     assert health["image_rows"]["draft"] is False
     assert "not proven" in health["image_rows"]["reason"]
+
+
+def test_an_image_row_gets_no_copy_from_the_lookup_either(monkeypatch):
+    """The rule holds for any proposer: with the lookup alone, an image row
+    whose own transcript repeats is never asked for a copy, a text row is,
+    and the reason in /health names no proposer."""
+    real = core._logits_processors
+    monkeypatch.setattr(core, "_logits_processors", lambda p: [*real(p), periodic(3)])
+    model = tiny()
+    lookup = LookupProposer(3, 16)
+    engine = Engine(
+        model, proposer=lookup, max_draft_tokens=3, exact_verify="positions"
+    )
+
+    def asked():
+        return lookup.matches + lookup.misses
+
+    with engine:
+        before = asked()
+        image = engine.submit(_request(model, PROMPT, POSITIONS, DELTA, span(model)))
+        got = [e.token for e in image]
+        after_image = asked()
+        list(engine.submit(GenerationRequest(stream(0, 12, 3), max_tokens=6)))
+        after_text = asked()
+        health = engine.health()["speculative"]
+    assert got == stream(len(PROMPT), 6, 3)
+    assert after_image == before
+    assert after_text > after_image and lookup.drafted > 0
+    assert health["image_rows"]["draft"] is False
+    reason = health["image_rows"]["reason"]
+    assert "not proven" in reason
+    assert not any(part in reason for part in ("head", "lookup")), reason
 
 
 def test_an_image_row_of_a_trunk_that_reads_no_positions_ahead_drafts():
