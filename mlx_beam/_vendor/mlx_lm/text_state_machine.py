@@ -105,9 +105,12 @@ class TextStateMachine:
         previous state's) from text after it, and give a marker back where
         it was cut. (Local: the assembler routes by piece.)
         """
-        s, n, states, buf = state
+        s, _, states, buf = state
         buf += text
         trie = states[s][0]
+        # The held text is matched again from the root (Local): from the
+        # node it already reached, its characters would count twice.
+        n = trie
         pieces = []
         # buf[:consumed] has been emitted or discarded; buf[consumed:] pending.
         consumed = 0

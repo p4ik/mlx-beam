@@ -1702,6 +1702,30 @@ def test_a_stop_word_inside_a_tool_call_keeps_the_text_before_it():
     assert "".join(d.content for d in deltas) == "<tool_call>bad before"
 
 
+@pytest.mark.parametrize(
+    "stop, words, content, stopped",
+    [
+        # Its first character came with an earlier token.
+        ("\n\n", ["Paragraph\n", "\n", "rest"], "Paragraph", True),
+        ("###", ["a #", "#", "#"], "a ", True),
+        ("  ", [" ", " \nb"], "", True),
+        # A held character counts once.
+        ("aab", ["xa", "b", "c"], "xabc", False),
+        ("  x", ["a ", "x"], "a x", False),
+    ],
+)
+def test_a_stop_word_begun_in_an_earlier_token_matches_as_written(
+    stop, words, content, stopped
+):
+    tok = StubTokenizer()
+    for i, word in enumerate(words):
+        tok._words[40 + i] = word
+    asm = TextAssembler(tok, prompt_tokens=[], stop_words=[stop])
+    ids = list(range(40, 40 + len(words)))
+    assert assembled(asm, ids) == ("", content)
+    assert asm.stopped is stopped
+
+
 def test_valid_calls_survive_next_to_an_invalid_one():
     tok = PickyTokenizer()
     tok._words[20] = "bad "

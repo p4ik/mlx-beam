@@ -5,9 +5,11 @@ and the close a reasoning budget forces."""
 
 from __future__ import annotations
 
+import json
 import os
 from functools import partial
 
+from mlx_beam.api import repair
 from mlx_beam.qwen4 import chat, vocabulary
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
@@ -36,9 +38,18 @@ class ServedTokenizer(Qwen4Tokenizer):
     # What the format reads, for the API: no template text to search.
     effort_kwarg = "reasoning_effort"
     reasoning_keys_read = ("reasoning_content",)
-    # A tool call inside the think block is reasoning: the family's parser
-    # reads the block first. The text and the budget both follow this.
+    # A tool call inside the think block is reasoning: the family's reference
+    # parser reads the block first. The text and the budget both follow this.
     calls_end_reasoning = False
+
+    @property
+    def marker_tokens(self) -> dict[int, str]:
+        """The format's markers by control-token id. The family's reference
+        parser finds its boundaries by these ids: the same text written with
+        ordinary tokens is text."""
+        markers = (chat.THINK_OPEN, chat.THINK_CLOSE)
+        markers += (chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE)
+        return {self._controls[text]: text for text in markers}
 
     def apply_chat_template(
         self,
@@ -133,11 +144,124 @@ def _refuse_media(conversation, allowed: tuple[str, ...], why: str) -> None:
 
 
 def parse_tool_call(text: str, tools=None):
-    """qwen3_coder's reading of one call, the markup's CRLF line ends read
-    as LF first."""
-    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder
+    """One call: qwen3_coder's reading of the markup, its CRLF line ends
+    read as LF first, and each value typed by `decode_value`. A parameter
+    named twice, or one a closed schema rules out, raises `ValueError`."""
+    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder as parser
 
-    return qwen3_coder.parse_tool_call(_markup_lf(text), tools)
+    found = parser._function_regex.findall(_markup_lf(text))
+    if not found:
+        raise ValueError("No function provided.")
+    head = parser._name_regex.match(found[0])
+    if head is None:
+        raise ValueError("No function name provided.")
+    name = head.group(1)
+    # Read as the ladder that checks the call reads it, a flat tool's too.
+    schema = repair.schema_for(tools, name) or {}
+    schemas = schema.get("properties")
+    schemas = schemas if isinstance(schemas, dict) else {}
+    closed = set(schemas) if schema.get("additionalProperties") is False else None
+    arguments = {}
+    for chunk in parser._parameter_bodies(found[0][head.end() :]):
+        match = parser._name_regex.match(chunk)
+        if match is None:
+            continue
+        key = match.group(1)
+        if key in arguments:
+            raise ValueError(f"Parameter {key!r} given twice.")
+        if closed is not None and key not in closed:
+            raise ValueError(f"Parameter {key!r} is not in the schema.")
+        value = chunk[match.end() :]
+        value = value[1:] if value.startswith("\n") else value
+        value = value[:-1] if value.endswith("\n") else value
+        arguments[key] = decode_value(value, schemas.get(key))
+    return {"name": name, "arguments": arguments}
+
+
+def schema_type(schema) -> str | None:
+    """The JSON type a parameter's schema names, inferred as the family's
+    serving parser infers it; None when it names none."""
+    if not isinstance(schema, dict):
+        return None
+    named = schema.get("type")
+    if isinstance(named, str):
+        return named.lower()
+    if isinstance(named, list):
+        return next((str(t).lower() for t in named if t != "null"), "null")
+    for union in ("anyOf", "oneOf"):
+        if isinstance(schema.get(union), list):
+            kinds = [schema_type(branch) for branch in schema[union]]
+            return next((k for k in kinds if k and k != "null"), None)
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    if isinstance(schema.get("enum"), list):
+        values = [v for v in schema["enum"] if v is not None]
+        if not values:
+            return "null"
+        if all(isinstance(v, str) for v in values):
+            return "string"
+        if all(isinstance(v, bool) for v in values):
+            return "boolean"
+        if not any(isinstance(v, bool) for v in values):
+            if all(isinstance(v, int) for v in values):
+                return "integer"
+            if all(isinstance(v, (int, float)) for v in values):
+                return "number"
+    return None
+
+
+def admits_null(schema) -> bool:
+    """Whether a parameter's schema takes null: `null` among its types, as
+    its `const`, in its `enum`, or in a branch of `anyOf` or `oneOf`."""
+    if not isinstance(schema, dict):
+        return False
+    named = schema.get("type")
+    if named == "null" or (isinstance(named, list) and "null" in named):
+        return True
+    if "const" in schema and schema["const"] is None:
+        return True
+    if isinstance(schema.get("enum"), list) and None in schema["enum"]:
+        return True
+    branches = [schema.get(union) for union in ("anyOf", "oneOf")]
+    return any(
+        admits_null(branch)
+        for union in branches
+        if isinstance(union, list)
+        for branch in union
+    )
+
+
+def decode_value(raw: str, schema=None):
+    """A parameter's text typed by its schema: `null` is None where null is
+    admitted, a string keeps the text, another type takes the JSON value of
+    that type or else the text, and no type takes any JSON value."""
+    # The format writes a None argument as null, a nullable string's too.
+    if raw.strip(" \t\r\n") == "null" and admits_null(schema):
+        return None
+    kind = schema_type(schema)
+    if kind == "string":
+        return raw
+    try:
+        value = json.loads(raw)
+        # The arguments go out as JSON, which has no NaN or Infinity.
+        json.dumps(value, allow_nan=False)
+    except (ValueError, RecursionError):
+        return raw
+    if kind is None:
+        return value
+    if kind == "integer" and isinstance(value, float) and value.is_integer():
+        return int(value)
+    fits = {
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+        "null": value is None,
+    }
+    return value if fits.get(kind, True) else raw
 
 
 def _markup_lf(text: str) -> str:
@@ -198,7 +322,9 @@ def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
         tool_call_start=qwen3_coder.tool_call_start,
         tool_call_end=qwen3_coder.tool_call_end,
     )
-    wrapper._tool_parser_type = "qwen3_coder"
+    # The parser that runs is `parse_tool_call` above; the name is no JSON
+    # dialect, so the call's markup is not mended as JSON, as for qwen3_coder.
+    wrapper._tool_parser_type = "qwen4"
     # The format writes no line break around the end marker.
     wrapper._think_close_tokens = tuple(wrapper.think_end_tokens)
     return wrapper

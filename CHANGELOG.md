@@ -54,8 +54,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     the vocabulary is read from the checkpoint's `tiktoken.model`, else
     from its `tokenizer.json` when that file's merges are the ones the
     rank algorithm forms from its vocabulary and its other settings are
-    the family's. A vocabulary that does not name the control tokens the
-    format writes stops the load. The encoder and the
+    the family's (its ByteLevel pre-tokenizer names `add_prefix_space` and
+    `use_regex` as false; the `tokenizers` library reads a missing
+    `use_regex` as true). A vocabulary that does not name the control
+    tokens the format writes stops the load. The encoder and the
     chat format are part of the engine, compared with the output of the
     family's reference encoder on its real vocabulary. A conversation is
     encoded part by part, each text part of a message on its own, so the
@@ -81,14 +83,46 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     effort word or a switch that is not a boolean stops the start. A
     reasoning budget closes the block with `</think>` alone, as the
     format writes it.
-  - Tool calls are read by the `qwen3_coder` parser, values typed by the
-    tool's schema, also with `\r\n` line ends in the call's markup; a
-    value keeps its own line ends and any end tag written in it. A call
-    written inside the think block is reasoning, for the answer and for
-    the reasoning budget, as the family's own parser reads it. A call that
-    names a parameter twice goes back as text (the family's parser keeps
-    the last value). An answer that ends at either of the two stop ids is
-    complete.
+  - `<think>`, `</think>`, `<tool_call>` and `</tool_call>` are boundaries
+    only as their control tokens, as the family's reference parser reads
+    them: the same characters written as ordinary text stay text, in the
+    answer and in the reasoning, so a call shown as an example runs no
+    call. The reasoning budget and the answer end a block at the same
+    token. A client's stop string is matched on the text as written: it
+    may begin, end or lie inside a marker's control token or run across
+    one, and no part of it shows, but it does not match across the place
+    of a character a forced close cut. Of a marker it covers in part, the
+    part before it stays where the client sees that marker as text (for
+    example on the completions endpoint, a call marker in a request
+    without tools, the block's markers where the server does not split the
+    reasoning out); a marker that is a boundary goes whole. A stop string
+    that lies wholly inside a marker's text ends the answer at that
+    marker's control token. Where only the text finds a stop string, the
+    tokens held for it count as not shown: the completions endpoint lists
+    them in its logprobs, as it does when the stop string's own ids end
+    the answer. Text held back for a stop string that does not complete
+    comes out as it would without one, its logprobs too.
+  - Tool calls are read in the `qwen3_coder` markup by the engine's parser
+    for this family (`/health.tools.parser` says `qwen4`), also with
+    `\r\n` line ends; a value keeps its own line ends and any end tag
+    written in it. A value is typed by the engine's own rule: `null` is
+    null where the parameter's schema admits null, a nullable string's
+    too, as the format writes a missing value; a string parameter keeps
+    its text (`null` too where it does not admit null), another type takes
+    the text's JSON value when it is of that type, the text otherwise, and
+    a parameter whose schema names no type takes the text's JSON value,
+    the text when it is none. Values are read as strict JSON: a raw line
+    break or other control character in a string, `NaN` or an infinity
+    leaves the value as text. An integer keeps every digit. A text that
+    fits none of the types the parameter's own `type` names goes to the
+    repair ladder: it is converted where the ladder reads it as one of
+    them (`True`, `007`, a list with a trailing comma, `None` where null
+    is named), and the call goes back as text where it does not (`yes`
+    for a boolean, `1` for an array). A call written inside the think
+    block is reasoning, for the answer and for the reasoning budget, as
+    the family's reference parser reads it. A call that names a parameter
+    twice goes back as text (the family's reference parser keeps the last
+    value). An answer that ends at either of the two stop ids is complete.
   - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
     format writes one vision-start, image-pad and vision-end per image
     part, and the pad grows to the image's token count; the pixels come
@@ -380,6 +414,20 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Pythonic tool calls (`[f(a=1), g(b=2)]`): a list of several calls was
   read as one call that carried the arguments of all of them. Every call
   is read.
+- A tool call with a number JSON cannot carry in its arguments (`NaN`,
+  an infinity, also inside a list or an object) came out with `NaN` or
+  `Infinity` in them, which is no JSON. Some values ended the request
+  instead: a number past a float's range in the `qwen3_coder` and
+  `minimax_m2` markups, and in most markups an integer of more than 4300
+  digits or a value nested deeper than Python's JSON reader goes. Such a
+  call goes back as text.
+- A client's stop string whose start repeats (`\n\n`, `###`, `  x`), or
+  that begins where another stop string or a marker ends, could leave
+  part of itself in the answer (`\n\n` as two line breaks left one
+  behind) or all of itself and the next character, repeat text, and end
+  the answer or a reasoning block where the text did not hold a stop
+  string or a marker: the text held back for it at the end of a token
+  was matched twice.
 - A conversation with a past tool call was refused with "the chat
   template rejected the messages" for a checkpoint rendered by mlx-lm's
   DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
