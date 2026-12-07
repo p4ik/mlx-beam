@@ -976,9 +976,7 @@ class BundledHeadProposer:
     def commit(self, uid: int, hidden: mx.array, tokens: list[int]) -> None:
         if uid in self._idle:
             return
-        # The chained draft calls wrote entries the target did not confirm;
-        # a head that keeps its chain keeps those of the drafts that held
-        # and takes the target's state for the rest.
+        # Entries of chained drafts that held were fed the head's own streams.
         chained = self._chain.pop(uid, 0)
         kept = min(chained, len(tokens)) if self._keeps_chain else 0
         if chained > kept:
