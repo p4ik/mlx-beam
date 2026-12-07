@@ -90,11 +90,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     call. The reasoning budget and the answer end a block at the same
     token. A client's stop string is matched on the text as written: it may
     begin, end or lie inside a marker's control token or run across one,
-    and no part of it shows. Of a marker it covers in part, the part before
-    it stays where the client sees that marker as text (for example on the
-    completions endpoint, a call marker in a request without tools, the
-    block's markers where the server does not split the reasoning out); a
-    marker that is a boundary goes whole. A stop string that lies wholly
+    and no part of it shows, but it does not match across the place of a
+    character a forced close cut. Of a marker it covers in part, the part
+    before it stays where the client sees that marker as text (for example
+    on the completions endpoint, a call marker in a request without tools,
+    the block's markers where the server does not split the reasoning out);
+    a marker that is a boundary goes whole. A stop string that lies wholly
     inside a marker's text ends the answer at that marker's control token.
     Where only the text finds a stop string, the tokens held for it count
     as not shown: the completions endpoint lists them in its logprobs, as
@@ -411,7 +412,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   an infinity, also inside a list or an object) came out with `NaN` or
   `Infinity` in them, which is no JSON; for an integer or number
   parameter of the `qwen3_coder` markup the parser's error ended the
-  request. Such a call goes back as text.
+  request, and in every markup so did an integer parameter whose value
+  came as text of more than 4300 digits (the most Python converts). Such
+  a call goes back as text.
 - A client's stop string whose start repeats (`\n\n`, `###`, `  x`) and
   came over several tokens could leave part of itself in the answer
   (`\n\n` as two line breaks left one behind), or all of itself and the
