@@ -432,68 +432,70 @@ class MessagesResponder:
 
         for event in events:
             d = self.assembler.feed(event)
-            if d.reasoning:
-                if current != "thinking":
+            # One block per kind change, in the order the release wrote them.
+            for step in d.steps or [d]:
+                if step.reasoning:
+                    if current != "thinking":
+                        yield from close_current()
+                        index += 1
+                        current = "thinking"
+                        yield {
+                            "type": "content_block_start",
+                            "index": index,
+                            "content_block": {
+                                "type": "thinking",
+                                "thinking": "",
+                                "signature": "",
+                            },
+                        }
+                    text += step.reasoning
+                    yield {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "thinking_delta", "thinking": step.reasoning},
+                    }
+                for tc in step.tool_calls:
                     yield from close_current()
                     index += 1
-                    current = "thinking"
+                    block = {
+                        "type": "tool_use",
+                        "id": tc["id"],
+                        "name": tc["function"]["name"],
+                        "input": {},
+                    }
                     yield {
                         "type": "content_block_start",
                         "index": index,
-                        "content_block": {
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": "",
+                        "content_block": block,
+                    }
+                    yield {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": tc["function"]["arguments"],
                         },
                     }
-                text += d.reasoning
-                yield {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "thinking_delta", "thinking": d.reasoning},
-                }
-            for tc in d.tool_calls:
-                yield from close_current()
-                index += 1
-                block = {
-                    "type": "tool_use",
-                    "id": tc["id"],
-                    "name": tc["function"]["name"],
-                    "input": {},
-                }
-                yield {
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": block,
-                }
-                yield {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": tc["function"]["arguments"],
-                    },
-                }
-                yield {"type": "content_block_stop", "index": index}
-                content.append(
-                    {**block, "input": json.loads(tc["function"]["arguments"])}
-                )
-            if d.content:
-                if current != "text":
-                    yield from close_current()
-                    index += 1
-                    current = "text"
+                    yield {"type": "content_block_stop", "index": index}
+                    content.append(
+                        {**block, "input": json.loads(tc["function"]["arguments"])}
+                    )
+                if step.content:
+                    if current != "text":
+                        yield from close_current()
+                        index += 1
+                        current = "text"
+                        yield {
+                            "type": "content_block_start",
+                            "index": index,
+                            "content_block": {"type": "text", "text": ""},
+                        }
+                    text += step.content
                     yield {
-                        "type": "content_block_start",
+                        "type": "content_block_delta",
                         "index": index,
-                        "content_block": {"type": "text", "text": ""},
+                        "delta": {"type": "text_delta", "text": step.content},
                     }
-                text += d.content
-                yield {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "text_delta", "text": d.content},
-                }
             if d.finish_reason:
                 finish = d.finish_reason
                 break

@@ -29,9 +29,20 @@ class TextDelta:
     tool_calls: list[dict] = field(default_factory=list)
     # "stop", "length" or "tool_calls" on the last delta, else None.
     finish_reason: str | None = None
+    # Held text released as several automaton steps: each step's part in the
+    # order written (the fields above join them); empty for a single step.
+    steps: list[TextDelta] = field(default_factory=list)
 
     def empty(self) -> bool:
         return not (self.content or self.reasoning or self.tool_calls)
+
+    def add(self, part: TextDelta, ordered: bool) -> None:
+        """`part`'s text and calls joined in; `ordered`: kept as a step too."""
+        self.content += part.content
+        self.reasoning += part.reasoning
+        self.tool_calls += part.tool_calls
+        if ordered and not part.empty():
+            self.steps.append(part)
 
 
 def route_label(tokenizer, label: str) -> str:
@@ -620,11 +631,10 @@ class TextAssembler:
         end = event.finish_reason is not None
         kept = ""
         units = self._units(event, written, end, unread)
+        ordered = len(units) > 1
         for i, unit in enumerate(units):
             part, unit_kept = self._assemble(event, unit, i == len(units) - 1)
-            delta.content += part.content
-            delta.reasoning += part.reasoning
-            delta.tool_calls += part.tool_calls
+            delta.add(part, ordered)
             kept += unit_kept
             if self.stopped:
                 delta.finish_reason = part.finish_reason
@@ -636,7 +646,9 @@ class TextAssembler:
                 self._tool_text = ""
             delta.finish_reason = event.finish_reason
             if self._pending_tools:
-                self._flush_tools(delta)
+                flushed = TextDelta()
+                self._flush_tools(flushed)
+                delta.add(flushed, ordered)
         if stop and self._made_tool_call:
             # Only calls that really parsed make this a tool-call turn; a
             # cut-off one keeps the engine's reason and its text.
@@ -906,7 +918,8 @@ class TextAssembler:
         with the verdicts of the tokens that wrote it (booked before the
         event's own). Routing off keeps the block, as the model wrote it."""
         if event.suppressed and self._route:
-            delta.content, delta.reasoning = kept, ""
+            # The steps hold text dropped here; what stays is one text.
+            delta.content, delta.reasoning, delta.steps = kept, "", []
             first = max(booked, len(self.pending_events) - 1) if kept else booked
             self.pending_events[first:] = [
                 (e, False) for e, _ in self.pending_events[first:]
