@@ -294,7 +294,7 @@ def test_a_cache_with_no_batch_form_is_refused_at_start(name):
         engine.start()
 
 
-NO_STASH = ["olmo_hybrid", "qwen4_exp"]
+NO_STASH = ["olmo_hybrid"]
 # The engine's own concurrency, and a batch of one row: there only the
 # start's check at one row takes a draft back.
 BATCHES = [{}, {"decode_concurrency": 1, "prompt_concurrency": 1}]
@@ -308,8 +308,8 @@ NOT_TAKEN_BACK = "does not support the speculative verify.*--exact-verify positi
 def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(
     name, right, batch
 ):
-    # These classes carry gated delta layers of their own, without the
-    # record a partial rollback reads.
+    # This class carries gated delta layers of its own, without the record
+    # a partial rollback reads.
     engine = run_speculative(tiny(name), OracleProposer(lambda call: right), **batch)
     with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
         engine.start()
@@ -331,7 +331,7 @@ def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(
         engine.start()
 
 
-@pytest.mark.parametrize("name", NO_STASH)
+@pytest.mark.parametrize("name", [*NO_STASH, "qwen4_exp"])
 def test_the_positions_verify_serves_a_lookup_on_these_layers(name, monkeypatch):
     """One token per forward takes nothing back: copies the model keeps and
     copies it refuses are served, every token the plain run's."""

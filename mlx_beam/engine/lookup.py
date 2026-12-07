@@ -30,7 +30,16 @@ GATE_MIN_CYCLES = 8
 GATE_PROBE_EVERY = 8
 
 # What the prefix store's identity reads of a head (cli.cache_identity).
-HEAD_IDENTITY = ("files", "form", "bits", "group_size", "norms_shifted", "source")
+HEAD_IDENTITY = (
+    "files",
+    "form",
+    "bits",
+    "group_size",
+    "norms_shifted",
+    "packings",
+    "hidden_norm",
+    "source",
+)
 
 
 def _empty() -> mx.array:
@@ -377,6 +386,11 @@ class ChainedProposer:
             (self.first, self.second), self._takes_tokens, (None, snapshot), strict=True
         ):
             part.begin(uid, prompt_len, state, **({"tokens": tokens} if takes else {}))
+
+    def sit_out(self, uid: int) -> None:
+        for part in (self.first, self.second):
+            if hasattr(part, "sit_out"):
+                part.sit_out(uid)
 
     def prime(self, uid, hidden, tokens, start):
         self.first.prime(uid, hidden, tokens, start)

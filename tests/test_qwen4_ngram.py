@@ -438,10 +438,11 @@ def test_two_rows_decode_as_each_alone_with_the_table_on_disk(checkpoints, layou
             os.fstat(fd)
 
 
-def test_speculative_rows_commit_the_resident_tokens(checkpoints):
-    """A verify forward feeds drafts through the table like any other ids.
-    Qwen4's recurrent layers keep no rollback yet, so the per-position verify
-    runs here."""
+@pytest.mark.parametrize("verify", ["positions", "off"])
+def test_speculative_rows_commit_the_resident_tokens(checkpoints, verify):
+    """A verify forward feeds drafts through the table like any other ids,
+    one position per forward or the block, which this family's recurrent
+    layers take back."""
     folder = checkpoints[ngram.ROW_SHARDS]
     resident, _ = utils.load_model(folder)
     model, stream = streamed(folder)
@@ -450,13 +451,15 @@ def test_speculative_rows_commit_the_resident_tokens(checkpoints):
         with Engine(
             m,
             proposer=FixedDraftProposer([2, 4, 6]),
-            exact_verify="positions",
+            exact_verify=verify,
             streamed=parts,
         ) as engine:
             out.append(
                 collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
             )
-            assert engine.speculator.describe()["cycles"] > 0
+            spec = engine.speculator.describe()
+            assert spec["cycles"] > 0
+            assert spec["mode"] == {"positions": "positions", "off": "block"}[verify]
     assert out[0] == out[1] and len(out[0]) == 12
 
 

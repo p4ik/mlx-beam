@@ -287,17 +287,16 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         choices=("auto", "off", "kernels", "positions"),
         default="auto",
         help="how the verify runs: 'auto' speculates only where the verify is "
-        "exact or lossless up to rounding - with the block verify, lossless up "
-        "to rounding, except on a "
-        "model the checkpoint's configuration shows needs one position per "
-        "forward: there the server starts without speculative decoding, and "
-        "the log and /health.speculative name the reason and the ways out (a "
-        "model whose recurrent layers the warm-up finds cannot take a verify "
-        "block back is refused at start, as under 'off', and the refusal "
-        "names 'positions'); 'off' forces the block verify, a cycle's drafts "
-        "in one forward (the fast path; /health.speculative.exact says whether "
-        "that forward gives the same logits as one-token forwards on this "
-        "machine); "
+        "exact or lossless up to rounding - the block verify, unless the "
+        "checkpoint's configuration shows a model whose block forward is not; "
+        "otherwise it starts without speculation, and the log and "
+        "/health.speculative name the reason and the ways out (a model whose "
+        "recurrent layers the warm-up finds cannot take a verify block back is "
+        "refused at start, as under 'off', and the refusal names "
+        "'positions'); 'off' forces the block verify, a cycle's drafts in one "
+        "forward (the fast path); /health.speculative.exact reports the "
+        "warm-up's measurement; its block_equals_positions is false where the "
+        "block forward differs from one-token forwards; "
         "'kernels' runs that forward through projections and attention that "
         "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
         "keeps them only if the warm-up finds them bit-equal and the model has "
@@ -772,6 +771,10 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
         "group_size": info.get("group_size"),
         "norms_shifted": info.get("norms_shifted"),
     }
+    # Only where present: the other forms keep the digests they had.
+    for key in ("packings", "hidden_norm"):
+        if key in info:
+            parts[key] = info[key]
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -787,16 +790,22 @@ def proposer_from_args(args, model, model_path: Path, log):
         bundled_head_files,
         load_bundled_head,
     )
+    from mlx_beam.engine.speculative import inexact_block
 
     check_speculative_flags(args)
     head = None
     if not args.draft_model:
         try:
             files, _ = bundled_head_files(model_path, verify=False)
+            # Under `auto` such a family starts without speculative decoding.
+            verify = (
+                " with --exact-verify positions or off" if inexact_block(model) else ""
+            )
             log.info(
-                "%s bundles a draft head (%s); pass --draft-model bundled to use it",
+                "%s bundles a draft head (%s); pass --draft-model bundled%s to use it",
                 args.model,
                 ", ".join(str(f.relative_to(model_path)) for f in files),
+                verify,
             )
         except (OSError, ValueError):
             pass
@@ -834,33 +843,28 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
-# Packages, by the loader's mapping (qwen4_moe too), whose recurrent layers take
-# no verify block back (RollbackUnsupported on tiny models, 2026-12-06, M4 Pro).
-POSITIONS_VERIFY_ONLY = ("qwen4_exp",)
-
-
 def check_verify_family(config_dir: Path, args) -> str | None:
     """Why the server starts without speculative decoding, or None: a
-    proposer asked for on a family that verifies one position at a time
-    only, under `--exact-verify auto` or `kernels`. Reads config.json alone,
-    before the load."""
+    proposer asked for on a family whose verify block is not lossless up to
+    rounding (`INEXACT_BLOCK`, by the loader's mapping: qwen4_moe too), under
+    `--exact-verify auto` or `kernels`. Reads config.json alone, before the
+    load."""
     proposing = getattr(args, "lookup", False) or args.draft_model
     if not proposing or args.exact_verify not in ("auto", "kernels"):
         return None
     from mlx_beam._vendor.mlx_lm.utils import model_package
+    from mlx_beam.engine.speculative import INEXACT_BLOCK, INEXACT_BLOCK_WHY
 
     try:
         config = json.loads((config_dir / "config.json").read_text())
         package = model_package(config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    if package not in POSITIONS_VERIFY_ONLY:
+    if package not in INEXACT_BLOCK:
         return None
     return (
         f"{config['model_type']}: speculative decoding is off under "
-        f"--exact-verify {args.exact_verify}, this family's recurrent layers "
-        "cannot take a verify block back; --exact-verify positions verifies "
-        "one position per forward, --exact-verify off asks for the block verify"
+        f"--exact-verify {args.exact_verify}, {INEXACT_BLOCK_WHY}"
     )
 
 

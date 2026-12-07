@@ -23,8 +23,10 @@ from mlx_beam.engine.proposer import trunk
 
 
 def _inner_takes(inner, name: str) -> bool:
+    # The callable itself, not its __call__: a trunk bound with a keyword
+    # (functools.partial) has the signature of the model it wraps.
     try:
-        return name in inspect.signature(inner.__call__).parameters
+        return name in inspect.signature(inner).parameters
     except (TypeError, ValueError):
         return False
 

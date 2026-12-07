@@ -14,9 +14,11 @@ row's own context instead.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -32,7 +34,7 @@ from mlx_beam._vendor.mlx_lm.layers.rope import (
     SuScaledRoPE,
     YarnRoPE,
 )
-from mlx_beam._vendor.mlx_lm.models.cache import KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import CacheList, KVCache
 from mlx_beam.engine.layout import text_model
 from mlx_beam.package import part, read_manifest, verify_part_file
 
@@ -90,7 +92,8 @@ class Proposer(Protocol):
         at the position the prefill starts, and the request's prompt tokens,
         the covered prefix included; a proposer that keeps no context
         ignores them, one written without the argument is called without
-        it (`takes_tokens`)."""
+        it (`takes_tokens`). A proposer with `sit_out(uid)` hears after
+        `begin` of a row that never drafts."""
 
     def prime(self, uid: int, hidden: mx.array, tokens: list[int], start: int) -> None:
         """A prefill chunk: `hidden` ((1, L, H)) the target's hidden state at
@@ -131,10 +134,40 @@ NORM_KEYS = (
 )
 
 
+class _BoundTrunk(functools.partial):
+    """The trunk with a keyword bound; its attributes read the model's."""
+
+    def __getattr__(self, name: str):
+        # Dunders stay the partial's own: inspect reads them for the signature.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.func, name)
+
+
 def trunk(model: Any) -> tuple[Any, Any, Any]:
     """(inner model returning the post-norm hidden state, lm_head callable,
     embedding) of a checkpoint, wherever its class keeps the text model
-    (`layout.text_model`)."""
+    (`layout.text_model`). For a model with hyper-connections (Qwen4 MoE)
+    the hidden state is the streams before the final mixer, `hc_count`
+    times the hidden size wide, and the head mixes them first."""
+    inner, project, embed = _trunk_parts(model)
+    mixer = getattr(inner, "hyper_connection_mixer", None)
+    if mixer is None:
+        return inner, project, embed
+
+    def head(streams):
+        return project(mixer(streams))
+
+    return _BoundTrunk(inner, streams=True), head, embed
+
+
+def projection(model: Any) -> Callable[[mx.array], mx.array]:
+    """The trunk's lm_head with the model's logit post-processing, without a
+    final mixer: what a head that mixes its own streams projects through."""
+    return _trunk_parts(model)[1]
+
+
+def _trunk_parts(model: Any) -> tuple[Any, Any, Any]:
     text, inner, args = text_model(model)
     if inner is None or args is None or not hasattr(inner, "embed_tokens"):
         raise ValueError(
@@ -252,6 +285,62 @@ class NextNHead(nn.Module):
         return self.norm(x)
 
 
+class HyperConnectionHead(nn.Module):
+    """Qwen4 MoE's multi-token-prediction head. Its input is the trunk's
+    hyper-connection streams before the final mixer (`hc_count` x H): the
+    streams RMS-normed and each projected by `fc_hidden`, plus the normed
+    embedding of the token just placed through `fc_embedding`, added to
+    every stream; one decoder layer of the trunk's attention kind with its
+    hyper-connections. It returns its streams, which feed the next chained
+    draft; its own mixer merges them for the trunk's lm_head.
+
+    `hidden_norm` "global" takes one RMS over all streams (mlx-vlm's
+    drafter), "per_stream" one per stream (transformers' `MtpLayerHC`)."""
+
+    # A chained draft that held keeps the entry it wrote; only the entries
+    # of rejected drafts are trimmed.
+    keeps_chain = True
+
+    def __init__(self, args, layer_class, mixer_class, norm_class, hidden_norm: str):
+        super().__init__()
+        d, eps = args.hidden_size, args.rms_norm_eps
+        self.hc = args.hc_count
+        group = {"global": None, "per_stream": d}[hidden_norm]
+        self.pre_fc_norm_embedding = norm_class(d, eps=eps)
+        self.pre_fc_norm_hidden = norm_class(self.hc * d, group_size=group, eps=eps)
+        self.fc_embedding = nn.Linear(d, d, bias=False)
+        self.fc_hidden = nn.Linear(d, d, bias=False)
+        attention = args.layer_types.index("full_attention")
+        self.layers = [layer_class(args, layer_idx=attention)]
+        self.hyper_connection_mixer = mixer_class(args, use_combine=False)
+
+    def make_cache(self) -> list:
+        # The attention's keys and values, then its indexer's.
+        return [CacheList(KVCache(), KVCache())]
+
+    def rotated(self) -> list:
+        """(index into a snapshot's arrays, rotary module) of each array whose
+        rows are rotated: the attention's keys, and the indexer's values, the
+        key of the block that ends at each row."""
+        attn = self.layers[0].self_attn
+        return [(0, attn.rope), (3, attn.indexer.rope)]
+
+    def fuse(self, hidden, token_ids, embed):
+        """The layer's input: every stream of `hidden` projected, plus the
+        token's projected embedding."""
+        e = self.fc_embedding(self.pre_fc_norm_embedding(embed(token_ids)))
+        h = self.pre_fc_norm_hidden(hidden)
+        h = h.reshape(*h.shape[:-1], self.hc, -1)
+        return (self.fc_hidden(h) + e[..., None, :]).reshape(hidden.shape)
+
+    def __call__(self, hidden, token_ids, embed, cache):
+        x = self.fuse(hidden, token_ids, embed)
+        mask = create_attention_mask(x, cache[0][0])
+        return self.layers[0](
+            x, mask=mask, conv_mask=None, cache=cache[0], ids=token_ids
+        )
+
+
 def _quant_predicate(bits: int, group_size: int):
     # The fuse (`fc` / `eh_proj`) and the norms stay at model precision, the
     # layer's linears quantize - the pack's own layout (mtplx "cyankiwi"),
@@ -315,14 +404,18 @@ def _to_head_form(weights: dict) -> dict:
 
 
 def head_form(weights: dict) -> str:
-    """What the tensors say the head is: Qwen's `fc`, or NextN's `eh_proj`."""
+    """What the tensors say the head is: Qwen's `fc`, Qwen4's pair
+    `fc_embedding` and `fc_hidden`, or NextN's `eh_proj`."""
     if "fc.weight" in weights:
         return "qwen_mtp"
+    if "fc_embedding.weight" in weights and "fc_hidden.weight" in weights:
+        return "qwen4_mtp"
     if "eh_proj.weight" in weights:
         return "glm_nextn"
     raise ValueError(
-        "the draft head's tensors match neither form: no fc.weight (Qwen MTP) "
-        "and no eh_proj.weight (GLM/DeepSeek NextN)"
+        "the draft head's tensors match no form: no fc.weight (Qwen MTP), no "
+        "fc_embedding.weight with fc_hidden.weight (Qwen4 MTP) and no "
+        "eh_proj.weight (GLM/DeepSeek NextN)"
     )
 
 
@@ -381,13 +474,105 @@ def _nextn_keys(config: dict, k: str) -> bool:
     return n is not None and k.startswith(f"model.layers.{n}.")
 
 
+# The Qwen4 head's norms stored as `w` for a `1 + w` scale. Named one by
+# one: a suffix rule would also take norms a hyper-connection model stores
+# as they are (the trunk's `linear_attn.norm`).
+HYPER_HEAD_NORMS = (
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
+    "layers.0.attn_hyper_connection.hc_norm.weight",
+    "layers.0.mlp_hyper_connection.hc_norm.weight",
+    "hyper_connection_mixer.hc_norm.weight",
+    "layers.0.self_attn.q_norm.weight",
+    "layers.0.self_attn.k_norm.weight",
+    "layers.0.self_attn.indexer.q_layernorm.weight",
+    "layers.0.self_attn.indexer.k_layernorm.weight",
+)
+# How the Qwen4 head norms the trunk's streams; no serve option. Default
+# per_stream: Transformers' `MtpLayerHC` norms so; on random weights within
+# 7.2e-7 of it except at tied indexer scores (2026-12-07, M4 Pro 64 GB).
+# The real-run comparison with global: placeholder.
+HIDDEN_NORM_ENV = "MLX_BEAM_MTP_HIDDEN_NORM"
+
+
+def _hyper_connection_head(
+    inner, args, weights: dict, quant: dict, shifted: bool
+) -> tuple[nn.Module, dict]:
+    """Qwen4's head from its stripped tensors, in eval mode, and what /health
+    reports of it. ValueError for a tensor no module takes, a module without
+    its tensor, a packing other than the checkpoint states, or a norm form in
+    `HIDDEN_NORM_ENV` other than global or per_stream."""
+    from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _merge_linears
+    from mlx_beam._vendor.mlx_lm.utils import infer_quant_config
+
+    hidden_norm = os.environ.get(HIDDEN_NORM_ENV) or "per_stream"
+    if hidden_norm not in ("global", "per_stream"):
+        raise ValueError(
+            f"{HIDDEN_NORM_ENV} must be global or per_stream, got {hidden_norm!r}"
+        )
+    mixer = inner.hyper_connection_mixer
+    attention = args.layer_types.index("full_attention")
+    head = HyperConnectionHead(
+        args,
+        type(inner.layers[attention]),
+        type(mixer),
+        type(mixer.hc_norm),
+        hidden_norm,
+    )
+    weights = dict(weights)
+    for hc in ("attn_hyper_connection", "mlp_hyper_connection"):
+        p = f"layers.0.{hc}."
+        if f"{p}block_inject_weight.weight" in weights:
+            down = p + "input_mix_weight_down"
+            _merge_linears(weights, [down, p + "block_inject_weight"], target=down)
+    if shifted:
+        for k in HYPER_HEAD_NORMS:
+            if k in weights:
+                weights[k] = weights[k] + 1.0
+    packings: dict[str, int] = {}
+    unpacked: list[str] = []
+
+    def predicate(path: str, module) -> dict | bool:
+        if not hasattr(module, "to_quantized"):
+            return False
+        if f"{path}.scales" not in weights:
+            unpacked.append(path)
+            return False
+        params = infer_quant_config(path, module, weights)
+        # What the pack says about itself must be what its tensors are.
+        for key in ("bits", "group_size"):
+            said = quant.get(key)
+            if said is not None and int(said) != params[key]:
+                raise ValueError(
+                    f"the draft head's {path} is packed at {key} {params[key]}, "
+                    f"the checkpoint says {said}"
+                )
+        packing = f"{params['bits']}/{params['group_size']}"
+        packings[packing] = packings.get(packing, 0) + 1
+        return params
+
+    nn.quantize(head, class_predicate=predicate)
+    head.load_weights(list(weights.items()), strict=True)
+    # Its attention takes the sparse path in eval mode only.
+    head.eval()
+    mx.eval(head.parameters())
+    return head, {
+        "packings": packings,
+        "unpacked": unpacked,
+        "prequantized": bool(packings),
+        "norms_shifted": shifted,
+        "hidden_norm": hidden_norm,
+    }
+
+
 def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
     """The head from the checkpoint's own tensors, in the form the tensors
-    (or the manifest's `parts.mtp.form`) say: Qwen's `mtp.*` head or a
-    NextN layer. Quantized as the pack says (the manifest's `parts.mtp`,
-    or `mtplx_mtp_quantization`), else int4/64; a Qwen head's norms
-    shifted unless the manifest says they already are (`norm_convention`
-    `mlx`), a NextN head's never (its RMSNorm is the plain kind)."""
+    (or the manifest's `parts.mtp.form`) say: Qwen's `mtp.*` head, Qwen4's
+    or a NextN layer. Quantized as the pack says (the manifest's
+    `parts.mtp`, or `mtplx_mtp_quantization`), else int4/64 - a Qwen4 head
+    module by module as its tensors are; a Qwen head's norms shifted unless
+    the manifest says they already are (`norm_convention` `mlx`), a NextN
+    head's never (its RMSNorm is the plain kind)."""
     text, inner, args = text_model(model)
     files, config = bundled_head_files(model_path)
     manifest = part(read_manifest(model_path), "mtp") or {}
@@ -411,6 +596,31 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
             f"manifest parts.mtp.form says {manifest['form']!r}, the tensors are "
             f"a {form} head"
         )
+    convention = manifest.get("norm_convention", "hf")
+    if convention not in ("hf", "mlx"):
+        raise ValueError(
+            f"manifest parts.mtp.norm_convention must be hf or mlx, got {convention!r}"
+        )
+    quant = (
+        {k: manifest[k] for k in ("bits", "group_size") if k in manifest}
+        or config.get("mtplx_mtp_quantization")
+        or {}
+    )
+    if form == "qwen4_mtp":
+        head, found = _hyper_connection_head(
+            inner, args, weights, quant, shifted=convention != "mlx"
+        )
+        return head, {
+            "kind": "mtp",
+            "form": form,
+            "source": "bundled",
+            "files": [str(f.relative_to(model_path)) for f in files],
+            **found,
+            "own_embedding": False,
+            "own_head": False,
+            "manifest": bool(manifest),
+            "verified": bool(manifest.get("file")) and bool(manifest.get("sha256")),
+        }
     if form == "qwen_mtp":
         layer_class = type(inner.layers[args.full_attention_interval - 1])
         head = MTPHead(args, layer_class)
@@ -429,11 +639,6 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
             for n in ("q_a_proj", "kv_a_proj_with_mqa", "q_proj")
             if f"layers.0.self_attn.{n}.weight" in weights
         )
-    quant = (
-        {k: manifest[k] for k in ("bits", "group_size") if k in manifest}
-        or config.get("mtplx_mtp_quantization")
-        or {}
-    )
     packed = f"{probe}.scales" in weights
     if packed:
         # The packed width says the bits: K / (32 / bits) uint32 per row of
@@ -461,11 +666,6 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
         group_size = quant.get("group_size")
         bits = 4 if bits is None else int(bits)
         group_size = default_group if group_size is None else int(group_size)
-    convention = manifest.get("norm_convention", "hf")
-    if convention not in ("hf", "mlx"):
-        raise ValueError(
-            f"manifest parts.mtp.norm_convention must be hf or mlx, got {convention!r}"
-        )
     shifted = form == "qwen_mtp" and convention != "mlx"
     if shifted:
         weights = shift_norms(weights)
@@ -568,6 +768,15 @@ class BundledHeadProposer:
         own = getattr(head, "head", None)
         if own is not None:
             self._lm_head = own
+        mixer = getattr(head, "hyper_connection_mixer", None)
+        if mixer is not None:
+            # The head's streams feed its next call; its own mixer merges
+            # them for the trunk's lm_head.
+            project = projection(model)
+            self._lm_head = lambda streams: project(mixer(streams))
+        make_cache = getattr(head, "make_cache", None)
+        self._new_cache = make_cache or (lambda: [KVCache()])
+        self._keeps_chain = getattr(head, "keeps_chain", False)
         self.depth = depth
         self.info = info
         self._cache: dict[int, list] = {}
@@ -577,6 +786,8 @@ class BundledHeadProposer:
         # partner token comes with the next chunk or the first decode step.
         self._tail: dict[int, mx.array] = {}
         self._prompt_len: dict[int, int] = {}
+        # Rows that never draft: the head is not fed for them.
+        self._idle: set[int] = set()
         self.primed_pairs = 0
         self.restored = 0
 
@@ -601,7 +812,7 @@ class BundledHeadProposer:
             return None
         cache = self._cache.get(uid)
         if cache is None:
-            cache = self._cache[uid] = [KVCache()]
+            cache = self._cache[uid] = self._new_cache()
         out = self.head(
             mx.concatenate(hs, axis=1),
             mx.array([ts], dtype=mx.int32),
@@ -616,7 +827,7 @@ class BundledHeadProposer:
         head's state at the last of them."""
         cache = self._cache.get(uid)
         if cache is None:
-            cache = self._cache[uid] = [KVCache()]
+            cache = self._cache[uid] = self._new_cache()
         hs, ts = self._pending.pop(uid, ([], []))
         h_in = mx.concatenate([*hs, hidden], axis=1) if hs else hidden
         t_in = (
@@ -626,50 +837,70 @@ class BundledHeadProposer:
         )
         return self.head(h_in, t_in, self._embed, cache), cache
 
-    def _windowed(self, keys, values):
-        """The last HEAD_HISTORY pairs of a restored history, as a head that
-        started at the window would hold them: the kept rows carry their
-        old rotary positions, so each is moved back by the count dropped -
-        the cache resumes at the window's length and the relative positions
-        stay what they were. Which part holds the rotation and how the
-        module rotates are read from the head's attention; a layout or a
-        rotary module this cannot read keeps the history whole (a wrong
-        position is worse than a long history)."""
-        dropped = keys.shape[2] - HEAD_HISTORY
-        if dropped <= 0:
-            return keys, values
+    def _rotated(self) -> list:
+        own = getattr(self.head, "rotated", None)
+        if own is not None:
+            return own()
         attn = getattr(self.head.layers[0], "self_attn", None)
-        rope = getattr(attn, "rope", None)
-        kept_k, kept_v = keys[:, :, -HEAD_HISTORY:, :], values[:, :, -HEAD_HISTORY:, :]
-        rotated = kept_v if _mla(attn) else kept_k
-        # One position per row, so the move is the same -dropped for all.
-        moved = shift_positions(
-            rope, rotated.reshape(-1, 1, rotated.shape[-1]), -dropped
-        )
-        if moved is None:
-            logger.warning(
-                "head history kept whole: %s cannot be rewound", type(rope).__name__
-            )
-            return keys, values
-        moved = moved.reshape(rotated.shape)
-        return (kept_k, moved) if _mla(attn) else (moved, kept_v)
+        return [(1 if _mla(attn) else 0, getattr(attn, "rope", None))]
+
+    def _windowed(self, *arrays):
+        """The last HEAD_HISTORY pairs of a restored history (the keys and
+        values of each of the head's caches), as a head that started at the
+        window would hold them: the kept rows carry their old rotary
+        positions, so each is moved back by the count dropped - the cache
+        resumes at the window's length and the relative positions stay what
+        they were. Which arrays hold the rotation and how each module
+        rotates are read from the head; a layout or a rotary module this
+        cannot read keeps the history whole (a wrong position is worse than
+        a long history)."""
+        dropped = arrays[0].shape[2] - HEAD_HISTORY
+        if dropped <= 0:
+            return arrays
+        kept = [a[:, :, -HEAD_HISTORY:, :] for a in arrays]
+        for i, rope in self._rotated():
+            rows = kept[i]
+            # One position per row, so the move is the same -dropped for all.
+            moved = shift_positions(rope, rows.reshape(-1, 1, rows.shape[-1]), -dropped)
+            if moved is None:
+                logger.warning(
+                    "head history kept whole: %s cannot be rewound",
+                    type(rope).__name__,
+                )
+                return arrays
+            kept[i] = moved.reshape(rows.shape)
+        return tuple(kept)
 
     def begin(self, uid, prompt_len, snapshot, tokens=None):
         self.drop(uid)
         self._prompt_len[uid] = prompt_len
         if snapshot is not None:
-            keys, values, tail = snapshot
-            keys, values = self._windowed(keys, values)
-            cache = KVCache()
-            # Distinct array objects: the store's copy must not see the
-            # in-place writes the cache makes from here on.
-            cache.state = (keys[:], values[:], keys.shape[2])
-            self._cache[uid] = [cache]
+            # (keys, values) of each KV cache of the head's layer, the tail.
+            *arrays, tail = snapshot
+            arrays = self._windowed(*arrays)
+            cache = self._new_cache()
+            for c, keys, values in zip(
+                getattr(cache[0], "caches", cache),
+                arrays[0::2],
+                arrays[1::2],
+                strict=True,
+            ):
+                # Distinct array objects: the store's copy must not see the
+                # in-place writes the cache makes from here on.
+                c.state = (keys[:], values[:], keys.shape[2])
+            self._cache[uid] = cache
             if tail is not None:
                 self._tail[uid] = tail[:]
             self.restored += 1
 
+    def sit_out(self, uid: int) -> None:
+        """The row never drafts: no history for it, none for the store."""
+        self.drop(uid)
+        self._idle.add(uid)
+
     def prime(self, uid, hidden, tokens, start):
+        if uid in self._idle:
+            return
         total = self._prompt_len.get(uid)
         window = 0 if total is None else max(0, total - HEAD_HISTORY)
         n = len(tokens)
@@ -693,6 +924,8 @@ class BundledHeadProposer:
         self._tail[uid] = hidden[:, n - 1 : n, :]
 
     def follow(self, uid, hidden, token):
+        if uid in self._idle:
+            return
         tail = self._tail.pop(uid, None)
         if hidden is None:
             hidden = tail
@@ -710,15 +943,15 @@ class BundledHeadProposer:
             _, cache = self._feed(
                 uid, mx.concatenate(hs, axis=1), mx.array([ts], dtype=mx.int32)
             )
-        keys, values = cache[0].keys_and_values()
         tail = self._tail.get(uid)
         # Contiguous copies: the tail is a slice of a whole prefill chunk's
         # hidden state, which would otherwise stay alive in the store.
         arrays = [
-            mx.contiguous(keys),
-            mx.contiguous(values),
-            None if tail is None else mx.contiguous(tail),
+            mx.contiguous(a)
+            for c in getattr(cache[0], "caches", cache)
+            for a in c.keys_and_values()
         ]
+        arrays.append(None if tail is None else mx.contiguous(tail))
         mx.eval(*[a for a in arrays if a is not None])
         return arrays
 
@@ -741,14 +974,17 @@ class BundledHeadProposer:
         return mx.concatenate(drafts)
 
     def commit(self, uid: int, hidden: mx.array, tokens: list[int]) -> None:
-        # The chained draft calls wrote entries the target did not confirm.
+        if uid in self._idle:
+            return
+        # Entries of chained drafts that held were fed the head's own streams.
         chained = self._chain.pop(uid, 0)
-        if chained:
-            self._cache[uid][0].trim(chained)
+        kept = min(chained, len(tokens)) if self._keeps_chain else 0
+        if chained > kept:
+            self._cache[uid][0].trim(chained - kept)
         # Queued without a cache too: a row whose prefill primed nothing can
         # have its first drafts from a lookup.
-        if tokens:
-            self._queue(uid, [hidden], list(tokens))
+        if len(tokens) > kept:
+            self._queue(uid, [hidden[:, kept:]], list(tokens[kept:]))
 
     def drop(self, uid: int) -> None:
         self._cache.pop(uid, None)
@@ -756,6 +992,7 @@ class BundledHeadProposer:
         self._chain.pop(uid, None)
         self._tail.pop(uid, None)
         self._prompt_len.pop(uid, None)
+        self._idle.discard(uid)
 
     def describe(self) -> dict:
         return {

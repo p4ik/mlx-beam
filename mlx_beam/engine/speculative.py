@@ -24,7 +24,10 @@ quantized matmul from two rows on, the multi-query attention; the warm-up
 width check in /health says whether this machine rounds the same). The two
 exact modes close that gap: `positions` runs one forward per token and is
 exact by construction, `kernels` runs the block through per-row kernels and
-keeps them only where its own check finds them bit-equal (exact.py).
+keeps them only where its own check finds them bit-equal (exact.py). On a
+family whose block forward is farther from single steps than a rounding
+(`INEXACT_BLOCK`) the server leaves `auto` and `kernels` without
+speculative decoding; a block runs there only under `off`.
 
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
@@ -56,12 +59,30 @@ from mlx_beam._vendor.mlx_lm.generate import (
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 from mlx_beam.engine.exact import exact_forward
+from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, takes_tokens, trunk
 from mlx_beam.engine.regulator import Regulator
 
 
 class RollbackUnsupported(RuntimeError):
     """A cache layer the verify path cannot take back."""
+
+
+# Packages, by the loader's mapping, whose block forward is farther from single
+# steps than a rounding: on Qwen4-35B-A3B oQ4e a block of two tokens gave logits
+# 1.05 apart, another argmax (2026-12-06, M4 Pro 64 GB).
+INEXACT_BLOCK = ("qwen4_exp",)
+INEXACT_BLOCK_WHY = (
+    "this family's forward over a verify block is not lossless up to "
+    "rounding; --exact-verify positions verifies one position per forward, "
+    "--exact-verify off forces the block verify"
+)
+
+
+def inexact_block(model) -> bool:
+    """Whether the model's trunk comes from a package in `INEXACT_BLOCK`."""
+    parts = type(text_model(model).inner).__module__.split(".")
+    return len(parts) > 1 and parts[-2] in INEXACT_BLOCK
 
 
 class Speculator:
@@ -336,13 +357,30 @@ def _replay_mamba2(stash: dict, keep: int, rows: mx.array | None = None):
     return state
 
 
+def _rollback_windows(cache: ArraysCache, windows: dict, keep, total: int) -> None:
+    """Slots that hold the last few inputs of a layer (Qwen4's n-gram
+    context and short conv), put back to `keep` of the `total` tokens: a
+    slice of the input the forward stashed, the slot's state before it
+    followed by the block, as the slot keeps the last of them."""
+    for slot, window in windows.items():
+        n = window.shape[1] - total
+        if isinstance(keep, int):
+            cache[slot] = mx.contiguous(window[:, keep : keep + n])
+            continue
+        positions = mx.array(keep)[:, None] + mx.arange(n)
+        if window.ndim == 3:
+            positions = positions[..., None]
+        cache[slot] = mx.take_along_axis(window, positions, axis=1)
+
+
 def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) -> None:
     """Put a recurrent layer back to the state after `keep` of the `total`
     tokens the last forward ran, from what the layer stashed; a list keeps a
     count per row. The conv window is a slice of the conv input, the state
-    is the recurrence over the kept prefix. Exact with respect to that
-    forward: the kernel advances one token at a time, so the state equals
-    the forward's own state after `keep` tokens (bit for bit, measured
+    is the recurrence over the kept prefix, any further window slot the
+    layer stashed (`windows`) a slice of its input too. Exact with respect
+    to that forward: the kernel advances one token at a time, so the state
+    equals the forward's own state after `keep` tokens (bit for bit, measured
     2026-09-24). A separate forward of just those tokens can differ by its
     projections' rounding at another width; see the module docstring. A row
     that keeps all `total` tokens keeps the forward's own state."""
@@ -361,6 +399,7 @@ def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) ->
             "the forward ran with per-row lengths; the Mamba-2 replay "
             "over a kept prefix has no value for them"
         )
+    _rollback_windows(cache, stash.get("windows", {}), keep, total)
     if isinstance(keep, int):
         cache[0] = mx.contiguous(stash["conv_input"][:, keep : keep + n_keep, :])
         replay = _replay_gated_delta if kind == "gated_delta" else _replay_mamba2
@@ -562,6 +601,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def __init__(self, model, *args, **kwargs):
         self._inner, self._lm_head, _ = trunk(model)
+        # Read here, not from the speculator: one set up outside the engine
+        # meets the family's check too (`_cycle`).
+        self._inexact_block = inexact_block(model)
         # The post-norm hidden state of every row at the position that
         # produced `_next_tokens`; what the proposer drafts from.
         self._hidden_slot: mx.array | None = None
@@ -851,6 +893,10 @@ class SpeculativeGenerationBatch(GenerationBatch):
         when nobody drafted - then no proposer saw its row's pair, and a
         plain step delivers it."""
         spec = self.speculator
+        if spec.mode == "kernels" and self._inexact_block:
+            raise RuntimeError(
+                f"no verify block under --exact-verify kernels: {INEXACT_BLOCK_WHY}"
+            )
         uids = self.uids
         rows = range(len(uids))
         y = self._next_tokens  # (B,), sampled, not yet in the caches

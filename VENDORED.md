@@ -554,6 +554,25 @@ whole block keeps the forward's state. Tests:
 `test_recurrent_rollback_rows_with_different_keeps`,
 `test_mamba2_rollback_rows_with_different_keeps`,
 `test_rollback_on_metal_rows_with_different_keeps`.
+`models/qwen4_exp/layers.py`, `GatedDeltaNet.__call__`, keeps the same
+stash; it adds its fields to the stash's dict instead of replacing it,
+because in the layer with the n-gram embedding two more slots share the
+cache and stash first: `NGramEmbedding.__call__` (slot 3, the last tokens,
+XOR the stop id as the slot holds them) and `PLELayer._short_conv` (slot 2,
+the short conv's window) put the input their slot keeps the last rows of
+under `windows`, by slot. The rollback sets each such slot to a slice of
+that input, per row where rows keep different counts
+(`speculative._rollback_windows`). The block verify of this family runs
+on it under `--exact-verify off`; `auto` and `kernels` run no block here
+(`speculative.INEXACT_BLOCK`). Tests: `tests/test_qwen4_mtp.py`
+(`test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward`,
+`test_the_n_gram_layer_rolls_back_all_four_slots_on_metal`,
+`test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal`, and
+the block verify in `test_committed_tokens_equal_plain_greedy_at_one_row`,
+`..._at_two_rows`, `test_the_lookup_s_copies_are_taken_back_under_the_block_verify`
+and `test_the_chain_s_rows_keep_the_head_s_history_to_their_committed_tokens`),
+`tests/test_speculative.py`
+(`test_the_stash_holds_every_argument_the_forward_gave_the_recurrence`).
 
 `rotating merge` - `models/cache.py`, `BatchRotatingKVCache.merge`: a cache
 trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`
@@ -755,6 +774,19 @@ cache that cannot trim, which the speculative verify needs; here the
 caches stay upstream's. Neither keyword given: upstream's path. Tests:
 `tests/test_qwen4_images.py`,
 `packages/mlx-beam-vision/tests/test_qwen4_vision.py`.
+
+`hyper-connection streams` - `models/qwen4_exp/model.py`,
+`Qwen4ExpModel.__call__`: a keyword `streams` (default False) returns the
+hyper-connection streams after the last layer, `hc_count` times the hidden
+size wide, instead of the state the final mixer merges from them. The
+draft head of a Qwen4 MoE checkpoint reads the streams of the position
+before it; upstream's call returns only the merged state, and the engine
+would otherwise carry a copy of the layer loop. `mlx_beam.engine.proposer.trunk`
+calls the model with the keyword and composes the logits as
+`lm_head(mixer(streams))`; the warm-up holds that composition to the
+model's own forward (`check_head`). Without the keyword the call is
+upstream's. Tests: `tests/test_qwen4_mtp.py`
+(`test_the_trunk_hands_out_the_streams_and_its_head_gives_the_model_s_logits`).
 
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
