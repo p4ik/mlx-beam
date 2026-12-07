@@ -607,7 +607,15 @@ def test_a_proposer_is_set_before_the_start_not_after():
         assert engine.speculator.proposer.depth == 8
 
 
-def test_a_refused_proposer_leaves_the_one_before_it():
+REFUSED = [
+    (type("Unasked", (FixedDraftProposer,), {"kind": None})([1]), ValueError),
+    # A kind but no `begin`: what the setter reads of it fails.
+    (type("Beginless", (), {"kind": "bare", "depth": 4})(), AttributeError),
+]
+
+
+@pytest.mark.parametrize("refused,error", REFUSED, ids=["unasked", "beginless"])
+def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
     """A replacement the setter refuses changes nothing: the proposer before
     it stays, and so do its regulator, widths and `begin` form."""
     earlier = ChainedProposer(LookupProposer(3, 16), FixedDraftProposer([1, 2, 3]))
@@ -625,9 +633,8 @@ def test_a_refused_proposer_leaves_the_one_before_it():
         )
 
     before, described = derived(), spec.describe()
-    unasked = type("Unasked", (FixedDraftProposer,), {"kind": None})([1])
-    with pytest.raises(ValueError, match="Unasked"):
-        spec.proposer = unasked
+    with pytest.raises(error, match=type(refused).__name__):
+        spec.proposer = refused
     assert spec.proposer is earlier
     assert derived() == before and spec.describe() == described
 
