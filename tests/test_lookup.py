@@ -1,7 +1,8 @@
 """Prompt lookup: drafts copied from the row's own context, a gate per row,
 and the chain that asks the lookup before the draft head. The tiny model's
 weights are random: a stateless logits processor forces the transcript, so a
-copy holds whatever the weights would say."""
+copy holds whatever the weights would say; where only a bias leads it, the
+logits decide and tokens and logprobs are compared."""
 
 import json
 import random
@@ -32,8 +33,10 @@ from mlx_beam.engine.lookup import (
 )
 from mlx_beam.engine.proposer import BundledHeadProposer, load_bundled_head
 from mlx_beam.engine.request import SamplingParams
+from tests import test_model_classes_text as classes
 from tests.test_engine import persistent, wait_loaded
-from tests.test_qwen4_moe import serve_until_started
+from tests.test_qwen4_moe import MOE, serve_until_started
+from tests.test_qwen4_moe import tiny as tiny_qwen4
 from tests.test_speculative import (
     FixedDraftProposer,
     assert_head_histories_whole,
@@ -307,6 +310,65 @@ def test_lookup_under_sampling_matches_the_seeded_transcript(forced, seed):
         assert accepted > 0
         if processor is two_tokens:
             assert drafted > accepted
+
+
+def soft_period(context, logits):
+    """Lifts `1 + t % 5` at position t by a bias the weights can outweigh:
+    the logits decide, so copies hold and are refused where the model says."""
+    return logits + 6.0 * (mx.arange(logits.shape[-1]) == 1 + context.size % 5)
+
+
+UNFORCED = {
+    "qwen4_exp": tiny_qwen4,
+    "qwen4_moe": lambda: tiny_qwen4(MOE),
+    "olmo_hybrid": lambda: classes.tiny("olmo_hybrid"),
+    "qwen3_5": tiny_qwen35,
+}
+
+
+@pytest.mark.exactness
+@pytest.mark.parametrize("seed", [None, 17], ids=["greedy", "seeded"])
+@pytest.mark.parametrize(
+    "family,verify",
+    [(name, "positions") for name in UNFORCED] + [("qwen3_5", "off")],
+)
+def test_the_lookup_unforced_equals_plain_decoding(forced, family, verify, seed):
+    """No transcript forced: tokens and logprobs are plain decoding's, at a
+    fresh prompt and after a prefix hit - bit for bit one position per
+    forward, within the block rollback's tolerance under the block verify
+    (the start refuses the block verify on the other families)."""
+    forced(soft_period)
+    model = UNFORCED[family]()
+    sampling = SamplingParams(temperature=0.9, top_k=16, seed=seed)
+    sampled = {} if seed is None else {"sampling": sampling}
+
+    def turn(engine, prompt):
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=48, **sampled))
+        events = list(stream)
+        return (
+            [e.token for e in events],
+            [e.logprob for e in events],
+            stream.prompt_cached,
+        )
+
+    first = [1 + t % 5 for t in range(20)]
+    with Engine(model) as plain:
+        truth = turn(plain, first)
+        second = first + truth[0] + [7, 8, 9]
+        truth_hit = turn(plain, second)
+    lookup = LookupProposer(3, 16)
+    with Engine(model, proposer=lookup, exact_verify=verify) as engine:
+        drafted, accepted = lookup.drafted, lookup.accepted
+        out, out_hit = turn(engine, first), turn(engine, second)
+    assert out_hit[2] == truth_hit[2] == len(second) - 3
+    assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
+    assert (out[0], out_hit[0]) == (truth[0], truth_hit[0])
+    got, want = out[1] + out_hit[1], truth[1] + truth_hit[1]
+    if verify == "positions":
+        assert got == want
+    else:
+        # The block rollback tests' tolerance; 4.8e-7 here (2026-12-07, M4 Pro 64 GB).
+        assert mx.allclose(mx.array(got), mx.array(want), atol=1e-5, rtol=1e-4).item()
 
 
 def gate_cycle(lookup, uid, held):
