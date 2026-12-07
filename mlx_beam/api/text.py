@@ -293,6 +293,9 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
 JSON_DIALECTS = frozenset(
     {"json_tools", "mistral", "harmony", "gemma4", "function_gemma", "kimi_k3"}
 )
+# TypeError: a set or bytes literal; KeyError: no arguments; OverflowError: an
+# infinite number read as an integer; RecursionError: JSON nested too deep.
+_UNREADABLE = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
 
 
 class ToolCallParser:
@@ -393,16 +396,14 @@ class ToolCallParser:
         actions: list[str] = []
         try:
             calls = self._read(text)
-        except (ValueError, TypeError, KeyError, OverflowError) as e:
-            # TypeError: a set or bytes literal; KeyError: no arguments;
-            # OverflowError: an infinite number read as an integer.
+        except _UNREADABLE as e:
             mended = repair.repair_json_text(text) if closed and self._json else text
             if mended == text:
                 logger.warning("tool call not parseable (%s): %r", e, text[:200])
                 return None
             try:
                 calls = self._read(mended)
-            except (ValueError, TypeError, KeyError, OverflowError) as e2:
+            except _UNREADABLE as e2:
                 logger.warning("tool call not parseable (%s): %r", e2, text[:200])
                 return None
             actions.append("json repaired")
@@ -417,7 +418,7 @@ class ToolCallParser:
                 # which Granite writes inside its block: decoded, not refused.
                 try:
                     decoded = json.loads(args)
-                except ValueError:
+                except (ValueError, RecursionError):
                     decoded = None
                 if isinstance(decoded, dict):
                     args = decoded
@@ -433,8 +434,9 @@ class ToolCallParser:
                 if problems and isinstance(args, dict):
                     try:
                         args, coerced = repair.coerce(args, schema)
-                    except ValueError as e:
-                        # An integer of more digits than Python converts.
+                    except (ValueError, RecursionError) as e:
+                        # An integer of more digits than Python converts, or
+                        # JSON nested deeper than it reads.
                         logger.warning(
                             "tool call not parseable (%s): %r", e, text[:200]
                         )
@@ -456,9 +458,9 @@ class ToolCallParser:
             )
             try:
                 tc["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError) as e:
-                # A literal the parser evaluated (a set, bytes) or a number
-                # (NaN, infinity) JSON cannot carry.
+            except (TypeError, ValueError, RecursionError) as e:
+                # A literal the parser evaluated (a set, bytes), a number (NaN,
+                # infinity) JSON cannot carry, or a value nested too deep.
                 logger.warning("tool call not parseable (%s): %r", e, text[:200])
                 return None
             item = {"id": tc_id, "type": "function", "function": tc}
