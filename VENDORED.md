@@ -410,11 +410,12 @@ as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api
 `test_the_raw_endpoint_keeps_structural_markers`). `step_pieces` also
 matches the held text again from the trie's root: the class went on from
 the node the held text had reached and walked that text a second time, so
-a stop word whose start repeats (`\n\n`, `###`, `  x`) and came over
-several tokens could leave part of itself in the text (`\n\n` as two
-tokens left one line break), or all of itself and the next character
-(`  ` over ` ` and ` \nb` left `  \n`), and could match text that did not
-hold it (`  x` after `a ` and `x`). Tests: `tests/test_api.py`
+a stop word whose start repeats (`\n\n`, `###`, `  x`), or that begins
+where another stop word or a marker ends, could leave part of itself in
+the text (`\n\n` as two tokens left one line break), or all of itself and
+the next character (`  ` over ` ` and ` \nb` left `  \n`), repeat text,
+and match a stop word or a marker the text did not hold (`  x` after `a `
+and `x`). Tests: `tests/test_api.py`
 (`test_a_stop_word_begun_in_an_earlier_token_matches_as_written`).
 
 `quantized HF names` - `models/granitemoehybrid/checkpoint.py`, `sanitize`: a dense
