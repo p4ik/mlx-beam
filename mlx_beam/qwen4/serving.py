@@ -9,6 +9,7 @@ import json
 import os
 from functools import partial
 
+from mlx_beam.api import repair
 from mlx_beam.qwen4 import chat, vocabulary
 from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
 
@@ -155,9 +156,11 @@ def parse_tool_call(text: str, tools=None):
     if head is None:
         raise ValueError("No function name provided.")
     name = head.group(1)
-    schemas = parser._get_arguments_config(name, tools)
+    # Read as the ladder that checks the call reads it, a flat tool's too.
+    schema = repair.schema_for(tools, name) or {}
+    schemas = schema.get("properties")
     schemas = schemas if isinstance(schemas, dict) else {}
-    closed = parser._closed_parameters(name, tools)
+    closed = set(schemas) if schema.get("additionalProperties") is False else None
     arguments = {}
     for chunk in parser._parameter_bodies(found[0][head.end() :]):
         match = parser._name_regex.match(chunk)
