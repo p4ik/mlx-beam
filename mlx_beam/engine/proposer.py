@@ -92,7 +92,8 @@ class Proposer(Protocol):
         at the position the prefill starts, and the request's prompt tokens,
         the covered prefix included; a proposer that keeps no context
         ignores them, one written without the argument is called without
-        it (`takes_tokens`)."""
+        it (`takes_tokens`). A proposer with `sit_out(uid)` hears after
+        `begin` of a row that never drafts."""
 
     def prime(self, uid: int, hidden: mx.array, tokens: list[int], start: int) -> None:
         """A prefill chunk: `hidden` ((1, L, H)) the target's hidden state at
@@ -299,9 +300,6 @@ class HyperConnectionHead(nn.Module):
     # A chained draft that held keeps the entry it wrote; only the entries
     # of rejected drafts are trimmed.
     keeps_chain = True
-    # The layer's indexer cache must stay in step with its attention cache:
-    # the history is kept whole.
-    windowed = False
 
     def __init__(self, args, layer_class, mixer_class, norm_class, hidden_norm: str):
         super().__init__()
@@ -319,6 +317,13 @@ class HyperConnectionHead(nn.Module):
     def make_cache(self) -> list:
         # The attention's keys and values, then its indexer's.
         return [CacheList(KVCache(), KVCache())]
+
+    def rotated(self) -> list:
+        """(index into a snapshot's arrays, rotary module) of each array whose
+        rows are rotated: the attention's keys, and the indexer's values, the
+        key of the block that ends at each row."""
+        attn = self.layers[0].self_attn
+        return [(0, attn.rope), (3, attn.indexer.rope)]
 
     def fuse(self, hidden, token_ids, embed):
         """The layer's input: every stream of `hidden` projected, plus the
@@ -770,7 +775,6 @@ class BundledHeadProposer:
         make_cache = getattr(head, "make_cache", None)
         self._new_cache = make_cache or (lambda: [KVCache()])
         self._keeps_chain = getattr(head, "keeps_chain", False)
-        self._windowed_history = getattr(head, "windowed", True)
         self.depth = depth
         self.info = info
         self._cache: dict[int, list] = {}
@@ -780,6 +784,8 @@ class BundledHeadProposer:
         # partner token comes with the next chunk or the first decode step.
         self._tail: dict[int, mx.array] = {}
         self._prompt_len: dict[int, int] = {}
+        # Rows that never draft: the head is not fed for them.
+        self._idle: set[int] = set()
         self.primed_pairs = 0
         self.restored = 0
 
@@ -829,33 +835,39 @@ class BundledHeadProposer:
         )
         return self.head(h_in, t_in, self._embed, cache), cache
 
-    def _windowed(self, keys, values):
-        """The last HEAD_HISTORY pairs of a restored history, as a head that
-        started at the window would hold them: the kept rows carry their
-        old rotary positions, so each is moved back by the count dropped -
-        the cache resumes at the window's length and the relative positions
-        stay what they were. Which part holds the rotation and how the
-        module rotates are read from the head's attention; a layout or a
-        rotary module this cannot read keeps the history whole (a wrong
-        position is worse than a long history)."""
-        dropped = keys.shape[2] - HEAD_HISTORY
-        if dropped <= 0:
-            return keys, values
+    def _rotated(self) -> list:
+        own = getattr(self.head, "rotated", None)
+        if own is not None:
+            return own()
         attn = getattr(self.head.layers[0], "self_attn", None)
-        rope = getattr(attn, "rope", None)
-        kept_k, kept_v = keys[:, :, -HEAD_HISTORY:, :], values[:, :, -HEAD_HISTORY:, :]
-        rotated = kept_v if _mla(attn) else kept_k
-        # One position per row, so the move is the same -dropped for all.
-        moved = shift_positions(
-            rope, rotated.reshape(-1, 1, rotated.shape[-1]), -dropped
-        )
-        if moved is None:
-            logger.warning(
-                "head history kept whole: %s cannot be rewound", type(rope).__name__
-            )
-            return keys, values
-        moved = moved.reshape(rotated.shape)
-        return (kept_k, moved) if _mla(attn) else (moved, kept_v)
+        return [(1 if _mla(attn) else 0, getattr(attn, "rope", None))]
+
+    def _windowed(self, *arrays):
+        """The last HEAD_HISTORY pairs of a restored history (the keys and
+        values of each of the head's caches), as a head that started at the
+        window would hold them: the kept rows carry their old rotary
+        positions, so each is moved back by the count dropped - the cache
+        resumes at the window's length and the relative positions stay what
+        they were. Which arrays hold the rotation and how each module
+        rotates are read from the head; a layout or a rotary module this
+        cannot read keeps the history whole (a wrong position is worse than
+        a long history)."""
+        dropped = arrays[0].shape[2] - HEAD_HISTORY
+        if dropped <= 0:
+            return arrays
+        kept = [a[:, :, -HEAD_HISTORY:, :] for a in arrays]
+        for i, rope in self._rotated():
+            rows = kept[i]
+            # One position per row, so the move is the same -dropped for all.
+            moved = shift_positions(rope, rows.reshape(-1, 1, rows.shape[-1]), -dropped)
+            if moved is None:
+                logger.warning(
+                    "head history kept whole: %s cannot be rewound",
+                    type(rope).__name__,
+                )
+                return arrays
+            kept[i] = moved.reshape(rows.shape)
+        return tuple(kept)
 
     def begin(self, uid, prompt_len, snapshot, tokens=None):
         self.drop(uid)
@@ -863,8 +875,7 @@ class BundledHeadProposer:
         if snapshot is not None:
             # (keys, values) of each KV cache of the head's layer, the tail.
             *arrays, tail = snapshot
-            if self._windowed_history:
-                arrays = self._windowed(*arrays)
+            arrays = self._windowed(*arrays)
             cache = self._new_cache()
             for c, keys, values in zip(
                 getattr(cache[0], "caches", cache),
@@ -880,11 +891,16 @@ class BundledHeadProposer:
                 self._tail[uid] = tail[:]
             self.restored += 1
 
+    def sit_out(self, uid: int) -> None:
+        """The row never drafts: no history for it, none for the store."""
+        self.drop(uid)
+        self._idle.add(uid)
+
     def prime(self, uid, hidden, tokens, start):
+        if uid in self._idle:
+            return
         total = self._prompt_len.get(uid)
-        window = 0
-        if total is not None and self._windowed_history:
-            window = max(0, total - HEAD_HISTORY)
+        window = 0 if total is None else max(0, total - HEAD_HISTORY)
         n = len(tokens)
         # Pair (tail, tokens[0]) sits at position start - 1; the chunk's own
         # pairs at start .. start + n - 2; the last hidden waits.
@@ -906,6 +922,8 @@ class BundledHeadProposer:
         self._tail[uid] = hidden[:, n - 1 : n, :]
 
     def follow(self, uid, hidden, token):
+        if uid in self._idle:
+            return
         tail = self._tail.pop(uid, None)
         if hidden is None:
             hidden = tail
@@ -954,6 +972,8 @@ class BundledHeadProposer:
         return mx.concatenate(drafts)
 
     def commit(self, uid: int, hidden: mx.array, tokens: list[int]) -> None:
+        if uid in self._idle:
+            return
         # The chained draft calls wrote entries the target did not confirm;
         # a head that keeps its chain keeps those of the drafts that held
         # and takes the target's state for the rest.
@@ -972,6 +992,7 @@ class BundledHeadProposer:
         self._chain.pop(uid, None)
         self._tail.pop(uid, None)
         self._prompt_len.pop(uid, None)
+        self._idle.discard(uid)
 
     def describe(self) -> dict:
         return {
@@ -980,5 +1001,5 @@ class BundledHeadProposer:
             "rows_with_history": len(self._cache),
             "primed_pairs": self.primed_pairs,
             "histories_restored": self.restored,
-            "history_window": HEAD_HISTORY if self._windowed_history else None,
+            "history_window": HEAD_HISTORY,
         }

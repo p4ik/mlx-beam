@@ -137,8 +137,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     in a tool result moves with its result, also when a client sends the
     results in another order. With speculative decoding an image row of
     this family decodes without drafts, whatever the proposer (a verify
-    cycle over such a row is not proven), and
-    `/health.speculative.image_rows` says so.
+    cycle over such a row is not proven), the draft head keeps no history
+    for it, and `/health.speculative.image_rows` says so.
     Video and audio parts are a 400. `/health.vision` names the tower
     family `qwen3_vl`, `positions: mrope`, the vendored commit and the
     processor (`source: transformers`, its class and backend). A
@@ -153,11 +153,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     reads the trunk's streams before their final mix, each stream normed
     on its own, packed module by module as its tensors are; a tensor of
     the head that no module takes, or a module without its tensor, stops
-    the start. The head keeps its whole history (its indexer cache stays
-    in step with its attention cache) and the entries of chained drafts
-    that held. `/health.speculative.proposer` names the form (`qwen4_mtp`),
-    the packings found (`packings`, `unpacked`) and the norm the head takes
-    the streams with (`hidden_norm`).
+    the start. The head keeps its history in the window the other heads
+    keep, its indexer cache cut in step with its attention cache, and the
+    entries of chained drafts that held. `/health.speculative.proposer`
+    names the form (`qwen4_mtp`), the packings found (`packings`,
+    `unpacked`) and the norm the head takes the streams with
+    (`hidden_norm`).
   - The family speculates on request, with the head, `--lookup` or both
     (`model_type` `qwen4_moe` or `qwen4_exp`): `--exact-verify auto` and
     `kernels` start it without speculative decoding (see `--exact-verify`

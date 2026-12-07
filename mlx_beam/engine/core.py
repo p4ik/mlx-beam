@@ -619,10 +619,14 @@ class Engine:
         skipped over. A row that may not commits one token of the block."""
         if uid not in self._spec_coupling:
             return False
-        if self._positions_before and uid in self._positions:
+        if self._never_drafts(uid):
             return False  # see IMAGE_ROWS_PLAIN
         thinking = self._budgets.get(uid)
         return thinking is None or thinking.stable_for(tokens)
+
+    def _never_drafts(self, uid: int) -> bool:
+        """A row `_may_speculate` rules out for its whole life (IMAGE_ROWS_PLAIN)."""
+        return bool(self._positions_before) and uid in self._positions
 
     def _speculative_health(self) -> dict:
         out = dict(self.speculator.describe())
@@ -1280,7 +1284,12 @@ class Engine:
     def _begin(self, uid: int, tokens: list[int], snapshot) -> None:
         spec = self.speculator
         kw = {"tokens": tokens} if spec.begin_takes_tokens else {}
-        spec.proposer.begin(uid, len(tokens), snapshot, **kw)
+        idle = self._never_drafts(uid)
+        # A history for a row that never drafts is memory and head calls spent.
+        spec.proposer.begin(uid, len(tokens), None if idle else snapshot, **kw)
+        sit_out = getattr(spec.proposer, "sit_out", None)
+        if idle and sit_out is not None:
+            sit_out(uid)
 
     def _forget_row(self, uid: int) -> None:
         self._spec_coupling.pop(uid, None)
