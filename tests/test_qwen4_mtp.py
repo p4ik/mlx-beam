@@ -26,6 +26,7 @@ from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
 from mlx_beam.engine.proposer import (
+    HEAD_HISTORY,
     HIDDEN_NORM_ENV,
     BundledHeadProposer,
     HyperConnectionHead,
@@ -404,9 +405,10 @@ def proposer_of(model, hidden_norm="per_stream"):
 
 def test_the_prefill_primes_the_head_with_the_streams():
     """The prompt's pairs (streams at t, token at t + 1) go through the head
-    in the prefill, past the head's indexer budget and without a window:
-    one decode step later the head holds them all, both of its caches in
-    step, as a head fed the trunk's streams in one call holds them."""
+    in the prefill, past the head's indexer budget and inside the window
+    of the other head forms: one decode step later the head holds them all,
+    both of its caches in step, as a head fed the trunk's streams in one
+    call holds them."""
     model = trunk_model()
     proposer = proposer_of(model)
     engine = Engine(
@@ -423,7 +425,7 @@ def test_the_prefill_primes_the_head_with_the_streams():
     # Chunks of 5, 5 and 1 of the 11 tokens before the last; the pairs of
     # the last token and of the one emitted go in with the decode steps.
     assert d["primed_pairs"] - primed == len(PROMPT) - 2
-    assert d["history_window"] is None
+    assert d["history_window"] == HEAD_HISTORY
     seen = PROMPT + out
     entry = engine.prefix_store._trie.get(engine.model_key, seen)
     *arrays, tail = entry.checkpoints[len(seen)][HEAD]
@@ -697,6 +699,44 @@ def test_an_image_row_gets_no_draft_inside_a_text_row_s_verify_block(kind, monke
     assert image == want and plain == want_text
     assert cycles_at(spec, 2) > cycles
     assert asked and not any(asked)
+
+
+def test_an_image_row_feeds_the_head_nothing_and_stores_no_copy():
+    """An image row of this family never drafts: the head is not fed for it
+    and its entry keeps no head copy. A text row beside it primes the head
+    with its prompt, commits its plain tokens and keeps its history."""
+    from tests import test_qwen4_images as images
+
+    model = images.tiny()
+    s = images.span(model)
+    want, _ = images.greedy(
+        model, images.PROMPT, [s], images.POSITIONS, images.DELTA, 6
+    )
+    text = list(range(20, 45))
+    index = np.tile(np.arange(len(text), dtype=np.int32), (3, 1))
+    want_text, _ = images.greedy(model, text, [], index, 0, 12)
+    proposer = proposer_of(model)
+    engine = Engine(model, proposer=proposer, exact_verify="off")
+    engine.warmup_tokens = [0] * 4
+    requests = [
+        images._request(model, images.PROMPT, images.POSITIONS, images.DELTA, s),
+        GenerationRequest(text, max_tokens=12),
+    ]
+    with engine:
+        primed = proposer.describe()["primed_pairs"]
+        image, plain = (collect(st) for st in submit_together(engine, requests))
+        primed = proposer.describe()["primed_pairs"] - primed
+    assert image == want and plain == want_text
+    assert primed == len(text) - 2
+    store = engine.prefix_store
+    entries = {
+        tuple(t): store._trie.get(m, t) for keys in store._lru.values() for m, t in keys
+    }
+    text_key = tuple(text + plain)
+    assert len(entries) == 2 and text_key in entries
+    for key, entry in entries.items():
+        assert any(HEAD in cp for cp in entry.checkpoints.values()) == (key == text_key)
+    assert_head_history(engine, proposer, model, text + plain)
 
 
 def test_off_reports_the_width_check_the_warm_up_measured():
@@ -1048,9 +1088,10 @@ def test_the_drafts_read_the_head_s_own_mixer():
     assert draft.tolist() == mx.argmax(want, axis=-1).tolist()
 
 
-def test_the_history_is_kept_whole_past_the_window(monkeypatch):
-    """No window for this head: a prompt past HEAD_HISTORY is primed whole,
-    and a restored history longer than it is taken back whole."""
+def test_the_history_keeps_the_window_of_the_other_forms(monkeypatch):
+    """The window every head form keeps: a prompt past HEAD_HISTORY is
+    primed from its last HEAD_HISTORY positions on, and a restored history
+    longer than it is cut to it, both caches in step."""
     from mlx_beam.engine import proposer as proposer_module
 
     monkeypatch.setattr(proposer_module, "HEAD_HISTORY", 4)
@@ -1058,15 +1099,109 @@ def test_the_history_is_kept_whole_past_the_window(monkeypatch):
     proposer = proposer_of(model)
     with Engine(model, proposer=proposer, exact_verify="positions") as engine:
         primed = proposer.describe()["primed_pairs"]
-        out = collect(engine.submit(GenerationRequest(PROMPT, max_tokens=1)))
-        assert proposer.describe()["primed_pairs"] - primed == len(PROMPT) - 2
+        out = collect(engine.submit(GenerationRequest(PROMPT, max_tokens=6)))
+        assert proposer.describe()["primed_pairs"] - primed == 4 - 2
         seen = PROMPT + out
         snapshot = engine.prefix_store._trie.get(engine.model_key, seen).checkpoints[
             len(seen)
         ][HEAD]
-    assert snapshot[0].shape[2] == len(seen) - 1
+    window = len(PROMPT) - 4
+    assert {a.shape[2] for a in snapshot[:-1]} == {len(seen) - 1 - window}
     proposer.begin(3, len(seen) + 2, snapshot)
-    assert offsets(proposer._cache[3][0]) == [len(seen) - 1] * 2
+    assert offsets(proposer._cache[3][0]) == [4, 4]
+    assert proposer.describe()["history_window"] == 4
+
+
+def test_a_cut_history_is_the_one_a_head_started_at_the_window_holds(monkeypatch):
+    """Both caches are cut by the same count, not at a block of the indexer:
+    each row of the indexer's values holds the key of the block that ends
+    there, so every row it reads keeps its block. The attention's keys and
+    those block keys move back by the count dropped; past the indexer's
+    budget both caches then hold what a head fed the kept pairs from
+    scratch holds, after a second cut too, and so does the next output."""
+    from mlx_beam.engine import proposer as proposer_module
+
+    monkeypatch.setattr(proposer_module, "HEAD_HISTORY", 14)
+    model = trunk_model()
+    proposer = proposer_of(model)
+    _, _, embed = trunk(model)
+    r = TEXT["indexer_compress_ratio"]
+    mx.random.seed(37)
+    hidden = mx.random.normal((1, 32, WIDTH))
+    ids = mx.random.randint(0, 64, (1, 32))
+
+    def from_scratch(uid, lo, hi):
+        fresh = proposer.head.make_cache()
+        mx.eval(proposer.head(hidden[:, lo:hi], ids[:, lo:hi], embed, fresh))
+        got = [a for c in proposer._cache[uid][0].caches for a in c.keys_and_values()]
+        want = [a for c in fresh[0].caches for a in c.keys_and_values()]
+        # Rows of the indexer's values before its first block end are never read.
+        got[3], want[3] = got[3][:, :, r - 1 :], want[3][:, :, r - 1 :]
+        for g, w in zip(got, want, strict=True):
+            assert g.shape == w.shape and mx.allclose(g, w, atol=1e-5, rtol=1e-4)
+        return fresh
+
+    mx.eval(proposer._feed(0, hidden[:, :23], ids[:, :23])[0])
+    proposer.begin(1, 24, proposer.snapshot(0))
+    # 9 dropped, not a whole block of the indexer.
+    assert offsets(proposer._cache[1][0]) == [14, 14]
+    from_scratch(1, 9, 23)
+    mx.eval(proposer._feed(1, hidden[:, 23:31], ids[:, 23:31])[0])
+    proposer.begin(2, 32, proposer.snapshot(1))
+    fresh = from_scratch(2, 17, 31)
+    got = proposer._feed(2, hidden[:, 31:], ids[:, 31:])[0]
+    want = proposer.head(hidden[:, 31:], ids[:, 31:], embed, fresh)
+    assert mx.allclose(got, want, atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+def test_the_head_copies_of_a_conversation_grow_linearly(mode, monkeypatch):
+    """Turns of one conversation, each prompt the last turn's prompt and
+    answer plus a user turn, with the boundaries a chat sets. Each turn
+    resumes the last one's history cut to the window and commits what a
+    plain engine driven the same way commits; each head copy the entry
+    keeps holds at most the window and one turn, and every turn adds three
+    copies of one size: the store's head bytes grow linearly."""
+    from mlx_beam.engine import proposer as proposer_module
+
+    window, user_len, n, turns = 16, 14, 6, 8
+    monkeypatch.setattr(proposer_module, "HEAD_HISTORY", window)
+    model = trunk_model()
+    rng = np.random.default_rng(5)
+    users = [[int(t) for t in rng.integers(3, 64, user_len)] for _ in range(turns)]
+    copies, rows, held = [], [], []
+
+    def converse(engine, proposer=None):
+        history, outs = list(SYSTEM[:10]), []
+        for user in users:
+            prompt = history + user
+            request = GenerationRequest(
+                prompt,
+                max_tokens=n,
+                boundaries=sorted({10, len(history), len(prompt) - 3}),
+                system_end=10,
+            )
+            outs.append(collect(engine.submit(request)))
+            history = prompt + outs[-1]
+            if proposer is None:
+                continue
+            entry = engine.prefix_store._trie.get(engine.model_key, history)
+            heads = [cp[HEAD] for cp in entry.checkpoints.values() if HEAD in cp]
+            copies.append(len(heads))
+            rows.append(max(h[0].shape[2] for h in heads))
+            held.append(sum(a.nbytes for h in heads for a in h if a is not None))
+        return outs
+
+    with Engine(model) as engine:
+        truth = converse(engine)
+    proposer = proposer_of(model)
+    with Engine(model, proposer=proposer, exact_verify=MODES[mode]) as engine:
+        out = converse(engine, proposer)
+        restored = proposer.describe()["histories_restored"]
+    assert out == truth and restored == turns - 1
+    assert copies == [1 + 3 * t for t in range(1, turns + 1)]
+    assert max(rows) <= window + user_len + n
+    assert len(set(np.diff(held)[1:].tolist())) == 1
 
 
 def test_the_head_history_grows_by_its_shapes():
@@ -1175,9 +1310,11 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
     args.model = str(folder)
     with caplog.at_level(logging.INFO, logger="beam-test"):
         assert proposer_from_args(args, loaded, folder, log) is None
+    # The family speculates on request: the hint names the verify too.
     assert (
         "bundles a draft head (model-00001-of-00002.safetensors, "
-        "model-00002-of-00002.safetensors); pass --draft-model bundled" in caplog.text
+        "model-00002-of-00002.safetensors); pass --draft-model bundled with "
+        "--exact-verify positions or off to use it" in caplog.text
     )
     args.draft_model = "bundled"
     proposer = proposer_from_args(args, loaded, folder, log)
@@ -1187,8 +1324,8 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
     p = h["proposer"]
     assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "per_stream"
     assert p["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
-    assert p["unpacked"] == ["layers.0.mlp.gate"] and p["history_window"] is None
-    assert "block_refused" not in h
+    assert p["unpacked"] == ["layers.0.mlp.gate"]
+    assert p["history_window"] == HEAD_HISTORY
 
 
 PROPOSING = {
@@ -1229,12 +1366,29 @@ def test_each_verify_starts_with_the_head_the_lookup_and_both(
     assert h["proposer"]["kind"] == kind
 
 
+class Described:
+    """A proposer part that only describes itself."""
+
+    kind = "mtp"
+
+    def __init__(self, info):
+        self.info = info
+
+    def begin(self, uid, prompt_len, snapshot):
+        pass
+
+    def describe(self):
+        return dict(self.info)
+
+
 def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
     """A stored head history is only taken back by a head of the same
-    packings and norm; the digest of the other forms stays as it was."""
+    packings and norm, alone and behind the lookup; the digest of the other
+    forms stays as it was."""
     import hashlib
 
     from mlx_beam.cli import _head_digest
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
 
     (tmp_path / "w.safetensors").write_bytes(b"x")
     base = {"files": ["w.safetensors"], "form": "qwen4_mtp", "norms_shifted": True}
@@ -1248,6 +1402,19 @@ def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
         )
     )
     assert len(digests) == 3
+    heads = [
+        {**base, "packings": {p: 14}, "hidden_norm": n}
+        for p in ("8/64", "4/64")
+        for n in ("global", "per_stream")
+    ]
+    chained = [
+        _head_digest(
+            tmp_path, ChainedProposer(LookupProposer(3, 16), Described(h)).describe()
+        )
+        for h in heads
+    ]
+    assert len(set(chained)) == 4
+    assert chained == [_head_digest(tmp_path, h) for h in heads]
     old = {"files": ["w.safetensors"], "form": "qwen_mtp", "bits": 4, "group_size": 64}
     st = (tmp_path / "w.safetensors").stat()
     parts = {
@@ -1259,4 +1426,7 @@ def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
         "norms_shifted": None,
     }
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
-    assert _head_digest(tmp_path, old) == hashlib.sha256(canonical.encode()).hexdigest()
+    want = hashlib.sha256(canonical.encode()).hexdigest()
+    assert _head_digest(tmp_path, old) == want
+    chain = ChainedProposer(LookupProposer(3, 16), Described(old))
+    assert _head_digest(tmp_path, chain.describe()) == want
