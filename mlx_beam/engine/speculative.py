@@ -150,6 +150,9 @@ class Speculator:
         # The part that drafts as deep as the regulator asks: a chain's head,
         # or a proposer itself unless it drafts on its own depth.
         capped = applies_to if applies_to != kind or not free else None
+        # A chain can leave a cycle to the regulated part alone.
+        isolates = hasattr(proposer, "regulated_only")
+        begin_takes_tokens = takes_tokens(proposer)
         regulator.applies_to = applies_to
         self._proposer = proposer
         self.regulator = regulator
@@ -157,9 +160,8 @@ class Speculator:
         self.cap = cap
         self.max_width = max_width
         self._capped = capped
-        # A chain can leave a cycle to the regulated part alone.
-        self.isolates = hasattr(proposer, "regulated_only")
-        self.begin_takes_tokens = takes_tokens(proposer)
+        self.isolates = isolates
+        self.begin_takes_tokens = begin_takes_tokens
 
     def source(self, uid: int) -> str | None:
         """The kind that drafted the row's last proposal."""
