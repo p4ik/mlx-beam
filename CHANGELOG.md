@@ -111,15 +111,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     its text (`null` too where it does not admit null), another type takes
     the text's JSON value when it is of that type, the text otherwise, and
     a parameter whose schema names no type takes the text's JSON value,
-    the text when it is none; values are read as strict JSON, as the
-    family's reference parser reads them. An integer keeps every digit; a
-    word where a boolean belongs stays text, and where the parameter's own
-    `type` names `boolean` the schema check refuses it and the call goes
-    back as text. A call written inside the think block is reasoning, for
-    the answer and for the reasoning budget, as the family's reference
-    parser reads it. A call that names a parameter twice goes back as text
-    (the family's reference parser keeps the last value). An answer that
-    ends at either of the two stop ids is complete.
+    the text when it is none. Values are read as strict JSON: a raw line
+    break or other control character in a string, `NaN` or an infinity
+    leaves the value as text. An integer keeps every digit. A text that
+    fits none of the types the parameter's own `type` names goes to the
+    repair ladder: it is converted where the ladder reads it as one of
+    them (`True`, `007`, a list with a trailing comma, `None` where null
+    is named), and the call goes back as text where it does not (`yes`
+    for a boolean, `1` for an array). A call written inside the think
+    block is reasoning, for the answer and for the reasoning budget, as
+    the family's reference parser reads it. A call that names a parameter
+    twice goes back as text (the family's reference parser keeps the last
+    value). An answer that ends at either of the two stop ids is complete.
   - Images: the checkpoint's Qwen3-VL tower encodes them. The engine's
     format writes one vision-start, image-pad and vision-end per image
     part, and the pad grows to the image's token count; the pixels come
@@ -418,11 +421,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `minimax_m2` markups, and in most markups an integer of more than 4300
   digits or a value nested deeper than Python's JSON reader goes. Such a
   call goes back as text.
-- A client's stop string whose start repeats (`\n\n`, `###`, `  x`) and
-  came over several tokens could leave part of itself in the answer
-  (`\n\n` as two line breaks left one behind), or all of itself and the
-  next character, and could end the answer where the text did not hold
-  it: the text held back for it was matched twice.
+- A client's stop string whose start repeats (`\n\n`, `###`, `  x`), or
+  that begins where another stop string or a marker ends, could leave
+  part of itself in the answer (`\n\n` as two line breaks left one
+  behind) or all of itself and text after it, repeat text, and end the
+  answer or a reasoning block where the text did not hold a stop string
+  or a marker: the text held back for it at the end of a token was
+  matched twice.
 - A conversation with a past tool call was refused with "the chat
   template rejected the messages" for a checkpoint rendered by mlx-lm's
   DeepSeek V3.2 renderer (`chat_template_type` `deepseek_v32`): the
