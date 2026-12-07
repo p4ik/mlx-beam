@@ -277,8 +277,20 @@ def xml_call(value: str) -> str:
         (qwen3_coder, xml_call("1e999"), "number"),
         (qwen3_coder, xml_call("1e999"), "integer"),
         (qwen3_coder, xml_call('{"a": [1e999]}'), "object"),
+        (
+            minimax_m2,
+            '<invoke name="f"><parameter name="x">1e999</parameter></invoke>',
+            "number",
+        ),
     ],
-    ids=["json-nan", "json-infinity-nested", "xml-number", "xml-integer", "xml-nested"],
+    ids=[
+        "json-nan",
+        "json-infinity-nested",
+        "xml-number",
+        "xml-integer",
+        "xml-nested",
+        "minimax-number",
+    ],
 )
 def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(module, text, kind):
     from mlx_beam.api.text import ToolCallParser
@@ -292,7 +304,8 @@ def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(module, text, k
         dialect=module.__name__.rsplit(".", 1)[-1],
     )
     # JSON has no NaN or infinity: arguments that hold one are no JSON.
-    assert ladder([(text, True)]) == ([], ["<tool_call>" + text + "</tool_call>"])
+    raw = module.tool_call_start + text + module.tool_call_end
+    assert ladder([(text, True)]) == ([], [raw])
 
 
 # One digit more than Python converts between text and an integer.
@@ -325,3 +338,46 @@ def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(
         dialect=module.__name__.rsplit(".", 1)[-1],
     )
     assert ladder([(text, True)]) == ([], ["<tool_call>" + text + "</tool_call>"])
+
+
+# Python's JSON reader stops at 9998 levels on 3.12.14 and at 116215 on 3.14.7
+# (2026-12-07, Mac mini M4 Pro); json.dumps at 9998 and 104594.
+DEPTH = 300_000
+DEEP = "[" * DEPTH + "]" * DEPTH
+
+
+def written_deep(text, tools=None):
+    """A parser that reads a list nested deeper than json.dumps writes."""
+    value = []
+    for _ in range(DEPTH):
+        value = [value]
+    return {"name": "f", "arguments": {"x": value}}
+
+
+@pytest.mark.parametrize(
+    "parse, text",
+    [
+        (json_tools.parse_tool_call, '{"name": "f", "arguments": {"x": ' + DEEP + "}}"),
+        (json_tools.parse_tool_call, "{'name': 'f', 'arguments': {'x': " + DEEP + "}}"),
+        (json_tools.parse_tool_call, json.dumps({"name": "f", "arguments": DEEP})),
+        (
+            json_tools.parse_tool_call,
+            json.dumps({"name": "f", "arguments": {"x": DEEP}}),
+        ),
+        (written_deep, '{"name": "f", "arguments": {"x": []}}'),
+    ],
+    ids=["read", "read-mended", "arguments-as-text", "coerced", "written"],
+)
+def test_a_value_nested_deeper_than_python_reads_goes_back_as_text(parse, text):
+    from mlx_beam.api.text import ToolCallParser
+
+    ladder = ToolCallParser(
+        parse,
+        [function("f", x={"type": "array"})],
+        streaming=False,
+        start=json_tools.tool_call_start,
+        end=json_tools.tool_call_end,
+        dialect="json_tools",
+    )
+    calls, rest = ladder([(text, True)])
+    assert (calls, rest == ["<tool_call>" + text + "</tool_call>"]) == ([], True)

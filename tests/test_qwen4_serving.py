@@ -26,7 +26,7 @@ from mlx_beam.api.reasoning import (
     is_effort_rejection,
     renderer_reasoning_keys,
 )
-from mlx_beam.api.text import TextAssembler, stop_sequence_ids
+from mlx_beam.api.text import TextAssembler, ToolCallParser, stop_sequence_ids
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.qwen4 import chat as chat_format
@@ -35,6 +35,7 @@ from mlx_beam.server import BeamServer, Served
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
+from tests.test_tool_parsers import DEEP
 from tests.tracked import tracked_events
 
 FIXTURE = json.loads(
@@ -1989,6 +1990,32 @@ def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(tok):
         "content": "<tool_call>" + markup + "</tool_call>",
         "tool_calls": [],
     }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [{"type": "integer"}, {"type": "array"}, {"type": "null"}, {}],
+    ids=["integer", "array", "null", "no-type"],
+)
+def test_a_value_nested_deeper_than_python_reads_stays_its_text(schema):
+    tools = [{"type": "function", "function": {"name": "g", "parameters": {}}}]
+    tools[0]["function"]["parameters"] = {"type": "object", "properties": {"v": schema}}
+    markup = g_call(v=DEEP)
+    ladder = ToolCallParser(
+        serving.parse_tool_call,
+        tools,
+        streaming=False,
+        start="<tool_call>",
+        end="</tool_call>",
+        dialect="qwen4",
+    )
+    calls, rest = ladder([(markup, True)])
+    if schema:
+        assert (calls, rest == ["<tool_call>" + markup + "</tool_call>"]) == ([], True)
+    else:
+        # No type: the text's JSON value, the text when it is none.
+        arguments = [json.loads(c["function"]["arguments"]) for c in calls]
+        assert (len(rest), arguments == [{"v": DEEP}]) == (0, True)
 
 
 def test_request_defaults_come_from_the_checkpoint_s_generation_config(folder):
