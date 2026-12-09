@@ -678,6 +678,29 @@ def test_harmony_text_at_the_frame_keeps_its_log_probabilities():
     assert shown[:2] == [(t, True) for t in tok.ids(["Hi", " there"])]
 
 
+CALL_LABEL = [
+    "commentary", " to=", "functions.get_weather", " ", "<|constrain|>", "json",
+    "<|message|>", '{"city": "Oslo"}', "<|call|>",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("lead", [True, False], ids=["prompt-opened", "model-opened"])
+def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(lead):
+    """Reasoning not routed apart: a label that comes in several tokens and
+    names a recipient is the call's header, parsed and not shown - nor is
+    the opener before it, the prompt's or the model's; the log
+    probabilities of its tokens stay out of the content too."""
+    head = ["<|start|>", "assistant"] + (["<|channel|>"] if lead else [])
+    model = CALL_LABEL if lead else ["<|channel|>", *CALL_LABEL]
+    tok = ScriptTokenizer(HARMONY, [*head, *model, "<|end|>"])
+    content, reasoning, calls, asm = run(
+        tok, model, TOOLS, prompt=tok.ids(head), route_thinking=False
+    )
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
+    assert content == "" and reasoning == ""
+    assert not any(shown for _, shown in asm.pending_events)
+
+
 def test_text_held_before_a_recipient_keeps_the_call():
     """Harmony's recipient before the channel, a `<` held before it: the
     recipient is read after the opener, the call is a call."""
