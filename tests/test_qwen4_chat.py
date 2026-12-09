@@ -1,5 +1,5 @@
 """The Qwen4 chat format against the outputs of the family's reference
-encoder (tests/fixtures/qwen4): the segments of every case, and its errors."""
+encoder (tests/fixtures/qwen4-35b-a3b): the segments of every case, and its errors."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 from mlx_beam.qwen4 import chat
 
 FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures" / "qwen4" / "reference.json").read_text(
+    (Path(__file__).parent / "fixtures" / "qwen4-35b-a3b" / "reference.json").read_text(
         encoding="utf-8"
     )
 )

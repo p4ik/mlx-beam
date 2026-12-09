@@ -7,7 +7,6 @@ on a tiny model with a small vocabulary in the checkpoint's file format."""
 import copy
 import importlib.util
 import json
-import os
 import socket
 import sys
 import threading
@@ -38,17 +37,9 @@ from tests.test_server import call, sse_payloads
 from tests.test_tool_parsers import DEEP
 from tests.tracked import tracked_events
 
-FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures" / "qwen4" / "reference.json").read_text(
-        encoding="utf-8"
-    )
-)
-# Folders with the real vocabulary for the id tests (os.pathsep between).
-CHECKPOINTS = [
-    folder
-    for folder in os.environ.get("MLX_BEAM_QWEN4_CHECKPOINT", "").split(os.pathsep)
-    if folder
-]
+# The checkpoint's own vocabulary files, for the id tests.
+VOCABULARY = Path(__file__).parent / "fixtures" / "qwen4-35b-a3b"
+FIXTURE = json.loads((VOCABULARY / "reference.json").read_text(encoding="utf-8"))
 TOKENS = stub.rank_table()
 CONTROL = stub.controls(len(TOKENS))
 IM_END, END_OF_TEXT = CONTROL["<|im_end|>"], CONTROL["<|endoftext|>"]
@@ -771,15 +762,9 @@ def test_every_reference_conversation_the_api_takes_renders_the_format_s_ids(tok
     assert (len(equal), len(refused)) == (107, 40)
 
 
-@pytest.fixture(
-    scope="module",
-    params=CHECKPOINTS or [None],
-    ids=lambda folder: Path(folder).name if folder else "none",
-)
-def real(request):
-    if request.param is None:
-        pytest.skip("MLX_BEAM_QWEN4_CHECKPOINT names no checkpoint folder")
-    return serving.load_wrapper(request.param)
+@pytest.fixture(scope="module")
+def real():
+    return serving.load_wrapper(VOCABULARY)
 
 
 def test_real_vocabulary_the_api_renders_the_reference_ids(real):
