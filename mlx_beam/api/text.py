@@ -774,7 +774,8 @@ class TextAssembler:
                     # it, label and opener included - unless the label turns
                     # out a tool call, which is parsed, not shown.
                     opened = self._think_start if self._prev != "label" else ""
-                    opened = self._take_lead() or opened
+                    if text:
+                        opened = self._take_lead() or opened
                     shown = opened + text
                     self._opener_shown |= bool(opened)
                 delta.content = held + shown
@@ -821,7 +822,10 @@ class TextAssembler:
                 delta.reasoning = body
             else:
                 opened = self._think_start if self._prev != "reasoning" else ""
-                opened = self._take_lead() or opened
+                if head or body:
+                    # The prompt's opener goes out with text, not with a
+                    # token held as the possible start of a call.
+                    opened = self._take_lead() or opened
                 delta.content = head + opened + body
                 self._opener_shown |= bool(opened)
         elif current == "tool":
