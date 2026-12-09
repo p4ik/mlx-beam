@@ -1482,9 +1482,9 @@ def test_a_resumed_row_under_the_block_verify_keeps_its_history(kind, monkeypatc
         assert head.describe()["histories_restored"] == 2
 
 
-def test_the_store_on_disk_writes_nothing_of_the_family_head_included(tmp_path):
-    """The family's attention caches are a pair the store on disk does not
-    carry; its entries are skipped whole, and the head's sidecar with them."""
+def test_the_store_on_disk_writes_the_family_and_the_head_s_sidecar(tmp_path):
+    """The family's attention pairs go to the store on disk, and the head's
+    history with them, under the head's digest."""
     model = trunk_model()
     proposer = proposer_of(model)
     identity = {**IDENTITY, "head_digest": "head"}
@@ -1504,9 +1504,13 @@ def test_the_store_on_disk_writes_nothing_of_the_family_head_included(tmp_path):
         )
         collect(engine.submit(request))
     stopped = engine.health()["prompt_cache"]["persistent"]
-    assert started["unsupported_classes"] == ["CacheList"]
-    assert stopped["saved_entries"] == 0 and stopped["save_skipped_unsupported"] >= 1
-    assert not list(tmp_path.rglob("*.safetensors"))
+    assert started["unsupported_classes"] == []
+    assert stopped["saved_entries"] >= 1 and stopped["save_skipped_unsupported"] == 0
+    digests = [
+        mx.load(str(f), return_metadata=True)[1].get("head_digest")
+        for f in tmp_path.rglob("*.safetensors")
+    ]
+    assert "head" in digests
 
 
 # -- the start ---------------------------------------------------------------

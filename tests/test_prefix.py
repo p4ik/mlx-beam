@@ -9,7 +9,7 @@ import logging
 import mlx.core as mx
 import pytest
 
-from mlx_beam._vendor.mlx_lm.models.cache import KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import CacheList, ChunkedKVCache, KVCache
 from mlx_beam.api import chat
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy, persist
 from mlx_beam.engine import prefix as prefix_module
@@ -581,6 +581,40 @@ def test_a_damaged_or_partial_file_is_refused(tmp_path):
     )
     assert report.partial == 1 and report.entries == 0
     assert not stray.exists()
+
+
+def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
+    """A layer that holds several caches (an attention's keys and values
+    and its indexer's) is written part by part and read back bit-equal; a
+    part the format does not carry is skipped at the save and refused at
+    the load."""
+    parts = []
+    for n in (6, 6):
+        kv = KVCache()
+        kv.update_and_fetch(mx.random.normal((1, 2, n, 8)), mx.random.normal((1, 2, n, 8)))
+        parts.append(kv)
+    mx.eval([p.state for p in parts])
+    entry = Entry([CacheList(*parts), kv_entry(6).cache[0]], 6, {}, "system")
+    assert persist.unsupported(entry.cache) == []
+    key = list(range(6))
+    path = tmp_path / "pair.1.safetensors"
+    n = write_entry(str(path), key, entry)
+    got_key, got = read_entry(str(path), {"bytes": n})
+    assert got_key == key and isinstance(got.cache[0], CacheList)
+    assert_same_entry(got, entry)
+
+    class Pairs(CacheList):
+        pass
+
+    assert persist.unsupported([CacheList(KVCache(), ChunkedKVCache(4))]) == [
+        "ChunkedKVCache"
+    ]
+    assert persist.unsupported([Pairs(KVCache())]) == ["Pairs"]
+    arrays, metadata = mx.load(str(path), return_metadata=True)
+    metadata["classes"] = metadata["classes"].replace('"KVCache"', '"ChunkedKVCache"', 1)
+    mx.save_safetensors(str(tmp_path / "foreign.1.safetensors"), arrays, metadata)
+    with pytest.raises(IncompatibleEntry):
+        read_entry(str(tmp_path / "foreign.1.safetensors"), {})
 
 
 def test_an_image_entry_needs_the_same_vision_identity(tmp_path):

@@ -22,7 +22,7 @@ from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy, exact
 from mlx_beam.engine.proposer import bundled_head_files, load_bundled_head
 from tests import test_model_classes_text as classes
-from tests.test_engine import IDENTITY, wait_loaded
+from tests.test_engine import IDENTITY, assert_same_entry, persistent, run, wait_loaded
 from tests.test_layout import QWEN4_EXP
 from tests.test_model_classes import SYSTEM, A, B, collect, plain
 
@@ -650,18 +650,31 @@ def test_health_shows_the_caches_of_the_class():
     assert kv["quantizable_layers"] == 0
 
 
-def test_health_says_the_store_on_disk_carries_nothing_of_the_class(tmp_path, caplog):
+def test_the_store_on_disk_carries_the_class_across_a_restart(tmp_path):
+    """The attention pairs are written at the stop and read back bit-equal
+    at the next start; the next turn takes the system block from the file
+    and decodes as it does without the restart."""
+    model = tiny()
     n = len(SYSTEM)
-    engine = Engine(tiny(), prompt_cache_dir=str(tmp_path), cache_identity=IDENTITY)
-    with engine:
-        wait_loaded(engine)
-        started = engine.health()["prompt_cache"]["persistent"]
-        said_at_start = "CacheList" in caplog.text
-        request = GenerationRequest(
-            SYSTEM + A, max_tokens=4, boundaries=[n], system_end=n
-        )
-        collect(engine.submit(request))
-    stopped = engine.health()["prompt_cache"]["persistent"]
-    assert started.get("unsupported_classes") == ["CacheList"]
-    assert said_at_start
-    assert stopped["saved_entries"] == 0 and stopped["save_skipped_unsupported"] == 2
+    with Engine(model) as warm:
+        for turn in (A, B):
+            want, want_cached = run(warm, SYSTEM + turn, boundaries=[n], system_end=n)
+
+    def stored():
+        return Engine(model, prompt_cache_dir=str(tmp_path), cache_identity=IDENTITY)
+
+    with stored() as first:
+        wait_loaded(first)
+        started = persistent(first)
+        run(first, SYSTEM + A, boundaries=[n], system_end=n)
+        (kept,) = [e for _, e in first.prefix_store.entries() if e.cache_type == "system"]
+    stopped = persistent(first)
+    assert started["unsupported_classes"] == []
+    assert stopped["save_skipped_unsupported"] == 0 and stopped["saved_entries"] == 2
+    with stored() as second:
+        wait_loaded(second)
+        assert persistent(second)["loaded_entries"] == 2
+        (got,) = [e for _, e in second.prefix_store.entries() if e.cache_type == "system"]
+        assert_same_entry(got, kept)
+        out, cached = run(second, SYSTEM + B, boundaries=[n], system_end=n)
+    assert cached == want_cached == n and out == want
