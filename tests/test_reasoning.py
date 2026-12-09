@@ -41,6 +41,40 @@ def test_aliases_resolve_and_the_explicit_name_wins():
     }
 
 
+@pytest.mark.parametrize(
+    "value, on",
+    [
+        ("no", False),
+        ("off", False),
+        ("0", False),
+        ("F", False),
+        ("N", False),
+        ("Yes", True),
+        ("ON", True),
+        ("1", True),
+        ("t", True),
+        ("y", True),
+        (0, False),
+        (1, True),
+        (True, True),
+    ],
+)
+def test_the_switch_reads_the_usual_words_as_a_boolean(value, on):
+    assert read_aliases({"enable_thinking": value}) == {"enable_thinking": on}
+    req = chat.parse_chat_request({"messages": MSGS, "enable_thinking": value}, "m")
+    assert req.template_kwargs["enable_thinking"] is on
+
+
+@pytest.mark.parametrize("value", ["nein", 2, "", "maybe", 1.5, [True]])
+def test_any_other_switch_is_refused_by_its_field(value):
+    for parse in (chat.parse_chat_request, responses.parse_responses_request):
+        body = {"messages": MSGS, "input": "w1", "enable_thinking": value}
+        with pytest.raises(ApiError) as refused:
+            parse(body, "m")
+        assert refused.value.status == 400 and refused.value.param == "enable_thinking"
+        assert "enable_thinking" in refused.value.message
+
+
 def test_effort_words():
     assert normalise_effort(None) is None
     assert normalise_effort("none") is None and normalise_effort("off") is None
