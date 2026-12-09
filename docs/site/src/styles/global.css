@@ -726,18 +726,21 @@ footer nav {
 
 /* a shortened description: the whole text opens below it on hover or focus */
 /* the cell, not the word, anchors the note: it never leaves the column */
-.doc td:has(.hint) {
+.doc td:has(.hint),
+.panel li:has(.hint) {
   position: relative;
 }
 
-.doc .hint {
+.doc .hint,
+.panel .hint {
   text-decoration: underline dotted rgba(255, 255, 255, 0.35);
   text-underline-offset: 0.2em;
   cursor: help;
   outline: none;
 }
 
-.doc .hint::after {
+.doc .hint::after,
+.panel .hint::after {
   content: attr(data-tip);
   position: absolute;
   left: 0.75rem;
@@ -760,6 +763,8 @@ footer nav {
 }
 
 .doc .hint:hover::after,
-.doc .hint:focus::after {
+.doc .hint:focus::after,
+.panel .hint:hover::after,
+.panel .hint:focus::after {
   opacity: 1;
 }
