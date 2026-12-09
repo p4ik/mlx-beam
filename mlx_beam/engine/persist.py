@@ -25,7 +25,12 @@ from typing import Any
 
 import mlx.core as mx
 
-from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+from mlx_beam._vendor.mlx_lm.models.cache import (
+    ArraysCache,
+    CacheList,
+    KVCache,
+    RotatingKVCache,
+)
 from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
@@ -39,8 +44,8 @@ LOCK_POLL_S = 0.1
 MANIFEST = "manifest.json"
 LOCK = "lock"
 BUDGET_LOCK = "budget.lock"
-# Written and read back as they are; another class is skipped at the save
-# and incompatible at the load.
+# Written and read back as they are, alone or as the parts of a CacheList;
+# another class is skipped at the save and incompatible at the load.
 CLASSES = {
     c.__name__: c
     for c in (KVCache, MergeableQuantizedKVCache, ArraysCache, RotatingKVCache)
@@ -167,14 +172,43 @@ def _get(arrays: dict, name: str, spec: Any):
 
 
 def unsupported(cache: list) -> list[str]:
-    """Class names in `cache` the format does not carry."""
-    return sorted(
-        {
-            type(c).__name__
-            for c in cache
-            if CLASSES.get(type(c).__name__) is not type(c)
-        }
-    )
+    """Class names in `cache`, a CacheList's parts included, the format
+    does not carry."""
+    names = set()
+    for c in cache:
+        if type(c) is CacheList:
+            names.update(unsupported(list(c.caches)))
+        elif CLASSES.get(type(c).__name__) is not type(c):
+            names.add(type(c).__name__)
+    return sorted(names)
+
+
+def _class_names(c) -> str | list:
+    """A cache's class name; a CacheList's as the list of its parts'."""
+    if type(c) is CacheList:
+        return [_class_names(p) for p in c.caches]
+    return type(c).__name__
+
+
+def _put_cache(arrays: dict, name: str, c) -> dict | list:
+    """The cache's fields for the metadata; a CacheList's part `j` under
+    `name.j`."""
+    if type(c) is CacheList:
+        return [_put_cache(arrays, f"{name}.{j}", p) for j, p in enumerate(c.caches)]
+    fields = dict(zip(FIELDS[type(c).__name__], c.state, strict=True))
+    return {f: _put(arrays, f"{name}.{f}", v) for f, v in fields.items()}
+
+
+def _get_cache(arrays: dict, name: str, classes: str | list, spec, layer: int):
+    if isinstance(classes, list):
+        parts = zip(classes, spec, strict=True)
+        return CacheList(
+            *(_get_cache(arrays, f"{name}.{j}", c, s, layer) for j, (c, s) in enumerate(parts))
+        )
+    cls = CLASSES.get(classes)
+    if cls is None:
+        raise IncompatibleEntry(f"layer {layer}: cache class {classes} is not carried")
+    return cls.from_state(tuple(_get(arrays, f"{name}.{f}", spec[f]) for f in FIELDS[classes]))
 
 
 def _window(classes: list[str], layer: int) -> str:
@@ -191,13 +225,10 @@ def entry_to_tensors(
     if missing:
         raise TypeError(f"cache classes not stored: {', '.join(missing)}")
     arrays: dict[str, mx.array] = {"key": mx.array(key, dtype=mx.int64)}
-    classes = [type(c).__name__ for c in entry.cache]
-    scalars = {}
-    for i, c in enumerate(entry.cache):
-        fields = dict(zip(FIELDS[classes[i]], c.state, strict=True))
-        scalars[str(i)] = {
-            f: _put(arrays, f"layer.{i}.{f}", v) for f, v in fields.items()
-        }
+    classes = [_class_names(c) for c in entry.cache]
+    scalars = {
+        str(i): _put_cache(arrays, f"layer.{i}", c) for i, c in enumerate(entry.cache)
+    }
     checkpoints = {}
     with_head = False
     for pos, snap in entry.checkpoints.items():
@@ -239,14 +270,10 @@ def entry_from_tensors(
     key = [int(k) for k in arrays["key"].tolist()]
     classes = json.loads(metadata["classes"])
     scalars = json.loads(metadata["scalars"])
-    cache = []
-    for i, name in enumerate(classes):
-        cls = CLASSES.get(name)
-        if cls is None:
-            raise IncompatibleEntry(f"layer {i}: cache class {name} is not carried")
-        spec = scalars[str(i)]
-        state = tuple(_get(arrays, f"layer.{i}.{f}", spec[f]) for f in FIELDS[name])
-        cache.append(cls.from_state(state))
+    cache = [
+        _get_cache(arrays, f"layer.{i}", name, scalars[str(i)], i)
+        for i, name in enumerate(classes)
+    ]
     foreign = head_digest is None or metadata.get("head_digest") != head_digest
     checkpoints: dict[int, dict] = {}
     for pos, layers in json.loads(metadata["checkpoints"]).items():
