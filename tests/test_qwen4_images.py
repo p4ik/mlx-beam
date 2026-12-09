@@ -334,7 +334,9 @@ def test_an_image_row_beside_a_text_row_decodes_as_each_alone(monkeypatch):
         ),
         GenerationRequest(text, max_tokens=6),
     ]
-    with Engine(model, prefill_step_size=5, prefill_slice=5) as engine:
+    # One decode step per next(), no wall clock: the text row cannot finish
+    # before the image row joins it.
+    with Engine(model, prefill_step_size=5, prefill_slice=5, decode_share=0) as engine:
         events = [list(st) for st in submit_together(engine, requests)]
     assert (True, None) in both and (False, sorted([DELTA, 0])) in both, both
     assert [e.token for e in events[0]] == want
