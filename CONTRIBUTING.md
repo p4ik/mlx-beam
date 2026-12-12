@@ -1,10 +1,12 @@
 # Contributing to mlx-beam
 
+Every change follows the design principles in [DESIGN_PRINCIPLES.md](DESIGN_PRINCIPLES.md). Read them before you start.
+
 ## AI usage policy
 
 AI-generated code is allowed. What is not allowed is submitting code you do not
 understand. You are responsible for every line, however it was produced, and
-you disclose how AI was used. An agent may draft a pull request description or
+you disclose how AI was used in the pull request's AI usage section. An agent may draft a pull request description or
 an issue; you read, edit and approve it before it goes out, and you keep it
 short. Replies to people are written by people.
 

@@ -2,6 +2,10 @@
 
 <!-- One change per PR. List what changed, in plain words. -->
 
+## AI usage
+
+<!-- How AI was used, in one line. -->
+
 ## Checklist
 
 - [ ] Tests cover the change (and fail on `main` without it)
