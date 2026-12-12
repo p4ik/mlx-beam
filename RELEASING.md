@@ -1,0 +1,38 @@
+# Releasing mlx-beam
+
+For maintainers: versions, tags and releases. The rules for every change are
+in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Versions and tags
+
+- An untagged commit counts towards the release it is heading for: after
+  `v0.1.0a4` the tree is `0.1.0a5.devN`, after `v0.1.0rc1` `0.1.0rc2.devN`,
+  after `v0.1.0` `0.1.1.devN`; N = commits since the tag (before any tag:
+  `0.1.0.devN`). No local `+g<hash>` label: PyPI refuses local versions, and
+  `.dev` builds are published.
+- Pre-releases are PEP 440 (`0.1.0a5.dev3`, `0.1.0a5`, `0.1.0rc1`). Tags are
+  set by hand, for `a`, `b`, `rc` and finals; the tag publishes to PyPI and
+  creates the GitHub release. A `.dev` goes to PyPI only through a manual
+  workflow dispatch, when a lab test needs to pin it: while the project has
+  no final release, installers resolve to the newest pre-release, `.dev`
+  included, so nothing goes there unasked. A burnt release number is never
+  reused.
+
+## Patch releases
+
+- `release-0.y` is the long-lived branch for patch releases of an older
+  minor (created from the tag `v0.y.0` when needed; fixes arrive by PR). A fix
+  for a released minor lives on `release-0.y`.
+
+## Changelog at a tag
+
+- The last pull request before a tag turns `[Unreleased]` into
+  `[<version>] - <date>` and opens a new `[Unreleased]` above; the release
+  workflow refuses a tag whose section is missing.
+
+## The `dev` release
+
+- The rolling `dev` GitHub release follows `main`: every merge rebuilds it,
+  titled with the built version and the date, its notes the `[Unreleased]`
+  section of the changelog. It is a download, never something an installer
+  picks up by itself.
