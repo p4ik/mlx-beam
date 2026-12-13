@@ -647,6 +647,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   were missing from the log probabilities: from `/v1/completions`, and
   from `logprobs.content` where part of a token's text came before the
   stop string. All of them are there now.
+- When the reasoning budget cut a character in the middle and the first
+  token of the forced close was a stop string, the cut character stayed
+  in the text as U+FFFD. It is dropped as when no stop string ends the
+  output; a U+FFFD the model wrote stays.
 
 ## [0.1.0a12] - 2026-11-05
 
