@@ -978,6 +978,18 @@ def test_an_unsupported_cache_class_is_skipped_at_save(tmp_path, caplog):
     assert "ChunkedKVCache" in caplog.text
 
 
+def test_a_store_that_cannot_carry_a_cache_class_refuses_the_start(
+    tmp_path, monkeypatch
+):
+    """A store on disk that would write nothing of the model: the start
+    fails with the classes named, and the folder stays untouched."""
+    monkeypatch.delitem(persist.CLASSES, "ArraysCache")
+    with pytest.raises(EngineDead, match="ArraysCache"):
+        with persistent_engine(tiny_hybrid_q(), tmp_path):
+            pass
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_the_loader_reads_only_what_the_caps_keep(tmp_path, monkeypatch):
     """A smaller store at the restart: the manifest's order and sizes say
     what the caps would evict; those files are not even read."""
