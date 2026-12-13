@@ -915,6 +915,15 @@ def test_a_call_written_with_crlf_keeps_the_line_ends_of_its_values(tok):
     assert got["content"] == ""
 
 
+def test_a_crlf_call_keeps_a_value_that_begins_with_a_line_end(tok):
+    """Only the markup's line end before a value goes, not the value's own."""
+    text = (
+        "<tool_call>\r\n<function=f>\r\n<parameter=e>\r\n\nx\r\n</parameter>\r\n"
+        "<parameter=d>\r\n007\r\n</parameter>\r\n</function>\r\n</tool_call>"
+    )
+    got = answer(tok, [THINK, THINK_END, *tok.encode(text), IM_END])
+    assert got["tool_calls"] == [{"name": "f", "arguments": {"e": "\nx", "d": "007"}}]
+
 @pytest.mark.parametrize("line_end", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_a_value_with_a_literal_end_tag_keeps_its_own_line_ends(tok, line_end):
     value = "a\r\n</parameter>\r\nb"
