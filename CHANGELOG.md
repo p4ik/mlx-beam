@@ -618,6 +618,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- Text that gpt-oss (Harmony) writes at the start of a message, before
+  any channel, went to the message content, but the log probabilities of
+  its tokens were missing from `logprobs.content`. They are there now.
 
 ## [0.1.0a12] - 2026-11-05
 

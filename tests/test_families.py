@@ -665,6 +665,19 @@ def test_text_held_before_the_opener_stays_in_order_without_routing():
     )
 
 
+def test_harmony_text_at_the_frame_keeps_its_log_probabilities():
+    """Text Harmony writes at the frame, before any channel, goes to the
+    content; the log probabilities of its tokens go with it."""
+    pieces = ["Hi", " there", "<|channel|>", "final", "<|message|>", "Bye"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    prompt = tok.ids(["<|start|>", "assistant"])
+    assert initial_state(tok, prompt)[0] == "frame"
+    content, reasoning, calls, asm = run(tok, pieces, prompt=prompt)
+    assert content == "Hi thereBye" and reasoning == "" and not calls
+    shown = [(e.token, s) for e, s in asm.pending_events]
+    assert shown[:2] == [(t, True) for t in tok.ids(["Hi", " there"])]
+
+
 def test_text_held_before_a_recipient_keeps_the_call():
     """Harmony's recipient before the channel, a `<` held before it: the
     recipient is read after the opener, the call is a call."""
