@@ -1,6 +1,8 @@
 """The `beam` command line."""
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -607,10 +609,77 @@ def policy_with_package_prefill(policy, args, model_path: Path, log):
     return replace(policy, prefill=mode, prefill_source="manifest")
 
 
+# <sys/acl.h> on macOS.
+ACL_TYPE_EXTENDED, ACL_EXTENDED_ALLOW, ACL_FIRST_ENTRY, ACL_NEXT_ENTRY = 0x100, 1, 0, -1
+
+
+def _libc_acl() -> ctypes.CDLL:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_file.restype = ctypes.c_void_p
+    libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_entry.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_init.argtypes = [ctypes.c_int]
+    libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    return libc
+
+
+def _acl_error(path: Path) -> OSError:
+    code = ctypes.get_errno()
+    return OSError(code, os.strerror(code), str(path))
+
+
+def acl_allow_entries(path: Path) -> int:
+    """Allow entries in the folder's extended ACL. On macOS they give access
+    past the mode bits; on Linux the mode's group bits mask a POSIX ACL, so
+    mode 0700 shuts it already."""
+    if sys.platform != "darwin":
+        return 0
+    libc = _libc_acl()
+    acl = libc.acl_get_file(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        if ctypes.get_errno() == errno.ENOENT:  # no extended ACL
+            return 0
+        raise _acl_error(path)
+    try:
+        allow, entry, which = 0, ctypes.c_void_p(), ACL_FIRST_ENTRY
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            tag = ctypes.c_int()
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                raise _acl_error(path)
+            allow += tag.value == ACL_EXTENDED_ALLOW
+            which = ACL_NEXT_ENTRY
+        return allow
+    finally:
+        libc.acl_free(acl)
+
+
+def drop_acl(path: Path) -> None:
+    """Remove the folder's extended ACL, such as entries inherited from its
+    parent (macOS)."""
+    if sys.platform != "darwin":
+        return
+    libc = _libc_acl()
+    empty = libc.acl_init(0)
+    if not empty:
+        raise _acl_error(path)
+    try:
+        if libc.acl_set_file(os.fsencode(path), ACL_TYPE_EXTENDED, empty) != 0:
+            raise _acl_error(path)
+    finally:
+        libc.acl_free(empty)
+
+
 def prepare_prompt_cache_dir(path: str) -> Path:
-    """The directory --prompt-cache-dir names, created with mode 0700; one
-    that exists must be ours, private and hold only what the cache writes,
-    or the server does not start: the cache is the conversations in
+    """The directory --prompt-cache-dir names, created with mode 0700 and no
+    ACL; one that exists must be ours, private and hold only what the cache
+    writes, or the server does not start: the cache is the conversations in
     another form, and its sweep deletes."""
     from mlx_beam.engine import persist
 
@@ -618,6 +687,7 @@ def prepare_prompt_cache_dir(path: str) -> Path:
     if not directory.exists():
         directory.mkdir(parents=True, mode=0o700)
         directory.chmod(0o700)
+        drop_acl(directory)
         return directory
     if not directory.is_dir():
         raise StartupError(f"--prompt-cache-dir {path}: not a directory")
@@ -631,6 +701,12 @@ def prepare_prompt_cache_dir(path: str) -> Path:
     if mode & 0o077:
         raise StartupError(
             f"--prompt-cache-dir {path}: mode {mode:04o} lets others in; make it 0700"
+        )
+    allow = acl_allow_entries(directory)
+    if allow:
+        raise StartupError(
+            f"--prompt-cache-dir {path}: its ACL lets others in ({allow} allow "
+            f"entries); remove the ACL with chmod -N {path}"
         )
     foreign = persist.foreign_entries(path)
     if foreign:
