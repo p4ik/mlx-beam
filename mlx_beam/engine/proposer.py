@@ -85,14 +85,15 @@ class Proposer(Protocol):
         prompt_len: int,
         snapshot: list | None,
         tokens: list[int] | None = None,
+        covered: int = 0,
     ) -> None:
         """A row starts: its prompt length (for a proposer that bounds its
         history), the history to resume from, if the prefix store had one
-        at the position the prefill starts, and the request's prompt tokens,
-        the covered prefix included; a proposer that keeps no context
-        ignores them, one written without the argument is called without
-        it (`takes_tokens`). A proposer with `sit_out(uid)` hears after
-        `begin` of a row that never drafts."""
+        at the position the prefill starts, the request's prompt tokens,
+        the covered prefix included, and `covered`, that position; a
+        proposer that keeps no context ignores them, one written without
+        an argument is called without it (`begin_takes`). A proposer with
+        `sit_out(uid)` hears after `begin` of a row that never drafts."""
 
     def prime(self, uid: int, hidden: mx.array, tokens: list[int], start: int) -> None:
         """A prefill chunk: `hidden` ((1, L, H)) the target's hidden state at
@@ -110,14 +111,14 @@ class Proposer(Protocol):
     def describe(self) -> dict: ...
 
 
-def takes_tokens(proposer: Any) -> bool:
-    """Whether `proposer.begin` takes the prompt's tokens: a parameter
-    `tokens` or `**kwargs`."""
+def begin_takes(proposer: Any, name: str) -> bool:
+    """Whether `proposer.begin` takes the keyword `name`: a parameter of
+    that name or `**kwargs`."""
     try:
         params = inspect.signature(proposer.begin).parameters.values()
     except (TypeError, ValueError):
         return False
-    return any(p.name == "tokens" or p.kind is p.VAR_KEYWORD for p in params)
+    return any(p.name == name or p.kind is p.VAR_KEYWORD for p in params)
 
 
 # -- the bundled MTP head -------------------------------------------------
@@ -855,10 +856,12 @@ class BundledHeadProposer:
             kept[i] = moved.reshape(rows.shape)
         return tuple(kept)
 
-    def begin(self, uid, prompt_len, snapshot, tokens=None):
+    def begin(self, uid, prompt_len, snapshot, tokens=None, covered=0):
         self.drop(uid)
         self._prompt_len[uid] = prompt_len
-        if snapshot is not None:
+        # A history that ends at or before the window would sit right before
+        # the window's pairs, with the positions between them left out.
+        if snapshot is not None and covered > prompt_len - HEAD_HISTORY:
             # (keys, values) of each KV cache of the head's layer, the tail.
             *arrays, tail = snapshot
             arrays = self._windowed(*arrays)
