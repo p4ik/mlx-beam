@@ -2032,6 +2032,41 @@ def test_history_window_and_queue_cap(tmp_path, monkeypatch):
         assert not proposer._pending
 
 
+def test_a_restored_history_that_ends_before_the_window_is_dropped(
+    tmp_path, monkeypatch
+):
+    """A prompt that brings more new tokens than the window after a prefix
+    hit: the head holds what a fresh head primed over the window holds, not
+    the old pairs right before the new ones. A history that ends inside the
+    window is resumed."""
+    from mlx_beam.engine import proposer as proposer_mod
+
+    monkeypatch.setattr(proposer_mod, "HEAD_HISTORY", 4)
+    model = tiny_qwen35()
+    first = [3, 7, 11, 13, 5, 9]
+    engine, proposer = head_engine(tmp_path, model)
+
+    def turn(prompt):
+        restored = proposer.restored
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=3))
+        out = collect(stream)
+        entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
+        keys, _, _ = entry.checkpoints[len(prompt) + len(out)][HEAD]
+        return out, stream.prompt_cached, proposer.restored - restored, keys.shape[2]
+
+    with engine:
+        out, _, _, _ = turn(first)
+        far = first + out + [2, 8, 6, 4, 10, 12]
+        out, cached, restored, pairs = turn(far)
+        assert cached == len(first) + 3 and restored == 0
+        # The window's pairs and the steps' pairs, the last one open.
+        assert pairs == 4 + len(out) - 1
+        near = far + out + [1]
+        out, cached, restored, pairs = turn(near)
+        assert cached == len(far) + 3 and restored == 1
+        assert pairs == 4 + 3 - 1 + 1 + len(out)
+
+
 @pytest.mark.parametrize("kind", ["qwen", "qwen_yarn", "mla"])
 def test_a_restored_history_past_the_window_keeps_its_relative_positions(
     monkeypatch, kind
