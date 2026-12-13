@@ -1300,7 +1300,7 @@ def test_the_history_keeps_the_window_of_the_other_forms(monkeypatch):
         ][HEAD]
     window = len(PROMPT) - 4
     assert {a.shape[2] for a in snapshot[:-1]} == {len(seen) - 1 - window}
-    proposer.begin(3, len(seen) + 2, snapshot)
+    proposer.begin(3, len(seen) + 2, snapshot, covered=len(seen))
     assert offsets(proposer._cache[3][0]) == [4, 4]
     assert proposer.describe()["history_window"] == 4
 
@@ -1336,12 +1336,12 @@ def test_a_cut_history_is_the_one_a_head_started_at_the_window_holds(monkeypatch
         return fresh
 
     mx.eval(proposer._feed(0, hidden[:, :23], ids[:, :23])[0])
-    proposer.begin(1, 24, proposer.snapshot(0))
+    proposer.begin(1, 24, proposer.snapshot(0), covered=24)
     # 9 dropped, not a whole block of the indexer.
     assert offsets(proposer._cache[1][0]) == [14, 14]
     from_scratch(1, 9, 23)
     mx.eval(proposer._feed(1, hidden[:, 23:31], ids[:, 23:31])[0])
-    proposer.begin(2, 32, proposer.snapshot(1))
+    proposer.begin(2, 32, proposer.snapshot(1), covered=32)
     fresh = from_scratch(2, 17, 31)
     got = proposer._feed(2, hidden[:, 31:], ids[:, 31:])[0]
     want = proposer.head(hidden[:, 31:], ids[:, 31:], embed, fresh)

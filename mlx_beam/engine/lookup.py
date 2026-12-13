@@ -10,7 +10,7 @@ from typing import Any
 
 import mlx.core as mx
 
-from mlx_beam.engine.proposer import takes_tokens
+from mlx_beam.engine.proposer import begin_takes
 
 # Earlier start positions kept per n-gram, the newest; the longest match
 # among them wins (placeholder).
@@ -319,7 +319,10 @@ class ChainedProposer:
         self.second = second
         # The regulator picks the head's depth.
         self.regulated = second.kind
-        self._takes_tokens = (takes_tokens(first), takes_tokens(second))
+        self._takes = tuple(
+            (begin_takes(p, "tokens"), begin_takes(p, "covered"))
+            for p in (first, second)
+        )
         # uid -> the part that drafted the proposal in flight, and its length
         self._source: dict[int, tuple[Any, int]] = {}
         self._pair: dict[int, tuple] = {}
@@ -380,11 +383,14 @@ class ChainedProposer:
         self.first.follow(uid, hidden, token)
         self.second.follow(uid, hidden, token)
 
-    def begin(self, uid, prompt_len, snapshot, tokens=None):
-        for part, takes, state in zip(
-            (self.first, self.second), self._takes_tokens, (None, snapshot), strict=True
+    def begin(self, uid, prompt_len, snapshot, tokens=None, covered=0):
+        for part, (with_tokens, with_covered), state in zip(
+            (self.first, self.second), self._takes, (None, snapshot), strict=True
         ):
-            part.begin(uid, prompt_len, state, **({"tokens": tokens} if takes else {}))
+            kw = {"tokens": tokens} if with_tokens else {}
+            if with_covered:
+                kw["covered"] = covered
+            part.begin(uid, prompt_len, state, **kw)
 
     def sit_out(self, uid: int) -> None:
         for part in (self.first, self.second):
