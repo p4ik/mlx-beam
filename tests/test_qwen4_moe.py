@@ -728,13 +728,11 @@ def test_the_store_on_disk_carries_the_class_across_a_restart(tmp_path):
 
     with stored() as first:
         wait_loaded(first)
-        started = persistent(first)
         run(first, SYSTEM + A, boundaries=[n], system_end=n)
         (kept,) = [
             e for _, e in first.prefix_store.entries() if e.cache_type == "system"
         ]
     stopped = persistent(first)
-    assert started["unsupported_classes"] == []
     assert stopped["save_skipped_unsupported"] == 0 and stopped["saved_entries"] == 2
     with stored() as second:
         wait_loaded(second)

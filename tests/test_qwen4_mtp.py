@@ -1530,13 +1530,11 @@ def test_the_store_on_disk_writes_the_family_and_the_head_s_sidecar(tmp_path):
     n = len(SYSTEM)
     with engine:
         wait_loaded(engine)
-        started = engine.health()["prompt_cache"]["persistent"]
         request = GenerationRequest(
             SYSTEM + A, max_tokens=4, boundaries=[n], system_end=n
         )
         collect(engine.submit(request))
     stopped = engine.health()["prompt_cache"]["persistent"]
-    assert started["unsupported_classes"] == []
     assert stopped["saved_entries"] >= 1 and stopped["save_skipped_unsupported"] == 0
     digests = [
         mx.load(str(f), return_metadata=True)[1].get("head_digest")

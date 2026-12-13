@@ -935,7 +935,6 @@ def test_health_reports_the_persistent_store(tmp_path):
         "save_skipped_no_space",
         "save_skipped_over_cap",
         "save_skipped_unsupported",
-        "unsupported_classes",
         "last_save",
         "disk_cap_bytes",
         "budget_wait_ms",
@@ -952,8 +951,7 @@ def test_health_reports_the_persistent_store(tmp_path):
     assert h["last_save"] is None or isinstance(h["last_save"], str)
     assert h["namespace"] is None or isinstance(h["namespace"], str)
     words = ("dir", "namespace", "loading", "last_save", "skipped")
-    counters = {k: v for k, v in h.items() if k not in (*words, "unsupported_classes")}
-    assert h["unsupported_classes"] == []
+    counters = {k: v for k, v in h.items() if k not in words}
     assert all(
         isinstance(v, int) and not isinstance(v, bool) for v in counters.values()
     )
@@ -977,6 +975,18 @@ def test_an_unsupported_cache_class_is_skipped_at_save(tmp_path, caplog):
     m = manifest(ns)
     assert sorted(e["length"] for e in m["entries"]) == [len(SYS), len(SYS + U1) + 4]
     assert "ChunkedKVCache" in caplog.text
+
+
+def test_a_store_that_cannot_carry_a_cache_class_refuses_the_start(
+    tmp_path, monkeypatch
+):
+    """A store on disk that would write nothing of the model: the start
+    fails with the classes named, and the folder stays untouched."""
+    monkeypatch.delitem(persist.CLASSES, "ArraysCache")
+    with pytest.raises(EngineDead, match="ArraysCache"):
+        with persistent_engine(tiny_hybrid_q(), tmp_path):
+            pass
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_the_loader_reads_only_what_the_caps_keep(tmp_path, monkeypatch):
