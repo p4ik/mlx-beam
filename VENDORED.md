@@ -506,17 +506,13 @@ kernel of `kernels/sparse_attention.py`), the sparse path of the DSA models
 (`sparse_attention` in `layers/attention.py`; any call of one row and more
 than one token takes it past the threshold, a prefill chunk and a verify
 block alike), `models/deepseek_v41/layers.py` and Muse Spark's vision tower.
-The engine's warm-up check (`speculative.width_check`) decides per model
-whether the exact mode holds, but only for what its probe runs: the few
-tokens of the warm-up prompt, never the context length a sparse path starts
-at. For a model
-whose attention carries a sparse flag (`sparse_prefill`, `sparse_attention`)
-the engine therefore does not grant the mode at all
-(`mlx_beam.engine.exact.outside_the_switch`); it runs the block verify and
-`/health.speculative.exact` names the reason. No local change in the
-attention classes. Tests:
-`test_kernels_are_not_granted_where_a_block_can_leave_the_switch`,
-`test_the_sparse_flags_of_both_attention_kinds_are_read`.
+A model whose configuration turns on a sparse flag (`sparse_prefill`,
+`sparse_attention`) is refused under `--exact-verify kernels` at start
+(`mlx_beam.engine.exact.kernels_gap`): the server reads the flags from
+`config.json` before the download, the engine from the loaded model. No
+local change in the attention classes. Tests:
+`test_kernels_stop_the_start_where_a_block_can_leave_the_switch`,
+`test_the_config_and_the_loaded_model_meet_the_same_coverage`.
 
 `recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
 `models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
@@ -564,8 +560,8 @@ the short conv's window) put the input their slot keeps the last rows of
 under `windows`, by slot. The rollback sets each such slot to a slice of
 that input, per row where rows keep different counts
 (`speculative._rollback_windows`). The block verify of this family runs
-on it under `--exact-verify off`; `auto` and `kernels` run no block here
-(`speculative.INEXACT_BLOCK`). Tests: `tests/test_qwen4_mtp.py`
+on it under `--exact-verify auto` and `off`; `kernels` refuses the family
+at start (`exact.kernels_gap`). Tests: `tests/test_qwen4_mtp.py`
 (`test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward`,
 `test_the_n_gram_layer_rolls_back_all_four_slots_on_metal`,
 `test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal`, and
@@ -957,9 +953,9 @@ start, the instance and its weights untouched) projects through
 `scaled_dot_product_attention` attends one query at a time under the same
 switch (`EXACT_PER_QUERY`, the `exact verify` change to mlx-lm's
 `layers/attention.py`).
-The engine measures at warm-up whether that is bit-equal to single forwards
-(`speculative.width_check`) and keeps the block verify otherwise, saying so
-in `/health.speculative.exact`. Tests: `tests/test_speculative.py`
+The engine measures nothing of it at start: `/health.speculative.exact`
+names the path and the classes swapped, and a model the switch does not
+cover is refused (`exact.kernels_gap`). Tests: `tests/test_speculative.py`
 (`test_exact_install_…`, `test_width_check_…`), the `kernels` mode of
 `tests/test_model_classes.py`; the tiny models of those tests do not reach
 the Metal block kernel (unquantized, or not 512 wide), which

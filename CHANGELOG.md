@@ -37,11 +37,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   cycle of a batch does not pay for the block's first shapes.
   `/health.speculative.by_width` reports cycles, drafted and accepted
   counts and the park state per width, `regulator` its costs, rates, depth and park state per
-  width, `exact.rows` the width check at one and two rows.
-  `--exact-verify positions` still verifies one row at a time (a batch
-  decodes plainly under it), and `--exact-verify kernels` cycles a batch
-  only at two rows, where its width check held too (a wider batch decodes
-  plainly, with the reason in `/health`).
+  width, `exact.rows` the width check of the block verify at one and two
+  rows, each on both ways a batch comes to its caches (`packed`,
+  `masked`). The positions verify still verifies one row at a time (a
+  batch decodes plainly under it); `--exact-verify kernels` cycles a batch
+  at every width.
 - `/health.speculative.image_rows` says whether a row with an image may
   draft: `{"draft": true, "reason": null}` where image rows draft as
   before, `false` with the reason for Qwen4 MoE. The field is there only
@@ -164,11 +164,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     entries of chained drafts that held. `/health.speculative.proposer`
     names the form (`qwen4_mtp`) and the packings found (`packings`,
     `unpacked`).
-  - The family speculates on request, with the head, `--lookup` or both
-    (`model_type` `qwen4_moe` or `qwen4_exp`): `--exact-verify auto` and
-    `kernels` start it without speculative decoding (see `--exact-verify`
-    under Changed), `positions` verifies one position per forward, one row
-    at a time, and `off` forces the block verify. The block verify takes a
+  - The family speculates with the head, `--lookup` or both
+    (`model_type` `qwen4_moe` or `qwen4_exp`) through the block verify,
+    under `--exact-verify auto` and `off`; `kernels` refuses it at start,
+    because its attention takes a sparse path the exact kernels do not
+    reach (see `--exact-verify` under Changed). The block verify takes a
     rejected draft back on every layer: the gated delta layers, the n-gram
     layer's context and short conv from what their forward stashed, both
     caches of each attention layer by trimming.
@@ -206,10 +206,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   row wrote since - the tokens that followed them are proposed, a match of
   m tokens 2m of them, up to `--max-lookup-tokens` (default 16, at most 32)
   whatever depth the regulator picks for a draft head. It needs no draft
-  head and serves any model the verify path serves: one whose recurrent
-  layers cannot take a verify block back only under `--exact-verify
-  positions`, one whose block forward is not lossless up to rounding only
-  on request (see `--exact-verify` under Changed). Beside
+  head and serves any model the verify path serves and whose recurrent
+  layers, if it has them, can take a verify block back. Beside
   `--draft-model bundled` the lookup goes first and the
   head drafts where it finds nothing; the head's history stays whole
   either way. The regulator's acceptance table, prices and park are the
@@ -228,9 +226,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the park down too. A row whose long
   copies fail is cut to 8 drafts, a row whose copies keep failing drafts
   nothing; both probe again. A copy longer than the depth a row was asked
-  for runs as far as the row's logits processors hold still, under
-  `--exact-verify positions` or `kernels` no wider than the warm-up
-  checked; what the lookup counts as drafted, and what its gate judges,
+  for runs as far as the row's logits processors hold still; what the
+  lookup counts as drafted, and what its gate judges,
   is the part that ran. A
   row's index of its context is built at its first draft, not when the
   request is admitted: a request that waits for a slot holds its tokens
@@ -239,8 +236,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   head; without a head `--max-draft-tokens` sizes nothing. Its copies all
   hold, so it also takes a rejected draft back under the verify that will
   serve, whatever was drafted, at one row and at two: a model whose
-  recurrent layers cannot is refused at start, and the refusal names
-  `--exact-verify positions`.
+  recurrent layers cannot is refused at start.
   `/health.speculative.proposer` reports both proposers, what each drafted
   and what held, `cap` the head's cap (`null` without a head, here and
   under `regulator`), `depth` 0 without a head and `max_depth` the widest
@@ -269,7 +265,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the draft head, at whatever width: 0 where it chose none - a plain step,
   every step of a parked width, and every step without a draft head; a
   chosen cycle that did not run (no row could draft) and the plain steps
-  of a batch that `--exact-verify` holds back leave it as it was. A lookup
+  of a batch that the engine's `positions` verify holds back leave it as
+  it was. A lookup
   drafts up to its own cap at any depth recorded there, 0 included.
   `mlx_beam_speculative_parked` follows the top `parked`: it is the draft
   head that parks, a lookup beside it drafts on.
@@ -354,12 +351,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     the old pin gave: at top_p 0.95 the set differed in 71 of 200 random
     rows of 257 bfloat16 logits and in 9 of 200 float16 rows, in no
     float32 row (2026-12-05, M4 Pro).
-  - `--exact-verify kernels` is not kept for a model whose attention has a
-    sparse path switched on (`deepseek_v32`, `glm_moe_dsa`): from a context
-    length on, mlx-lm now runs a block of such a model outside the
-    attention function the exact kernels replace, and the warm-up prompt
-    is too short to show it. The engine falls back to the plain block
-    verify at start, and `/health.speculative.exact` names the reason.
+  - `--exact-verify kernels` refuses a model whose attention has a sparse
+    path switched on (`deepseek_v32`, `glm_moe_dsa`, `qwen4_exp`): from a
+    context length on, mlx-lm now runs a block of such a model outside the
+    attention function the exact kernels replace. The server stops before
+    the download and names the flag (see `--exact-verify` under Changed).
 - The vendored mlx-vlm files move from `1ecf1ec` (v0.7.1) to `d3effe6`
   (v0.8.3, 2026-12-04): the exact-verify kernels in the core package and
   the towers in mlx-beam-vision. Upstream's repository is
@@ -393,28 +389,26 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   engine is built or the proposer is set. The proposer is set before the
   engine starts: the warm-up's checks are for the one it finds, and
   setting `speculator.proposer` after the start raises `ValueError`.
-- `--exact-verify` takes `auto`, its new default: `auto` speculates only
-  where the verify is exact or lossless up to rounding; otherwise it
-  starts without speculation, and `/health.speculative` names the reason
-  and the ways out. That is the block verify, except on a model whose
-  checkpoint configuration shows a block forward that is not lossless up
-  to rounding: with `--lookup` or `--draft-model bundled` such a server
-  starts without speculative decoding, loads no proposer, logs a warning,
-  and `/health.speculative` is `{"active": false, "reason": ...}`, the
-  reason and the ways out, `--exact-verify positions` and `off`. A model
-  whose recurrent layers the warm-up finds cannot take a verify block
-  back is refused at start under `auto` as under `off`, and the refusal
-  names `--exact-verify positions`. `off` forces the block verify;
+- `--exact-verify` takes `auto`, its new default: `auto` runs the block
+  verify on every model, and `/health.speculative.exact_verify` and the
+  log name the setting beside the verify it picked
+  (`/health.speculative.mode`). A model whose recurrent layers the warm-up
+  finds cannot take a verify block back is refused at start under `auto`
+  as under `off`. `off` forces the block verify;
   `/health.speculative.exact` reports the warm-up's measurement; its
   `block_equals_positions` is false where the block forward differs from
   one-token forwards.
-  `--exact-verify kernels` starts without speculative decoding where
-  `auto` does; elsewhere, where its kernels are not kept, it falls back to
-  what `auto` does, the block verify, as before. An engine built for such
-  a model with `kernels` outside the server stops at the warm-up's first
-  verify block and names the ways out.
   `/health.speculative.active` is true while a proposer runs, and the
   `mlx_beam_speculative_*` metrics are rendered only then.
+- `--exact-verify positions` is no longer a choice of the server; an
+  engine built in Python still takes `exact_verify="positions"`, the
+  reference the tests hold the other verifies to.
+- `--exact-verify kernels` runs its kernels in every batch, with no check
+  at start and no fall-back to the block verify: the warm-up measures
+  nothing of them, and `/health.speculative.exact` is
+  `{"path": "kernels", "installed": ...}`. A model whose attention takes
+  a sparse path the kernels do not reach is refused at start, before the
+  download.
 - A key in `chat_template_kwargs` sent as `null` counts as not sent: it
   replaces neither a default from `--chat-template-args` nor the switch
   or effort word the request sends at the top.
@@ -529,10 +523,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   0.32.3); 8-bit layers were bit-equal. The check at start saw the
   difference, the engine ran the plain block verify instead, and
   `/health.speculative.exact` said so. The kernel adds in float32 now and
-  no element differs with mlx 0.32.4 and 0.32.5. Whether a model keeps
-  the kernels is still measured at start: a 4-bit 9B checkpoint with a
-  bundled draft head keeps them now, bit-equal, where it fell back to the
-  plain block verify before (2026-12-06, M4 Pro, mlx 0.32.5).
+  no element differs with mlx 0.32.4 and 0.32.5: a 4-bit 9B checkpoint
+  with a bundled draft head is bit-equal under the kernels now, where it
+  fell back to the plain block verify before (2026-12-06, M4 Pro, mlx
+  0.32.5).
 - A request that ended on its stop or length limit inside a verify block
   counted the drafts the target accepted after its last token, which it
   never committed (`/health.speculative` since 0.1.0a4, the depth
@@ -650,6 +644,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   token of the forced close was a stop string, the cut character stayed
   in the text as U+FFFD. It is dropped as when no stop string ends the
   output; a U+FFFD the model wrote stays.
+- After a failed start under `--exact-verify kernels`, the exact
+  projection classes stayed on the model the engine was given. The engine
+  now takes them off again.
 
 ## [0.1.0a12] - 2026-11-05
 

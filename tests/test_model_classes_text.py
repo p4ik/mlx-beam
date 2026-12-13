@@ -4,6 +4,8 @@ forward, alone and, where the class is the same in a batch, beside a second
 row. What the engine cannot carry is refused when it starts, never at the
 first request."""
 
+import json
+
 import mlx.core as mx
 import pytest
 
@@ -298,7 +300,7 @@ NO_STASH = ["olmo_hybrid"]
 # The engine's own concurrency, and a batch of one row: there only the
 # start's check at one row takes a draft back.
 BATCHES = [{}, {"decode_concurrency": 1, "prompt_concurrency": 1}]
-NOT_TAKEN_BACK = "does not support the speculative verify.*--exact-verify positions"
+NOT_TAKEN_BACK = "does not support the speculative verify"
 
 
 # One right draft a call, or all of them: the start refuses either way.
@@ -311,8 +313,9 @@ def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(
     # This class carries gated delta layers of its own, without the record
     # a partial rollback reads.
     engine = run_speculative(tiny(name), OracleProposer(lambda call: right), **batch)
-    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
+    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK) as refused:
         engine.start()
+    assert "positions" not in str(refused.value)
 
 
 @pytest.mark.parametrize("batch", BATCHES)
@@ -327,8 +330,26 @@ def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(
     engine = Engine(
         tiny(name), proposer=LookupProposer(3, 16), exact_verify=mode, **batch
     )
-    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK):
+    with pytest.raises(EngineDead, match=NOT_TAKEN_BACK) as refused:
         engine.start()
+    assert "positions" not in str(refused.value)
+
+
+@pytest.mark.parametrize("verify", ["auto", "off", "kernels"])
+@pytest.mark.parametrize("name", NO_STASH)
+def test_the_server_refuses_a_lookup_on_these_layers_under_each_verify(
+    tmp_path, name, verify, monkeypatch, caplog
+):
+    """`beam serve --lookup` on such a model ends with exit code 3 under each
+    verify the server offers; the reason names no verify as a way out."""
+    from tests.test_qwen4_moe import serve_until_started
+
+    (tmp_path / "config.json").write_text(json.dumps(TEXT[name][1]))
+    flags = ["--lookup"] + ([] if verify == "auto" else ["--exact-verify", verify])
+    code = serve_until_started(monkeypatch, tmp_path, tiny(name), *flags)
+    assert code == 3
+    assert "does not support the speculative verify" in caplog.text
+    assert "positions" not in caplog.text
 
 
 @pytest.mark.parametrize("name", [*NO_STASH, "qwen4_exp"])

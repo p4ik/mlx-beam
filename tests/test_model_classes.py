@@ -303,21 +303,20 @@ def test_speculative_verify_matches_plain_greedy(name, mode):
     if bit_exact(spec):
         assert out == truth and not oracle.diverged
     assert spec["cycles"] > 0
-    assert set(spec["exact"]) >= {
-        "width",
-        "block_equals_positions",
-        "max_abs_logit_diff",
-        "argmax_equal",
-    }
+    assert spec["mode"] == mode
     if mode == "kernels":
         # The tiny models are not quantized, so nothing gets swapped and the
-        # exact path is the per-query attention alone; either the check
-        # holds and the mode stays, or it falls back and says so.
-        assert spec["mode"] in ("kernels", "block")
-        if spec["mode"] == "block":
-            assert spec["exact"]["fallback"] == "block" and spec["exact"]["reason"]
+        # exact path is the per-query attention alone; the start measures
+        # nothing of it.
+        assert spec["exact"]["path"] == "kernels"
+        assert "block_equals_positions" not in spec["exact"]
     else:
-        assert spec["mode"] == mode
+        assert set(spec["exact"]) >= {
+            "width",
+            "block_equals_positions",
+            "max_abs_logit_diff",
+            "argmax_equal",
+        }
 
 
 @pytest.mark.parametrize("name", list(CLASSES))

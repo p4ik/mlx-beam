@@ -7,7 +7,6 @@ verify, and the head's history across cycles and the prefix store."""
 
 import copy
 import json
-import re
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -948,11 +947,13 @@ def test_off_reports_the_width_check_the_warm_up_measured():
 
 
 @pytest.mark.parametrize("kind", ["head", "lookup", "chain"])
-def test_kernels_stop_the_start_at_the_first_verify_block(kind):
+def test_kernels_stop_the_start_before_the_warm_up(kind, monkeypatch):
     """A library caller that asks this family for the exact kernels: the
-    warm-up's first verify block stops the start and names the ways that
-    serve it; no cycle runs, none falls back to the block verify."""
+    start stops before the warm-up and names the sparse attention they do
+    not reach; no verify cycle runs, none falls back to the block verify."""
     model = trunk_model()
+    ran = []
+    monkeypatch.setattr(Engine, "_warmup_cycle", lambda self, *a, **k: ran.append(1))
     engine = Engine(model, proposer=lookup_and(model, kind), exact_verify="kernels")
     engine.warmup_tokens = [0] * 4
     try:
@@ -960,40 +961,41 @@ def test_kernels_stop_the_start_at_the_first_verify_block(kind):
             engine.start()
     finally:
         engine.stop()
-    assert "--exact-verify positions" in str(stopped.value)
-    assert "--exact-verify off" in str(stopped.value)
-    assert engine.speculator.cycles == 0 and engine.speculator.mode == "kernels"
+    assert "sparse_attention" in str(stopped.value)
+    assert "positions" not in str(stopped.value)
+    assert ran == [] and engine.speculator.cycles == 0
+    assert engine.speculator.mode == "kernels"
 
 
 @pytest.mark.parametrize("mode", ["block", "kernels"])
 def test_a_batch_driven_directly_runs_a_block_only_outside_kernels(mode):
     """A generation batch bound to a speculator outside the engine: the
-    block verify runs and holds its drafts; `kernels` meets the family's
-    check where the block is dispatched."""
+    block verify runs and holds its drafts; under `kernels` the batch meets
+    the start's coverage check when it is built."""
     model = trunk_model()
     oracle = OracleProposer(lambda call: 3)
     oracle.start(plain_transcript(model, PROMPT, 8))
     spec = Speculator(oracle, oracle.depth, lambda uid, n: True)
     spec.mode, spec.regulator.fixed = mode, 3
-    gen = BatchGenerator(
-        model,
-        stop_tokens=[],
-        generation_batch=SpeculativeGenerationBatch.bound(spec),
-    )
-    gen.insert([PROMPT], max_tokens=[8])
 
-    def run():
-        for _ in range(16):
-            _, generated = gen.next()
-            if any(r.finish_reason for r in generated):
-                return
+    def build():
+        return BatchGenerator(
+            model,
+            stop_tokens=[],
+            generation_batch=SpeculativeGenerationBatch.bound(spec),
+        )
 
     if mode == "kernels":
-        with pytest.raises(RuntimeError, match="--exact-verify off"):
-            run()
-        assert spec.cycles == 0
+        with pytest.raises(RuntimeError, match="sparse_attention") as stopped:
+            build()
+        assert "positions" not in str(stopped.value) and spec.cycles == 0
         return
-    run()
+    gen = build()
+    gen.insert([PROMPT], max_tokens=[8])
+    for _ in range(16):
+        _, generated = gen.next()
+        if any(r.finish_reason for r in generated):
+            break
     assert spec.cycles > 0 and spec.accepted == spec.drafted > 0
 
 
@@ -1557,11 +1559,10 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
     args.model = str(folder)
     with caplog.at_level(logging.INFO, logger="beam-test"):
         assert proposer_from_args(args, loaded, folder, log) is None
-    # The family speculates on request: the hint names the verify too.
     assert (
         "bundles a draft head (model-00001-of-00002.safetensors, "
-        "model-00002-of-00002.safetensors); pass --draft-model bundled with "
-        "--exact-verify positions or off to use it" in caplog.text
+        "model-00002-of-00002.safetensors); pass --draft-model bundled to "
+        "use it" in caplog.text
     )
     args.draft_model = "bundled"
     proposer = proposer_from_args(args, loaded, folder, log)
@@ -1582,33 +1583,29 @@ PROPOSING = {
 }
 
 
-@pytest.mark.parametrize("verify", ["auto", "kernels", "positions", "off"])
+@pytest.mark.parametrize("verify", ["auto", "kernels", "off"])
 @pytest.mark.parametrize("proposing", list(PROPOSING))
 def test_each_verify_starts_with_the_head_the_lookup_and_both(
     checkpoint, proposing, verify, monkeypatch, caplog
 ):
-    """`auto` and `kernels` start without speculative decoding, the reason in
-    the log and in /health naming `positions` and `off` as the ways out and
-    no other; each way out starts and speculates with the same proposer -
-    `positions` one position per forward, `off` the block verify."""
+    """`auto` and `off` speculate with each proposer through the block
+    verify; `kernels` ends the start with exit code 3, the reason the sparse
+    attention the kernels do not reach."""
     folder, _, _ = checkpoint
     loaded, _ = utils.load_model(folder)
     flags = [*PROPOSING[proposing], "--exact-verify", verify]
     engine = serve_until_started(monkeypatch, folder, loaded, *flags)
+    if verify == "kernels":
+        assert engine == 3
+        assert "sparse_attention" in caplog.text and "positions" not in caplog.text
+        return
     assert isinstance(engine, Engine), engine
     try:
         h = engine.health()["speculative"]
     finally:
         engine.stop()
-    if verify in ("auto", "kernels"):
-        reason = h["reason"]
-        assert engine.speculator is None and h == {"active": False, "reason": reason}
-        assert reason in caplog.text and "cannot take" not in reason
-        ways = set(re.findall(r"--exact-verify (\w+)", reason)) - {verify}
-        assert ways == {"positions", "off"}
-        return
     assert h["active"] and h["cycles"] >= 1
-    assert h["mode"] == {"positions": "positions", "off": "block"}[verify]
+    assert h.get("exact_verify") == verify and h["mode"] == "block"
     kind = {"head": "mtp", "lookup": "lookup", "both": "chain"}[proposing]
     assert h["proposer"]["kind"] == kind
 
