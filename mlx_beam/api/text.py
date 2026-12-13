@@ -624,13 +624,12 @@ class TextAssembler:
         # start comes out as text; what stays held at the end is what the model said.
         stop = event.finish_reason == "stop"
         unread = stop and event.token in self._eos
-        if not stop:
-            if event.forced and not self._fragment_checked:
-                # The budget may cut a byte-level tokenizer mid-character:
-                # the detokenizer then flushes the fragment as U+FFFD with
-                # the first forced token. Only a real fragment is dropped.
-                self._fragment = holds_incomplete_bytes(self._detok)
-            self._fragment_checked = event.forced
+        if event.forced and not self._fragment_checked:
+            # The budget may cut a byte-level tokenizer mid-character:
+            # the detokenizer then flushes the fragment as U+FFFD with
+            # the first forced token. Only a real fragment is dropped.
+            self._fragment = holds_incomplete_bytes(self._detok)
+        self._fragment_checked = event.forced
         if not unread:
             self._detok.add_token(event.token)
         if stop or event.finish_reason == "length":
@@ -679,14 +678,14 @@ class TextAssembler:
             segment = segment[:-1] + cut.text[: cut.out] + STOPPED
             unit.parts.append(cut)
         clean, before, after, markers, current = self._step(segment)
+        if event.forced and self._fragment and unit.parts is None:
+            clean = clean.replace("\ufffd", "", 1)
+            before = before.replace("\ufffd", "", 1)
+            self._fragment = False
         if event.finish_reason == "stop":
             if last and current is not None:
                 clean, before, after = self._flush(clean, before, after, markers)
         else:
-            if event.forced and self._fragment and unit.parts is None:
-                clean = clean.replace("\ufffd", "", 1)
-                before = before.replace("\ufffd", "", 1)
-                self._fragment = False
             if last and event.finish_reason == "length" and current is not None:
                 # A stop word already matched leaves its tail in the buffer;
                 # that tail is not output.

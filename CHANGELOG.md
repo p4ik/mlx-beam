@@ -621,6 +621,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Text that gpt-oss (Harmony) writes at the start of a message, before
   any channel, went to the message content, but the log probabilities of
   its tokens were missing from `logprobs.content`. They are there now.
+- When the reasoning budget cut a character in the middle and the first
+  token of the forced close was a stop string, the cut character stayed
+  in the text as U+FFFD. It is dropped as when no stop string ends the
+  output; a U+FFFD the model wrote stays.
 
 ## [0.1.0a12] - 2026-11-05
 
