@@ -977,25 +977,25 @@ def test_a_batch_driven_directly_runs_a_block_only_outside_kernels(mode):
     oracle.start(plain_transcript(model, PROMPT, 8))
     spec = Speculator(oracle, oracle.depth, lambda uid, n: True)
     spec.mode, spec.regulator.fixed = mode, 3
-    gen = BatchGenerator(
-        model,
-        stop_tokens=[],
-        generation_batch=SpeculativeGenerationBatch.bound(spec),
-    )
-    gen.insert([PROMPT], max_tokens=[8])
 
-    def run():
-        for _ in range(16):
-            _, generated = gen.next()
-            if any(r.finish_reason for r in generated):
-                return
+    def build():
+        return BatchGenerator(
+            model,
+            stop_tokens=[],
+            generation_batch=SpeculativeGenerationBatch.bound(spec),
+        )
 
     if mode == "kernels":
         with pytest.raises(RuntimeError, match="sparse_attention") as stopped:
-            run()
+            build()
         assert "positions" not in str(stopped.value) and spec.cycles == 0
         return
-    run()
+    gen = build()
+    gen.insert([PROMPT], max_tokens=[8])
+    for _ in range(16):
+        _, generated = gen.next()
+        if any(r.finish_reason for r in generated):
+            break
     assert spec.cycles > 0 and spec.accepted == spec.drafted > 0
 
 

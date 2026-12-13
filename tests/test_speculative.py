@@ -813,20 +813,9 @@ def test_a_proposer_no_cycle_would_ask_is_refused_by_name(unasked):
 
 
 @pytest.mark.parametrize("mode", ["positions", "kernels"])
-def test_an_exact_mode_runs_no_block_wider_than_its_warm_up_checked(mode, monkeypatch):
+def test_an_exact_mode_runs_no_block_wider_than_its_depth(mode):
     """A proposer that hands out more than its own depth: under an exact
-    mode its drafts are cut to the widest block the warm-up checked."""
-    from mlx_beam.engine import core
-
-    real = core.width_check
-
-    def passing(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if kwargs.get("exact"):
-            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
-        return result
-
-    monkeypatch.setattr(core, "width_check", passing)
+    mode its drafts are cut to the widest block a cycle asks for."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
     n = 24
@@ -840,7 +829,7 @@ def test_an_exact_mode_runs_no_block_wider_than_its_warm_up_checked(mode, monkey
         before = engine.speculator.describe()
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
         spec = engine.speculator.describe()
-    assert spec["mode"] == mode and spec["exact"]["width"] == 4
+    assert spec["mode"] == mode and spec["max_depth"] == 3
     assert out == truth
     cycles = spec["cycles"] - before["cycles"]
     assert cycles > 0 and spec["drafted"] - before["drafted"] == 3 * cycles
@@ -2804,35 +2793,35 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
     assert kernels["block_equals_positions"] == (kernels["max_abs_logit_diff"] == 0.0)
 
 
-def test_width_check_at_two_rows():
-    """At two rows the check holds the block to steps of two rows, on both
-    ways a batch comes to its caches: rows that were filled alone (the
-    recurrent layers run without a mask) and rows prefilled together (with
-    one)."""
+@pytest.mark.parametrize("rows", [1, 2])
+def test_width_check_at_one_and_two_rows(rows):
+    """At one row and at two the check holds the block to steps of as many
+    rows, on both ways a batch comes to its caches: rows that were filled
+    alone (the recurrent layers run without a mask) and rows prefilled
+    together (with one)."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13, 17, 19, 23, 29]
-    one = width_check(model, KVPolicy(), prompt, 4)
-    two = width_check(model, KVPolicy(), prompt, 4, rows=2)
+    checked = width_check(model, KVPolicy(), prompt, 4, rows=rows)
     from mlx_beam.engine.speculative import probe_caches
 
     fields = {"block_equals_positions", "max_abs_logit_diff", "argmax_equal"}
-    assert "rows" not in one
-    assert two["rows"] == 2 and two["width"] == 4 and two["path"] == "block"
-    ways = [two["packed"], two["masked"]]
+    assert checked.get("rows") == rows and checked["width"] == 4
+    assert checked["path"] == "block"
+    ways = [checked["packed"], checked["masked"]]
     for way in ways:
         assert set(way) == fields
         assert way["block_equals_positions"] == (way["max_abs_logit_diff"] == 0.0)
-    assert two["block_equals_positions"] == all(
+    assert checked["block_equals_positions"] == all(
         w["block_equals_positions"] for w in ways
     )
-    assert two["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
-    assert two["argmax_equal"]
+    assert checked["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
+    assert checked["argmax_equal"]
     # Linux's CPU backend runs the block bit for bit, the Mac's does not.
     if mx.default_device() == mx.cpu and sys.platform == "linux":
-        assert two["block_equals_positions"]
+        assert checked["block_equals_positions"]
 
     def recurrent(way):
-        caches = probe_caches(model, KVPolicy(), prompt, 2, way)
+        caches = probe_caches(model, KVPolicy(), prompt, rows, way)
         return [c for c in caches if isinstance(c, ArraysCache)]
 
     assert recurrent("packed") and recurrent("masked")
