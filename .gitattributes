@@ -1,4 +1,6 @@
 * text=auto eol=lf
+# A vocabulary file the tests check byte for byte; its lines end in CRLF.
+tests/fixtures/*/tiktoken.model -text
 
 # Collapsed in diffs and left out of the language statistics.
 docs/site/package-lock.json linguist-generated=true

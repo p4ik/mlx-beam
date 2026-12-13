@@ -865,9 +865,8 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
         "norms_shifted": info.get("norms_shifted"),
     }
     # Only where present: the other forms keep the digests they had.
-    for key in ("packings", "hidden_norm"):
-        if key in info:
-            parts[key] = info[key]
+    if "packings" in info:
+        parts["packings"] = info["packings"]
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
