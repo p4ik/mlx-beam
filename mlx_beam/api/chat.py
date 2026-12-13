@@ -401,7 +401,12 @@ def parse_chat_request(
         # Effort none: off, and no server-default effort word either.
         for name in EFFORT_KWARGS:
             template_kwargs.pop(name, None)
-    explicit = object_field(body, "chat_template_kwargs")
+    # JSON null is no value: it replaces neither a server default nor an alias.
+    explicit = {
+        k: v
+        for k, v in object_field(body, "chat_template_kwargs").items()
+        if v is not None
+    }
     template_kwargs.update(explicit)
     # The switch the template gets: an explicit kwarg beats the alias.
     switch = explicit["enable_thinking"] if "enable_thinking" in explicit else thinking
@@ -429,18 +434,11 @@ def parse_chat_request(
         template_kwargs=template_kwargs,
         images=images or [],
         thinking_requested=requested_thinking(switch, level),
-        asked_switch=_asked(explicit, aliases, "enable_thinking"),
-        asked_effort=_asked(explicit, aliases, "reasoning_effort"),
+        asked_switch=explicit.get("enable_thinking", aliases.get("enable_thinking")),
+        asked_effort=explicit.get("reasoning_effort", aliases.get("reasoning_effort")),
         asked_twice=_named_twice(body, explicit, aliases),
         text_parts=parts,
     )
-
-
-def _asked(explicit: dict, aliases: dict, name: str) -> Any:
-    """The request's own value for `name`: chat_template_kwargs over the
-    name at the top, except a null there, which JSON sends for no value."""
-    value = explicit.get(name)
-    return aliases.get(name) if value is None else value
 
 
 def _named_twice(body: dict, explicit: dict, aliases: dict) -> tuple:
