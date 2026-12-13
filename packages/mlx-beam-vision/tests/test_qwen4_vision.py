@@ -576,6 +576,14 @@ def server(model, front, tok):
     engine.stop()
 
 
+def test_an_output_argument_with_an_image_is_refused_as_without_one(server):
+    # The format gives one list of ids: the text path refuses the same with 400.
+    kwargs = {"truncation": True, "max_length": 5}
+    body = body_with(png(64, 64, 6), max_tokens=3, chat_template_kwargs=kwargs)
+    status, _, raw = call(server, "POST", "/v1/chat/completions", body)
+    assert status == 400 and "does not support: truncation" in raw.decode()
+
+
 def test_the_server_answers_an_image_and_says_how(server, tok):
     status, _, raw = call(server, "GET", "/health")
     health = json.loads(raw)
