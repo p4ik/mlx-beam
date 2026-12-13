@@ -156,9 +156,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     the start. The head keeps its history in the window the other heads
     keep, its indexer cache cut in step with its attention cache, and the
     entries of chained drafts that held. `/health.speculative.proposer`
-    names the form (`qwen4_mtp`), the packings found (`packings`,
-    `unpacked`) and the norm the head takes the streams with
-    (`hidden_norm`).
+    names the form (`qwen4_mtp`) and the packings found (`packings`,
+    `unpacked`).
   - The family speculates on request, with the head, `--lookup` or both
     (`model_type` `qwen4_moe` or `qwen4_exp`): `--exact-verify auto` and
     `kernels` start it without speculative decoding (see `--exact-verify`
@@ -386,10 +385,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   own `depth`, and `/health.speculative.proposer` gives the head's
   `depth` as that cap. A proposer
   needs a `kind` for the regulator to pick a depth for, or `free_depth` to
-  draft on its own; one with neither is refused by name when the engine
-  is built. The proposer is set before the engine starts: the warm-up's
-  checks are for the one it finds, and setting `speculator.proposer`
-  after the start raises `ValueError`.
+  draft on its own, then with a `depth` of 1 or more; one with neither,
+  or with `free_depth` and no such depth, is refused by name when the
+  engine is built or the proposer is set. The proposer is set before the
+  engine starts: the warm-up's checks are for the one it finds, and
+  setting `speculator.proposer` after the start raises `ValueError`.
 - `--exact-verify` takes `auto`, its new default: `auto` speculates only
   where the verify is exact or lossless up to rounding; otherwise it
   starts without speculation, and `/health.speculative` names the reason
@@ -412,6 +412,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   verify block and names the ways out.
   `/health.speculative.active` is true while a proposer runs, and the
   `mlx_beam_speculative_*` metrics are rendered only then.
+- A key in `chat_template_kwargs` sent as `null` counts as not sent: it
+  replaces neither a default from `--chat-template-args` nor the switch
+  or effort word the request sends at the top.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the
@@ -607,6 +610,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   download, the start could fail, because these files and the weights
   were in two snapshot folders. These files now come from the revision of
   the weights.
+- `enable_thinking` sent as a word other than `true` or `false`, such
+  as `"no"`, `"off"` or `"0"`, or as a number other than 0, switched
+  thinking on. The usual words (`true`/`false`, `yes`/`no`,
+  `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
+  numbers 1 and 0 are read as the switch now; any other value is a 400
+  that names the field.
 - Text that gpt-oss (Harmony) writes at the start of a message, before
   any channel, went to the message content, but the log probabilities of
   its tokens were missing from `logprobs.content`. They are there now.

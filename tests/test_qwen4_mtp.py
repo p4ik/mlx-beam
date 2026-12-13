@@ -27,7 +27,6 @@ from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
 from mlx_beam.engine.proposer import (
     HEAD_HISTORY,
-    HIDDEN_NORM_ENV,
     BundledHeadProposer,
     HyperConnectionHead,
     check_head,
@@ -82,7 +81,7 @@ def norm_names(head) -> set:
     return {f"{path}.weight" for path, m in head.named_modules() if isinstance(m, norm)}
 
 
-def new_head(model, hidden_norm="per_stream", seed=7):
+def new_head(model, seed=7):
     """A head of the trunk's classes with random weights, its norms away
     from 1 and unequal: a shift left out or done twice shows."""
     inner, args = model.model, model.args.text
@@ -94,7 +93,6 @@ def new_head(model, hidden_norm="per_stream", seed=7):
         type(inner.layers[attention]),
         type(mixer),
         type(mixer.hc_norm),
-        hidden_norm,
     )
     norms = norm_names(head)
     assert len(norms) == 9
@@ -219,8 +217,8 @@ def head_only(folder, ckpt: dict, manifest_form=None, **said):
     return folder
 
 
-def head_checkpoint_tensors(model, hidden_norm="per_stream"):
-    head = packed(new_head(model, hidden_norm), class_predicate=head_packing)
+def head_checkpoint_tensors(model):
+    head = packed(new_head(model), class_predicate=head_packing)
     return as_head_checkpoint(head, TEXT["hc_lowrank"])
 
 
@@ -260,7 +258,7 @@ def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):
     # Fourteen modules at 8/64 once the two block injects are merged.
     assert info["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
     assert info["unpacked"] == ["layers.0.mlp.gate"]
-    assert info["hidden_norm"] == "per_stream" and info["prequantized"]
+    assert info["prequantized"]
     # In eval mode the attention reads the picked keys past the budget.
     assert not head.training
     got, want = flat(head), flat(packed_head)
@@ -318,20 +316,13 @@ def test_a_packing_the_pack_states_must_be_every_module_s(tmp_path):
         load_bundled_head(model, folder)
 
 
-def test_the_hidden_norm_is_switched_by_the_environment(tmp_path, monkeypatch):
+def test_the_head_norms_each_stream_whatever_the_environment(tmp_path, monkeypatch):
     model = trunk_model()
     folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    monkeypatch.setenv("MLX_BEAM_MTP_HIDDEN_NORM", "global")
     head, info = load_bundled_head(model, folder)
-    assert info["hidden_norm"] == "per_stream"
     assert head.pre_fc_norm_hidden.group_size == TEXT["hidden_size"]
-    monkeypatch.setenv(HIDDEN_NORM_ENV, "global")
-    head, info = load_bundled_head(model, folder)
-    assert (
-        info["hidden_norm"] == "global" and head.pre_fc_norm_hidden.group_size is None
-    )
-    monkeypatch.setenv(HIDDEN_NORM_ENV, "both")
-    with pytest.raises(ValueError, match=HIDDEN_NORM_ENV):
-        load_bundled_head(model, folder)
+    assert "hidden_norm" not in info
 
 
 def rms(x, w, eps=1e-6):
@@ -339,13 +330,12 @@ def rms(x, w, eps=1e-6):
     return x32 * mx.rsqrt((x32 * x32).mean(axis=-1, keepdims=True) + eps) * w
 
 
-@pytest.mark.parametrize("hidden_norm", ["global", "per_stream"])
-def test_the_fuse_against_a_hand_written_expectation(hidden_norm):
-    """Both norm forms against the sum written out: the normed streams each
-    through `fc_hidden`, the normed embedding through `fc_embedding` added
-    to every stream. On streams of unequal scale the two forms differ."""
+def test_the_fuse_against_a_hand_written_expectation():
+    """The sum written out: each stream normed alone and through
+    `fc_hidden`, the normed embedding through `fc_embedding` added to every
+    stream. On streams of unequal scale one norm over all streams differs."""
     model = trunk_model()
-    head = new_head(model, hidden_norm)
+    head = new_head(model)
     d, hc = TEXT["hidden_size"], TEXT["hc_count"]
     mx.random.seed(5)
     scales = mx.array([1.0, 10.0, 0.1, 3.0])
@@ -354,16 +344,19 @@ def test_the_fuse_against_a_hand_written_expectation(hidden_norm):
     embed = model.model.embed_tokens
     e = rms(embed(ids), head.pre_fc_norm_embedding.weight) @ head.fc_embedding.weight.T
     w = head.pre_fc_norm_hidden.weight
-    if hidden_norm == "global":
-        h = rms(hidden, w).reshape(1, 3, hc, d)
-    else:
-        h = rms(hidden.reshape(1, 3, hc, d), w.reshape(hc, d))
-    want = (h @ head.fc_hidden.weight.T + e[..., None, :]).reshape(1, 3, hc * d)
+
+    def fused(h):
+        return (h @ head.fc_hidden.weight.T + e[..., None, :]).reshape(1, 3, hc * d)
+
     got = head.fuse(hidden, ids, embed)
     # Gaps up to 6.0e-7; the other form is 2.0 away (2026-12-06, M4 Pro 64 GB).
-    assert mx.allclose(got, want, atol=1e-5, rtol=1e-4)
-    other = new_head(model, "per_stream" if hidden_norm == "global" else "global")
-    assert not mx.allclose(other.fuse(hidden, ids, embed), got, atol=1e-3)
+    assert mx.allclose(
+        got,
+        fused(rms(hidden.reshape(1, 3, hc, d), w.reshape(hc, d))),
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    assert not mx.allclose(got, fused(rms(hidden, w).reshape(1, 3, hc, d)), atol=1e-3)
 
 
 # -- the trunk's streams ---------------------------------------------------
@@ -398,8 +391,8 @@ def test_the_bound_trunk_reads_its_attributes_from_the_model():
     assert getattr(bound, "embed_inputs", None) is None
 
 
-def proposer_of(model, hidden_norm="per_stream"):
-    head = new_head(model, hidden_norm)
+def proposer_of(model):
+    head = new_head(model)
     return BundledHeadProposer(model, head, 3, {"kind": "mtp", "form": "qwen4_mtp"})
 
 
@@ -1544,7 +1537,7 @@ def test_the_start_offers_the_head_and_health_names_its_form(checkpoint, caplog)
         h = engine.health()["speculative"]
     assert h["mode"] == "positions" and h["cycles"] >= 1
     p = h["proposer"]
-    assert p["form"] == "qwen4_mtp" and p["hidden_norm"] == "per_stream"
+    assert p["form"] == "qwen4_mtp"
     assert p["packings"] == {"8/64": 14, "8/128": 3, "4/64": 3}
     assert p["unpacked"] == ["layers.0.mlp.gate"]
     assert p["history_window"] == HEAD_HISTORY
@@ -1603,10 +1596,10 @@ class Described:
         return dict(self.info)
 
 
-def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
+def test_the_head_digest_names_the_packings(tmp_path):
     """A stored head history is only taken back by a head of the same
-    packings and norm, alone and behind the lookup; the digest of the other
-    forms stays as it was."""
+    packings, alone and behind the lookup; the digest of the other forms
+    stays as it was."""
     import hashlib
 
     from mlx_beam.cli import _head_digest
@@ -1614,28 +1607,14 @@ def test_the_head_digest_names_the_packings_and_the_norm(tmp_path):
 
     (tmp_path / "w.safetensors").write_bytes(b"x")
     base = {"files": ["w.safetensors"], "form": "qwen4_mtp", "norms_shifted": True}
-    digests = {
-        _head_digest(tmp_path, {**base, "packings": {"8/64": 14}, "hidden_norm": n})
-        for n in ("global", "per_stream")
-    }
-    digests.add(
-        _head_digest(
-            tmp_path, {**base, "packings": {"4/64": 14}, "hidden_norm": "global"}
-        )
-    )
-    assert len(digests) == 3
-    heads = [
-        {**base, "packings": {p: 14}, "hidden_norm": n}
-        for p in ("8/64", "4/64")
-        for n in ("global", "per_stream")
-    ]
+    heads = [{**base, "packings": {p: 14}} for p in ("8/64", "4/64")]
     chained = [
         _head_digest(
             tmp_path, ChainedProposer(LookupProposer(3, 16), Described(h)).describe()
         )
         for h in heads
     ]
-    assert len(set(chained)) == 4
+    assert len(set(chained)) == 2
     assert chained == [_head_digest(tmp_path, h) for h in heads]
     old = {"files": ["w.safetensors"], "form": "qwen_mtp", "bits": 4, "group_size": 64}
     st = (tmp_path / "w.safetensors").stat()
