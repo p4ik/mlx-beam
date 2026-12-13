@@ -2064,7 +2064,8 @@ def test_a_restored_history_that_ends_before_the_window_is_dropped(
         near = far + out + [1]
         out, cached, restored, pairs = turn(near)
         assert cached == len(far) + 3 and restored == 1
-        assert pairs == 4 + 3 - 1 + 1 + len(out)
+        # The restored history cut to the window, the new token's pair, the steps'.
+        assert pairs == 4 + 1 + len(out)
 
 
 @pytest.mark.parametrize("kind", ["qwen", "qwen_yarn", "mla"])
