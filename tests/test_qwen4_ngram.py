@@ -522,6 +522,36 @@ def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
     assert type(started["model"].model.layers[1].ple.ple_embedding) is NGramEmbedding
 
 
+def test_the_start_hands_the_engine_the_streamed_table(tmp_path, monkeypatch):
+    """The engine gets the stream the start swapped in: /health reports the
+    table on disk from it, and the stop closes its files."""
+    import mlx_beam.engine
+
+    folder = served_checkpoint(tmp_path / "ck")
+    swapped, built = [], {}
+    real_stream = ngram.stream_tables
+
+    def stream(model, path):
+        swapped.append(real_stream(model, path))
+        return swapped[-1]
+
+    def engine(*a, **k):
+        built.update(k)
+        raise Past
+
+    monkeypatch.setattr(ngram, "stream_tables", stream)
+    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
+    monkeypatch.setattr(mlx_beam.engine, "Engine", engine)
+    argv = ["serve", "--model", str(folder), "--port", free_port()]
+    try:
+        with pytest.raises(Past):
+            cli.main([*argv, "--stream-ngram-table"])
+        assert built["streamed"] == {"ngram_table": swapped[0]}
+    finally:
+        for part in swapped:
+            part.close()
+
+
 def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     """The table's scale is read when the table is swapped in; a failed read
     is the start's error, not a traceback."""
@@ -542,7 +572,10 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
 
 @pytest.mark.parametrize(
     "flags, steps",
-    [((), ["render", "load"]), (("--stream-ngram-table",), ["render", "load", "stream"])],
+    [
+        ((), ["render", "load"]),
+        (("--stream-ngram-table",), ["render", "load", "stream"]),
+    ],
     ids=["resident", "streamed"],
 )
 def test_the_format_weights_and_table_come_from_one_download(
