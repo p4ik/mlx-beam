@@ -768,3 +768,9 @@ footer nav {
 .panel .hint:focus::after {
   opacity: 1;
 }
+
+/* .fstate keeps its word on one line; the tip under it wraps in its box */
+.panel .hint::after {
+  white-space: normal;
+  text-align: left;
+}
