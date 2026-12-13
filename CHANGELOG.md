@@ -156,9 +156,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     the start. The head keeps its history in the window the other heads
     keep, its indexer cache cut in step with its attention cache, and the
     entries of chained drafts that held. `/health.speculative.proposer`
-    names the form (`qwen4_mtp`), the packings found (`packings`,
-    `unpacked`) and the norm the head takes the streams with
-    (`hidden_norm`).
+    names the form (`qwen4_mtp`) and the packings found (`packings`,
+    `unpacked`).
   - The family speculates on request, with the head, `--lookup` or both
     (`model_type` `qwen4_moe` or `qwen4_exp`): `--exact-verify auto` and
     `kernels` start it without speculative decoding (see `--exact-verify`
