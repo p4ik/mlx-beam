@@ -933,6 +933,9 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
 
     try:
         config = load_config(config_dir)
+        if config.get("model_file") is not None:
+            # Its own class comes with the download; the engine checks it.
+            return
         _, args_class = _get_classes(config)
         gap = kernels_gap(args_class.from_dict(config))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
