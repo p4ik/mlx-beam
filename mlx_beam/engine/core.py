@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import logging
 import queue
+import secrets
 import threading
 import time
 import traceback
@@ -1018,9 +1019,8 @@ class Engine:
                 elif isinstance(sampler, SeededSampler):
                     coupling = sampler
                 else:
-                    coupling = SeededSampler(
-                        p, seed=int(mx.random.randint(0, 2**62).item())
-                    )
+                    # A host draw: mx.random.randint is int32 and cannot reach 2**62.
+                    coupling = SeededSampler(p, seed=secrets.randbits(62))
                 self._spec_coupling[uid] = coupling
                 # The head's history over the prompt: resumed from the store
                 # when it has one at the position the prefill starts, primed

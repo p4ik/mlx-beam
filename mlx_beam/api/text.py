@@ -569,6 +569,16 @@ class TextAssembler:
         self._tool_text = ""
         # (text, closed): a block still open when the stream ended was cut.
         self._pending_tools: list[tuple[str, bool, str | None]] = []
+        # Routing off, a family that calls through the label: an unended label
+        # is held with its tokens' verdicts until its end names the target.
+        self._hold_label = (
+            not route_thinking
+            and tools_enabled
+            and bool(getattr(tokenizer, "tool_call_via_label", False))
+        )
+        self._label_out = ""
+        self._label_events: list[tuple[TokenEvent, bool]] = []
+        self._label_parts: list[tuple[_Part, bool]] = []
         # The opener of a label that turned out a tool call (Harmony's
         # channel or recipient): what an unparsable call is handed back with.
         self._label_opener: str | None = None
@@ -650,6 +660,8 @@ class TextAssembler:
                 return self._hide(event, delta, booked)
 
         if event.finish_reason is not None:
+            # A label the stream ended in is the model's text, as written.
+            delta.add(TextDelta(content=self._flush_label()), ordered)
             if self._prev == "tool" and self._tool_text:
                 self._pending_tools.append((self._tool_text, False, self._tool_opener))
                 self._tool_text = ""
@@ -705,6 +717,8 @@ class TextAssembler:
         # and the text released before a block's opener (the answer's).
         put_back = False
         kept = ""
+        # A held label: "defer" its tokens' verdicts, or decide them (bool).
+        hold: str | bool | None = None
         if current is None:
             # A stop word matched in the text: what came before it is the
             # last of the output, whatever state we were in - except a
@@ -726,7 +740,7 @@ class TextAssembler:
                 # before the stop word; only the label is dropped.
                 delta.reasoning = self._after_label(head) or ""
             elif self._prev != "tool":
-                delta.content = self._take_lead() + head
+                delta.content = self._flush_label() + self._take_lead() + head
             else:
                 # The call's last text before the stop word: it belongs to
                 # the cut-off block, which goes back as text unrepaired.
@@ -781,7 +795,8 @@ class TextAssembler:
                     # it, label and opener included - unless the label turns
                     # out a tool call, which is parsed, not shown.
                     opened = self._think_start if self._prev != "label" else ""
-                    opened = self._take_lead() or opened
+                    if text:
+                        opened = self._take_lead() or opened
                     shown = opened + text
                     self._opener_shown |= bool(opened)
                 delta.content = held + shown
@@ -819,6 +834,18 @@ class TextAssembler:
                             delta.content = delta.content[: -len(shown)]
                     elif not shown:  # the label opened the answer; with
                         delta.content += rest  # routing off `text` holds it
+                if self._hold_label:
+                    if rest is None:
+                        self._label_out += delta.content[len(held) :]
+                        delta.content = held
+                        hold = "defer"
+                    else:
+                        hold = target != "tool"
+                        if hold:
+                            delta.content = (
+                                held + self._label_out + delta.content[len(held) :]
+                            )
+                        self._label_out = ""
         elif current == "reasoning":
             entered = self._prev not in ("reasoning", "label")
             head = before if entered and markers else ""
@@ -828,7 +855,10 @@ class TextAssembler:
                 delta.reasoning = body
             else:
                 opened = self._think_start if self._prev != "reasoning" else ""
-                opened = self._take_lead() or opened
+                if head or body:
+                    # The prompt's opener goes out with text, not with a
+                    # token held as the possible start of a call.
+                    opened = self._take_lead() or opened
                 delta.content = head + opened + body
                 self._opener_shown |= bool(opened)
         elif current == "tool":
@@ -838,7 +868,11 @@ class TextAssembler:
                 if self._prev == "reasoning" and self._route:
                     delta.reasoning = before
                 elif not (self._prev == "label" and self._route):
-                    delta.content = before  # a routed label is no text
+                    # A routed label is no text; held text goes out behind
+                    # the opener the prompt wrote.
+                    opened = self._take_lead() if before else ""
+                    delta.content = opened + before
+                    self._opener_shown |= bool(opened)
                 # A block the prompt opened and the call ends at once was
                 # never shown: its opener does not come out later.
                 self._lead = ""
@@ -877,7 +911,9 @@ class TextAssembler:
                     head = ""
                 else:
                     # A block the prompt opened may close on the first token.
-                    head = head + self._take_lead() + self._think_end
+                    head = (
+                        self._flush_label() + self._take_lead() + head + self._think_end
+                    )
                 self._opener_shown = False
             elif self._raw and markers:
                 # The raw endpoint: a structural marker (the frame's, a
@@ -907,6 +943,17 @@ class TextAssembler:
         else:
             own = parts if parts is not None else [(current, clean)]
             held = own_text = any(self._shown(st, tx) for st, tx in own)
+        mid_label = self._prev == "label"
+        # Entering a label with no text before its opener, the held tokens
+        # spelled the opener: they go where the label goes.
+        opener_held = not mid_label and not before
+        if hold is False:
+            # The label turned out a call: none of its text is content.
+            own_text = False
+            held = held and not mid_label and not opener_held
+        if isinstance(hold, bool):
+            self._release_label(hold, unit)
+        booked = len(self.pending_events)
         if unit.parts is None:
             self._book(
                 event,
@@ -916,6 +963,30 @@ class TextAssembler:
                 released=bool(clean),
                 own=False if event.finish_reason == "stop" else None,
             )
+            if hold == "defer":
+                # Mid-label every token booked here is the label's; entering
+                # it, the tokens before the opener are the old state's.
+                first = (
+                    booked if mid_label or opener_held else len(self.pending_events) - 1
+                )
+                first = max(first, booked)
+                self._label_events += self.pending_events[first:]
+                del self.pending_events[first:]
+        elif hold == "defer":
+            mine = unit.parts if mid_label else [p for p in unit.parts if p.stand_in]
+            self._settle(
+                _Unit(
+                    unit.segment,
+                    [p for p in unit.parts if all(p is not m for m in mine)],
+                ),
+                held,
+                own_text,
+            )
+            # Each part with the verdict `_settle` would give it.
+            self._label_parts += [
+                (p, own_text if p.stand_in and p.out == len(p.text) else held)
+                for p in mine
+            ]
         else:
             self._settle(unit, held, own_text)
         self._prev = current
@@ -1157,6 +1228,27 @@ class TextAssembler:
 
     def _tail_len(self) -> int:
         return max((len(w) for w in self._stop_words), default=0)
+
+    def _release_label(self, shown: bool, unit: _Unit | None = None) -> None:
+        """The held label's tokens into `pending_events`, in order, with
+        whether its text went to the content; a part the unit itself books
+        once it is out is left to it."""
+        for e, verdict in self._label_events:
+            self.pending_events.append((e, verdict and shown))
+        self._label_events = []
+        later = unit.parts if unit is not None and unit.parts else []
+        for part, verdict in self._label_parts:
+            part.shown |= verdict and shown
+            if part.out == len(part.text) and all(part is not p for p in later):
+                self._book_part(part)
+        self._label_parts = []
+
+    def _flush_label(self) -> str:
+        """The held label as text, when the stream ends before its end."""
+        out, self._label_out = self._label_out, ""
+        if out or self._label_events or self._label_parts:
+            self._release_label(True)
+        return out
 
     def _take_lead(self) -> str:
         lead, self._lead = self._lead, ""
