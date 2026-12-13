@@ -636,6 +636,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   missing from its history. A stored history that ends at or before the
   start of the window is now dropped, and the head starts from the
   window as a fresh head does.
+- When a stop string ended the output and only its text matched (not the
+  token ids), the last token and the tokens held back for the stop string
+  were missing from the log probabilities: from `/v1/completions`, and
+  from `logprobs.content` where part of a token's text came before the
+  stop string. All of them are there now.
 - After a failed start under `--exact-verify kernels`, the exact
   projection classes stayed on the model the engine was given. The engine
   now takes them off again.
