@@ -23,19 +23,15 @@ to the rounding of kernels that run at a different width (on Metal the
 quantized matmul from two rows on, the multi-query attention; the warm-up
 width check in /health says whether this machine rounds the same). The two
 exact modes close that gap: `positions` runs one forward per token and is
-exact by construction, `kernels` runs the block through per-row kernels and
-keeps them only where its own check finds them bit-equal (exact.py). On a
-family whose block forward is farther from single steps than a rounding
-(`INEXACT_BLOCK`) the server leaves `auto` and `kernels` without
-speculative decoding; a block runs there only under `off`.
+exact by construction, `kernels` runs the block through per-row kernels
+(exact.py) and refuses a model whose attention they do not reach.
 
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
 regulator measures the plain step and the cycle per batch width and parks a
 width that loses. `positions` verifies one row at a time: a batch decodes
-plainly under it. `kernels` cycles a batch only at two rows, where its
-warm-up check held; a wider batch decodes plainly. Under either no block runs
-wider than the warm-up checked. Logits processors run per row and verify
+plainly under it. No block runs wider than `max_width`. Logits
+processors run per row and verify
 position over the context that position would have seen in a plain step; a
 thinking budget only while its state cannot change within the cycle
 (`ThinkingBudget.stable_for`) - such a row gets no drafts and commits its one
@@ -58,7 +54,7 @@ from mlx_beam._vendor.mlx_lm.generate import (
 )
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
-from mlx_beam.engine.exact import exact_forward
+from mlx_beam.engine.exact import exact_forward, kernels_gap
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
 from mlx_beam.engine.regulator import Regulator
@@ -66,23 +62,6 @@ from mlx_beam.engine.regulator import Regulator
 
 class RollbackUnsupported(RuntimeError):
     """A cache layer the verify path cannot take back."""
-
-
-# Packages, by the loader's mapping, whose block forward is farther from single
-# steps than a rounding: on Qwen4-35B-A3B oQ4e a block of two tokens gave logits
-# 1.05 apart, another argmax (2026-12-06, M4 Pro 64 GB).
-INEXACT_BLOCK = ("qwen4_exp",)
-INEXACT_BLOCK_WHY = (
-    "this family's forward over a verify block is not lossless up to "
-    "rounding; --exact-verify positions verifies one position per forward, "
-    "--exact-verify off forces the block verify"
-)
-
-
-def inexact_block(model) -> bool:
-    """Whether the model's trunk comes from a package in `INEXACT_BLOCK`."""
-    parts = type(text_model(model).inner).__module__.split(".")
-    return len(parts) > 1 and parts[-2] in INEXACT_BLOCK
 
 
 class Speculator:
@@ -112,15 +91,17 @@ class Speculator:
         self.coupling = coupling
         # "block": one forward over the k+1 tokens (the fast path);
         # "kernels": the same block through the exact projections and
-        # per-query attention (mlx_beam.engine.exact), checked at warm-up
-        # against single forwards and dropped to "block" when not bit-equal;
+        # per-query attention (mlx_beam.engine.exact);
         # "positions": one forward per token, stopping at the first
         # rejected draft - exact by construction, plain decoding's cost, the
         # reference the other two are measured against.
         self.mode = "block"
-        # The warm-up's width check: the block forward against single
-        # forwards from the same state, logits compared bit for bit;
-        # `rows` holds it per row count (1, and 2 where a batch can form).
+        # The setting the mode came from: `auto` picks the block verify.
+        self.exact_verify = "off"
+        # The warm-up's width check of the block verify: the block forward
+        # against single forwards from the same state, logits compared bit
+        # for bit; `rows` holds it per row count (1, and 2 where a batch can
+        # form). Under `kernels` only the path, nothing measured.
         self.exact: dict | None = None
         self.cycles = 0
         self.plain_steps = 0
@@ -204,14 +185,6 @@ class Speculator:
             return None
         if self.mode == "positions":
             return "exact-verify positions verifies one row at a time"
-        if self.mode == "kernels":
-            # A check at two rows is no evidence for three: the exact path
-            # runs at the shape of the batch.
-            checked = ((self.exact or {}).get("rows") or {}).get(rows)
-            if checked is None:
-                return f"the exact kernels were not checked at {rows} rows"
-            if not checked["block_equals_positions"]:
-                return f"the exact kernels are not bit-equal at {rows} rows on this machine"
         return None
 
     def _width(self, width: int) -> dict:
@@ -252,6 +225,7 @@ class Speculator:
             # None without a head.
             "max_depth": self.max_width,
             "cap": reg["cap"],
+            "exact_verify": self.exact_verify,
             "mode": self.mode,
             "exact": self.exact,
             "cycles": self.cycles,
@@ -545,13 +519,11 @@ def width_check(
     is the evidence /health carries for the block verify, and what the
     kernel path (`exact=True`) is held to. Fresh caches under the policy,
     the warm-up prompt prefilled, then the last `width` tokens of it again
-    as the probe. With `rows` above one the block is (rows, width), held to
-    `width` steps of (rows, 1) - the plain step of that batch - on both
-    ways a batch comes to its caches (`probe_caches`); the result holds one
+    as the probe. The block is (rows, width), held to `width` steps of
+    (rows, 1) - the plain step of that batch - on both ways a batch comes
+    to its caches (`probe_caches`), one row included; the result holds one
     comparison per way and their conjunction."""
     import copy
-
-    from mlx_beam.engine.kv import make_request_cache
 
     probe = (prompt * width)[-width:]
 
@@ -570,10 +542,6 @@ def width_check(
         return _compare(block, singles)
 
     out = {"width": width, "path": "kernels" if exact else "block"}
-    if rows == 1:
-        cache_block = make_request_cache(model, policy)
-        mx.eval(model(mx.array([prompt]), cache=cache_block))
-        return {**out, **compare(cache_block, 1)}
     ways = {
         way: compare(probe_caches(model, policy, prompt, rows, way), rows)
         for way in ("packed", "masked")
@@ -609,9 +577,11 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def __init__(self, model, *args, **kwargs):
         self._inner, self._lm_head, _ = trunk(model)
-        # Read here, not from the speculator: one set up outside the engine
-        # meets the family's check too (`_cycle`).
-        self._inexact_block = inexact_block(model)
+        # A batch bound outside the engine meets the start's check too.
+        if self.speculator is not None and self.speculator.mode == "kernels":
+            gap = kernels_gap(text_model(model).args)
+            if gap is not None:
+                raise RuntimeError(f"--exact-verify kernels: {gap}")
         # The post-norm hidden state of every row at the position that
         # produced `_next_tokens`; what the proposer drafts from.
         self._hidden_slot: mx.array | None = None
@@ -901,10 +871,6 @@ class SpeculativeGenerationBatch(GenerationBatch):
         when nobody drafted - then no proposer saw its row's pair, and a
         plain step delivers it."""
         spec = self.speculator
-        if spec.mode == "kernels" and self._inexact_block:
-            raise RuntimeError(
-                f"no verify block under --exact-verify kernels: {INEXACT_BLOCK_WHY}"
-            )
         uids = self.uids
         rows = range(len(uids))
         y = self._next_tokens  # (B,), sampled, not yet in the caches
@@ -1011,7 +977,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def _cleared(self, uid: int, drafts: list[int], cleared: int) -> list[int]:
         """A row's drafts as far as they may run: under an exact mode no
-        wider than the warm-up checked (the block verify takes them whole),
+        wider than `max_width` (the block verify takes them whole),
         and past the `cleared` drafts the row was asked for only while its
         processors hold still - never cut below them, the proposer has taken
         the row's token."""

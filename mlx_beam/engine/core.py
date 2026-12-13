@@ -56,7 +56,6 @@ from mlx_beam.engine.request import (
 )
 from mlx_beam.engine.sampling import SamplerPool, SeededSampler, is_greedy, top_logprobs
 from mlx_beam.engine.speculative import (
-    RollbackUnsupported,
     SpeculativeGenerationBatch,
     Speculator,
     rollback_check,
@@ -202,7 +201,6 @@ class Engine:
         proposer: Any = None,
         max_draft_tokens: int = 3,
         exact_verify: str = "off",
-        speculative_off: str | None = None,
         prompt_cache_dir: str | None = None,
         prompt_cache_save_seconds: float = 8.0,
         prompt_cache_disk_bytes: int = 100 * 1024**3,
@@ -235,11 +233,9 @@ class Engine:
         takes = self.image_capabilities["position_ids"]
         self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
-        # Why speculative decoding was asked for and is off (the server's
-        # `--exact-verify auto` on a family it leaves plain); /health says it.
-        if speculative_off and proposer is not None:
-            raise ValueError("speculative_off says why no proposer runs; pass none")
-        self.speculative_off = speculative_off
+        # What the exact kernels swapped (/health); set when the worker puts
+        # them in under `kernels`.
+        self._exact_installed: dict | None = None
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
@@ -249,19 +245,19 @@ class Engine:
             self.speculator = Speculator(
                 proposer, max_draft_tokens, self._may_speculate, self._spec_coupling.get
             )
-            if exact_verify not in ("off", "positions", "kernels"):
+            if exact_verify not in ("auto", "off", "kernels", "positions"):
                 raise ValueError(
-                    f"exact_verify must be off, positions or kernels, got {exact_verify!r}"
+                    "exact_verify must be auto, off, kernels or positions, "
+                    f"got {exact_verify!r}"
                 )
+            # "auto" and "off": the block verify, whose width check /health
+            # reports; "kernels": the block through the exact projections;
             # "positions": the reference mode, one forward per token (plain
-            # decoding's cost, exact by construction); "kernels": the block
-            # through the exact projections, kept only if the warm-up check
-            # finds it bit-equal; "off": the block verify, whose width check
-            # /health reports either way. A library caller on a family in
-            # INEXACT_BLOCK gets the block verify unless it names the verify.
-            self.speculator.mode = "block" if exact_verify == "off" else exact_verify
-            if exact_verify == "kernels":
-                self._exact_installed = exact.install(model)
+            # decoding's cost, exact by construction).
+            self.speculator.exact_verify = exact_verify
+            self.speculator.mode = (
+                exact_verify if exact_verify in ("kernels", "positions") else "block"
+            )
         # The prefill valve: the next call's peak estimated from the calls
         # before, held under min(recommended working set, held + free).
         self.prefill_valve = PrefillValve()
@@ -712,16 +708,9 @@ class Engine:
                 "persistent": self._persist_health(),
             },
             "sampling": self._samplers.describe(),
-            # None: no proposer asked for; a reason: asked for and off. Either
-            # way every row decodes plainly.
+            # None: no proposer asked for, every row decodes plainly.
             "speculative": (
-                self._speculative_health()
-                if self.speculator is not None
-                else (
-                    {"active": False, "reason": self.speculative_off}
-                    if self.speculative_off
-                    else None
-                )
+                self._speculative_health() if self.speculator is not None else None
             ),
             # None: every weight is in memory.
             "streamed": (
@@ -909,6 +898,9 @@ class Engine:
         except BaseException as e:  # noqa: BLE001 - the death itself is the finding
             self._error = e
             traceback.print_exc()
+            if self._exact_installed is not None and not self._ready.is_set():
+                # A failed start hands the caller's model back as it came.
+                exact.uninstall(self.model)
             self._fail_everything(e)
         else:
             self._fail_everything(RuntimeError("engine stopped"))
@@ -1343,45 +1335,14 @@ class Engine:
                     f"the speculative warm-up ran no {', '.join(idle)} draft"
                 )
             probe = (list(self.warmup_tokens), spec.max_width + 1)
-            spec.exact = width_check(self.model, self.kv_policy, *probe)
             spec.checked_width = spec.max_width
-            one_row = dict(spec.exact)
-            outside = spec.mode == "kernels" and exact.outside_the_switch(self.model)
-            if outside:
-                # The probe below is too short to take a sparse path.
-                spec.exact.update(
-                    installed=self._exact_installed, fallback="block", reason=outside
-                )
-                spec.mode = "block"
-                exact.uninstall(self.model)
-            elif spec.mode == "kernels":
-                # Every width a cycle can run (2 .. widest + 1): the kernels
-                # are chosen by width, one that is exact at the widest may
-                # not be at a shallower depth.
-                kernels = width_check(self.model, self.kv_policy, *probe, exact=True)
-                kernels["installed"] = self._exact_installed
-                widths = {}
-                for width in range(2, spec.max_width + 2):
-                    r = width_check(
-                        self.model, self.kv_policy, probe[0], width, exact=True
-                    )
-                    widths[width] = r["block_equals_positions"]
-                kernels["widths"] = widths
-                if all(widths.values()):
-                    spec.exact = kernels
-                else:
-                    # Not bit-equal here: the block verify it is, and health
-                    # says why the kernels are not in use.
-                    kernels["fallback"] = "block"
-                    kernels["reason"] = (
-                        "the exact kernels are not bit-equal on this machine"
-                    )
-                    spec.exact = kernels
-                    spec.mode = "block"
-                    exact.uninstall(self.model)
             if spec.mode == "kernels":
-                one_row = {k: v for k, v in spec.exact.items() if k != "installed"}
-            spec.exact["rows"] = {1: one_row}
+                # Nothing of the kernels is measured here; the tests hold
+                # them to plain decoding.
+                spec.exact = {"path": "kernels", "installed": self._exact_installed}
+            else:
+                spec.exact = width_check(self.model, self.kv_policy, *probe)
+                spec.exact["rows"] = {1: dict(spec.exact)}
             if spec.mode != "positions":
                 # The warm-up's copies all hold: a rejected draft is taken
                 # back here under the mode that serves, whatever was drafted.
@@ -1390,13 +1351,18 @@ class Engine:
                 )
             if gen.completion_batch_size >= 2:
                 self._warmup_two_rows(gen, probe)
-            else:
+            elif spec.mode != "kernels":
                 self._exact_reason(
                     "the batch holds one row (decode and prompt concurrency are 1)"
                 )
             # The warm-up's measurements are cold (first shapes, a prompt of
             # a few tokens): the regulator starts over from its priors.
             spec.regulator.reset()
+            logger.info(
+                "speculative: exact_verify %s runs the %s verify",
+                spec.exact_verify,
+                spec.mode,
+            )
         self._last_step = time.monotonic()
 
     def _warmup_cycle(self, gen: BatchGenerator, copies: bool) -> None:
@@ -1437,38 +1403,34 @@ class Engine:
                 "drafted nothing"
             )
 
+    def _install_kernels(self) -> None:
+        """The exact kernels in place of the model's quantized projections,
+        for a model they cover; before anything runs on it."""
+        gap = exact.kernels_gap(text_model(self.model).args)
+        if gap is not None:
+            raise RuntimeError(f"the exact kernels do not cover this model: {gap}")
+        self._exact_installed = exact.install(self.model)
+
     def _exact_reason(self, reason: str) -> None:
         report = self.speculator.exact
         report["reason"] = "; ".join(filter(None, [report.get("reason"), reason]))
 
     def _warmup_two_rows(self, gen: BatchGenerator, probe: tuple) -> None:
-        """The width check and one verify cycle at two rows: /health carries
-        the evidence for a batch, the `kernels` mode learns whether it may
-        run in one, and the first measured cycle of a batch does not pay
-        for the block's first shapes."""
+        """The width check of the block verify and one verify cycle at two
+        rows: /health carries the evidence for a batch, and the first
+        measured cycle of a batch does not pay for the block's first
+        shapes."""
         spec = self.speculator
         kernels = spec.mode == "kernels"
-        two = width_check(self.model, self.kv_policy, *probe, exact=kernels, rows=2)
-        if kernels:
-            widths = {
-                width: width_check(
-                    self.model, self.kv_policy, probe[0], width, exact=True, rows=2
-                )["block_equals_positions"]
-                for width in range(2, spec.max_width + 2)
-            }
-            two["widths"] = widths
-            two["block_equals_positions"] = all(widths.values())
-        spec.exact["rows"][2] = two
+        if not kernels:
+            spec.exact["rows"][2] = width_check(
+                self.model, self.kv_policy, *probe, rows=2
+            )
         held_back = spec.held_back(2)
         if held_back is not None:
             self._exact_reason(f"{held_back}; a batch decodes plainly")
             return
         rollback_check(self.model, self.kv_policy, *probe, exact=kernels, rows=2)
-        if kernels and gen.completion_batch_size > 2:
-            self._exact_reason(
-                "the exact kernels were checked at 1 and 2 rows; a batch of 3 "
-                "rows or more decodes plainly"
-            )
         # Both rows prefill in one call, whatever the prompt concurrency, so
         # they meet at the first step.
         prefill_batch_size = gen.prefill_batch_size
@@ -1510,6 +1472,8 @@ class Engine:
             if self.speculator is not None or self.image_capabilities["position_ids"]
             else None
         )
+        if self.speculator is not None and self.speculator.mode == "kernels":
+            self._install_kernels()
         gen = BatchGenerator(
             self.model,
             stop_tokens=[],
@@ -1523,15 +1487,7 @@ class Engine:
         lock_fd = None
         clean = False
         try:
-            try:
-                self._warmup(gen)
-            except RollbackUnsupported as e:
-                # Only a block verify takes drafts back; such a model serves
-                # under `positions`.
-                raise RollbackUnsupported(
-                    f"{e}; the positions verify (--exact-verify positions) "
-                    "takes nothing back"
-                ) from None
+            self._warmup(gen)
             if self._persist is not None:
                 lock_fd = self._lock_namespace()
             self._ready.set()

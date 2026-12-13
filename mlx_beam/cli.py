@@ -286,30 +286,21 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     spec.add_argument(
         "--exact-verify",
-        choices=("auto", "off", "kernels", "positions"),
+        choices=("auto", "off", "kernels"),
         default="auto",
-        help="how the verify runs: 'auto' speculates only where the verify is "
-        "exact or lossless up to rounding - the block verify, unless the "
-        "checkpoint's configuration shows a model whose block forward is not; "
-        "otherwise it starts without speculation, and the log and "
-        "/health.speculative name the reason and the ways out (a model whose "
-        "recurrent layers the warm-up finds cannot take a verify block back is "
-        "refused at start, as under 'off', and the refusal names "
-        "'positions'); 'off' forces the block verify, a cycle's drafts in one "
-        "forward (the fast path); /health.speculative.exact reports the "
-        "warm-up's measurement; its block_equals_positions is false where the "
-        "block forward differs from one-token forwards; "
-        "'kernels' runs that forward through projections and attention that "
-        "keep single-row arithmetic for a block (vendored from mlx-vlm) and "
-        "keeps them only if the warm-up finds them bit-equal and the model has "
-        "no sparse attention path they do not reach, else falls back to what "
-        "'auto' does and says so - where 'auto' starts without speculative "
-        "decoding, it does so at once (in a batch they run only at a number "
-        "of rows the warm-up checked, where the check also held; a wider "
-        "batch, or one where it failed, decodes plainly); 'positions' feeds "
-        "one token per forward and stops at the first rejected draft - exact "
-        "by construction at plain decoding's cost, the reference for the other "
-        "two, one row at a time (a batch decodes plainly)",
+        help="how the verify runs: 'auto' picks the block verify for every "
+        "model, and the log and /health.speculative name the setting and the "
+        "verify it picked; 'off' forces the block verify, a cycle's drafts in "
+        "one forward (the fast path); /health.speculative.exact reports the "
+        "warm-up's measurement of it; its block_equals_positions is false "
+        "where the block forward differs from one-token forwards; 'kernels' "
+        "runs that forward through projections and attention that keep "
+        "single-row arithmetic for a block (vendored from mlx-vlm), in every "
+        "batch, with no check at start; a model whose attention takes a "
+        "sparse path these kernels do not reach is refused at start. On "
+        "Metal the kernels do not always compute bit-equal to one-token "
+        "forwards. Under each mode a model whose recurrent layers cannot take "
+        "a verify block back is refused at start",
     )
     spec.add_argument(
         "--max-draft-tokens",
@@ -882,22 +873,16 @@ def proposer_from_args(args, model, model_path: Path, log):
         bundled_head_files,
         load_bundled_head,
     )
-    from mlx_beam.engine.speculative import inexact_block
 
     check_speculative_flags(args)
     head = None
     if not args.draft_model:
         try:
             files, _ = bundled_head_files(model_path, verify=False)
-            # Under `auto` such a family starts without speculative decoding.
-            verify = (
-                " with --exact-verify positions or off" if inexact_block(model) else ""
-            )
             log.info(
-                "%s bundles a draft head (%s); pass --draft-model bundled%s to use it",
+                "%s bundles a draft head (%s); pass --draft-model bundled to use it",
                 args.model,
                 ", ".join(str(f.relative_to(model_path)) for f in files),
-                verify,
             )
         except (OSError, ValueError):
             pass
@@ -929,35 +914,36 @@ def check_speculative_flags(args) -> None:
     # width check prefills the warm-up's min_match + 1 tokens (placeholder).
     if not 2 <= args.min_lookup_match <= 16:
         raise StartupError("--min-lookup-match must be from 2 to 16")
-    # The kernels warm-up checks every width up to the cap + 1, about
-    # 1.5 (cap + 3)(cap + 4) forwards: 570 at 16, 1 890 at 32 (placeholder).
+    # Placeholder: its one reason, the kernels' warm-up check of every
+    # width, is gone; a run with the lookup measures whether a bound is needed.
     if args.max_lookup_tokens > 32:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
-def check_verify_family(config_dir: Path, args) -> str | None:
-    """Why the server starts without speculative decoding, or None: a
-    proposer asked for on a family whose verify block is not lossless up to
-    rounding (`INEXACT_BLOCK`, by the loader's mapping: qwen4_moe too), under
-    `--exact-verify auto` or `kernels`. Reads config.json alone, before the
-    load."""
+def check_kernels_coverage(config_dir: Path, args) -> None:
+    """Under `--exact-verify kernels` with a proposer, stop the start before
+    the load when the kernels do not cover the model: config.json read
+    through the loader's own configuration class, its defaults for the
+    values the file leaves out."""
     proposing = getattr(args, "lookup", False) or args.draft_model
-    if not proposing or args.exact_verify not in ("auto", "kernels"):
-        return None
-    from mlx_beam._vendor.mlx_lm.utils import model_package
-    from mlx_beam.engine.speculative import INEXACT_BLOCK, INEXACT_BLOCK_WHY
+    if not proposing or args.exact_verify != "kernels":
+        return
+    from mlx_beam._vendor.mlx_lm.utils import _get_classes, load_config
+    from mlx_beam.engine.exact import kernels_gap
 
     try:
-        config = json.loads((config_dir / "config.json").read_text())
-        package = model_package(config)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
-    if package not in INEXACT_BLOCK:
-        return None
-    return (
-        f"{config['model_type']}: speculative decoding is off under "
-        f"--exact-verify {args.exact_verify}, {INEXACT_BLOCK_WHY}"
-    )
+        config = load_config(config_dir)
+        _, args_class = _get_classes(config)
+        gap = kernels_gap(args_class.from_dict(config))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise StartupError(
+            f"--exact-verify kernels: cannot read {config_dir / 'config.json'} "
+            f"for the coverage of the exact kernels: {e!r}"
+        ) from e
+    if gap is not None:
+        raise StartupError(
+            f"--exact-verify kernels cannot serve {config['model_type']}: {gap}"
+        )
 
 
 def default_flags(args) -> dict:
@@ -1055,7 +1041,7 @@ def serve(args) -> int:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
         renderer.check_flags(config_folder, template, args.chat_template_args)
-        plain = check_verify_family(config_folder, args)
+        check_kernels_coverage(config_folder, args)
         if args.stream_ngram_table:
             from mlx_beam.qwen4 import ngram
 
@@ -1069,8 +1055,6 @@ def serve(args) -> int:
         return 3
     if rendering.note:
         log.info("template: %s", rendering.note)
-    if plain:
-        log.warning("%s", plain)
     trust_remote_code = args.trust_remote_code
     if rendering.name == renderer.QWEN4 and trust_remote_code:
         # The family's format and model are the engine's own code.
@@ -1140,8 +1124,7 @@ def serve(args) -> int:
         log.error("package manifest: %s", e)
         return 3
     try:
-        # The engine refuses a proposer beside the reason it starts without one.
-        proposer = None if plain else proposer_from_args(args, model, model_path, log)
+        proposer = proposer_from_args(args, model, model_path, log)
     except (OSError, KeyError, ValueError) as e:
         log.error("--draft-model %s: %s", args.draft_model, e)
         return 3
@@ -1188,9 +1171,7 @@ def serve(args) -> int:
         max_prompt_tokens=args.max_prompt_tokens,
         max_queued=args.max_queued,
         proposer=proposer,
-        # `auto` on every other family is the block verify.
-        exact_verify="off" if args.exact_verify == "auto" else args.exact_verify,
-        speculative_off=plain,
+        exact_verify=args.exact_verify,
         max_draft_tokens=args.max_draft_tokens,
         prompt_cache_dir=args.prompt_cache_dir or None,
         prompt_cache_save_seconds=args.prompt_cache_save_seconds,
