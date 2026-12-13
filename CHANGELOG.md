@@ -616,6 +616,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- When a prompt brought 8192 new tokens or more after a prefix-cache
+  hit, the draft head resumed the stored history and then took only the
+  last 8192 positions of the prompt: the positions between the two were
+  missing from its history. A stored history that ends at or before the
+  start of the window is now dropped, and the head starts from the
+  window as a fresh head does.
 
 ## [0.1.0a12] - 2026-11-05
 

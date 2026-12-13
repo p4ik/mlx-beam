@@ -2032,13 +2032,14 @@ def test_history_window_and_queue_cap(tmp_path, monkeypatch):
         assert not proposer._pending
 
 
-def test_a_restored_history_that_ends_before_the_window_is_dropped(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("new", [4, 6], ids=["at the window", "before the window"])
+def test_a_restored_history_that_ends_at_or_before_the_window_is_dropped(
+    tmp_path, monkeypatch, new
 ):
-    """A prompt that brings more new tokens than the window after a prefix
+    """A prompt that brings the window or more new tokens after a prefix
     hit: the head holds what a fresh head primed over the window holds, not
-    the old pairs right before the new ones. A history that ends inside the
-    window is resumed."""
+    the old pairs before it. A history that ends inside the window is
+    resumed."""
     from mlx_beam.engine import proposer as proposer_mod
 
     monkeypatch.setattr(proposer_mod, "HEAD_HISTORY", 4)
@@ -2056,7 +2057,7 @@ def test_a_restored_history_that_ends_before_the_window_is_dropped(
 
     with engine:
         out, _, _, _ = turn(first)
-        far = first + out + [2, 8, 6, 4, 10, 12]
+        far = first + out + [2, 8, 6, 4, 10, 12][:new]
         out, cached, restored, pairs = turn(far)
         assert cached == len(first) + 3 and restored == 0
         # The window's pairs and the steps' pairs, the last one open.
@@ -2109,7 +2110,7 @@ def test_a_restored_history_past_the_window_keeps_its_relative_positions(
     mx.eval(prop._feed(0, h, ids)[0])
     snapshot = prop.snapshot(0)
     assert snapshot[0].shape[2] == 8
-    prop.begin(1, 9, snapshot)
+    prop.begin(1, 9, snapshot, covered=9)
     assert prop._cache[1][0].offset == 4
     # A one-layer head's rows depend on each pair alone: a head fed the
     # last four pairs from scratch is the reference.

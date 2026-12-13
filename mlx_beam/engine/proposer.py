@@ -859,8 +859,7 @@ class BundledHeadProposer:
     def begin(self, uid, prompt_len, snapshot, tokens=None, covered=0):
         self.drop(uid)
         self._prompt_len[uid] = prompt_len
-        # A history that ends at or before the window would sit right before
-        # the window's pairs, with the positions between them left out.
+        # A history that ends at or before the window's start lies outside it.
         if snapshot is not None and covered > prompt_len - HEAD_HISTORY:
             # (keys, values) of each KV cache of the head's layer, the tail.
             *arrays, tail = snapshot
