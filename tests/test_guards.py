@@ -2,6 +2,8 @@
 
 import ast
 import importlib.util
+import json
+import os
 import re
 import subprocess
 import sys
@@ -287,6 +289,51 @@ def test_an_edited_pull_request_text_runs_the_text_check_alone():
 def test_no_workflow_hands_the_pull_request_text_to_a_step():
     # The runner writes the env of a step to the log, and an expression in a
     # command runs the text as shell code.
-    text = re.compile(r"github\.event\.pull_request\W+(title|body)\b")
+    text = re.compile(r"github\.event\W+pull_request\W+(title|body)\b")
     for path in _workflow_paths():
         assert not text.search(path.read_text("utf-8")), path.name
+
+
+def _run_the_pr_text_step(tmp_path, pull_request):
+    """The pr-text step on a fake event, as for a pull request of this repository."""
+    workflow = yaml.safe_load((WORKFLOWS / "pr-text.yml").read_text("utf-8"))
+    [step] = [s for s in workflow["jobs"]["pr-text"]["steps"] if "run" in s]
+    # The runner fills in the expressions before the shell starts.
+    values = {
+        "github.event.pull_request.head.repo.full_name": "owner/repo",
+        "github.repository": "owner/repo",
+        "github.actor": "someone",
+    }
+    script = re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"])
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": pull_request}), "utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GITHUB_EVENT_PATH": str(event),
+        "RUNNER_TEMP": str(tmp_path),
+        "LEAK_PATTERNS": "forbidden",
+    }
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=TOOLS.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "pull_request, code",
+    [
+        ({"title": "a forbidden title", "body": None}, 1),
+        ({"title": "fix", "body": "line\r\nForbidden\r\n"}, 1),
+        ({"title": "fix", "body": None}, 0),
+    ],
+)
+def test_the_text_check_reads_title_and_body_from_the_event(
+    tmp_path, pull_request, code
+):
+    r = _run_the_pr_text_step(tmp_path, pull_request)
+    assert r.returncode == code, r.stderr
+    assert "forbidden" not in (r.stdout + r.stderr).lower()
