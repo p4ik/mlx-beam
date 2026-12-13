@@ -18,7 +18,7 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor.mlx_lm.models import qwen3_next
-from mlx_beam._vendor.mlx_lm.models.cache import CacheList, KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import ChunkedKVCache
 from mlx_beam.engine import (
     Engine,
     EngineDead,
@@ -966,17 +966,17 @@ def test_an_unsupported_cache_class_is_skipped_at_save(tmp_path, caplog):
     with a:
         wait_loaded(a)
         run(a, SYS + U1, boundaries=[len(SYS)], system_end=len(SYS))
-        kv = KVCache()
+        kv = ChunkedKVCache(8)
         k = mx.zeros((1, 1, 4, 8))
         kv.update_and_fetch(k, k)
-        a.prefix_store.insert(a.model_key, [50, 51, 52], [CacheList(kv)])
+        a.prefix_store.insert(a.model_key, [50, 51, 52], [kv])
         assert a.health()["prompt_cache"]["entries"] == 3
     h = persistent(a)
     assert h["save_skipped_unsupported"] == 1 and h["saved_entries"] == 2
     ns = the_namespace(tmp_path)
     m = manifest(ns)
     assert sorted(e["length"] for e in m["entries"]) == [len(SYS), len(SYS + U1) + 4]
-    assert "CacheList" in caplog.text
+    assert "ChunkedKVCache" in caplog.text
 
 
 def test_the_loader_reads_only_what_the_caps_keep(tmp_path, monkeypatch):
