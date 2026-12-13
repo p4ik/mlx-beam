@@ -637,7 +637,7 @@ REFUSED = [
 )
 def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
     """A replacement the setter refuses changes nothing: the proposer before
-    it stays, and so do its regulator, widths and `begin` form."""
+    it stays, and so do its regulator, widths, capped part and `begin` form."""
     earlier = ChainedProposer(LookupProposer(3, 16), FixedDraftProposer([1, 2, 3]))
     spec = speculative.Speculator(earlier, 3, lambda uid, tokens: True)
 
@@ -650,6 +650,7 @@ def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
             spec.regulator.applies_to,
             spec.isolates,
             spec.begin_takes_tokens,
+            spec._capped,
         )
 
     before, described = derived(), spec.describe()
