@@ -334,6 +334,15 @@ def test_the_hidden_norm_is_switched_by_the_environment(tmp_path, monkeypatch):
         load_bundled_head(model, folder)
 
 
+def test_the_head_norms_each_stream_whatever_the_environment(tmp_path, monkeypatch):
+    model = trunk_model()
+    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    monkeypatch.setenv("MLX_BEAM_MTP_HIDDEN_NORM", "global")
+    head, info = load_bundled_head(model, folder)
+    assert head.pre_fc_norm_hidden.group_size == TEXT["hidden_size"]
+    assert "hidden_norm" not in info
+
+
 def rms(x, w, eps=1e-6):
     x32 = x.astype(mx.float32)
     return x32 * mx.rsqrt((x32 * x32).mean(axis=-1, keepdims=True) + eps) * w
