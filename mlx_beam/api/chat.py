@@ -429,11 +429,18 @@ def parse_chat_request(
         template_kwargs=template_kwargs,
         images=images or [],
         thinking_requested=requested_thinking(switch, level),
-        asked_switch=explicit.get("enable_thinking", aliases.get("enable_thinking")),
-        asked_effort=explicit.get("reasoning_effort", aliases.get("reasoning_effort")),
+        asked_switch=_asked(explicit, aliases, "enable_thinking"),
+        asked_effort=_asked(explicit, aliases, "reasoning_effort"),
         asked_twice=_named_twice(body, explicit, aliases),
         text_parts=parts,
     )
+
+
+def _asked(explicit: dict, aliases: dict, name: str) -> Any:
+    """The request's own value for `name`: chat_template_kwargs over the
+    name at the top, except a null there, which JSON sends for no value."""
+    value = explicit.get(name)
+    return aliases.get(name) if value is None else value
 
 
 def _named_twice(body: dict, explicit: dict, aliases: dict) -> tuple:
