@@ -1807,6 +1807,21 @@ def test_a_written_replacement_character_stays_beside_a_cut_one(tok, field, stre
         assert (got["reasoning"], got["content"], got["end"]) == ("plan�", "", "stop")
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("field", ["reasoning", "none"], ids=["split", "unsplit"])
+def test_a_stop_at_the_forced_close_drops_the_character_it_cut(tok, field, stream):
+    ids = chat_ids(tok, ["plan", CUT, THINK_END, "Yes"])
+    stop = ["</think>", "zzQ"]
+    events = engine_events(tok, ids, stop)
+    assert events[-1].token == THINK_END and events[-1].finish_reason == "stop"
+    events[-1] = TokenEvent(THINK_END, -0.1, "stop", forced=True)
+    got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
+    if field == "none":
+        assert (got["content"], got["end"]) == ("<think>plan", "stop")
+    else:
+        assert (got["reasoning"], got["content"], got["end"]) == ("plan", "", "stop")
+
+
 class _MarkerWrittenOtherwise:
     """A detokenizer whose text for the end marker's control token does
     not end in the marker."""
