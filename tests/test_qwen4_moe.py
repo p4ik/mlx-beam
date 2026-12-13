@@ -365,30 +365,30 @@ def test_the_bundled_head_is_found_and_an_incomplete_one_refused(checkpoint):
         load_bundled_head(loaded, folder)
 
 
-VERIFY = ("auto", "off", "kernels", "positions")
+VERIFY = ("auto", "off", "kernels")
 
 
 @pytest.mark.parametrize(
-    "model_type,proposing,verify,off",
+    "model_type,proposing,verify,refused",
     [
-        *[("qwen4_moe", ["--lookup"], v, v in ("auto", "kernels")) for v in VERIFY],
-        ("qwen4_exp", ["--lookup"], "auto", True),
-        ("qwen4_moe", ["--draft-model", "bundled"], "auto", True),
-        ("qwen4_moe", [], "auto", False),
-        ("qwen3_5", ["--lookup"], "auto", False),
-        ("qwen3_5", ["--lookup"], "kernels", False),
+        ("qwen4_moe", ["--lookup"], "kernels", True),
+        ("qwen4_exp", ["--lookup"], "kernels", True),
+        ("qwen4_moe", ["--draft-model", "bundled"], "kernels", True),
+        ("qwen4_moe", ["--lookup"], "auto", False),
+        ("qwen4_moe", ["--lookup"], "off", False),
+        ("qwen4_moe", [], "kernels", False),
     ],
 )
-def test_the_family_the_start_leaves_plain(
-    tmp_path, model_type, proposing, verify, off
+def test_the_kernels_coverage_is_read_before_the_load(
+    tmp_path, model_type, proposing, verify, refused
 ):
-    """Read before the load, by the loader's package (`qwen4_exp`, under
-    either model type): a proposer asked for on this family under `auto` or
-    `kernels` gets the reason the start goes on without speculative
-    decoding, with the ways to it; every other case none."""
+    """Read from config.json by the loader's classes (`qwen4_exp`, under
+    either model type), with the class's default where the file names no
+    value: a proposer asked for under `kernels` on this family's sparse
+    attention stops the start with the reason; every other case passes."""
     from types import SimpleNamespace
 
-    from mlx_beam.cli import check_verify_family
+    from mlx_beam.cli import StartupError, check_kernels_coverage
 
     (tmp_path / "config.json").write_text(json.dumps({**MOE, "model_type": model_type}))
     args = SimpleNamespace(
@@ -396,11 +396,47 @@ def test_the_family_the_start_leaves_plain(
         draft_model="bundled" if "--draft-model" in proposing else None,
         exact_verify=verify,
     )
-    reason = check_verify_family(tmp_path, args)
-    assert (reason is not None) is off
-    if off:
-        assert f"--exact-verify {verify}" in reason
-        assert "--exact-verify positions" in reason and "--exact-verify off" in reason
+    if not refused:
+        check_kernels_coverage(tmp_path, args)
+        return
+    with pytest.raises(StartupError) as stopped:
+        check_kernels_coverage(tmp_path, args)
+    reason = str(stopped.value)
+    assert model_type in reason and "sparse_attention" in reason
+    assert "positions" not in reason
+
+
+def test_a_config_the_kernels_coverage_cannot_read_stops_the_start(tmp_path):
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import StartupError, check_kernels_coverage
+
+    config = {k: v for k, v in MOE.items() if k != "model_type"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    with pytest.raises(StartupError, match="config.json"):
+        check_kernels_coverage(tmp_path, args)
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "a_family_of_its_own"])
+def test_a_checkpoint_with_its_own_class_is_left_to_the_engine(tmp_path, model_type):
+    """A checkpoint that builds its own class (`model_file`, under
+    --trust-remote-code) is not read through a vendored class before the
+    load: the engine checks the class it loads."""
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import StartupError, check_kernels_coverage
+
+    config = {**MOE, "model_type": model_type, "model_file": "model.py"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    try:
+        check_kernels_coverage(tmp_path, args)
+    except StartupError as e:
+        refused = str(e)
+    else:
+        refused = None
+    assert refused is None
 
 
 class Started(Exception):
@@ -438,58 +474,89 @@ def serve_until_started(monkeypatch, folder, model, *flags):
         return e.args[0]
 
 
-@pytest.mark.parametrize("verify", VERIFY)
-def test_auto_starts_this_family_without_speculation(
+@pytest.mark.parametrize("verify", ["auto", "off"])
+def test_this_family_speculates_with_the_block_verify(
     checkpoint, verify, monkeypatch, caplog
 ):
-    """`--lookup` on this family: under `auto`, the default, and under
-    `kernels` the server starts without speculative decoding, says why in
-    the log and in /health with the ways out - `--draft-model bundled` too;
-    `off` serves the block verify, `positions` one position per forward."""
-    from mlx_beam.api.metrics import render
+    """No family is left plain: under `auto`, the default, and under `off`
+    the server speculates on this family with the block verify; /health and
+    the log name the setting and the verify it chose."""
+    import logging
 
     folder, _ = checkpoint
     loaded, _ = utils.load_model(folder)
     flags = ["--lookup"] + ([] if verify == "auto" else ["--exact-verify", verify])
-    engine = serve_until_started(monkeypatch, folder, loaded, *flags)
+    with caplog.at_level(logging.INFO):
+        engine = serve_until_started(monkeypatch, folder, loaded, *flags)
     assert isinstance(engine, Engine), engine
     try:
-        health = engine.health()
+        spec = engine.health()["speculative"]
     finally:
         engine.stop()
-    spec = health["speculative"]
-    if verify in ("positions", "off"):
-        mode = "block" if verify == "off" else verify
-        assert spec.get("active") and spec["mode"] == mode and spec["cycles"] >= 1
-        assert "speculative decoding is off" not in caplog.text
-        return
-    assert engine.speculator is None and spec == {
-        "active": False,
-        "reason": spec["reason"],
-    }
-    for named in (f"--exact-verify {verify}", "positions", "--exact-verify off"):
-        assert named in spec["reason"]
-    assert spec["reason"] in caplog.text
-    assert "mlx_beam_speculative" not in render(health, "m")
-    # The draft head alike: the start builds no proposer, so none is loaded.
-    flags = ["--draft-model", "bundled", "--exact-verify", verify]
-    engine = serve_until_started(monkeypatch, folder, loaded, *flags)
+    assert spec["active"] and spec["cycles"] >= 1
+    assert spec.get("exact_verify") == verify and spec["mode"] == "block"
+    assert f"exact_verify {verify} runs the block verify" in caplog.text
+
+
+def test_flash_next_speculates_under_auto(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps(QWEN4_EXP))
+    engine = serve_until_started(monkeypatch, tmp_path, tiny(), "--lookup")
     assert isinstance(engine, Engine), engine
     try:
-        head = engine.health()["speculative"]
+        spec = engine.health()["speculative"]
     finally:
         engine.stop()
-    assert engine.speculator is None and head.get("active") is False
+    assert spec["active"] and spec["cycles"] >= 1
+    assert spec.get("exact_verify") == "auto" and spec["mode"] == "block"
+
+
+def no_download(monkeypatch) -> list:
+    """The models the start asked to fetch; each fetch ends the start."""
+    fetched = []
+
+    def fetch(model):
+        fetched.append(model)
+        raise ValueError("this test fetches nothing")
+
+    monkeypatch.setattr(utils, "_download", fetch)
+    return fetched
+
+
+@pytest.mark.parametrize("proposing", [["--lookup"], ["--draft-model", "bundled"]])
+def test_kernels_stop_this_family_before_the_download(
+    checkpoint, proposing, monkeypatch, caplog
+):
+    """The exact kernels do not reach this family's sparse attention: the
+    start ends with exit code 3 and the reason, read from config.json alone,
+    before the weights are fetched."""
+    folder, _ = checkpoint
+    fetched = no_download(monkeypatch)
+    flags = [*proposing, "--exact-verify", "kernels"]
+    code = serve_until_started(monkeypatch, folder, None, *flags)
+    assert code == 3 and fetched == []
+    assert "sparse_attention" in caplog.text and "positions" not in caplog.text
+
+
+def test_positions_is_no_choice_of_the_server(tmp_path, monkeypatch, capsys):
+    (tmp_path / "config.json").write_text(json.dumps(MOE))
+    no_download(monkeypatch)
+    flags = ["--lookup", "--exact-verify", "positions"]
+    with pytest.raises(SystemExit) as refused:
+        serve_until_started(monkeypatch, tmp_path, None, *flags)
+    assert refused.value.code == 2
+    err = capsys.readouterr().err
+    assert "--exact-verify" in err and "invalid choice: 'positions'" in err
 
 
 @pytest.mark.parametrize("verify", VERIFY)
-def test_another_family_under_auto_is_the_block_verify(tmp_path, verify, monkeypatch):
-    """A family whose recurrent layers are taken back: `auto` is `off`, the
-    block verify; `kernels` keeps its kernels or falls back to the same,
-    and `positions` is itself."""
+def test_another_family_runs_the_verify_it_asks_for(tmp_path, verify, monkeypatch):
+    """A family whose recurrent layers are taken back: `auto` and `off` are
+    the block verify, `kernels` keeps its kernels; /health names the
+    setting beside the verify."""
+    from tests.test_engine import TINY_QWEN35_WRAPPED
     from tests.test_speculative import tiny_qwen35
 
-    (tmp_path / "config.json").write_text('{"model_type": "qwen3_5"}')
+    (tmp_path / "config.json").write_text(json.dumps(TINY_QWEN35_WRAPPED))
     flags = ["--lookup"] + ([] if verify == "auto" else ["--exact-verify", verify])
     engine = serve_until_started(monkeypatch, tmp_path, tiny_qwen35(), *flags)
     assert isinstance(engine, Engine), engine
@@ -497,13 +564,9 @@ def test_another_family_under_auto_is_the_block_verify(tmp_path, verify, monkeyp
         spec = engine.health()["speculative"]
     finally:
         engine.stop()
-    assert spec.get("active") and spec["cycles"] >= 1
-    if verify in ("auto", "off"):
-        assert spec["mode"] == "block"
-    elif verify == "kernels":
-        assert spec["mode"] == "kernels" or spec["exact"]["fallback"] == "block"
-    else:
-        assert spec["mode"] == "positions"
+    assert spec["active"] and spec["cycles"] >= 1
+    assert spec.get("exact_verify") == verify
+    assert spec["mode"] == ("kernels" if verify == "kernels" else "block")
 
 
 def test_the_lookup_serves_this_family_under_the_positions_verify(

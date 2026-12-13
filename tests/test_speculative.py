@@ -226,9 +226,9 @@ def bit_exact(spec: dict) -> bool:
     machine. Per position it does by construction; the block path only
     where the width probe found the same bytes - on the CPU always, on
     Metal not (the quantized matmul from two rows on, the multi-query
-    attention); the kernel path where its self-check held and the mode
-    stayed. Bit-equality is evidence only where it can fail: the CPU
-    cannot refute it, the Mac can."""
+    attention); the kernel path always, because the mode promises it.
+    Bit-equality is evidence only where it can fail: the CPU cannot refute
+    it, the Mac can."""
     if spec["mode"] == "positions":
         return True
     if spec["mode"] == "kernels":
@@ -813,20 +813,9 @@ def test_a_proposer_no_cycle_would_ask_is_refused_by_name(unasked):
 
 
 @pytest.mark.parametrize("mode", ["positions", "kernels"])
-def test_an_exact_mode_runs_no_block_wider_than_its_warm_up_checked(mode, monkeypatch):
+def test_an_exact_mode_runs_no_block_wider_than_its_depth(mode):
     """A proposer that hands out more than its own depth: under an exact
-    mode its drafts are cut to the widest block the warm-up checked."""
-    from mlx_beam.engine import core
-
-    real = core.width_check
-
-    def passing(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if kwargs.get("exact"):
-            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
-        return result
-
-    monkeypatch.setattr(core, "width_check", passing)
+    mode its drafts are cut to the widest block a cycle asks for."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
     n = 24
@@ -840,7 +829,7 @@ def test_an_exact_mode_runs_no_block_wider_than_its_warm_up_checked(mode, monkey
         before = engine.speculator.describe()
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
         spec = engine.speculator.describe()
-    assert spec["mode"] == mode and spec["exact"]["width"] == 4
+    assert spec["mode"] == mode and spec["max_depth"] == 3
     assert out == truth
     cycles = spec["cycles"] - before["cycles"]
     assert cycles > 0 and spec["drafted"] - before["drafted"] == 3 * cycles
@@ -1014,67 +1003,21 @@ def test_positions_mode_decodes_plainly_beside_another_row():
     assert cycles_at(after, 1) > cycles_at(spec, 1)
 
 
-@pytest.mark.parametrize("equal", [False, True])
-def test_kernels_mode_in_a_batch_needs_the_two_row_width_check(equal, monkeypatch):
-    """`kernels` promises the plain tokens: it cycles in a batch only where
-    its width check held at two rows too, and decodes a batch plainly
-    where it did not - with the reason in health."""
+def test_kernels_mode_measures_nothing_and_cycles_every_batch(monkeypatch):
+    """`kernels` runs the exact path without a check of its own at start:
+    no width check runs, /health names the mode and no measurement, and
+    batches of two and three rows cycle on the kernels with the plain
+    tokens."""
     from mlx_beam.engine import core
 
+    checked = []
     real = core.width_check
 
-    def probe(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if kwargs.get("exact"):
-            held = equal or kwargs.get("rows", 1) == 1
-            result.update(
-                block_equals_positions=held, max_abs_logit_diff=0.0 if held else 1.0
-            )
-        return result
+    def counted(*args, **kwargs):
+        checked.append(kwargs)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(core, "width_check", probe)
-    model = tiny_qwen35()
-    a, b, requests = two_rows()
-    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
-    oracle = OracleProposer(lambda call: 3)
-    # No batch of three can form: two rows are all the check has to cover.
-    engine = run_speculative(
-        model, oracle, exact_verify="kernels", decode_concurrency=2
-    )
-    with engine:
-        start = engine.speculator.describe()
-        oracle.start({a[-1]: [ta], b[-1]: [tb]})
-        sa, sb = submit_together(engine, requests)
-        oa, ob = collect(sa), collect(sb)
-        spec = engine.speculator.describe()
-    assert start["mode"] == "kernels"
-    two = (start["exact"].get("rows") or {}).get(2)
-    assert two is not None and two["block_equals_positions"] is equal
-    assert (oa, ob) == (ta, tb)
-    if equal:
-        assert cycles_at(spec, 2) > cycles_at(start, 2) >= 1
-        assert "reason" not in spec["exact"]
-    else:
-        assert cycles_at(spec, 2) == 0 and spec["by_width"][2]["plain_steps"] > 0
-        assert "at 2 rows" in spec["exact"]["reason"]
-        assert "at 2 rows" in spec["by_width"][2]["reason"]
-
-
-def test_kernels_mode_cycles_only_at_the_widths_its_check_covered(monkeypatch):
-    """The warm-up checks the kernels at one and two rows: a batch of three
-    decodes plainly under `kernels`, with the reason in health, as a batch
-    of two does where its check fails."""
-    from mlx_beam.engine import core
-
-    real = core.width_check
-
-    def passing(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if kwargs.get("exact"):
-            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
-        return result
-
-    monkeypatch.setattr(core, "width_check", passing)
+    monkeypatch.setattr(core, "width_check", counted)
     model = tiny_qwen35()
     prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
     requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
@@ -1088,11 +1031,12 @@ def test_kernels_mode_cycles_only_at_the_widths_its_check_covered(monkeypatch):
         oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
         outs = [collect(s) for s in submit_together(engine, requests)]
         spec = engine.speculator.describe()
-    assert start["mode"] == "kernels" and set(start["exact"]["rows"]) == {1, 2}
-    three = spec["by_width"][3]
-    assert three["cycles"] == 0 and three["plain_steps"] > 0
-    assert "not checked at 3 rows" in three["reason"]
-    assert "3 rows or more" in start["exact"]["reason"]
+    assert checked == []
+    assert start["mode"] == "kernels" and start.get("exact_verify") == "kernels"
+    assert start["exact"]["path"] == "kernels"
+    assert "block_equals_positions" not in start["exact"]
+    assert "reason" not in spec["exact"]
+    assert cycles_at(spec, 3) > 0 and spec["by_width"][3]["reason"] is None
     assert outs == truth
 
 
@@ -2842,42 +2786,41 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
     assert kernels["path"] == "kernels"
     # The probe reports, it does not promise: on the CPU the per-position
     # projections and per-query attention are bit-equal by construction, on
-    # Metal 0.32.2 they are not (measured 2026-09-25) and the engine falls
-    # back to the block verify with the reason in health. What must hold is
+    # Metal 0.32.2 they are not (measured 2026-09-25). What must hold is
     # that the two readings agree.
     assert isinstance(kernels["block_equals_positions"], bool)
     assert kernels["block_equals_positions"] == (kernels["max_abs_logit_diff"] == 0.0)
 
 
-def test_width_check_at_two_rows():
-    """At two rows the check holds the block to steps of two rows, on both
-    ways a batch comes to its caches: rows that were filled alone (the
-    recurrent layers run without a mask) and rows prefilled together (with
-    one)."""
+@pytest.mark.parametrize("rows", [1, 2])
+def test_width_check_at_one_and_two_rows(rows):
+    """At one row and at two the check holds the block to steps of as many
+    rows, on both ways a batch comes to its caches: rows that were filled
+    alone (the recurrent layers run without a mask) and rows prefilled
+    together (with one)."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13, 17, 19, 23, 29]
-    one = width_check(model, KVPolicy(), prompt, 4)
-    two = width_check(model, KVPolicy(), prompt, 4, rows=2)
+    checked = width_check(model, KVPolicy(), prompt, 4, rows=rows)
     from mlx_beam.engine.speculative import probe_caches
 
     fields = {"block_equals_positions", "max_abs_logit_diff", "argmax_equal"}
-    assert "rows" not in one
-    assert two["rows"] == 2 and two["width"] == 4 and two["path"] == "block"
-    ways = [two["packed"], two["masked"]]
+    assert checked.get("rows") == rows and checked["width"] == 4
+    assert checked["path"] == "block"
+    ways = [checked["packed"], checked["masked"]]
     for way in ways:
         assert set(way) == fields
         assert way["block_equals_positions"] == (way["max_abs_logit_diff"] == 0.0)
-    assert two["block_equals_positions"] == all(
+    assert checked["block_equals_positions"] == all(
         w["block_equals_positions"] for w in ways
     )
-    assert two["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
-    assert two["argmax_equal"]
+    assert checked["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
+    assert checked["argmax_equal"]
     # Linux's CPU backend runs the block bit for bit, the Mac's does not.
     if mx.default_device() == mx.cpu and sys.platform == "linux":
-        assert two["block_equals_positions"]
+        assert checked["block_equals_positions"]
 
     def recurrent(way):
-        caches = probe_caches(model, KVPolicy(), prompt, 2, way)
+        caches = probe_caches(model, KVPolicy(), prompt, rows, way)
         return [c for c in caches if isinstance(c, ArraysCache)]
 
     assert recurrent("packed") and recurrent("masked")
@@ -2921,31 +2864,11 @@ def tiny_dsa(**changed):
     return model
 
 
-def kernels_mode_after_a_passing_probe(model, monkeypatch) -> dict:
-    """The speculative health of an engine asked for `kernels` whose warm-up
-    probe finds the kernels bit-equal, as a real checkpoint can."""
-    from mlx_beam.engine import core
-
-    real = core.width_check
-
-    def passing(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if kwargs.get("exact"):
-            result.update(block_equals_positions=True, max_abs_logit_diff=0.0)
-        return result
-
-    monkeypatch.setattr(core, "width_check", passing)
-    with run_speculative(
-        model, OracleProposer(lambda call: 0), exact_verify="kernels"
-    ) as engine:
-        return engine.health()["speculative"]
-
-
-def test_kernels_are_not_granted_where_a_block_can_leave_the_switch(monkeypatch):
+def test_kernels_stop_the_start_where_a_block_can_leave_the_switch(monkeypatch):
     """Past `index_topk` cached keys a block of a DSA model attends through
     the sparse path, which never calls the function the exact switch sits
-    in. The warm-up probe has four cached tokens and cannot see that, so the
-    mode is refused by what the attention says of itself."""
+    in. A warm-up probe of four cached tokens cannot see that, so the start
+    is refused by what the model's configuration says, before the warm-up."""
     from mlx_beam._vendor.mlx_lm.models import deepseek_v32
     from mlx_beam.engine.exact import exact_forward
 
@@ -2966,29 +2889,99 @@ def test_kernels_are_not_granted_where_a_block_can_leave_the_switch(monkeypatch)
     mx.eval(model(mx.array([[9]]), cache=cache))
     assert len(calls) == TINY_DSA["num_hidden_layers"]
 
-    spec = kernels_mode_after_a_passing_probe(model, monkeypatch)
-    assert spec["mode"] == "block"
-    assert spec["exact"]["fallback"] == "block"
-    assert "sparse" in spec["exact"]["reason"]
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    try:
+        with pytest.raises(EngineDead, match="sparse_prefill") as stopped:
+            engine.start()
+    finally:
+        engine.stop()
+    assert "positions" not in str(stopped.value)
+    assert engine.speculator.cycles == 0 and engine.speculator.mode == "kernels"
 
 
-def test_the_sparse_flags_of_both_attention_kinds_are_read():
+@pytest.mark.parametrize("name", ["dsa", "dsa-dense", "qsa", "qwen35"])
+def test_the_config_and_the_loaded_model_meet_the_same_coverage(tmp_path, name):
+    """The start reads the coverage of the exact kernels from config.json,
+    the engine and a batch from the loaded model, with one function: each
+    finds the sparse path the model's attention takes, and only that."""
+    from types import SimpleNamespace
+
     from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+    from mlx_beam.cli import StartupError, check_kernels_coverage
     from mlx_beam.engine import exact
+    from mlx_beam.engine.layout import text_model
     from tests.test_layout import QWEN4_EXP
 
-    assert "sparse_prefill" in exact.outside_the_switch(tiny_dsa())
-    assert exact.outside_the_switch(tiny_dsa(sparse_prefill=False)) is None
-    assert exact.outside_the_switch(tiny_qwen35()) is None
-    qsa = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(QWEN4_EXP))
-    assert "sparse_attention" in exact.outside_the_switch(qsa)
+    config, build = {
+        "dsa": (TINY_DSA, tiny_dsa),
+        "dsa-dense": (
+            {**TINY_DSA, "sparse_prefill": False},
+            lambda: tiny_dsa(sparse_prefill=False),
+        ),
+        "qsa": (
+            QWEN4_EXP,
+            lambda: qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(QWEN4_EXP)),
+        ),
+        "qwen35": (TINY_QWEN35_WRAPPED, tiny_qwen35),
+    }[name]
+    model = build()
+    sparse = name in ("dsa", "qsa")
+    taken = {
+        flag
+        for _, module in model.named_modules()
+        for flag in ("sparse_prefill", "sparse_attention")
+        if getattr(module, flag, None) is True
+    }
+    assert bool(taken) is sparse
+    gap = exact.kernels_gap(text_model(model).args)
+    assert (gap is not None) is sparse
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    if not sparse:
+        check_kernels_coverage(tmp_path, args)
+        return
+    assert all(flag in gap for flag in taken)
+    with pytest.raises(StartupError) as refused:
+        check_kernels_coverage(tmp_path, args)
+    assert gap in str(refused.value) and "positions" not in str(refused.value)
 
 
-def test_kernels_are_granted_where_the_sparse_path_is_off(monkeypatch):
-    spec = kernels_mode_after_a_passing_probe(
-        tiny_dsa(sparse_prefill=False), monkeypatch
-    )
+def test_kernels_are_granted_where_the_sparse_path_is_off():
+    with run_speculative(
+        tiny_dsa(sparse_prefill=False),
+        OracleProposer(lambda call: 0),
+        exact_verify="kernels",
+    ) as engine:
+        spec = engine.health()["speculative"]
     assert spec["mode"] == "kernels" and "fallback" not in spec["exact"]
+
+
+def test_a_failed_start_takes_the_exact_classes_off_the_model(monkeypatch):
+    """The start fails after the exact kernels were put in: the model the
+    caller keeps has its own classes again."""
+    from mlx_beam.engine import core
+    from tests.test_model_classes import tiny
+
+    model = tiny("gpt_oss")
+    nn.quantize(model, group_size=32, bits=8)
+    mx.eval(model.parameters())
+
+    def refused(*args, **kwargs):
+        raise ValueError("a head this test refuses")
+
+    monkeypatch.setattr(core, "check_head", refused)
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    try:
+        with pytest.raises(EngineDead, match="a head this test refuses"):
+            engine.start()
+    finally:
+        engine.stop()
+    kinds = {type(m).__name__ for _, m in model.named_modules()}
+    assert "ExactQuantizedLinear" not in kinds and "QuantizedLinear" in kinds
 
 
 def test_positions_verify_stops_feeding_at_the_length_limit():

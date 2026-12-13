@@ -60,8 +60,8 @@ class Proposer(Protocol):
         the chain's head drafts as asked) drafts up to its own `depth`
         whatever `depth` it is asked, 0 included; one without it is asked
         for the cap at most. The cycle verifies a longer draft as far as
-        the row's processors hold still and, under an exact mode, the
-        warm-up checked (`free_depth`: its `depth`, else the cap), and
+        the row's processors hold still and, under an exact mode, as
+        wide as `max_width` (`free_depth`: its `depth`, else the cap), and
         tells a proposer that has `cut(uid, n)` the n that run. The
         proposer is set before the engine starts. An empty array means:
         nothing to draft, decode this step

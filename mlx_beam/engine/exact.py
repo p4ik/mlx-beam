@@ -16,11 +16,10 @@ around it, both switched on per forward with `exact_forward()`:
   `layers/attention.py`), the quantized KV path being width-dependent
   too.
 
-Whether the result is bit-equal to single forwards on this machine is not
-assumed: the engine measures it at warm-up (`speculative.width_check`) and
-falls back to the block verify when it is not, saying so in /health. It
-falls back too for a model whose attention has a sparse path the switch
-does not reach (`outside_the_switch`): the probe is too short to take it.
+The engine does not measure at start whether the result is bit-equal to
+single forwards on this machine; the tests hold the kernels to it. A model
+whose attention has a sparse path the switch does not reach is refused
+(`kernels_gap`).
 """
 
 from __future__ import annotations
@@ -115,18 +114,16 @@ def install(model) -> dict:
 SPARSE_FLAGS = ("sparse_prefill", "sparse_attention")
 
 
-def outside_the_switch(model) -> str | None:
-    """Why a block of this model can attend outside the exact switch, or
-    None. A sparse path starts at a context length the warm-up probe never
-    has, so the probe cannot stand for it."""
-    for _, module in model.named_modules():
-        for flag in SPARSE_FLAGS:
-            if getattr(module, flag, None) is True:
-                return (
-                    f"{type(module).__name__} takes a sparse attention path "
-                    f"({flag}) from a context length on, which the exact "
-                    "kernels do not reach"
-                )
+def kernels_gap(args) -> str | None:
+    """Why the exact kernels do not cover a model built from these
+    configuration args (a wrapper's text args under `.text`), or None."""
+    args = getattr(args, "text", args)
+    for flag in SPARSE_FLAGS:
+        if getattr(args, flag, None) is True:
+            return (
+                f"its attention takes a sparse path ({flag}) from a context "
+                "length on, which the exact kernels do not reach"
+            )
     return None
 
 
