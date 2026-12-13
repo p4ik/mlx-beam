@@ -9,12 +9,12 @@ downloads anything.
 
 | File | Repository | Revision | License | SHA-256 |
 |---|---|---|---|---|
-| `tiktoken.model` | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | `1818a053e7a73515b84be7661dd628c4db7e375f` | Apache-2.0 | `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315` |
-| `tokenizer_config.json` | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | `1818a053e7a73515b84be7661dd628c4db7e375f` | Apache-2.0 | `905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15` |
+| `tiktoken.model` | `Qwen/Qwen4-35B-A3B` | `c93e56b88723044caa5fb44d752795e41f7a0cc8` | Apache-2.0 | `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315` |
+| `tokenizer_config.json` | `Qwen/Qwen4-35B-A3B` | `c93e56b88723044caa5fb44d752795e41f7a0cc8` | Apache-2.0 | `905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15` |
 | `reference.json` | made for these tests, see below | | Apache-2.0, as this repository | |
 
-The repository is a conversion of `Qwen/Qwen4-35B-A3B` (Apache-2.0); the two
-vocabulary files are what the native tokenizer reads.
+The conversion `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (Apache-2.0) carries
+the same two files. They are what the native tokenizer reads.
 
 `reference.json` holds what the family's own code gives for a set of
 inputs: the chat encoder `encoding_qwen4.py` of `Qwen/Qwen4-35B-A3B`, run on
