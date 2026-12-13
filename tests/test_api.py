@@ -382,6 +382,28 @@ def test_text_level_stop_word_ends_the_stream():
     assert asm.stopped and deltas[2].empty() and deltas[2].finish_reason is None
 
 
+@pytest.mark.parametrize(
+    "stops, ids, content, shown",
+    [
+        (["w11 x", "1 w12"], [10, 11, 12], "w10 w1", [True, True, False]),
+        (["w11 w12"], [10, 11, 12], "w10 ", [True, False, False]),
+        (["12"], [10, 12], "w10 w", [True, True]),
+    ],
+    ids=["held-in-part-shown", "held-all-stop", "inside-the-last-token"],
+)
+def test_a_stop_word_only_the_text_finds_books_every_token(stops, ids, content, shown):
+    """The text match ends the answer: the tokens held for the stop word and
+    the one that completes it are booked, each as shown if its text came out
+    before the word - the completions endpoint lists all of them."""
+    tok = StubTokenizer()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == content
+    assert deltas[-1].finish_reason == "stop"
+    assert asm.pending_events == list(zip(evs, shown, strict=True))
+
+
 def test_non_finite_numbers_are_rejected():
     with pytest.raises(ApiError) as exc:
         chat.parse_chat_request(
