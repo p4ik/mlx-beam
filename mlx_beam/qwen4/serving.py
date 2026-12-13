@@ -93,6 +93,7 @@ class ServedTokenizer(Qwen4Tokenizer):
         a video or audio part raises `ValueError`."""
         conversation = list(conversation)
         _refuse_media(conversation, ("image",), "only images are served")
+        output = {k: kwargs[k] for k in _OUTPUT_ARGUMENTS if k in kwargs}
         return super().apply_chat_template(
             conversation,
             tools=tools,
@@ -101,6 +102,7 @@ class ServedTokenizer(Qwen4Tokenizer):
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=preserve_thinking,
+            **output,
         )
 
     def image_order(
