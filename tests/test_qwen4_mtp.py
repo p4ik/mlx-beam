@@ -333,6 +333,19 @@ def test_a_head_on_another_layer_s_hidden_state_is_refused(tmp_path, layer):
         load_bundled_head(model, folder)
 
 
+def test_a_head_section_that_is_not_an_object_is_refused(tmp_path):
+    model = trunk_model()
+    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    config = json.loads((folder / "config.json").read_text())
+    config["text_config"] = {**config["text_config"], "mtp": "layer 1"}
+    (folder / "config.json").write_text(json.dumps(config))
+    # A ValueError is what the start turns into a refusal with its reason.
+    with pytest.raises(Exception) as refused:
+        load_bundled_head(model, folder)
+    assert type(refused.value) is ValueError
+    assert "text_config.mtp is a str, not an object" in str(refused.value)
+
+
 def test_the_head_norms_each_stream_whatever_the_environment(tmp_path, monkeypatch):
     model = trunk_model()
     folder = head_only(tmp_path, head_checkpoint_tensors(model))
