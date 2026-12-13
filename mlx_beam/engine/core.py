@@ -1022,7 +1022,9 @@ class Engine:
                 # when it has one at the position the prefill starts, primed
                 # over the rest by the prefill. The tokens are the whole
                 # prompt, the covered prefix included.
-                self._begin(uid, list(req.tokens), carried.get(covered, {}).get(HEAD))
+                self._begin(
+                    uid, list(req.tokens), carried.get(covered, {}).get(HEAD), covered
+                )
             except Exception as e:  # noqa: BLE001 - this row's, not the worker's
                 # Admitted a moment ago: take it back before anything runs.
                 gen.remove([uid])
@@ -1278,9 +1280,11 @@ class Engine:
         if stream is not None:
             stream.put(error)
 
-    def _begin(self, uid: int, tokens: list[int], snapshot) -> None:
+    def _begin(self, uid: int, tokens: list[int], snapshot, covered: int = 0) -> None:
         spec = self.speculator
         kw = {"tokens": tokens} if spec.begin_takes_tokens else {}
+        if spec.begin_takes_covered:
+            kw["covered"] = covered
         idle = self._never_drafts(uid)
         # A history for a row that never drafts is memory and head calls spent.
         spec.proposer.begin(uid, len(tokens), None if idle else snapshot, **kw)
