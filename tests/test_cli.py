@@ -736,6 +736,38 @@ def test_a_prompt_cache_dir_with_anything_else_in_it_stops_the_start(tmp_path, f
         prepare_prompt_cache_dir(str(cache))
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="an ACL past the mode bits is macOS's"
+)
+def test_a_prompt_cache_dir_whose_acl_lets_others_in_stops_the_start(tmp_path):
+    """Under a folder whose ACL its children inherit: a new cache folder is
+    made without the inherited entries, an existing one with them stops the
+    start, mode 0700 or not."""
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+
+    def acl_entries(path):
+        listing = subprocess.run(
+            ["ls", "-led", str(path)], capture_output=True, text=True, check=True
+        )
+        return listing.stdout.splitlines()[1:]
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    inherited = (
+        "group:everyone allow list,add_file,search,add_subdirectory,"
+        "file_inherit,directory_inherit"
+    )
+    subprocess.run(["chmod", "+a", inherited, str(shared)], check=True)
+    made = prepare_prompt_cache_dir(str(shared / "new"))
+    assert acl_entries(made) == []
+    old = shared / "old"
+    old.mkdir()
+    old.chmod(0o700)
+    assert len(acl_entries(old)) == 1
+    with pytest.raises(StartupError, match="ACL"):
+        prepare_prompt_cache_dir(str(old))
+
+
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
     # A checkout that moves over a new pin keeps its engine version until it
     # is installed again; the model code that wrote the states is another.
