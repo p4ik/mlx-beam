@@ -382,21 +382,39 @@ def test_text_level_stop_word_ends_the_stream():
     assert asm.stopped and deltas[2].empty() and deltas[2].finish_reason is None
 
 
+# Words no stop string's ids name, so only the text match can end the answer.
+TEXT_ONLY_WORDS = {30: "ab", 31: "cd", 32: "abcd"}
+
+
 @pytest.mark.parametrize(
-    "stops, ids, content, shown",
+    "prompt, stops, ids, content, shown",
     [
-        (["w11 x", "1 w12"], [10, 11, 12], "w10 w1", [True, True, False]),
-        (["w11 w12"], [10, 11, 12], "w10 ", [True, False, False]),
-        (["12"], [10, 12], "w10 w", [True, True]),
+        ([], ["abcx", "bcd"], [10, 30, 31], "w10 a", [True, True, False]),
+        ([], ["abc"], [10, 30, 31], "w10 ", [True, False, False]),
+        ([], ["bc"], [10, 32], "w10 a", [True, True]),
+        ([THINK_START], ["abc"], [30, 31], "<think>", [False, False]),
     ],
-    ids=["held-in-part-shown", "held-all-stop", "inside-the-last-token"],
+    ids=[
+        "held-in-part-shown",
+        "held-all-stop",
+        "inside-the-last-token",
+        "behind-the-prompt-s-opener",
+    ],
 )
-def test_a_stop_word_only_the_text_finds_books_every_token(stops, ids, content, shown):
+def test_a_stop_word_only_the_text_finds_books_every_token(
+    prompt, stops, ids, content, shown
+):
     """The text match ends the answer: the tokens held for the stop word and
-    the one that completes it are booked, each as shown if its text came out
-    before the word - the completions endpoint lists all of them."""
+    the one that completes it are booked, each as shown if its own text came
+    out before the word - the completions endpoint lists all of them."""
     tok = StubTokenizer()
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
+    for t, word in TEXT_ONLY_WORDS.items():
+        tok._words[t] = word
+    assert not any(tok.encode(s) for s in stops)
+    prompt = [6, 1, 7, *prompt]
+    asm = TextAssembler(
+        tok, prompt_tokens=prompt, stop_words=stops, route_thinking=False
+    )
     evs = [TokenEvent(t, -0.1) for t in ids]
     deltas = [asm.feed(e) for e in evs]
     assert "".join(d.content for d in deltas) == content
