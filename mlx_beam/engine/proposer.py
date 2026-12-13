@@ -591,8 +591,12 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
         or {}
     )
     if form == "qwen4_mtp":
-        text_config = config.get("text_config", config)
-        layer = (text_config.get("mtp") or {}).get("mtp_use_hidden_state_from_layer")
+        mtp = config.get("text_config", config).get("mtp") or {}
+        if not isinstance(mtp, dict):
+            raise ValueError(
+                f"config.json: text_config.mtp is a {type(mtp).__name__}, not an object"
+            )
+        layer = mtp.get("mtp_use_hidden_state_from_layer")
         if layer is not None:
             raise ValueError(
                 f"config.json: mtp_use_hidden_state_from_layer is {layer}; the "
