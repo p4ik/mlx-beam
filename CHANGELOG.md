@@ -375,9 +375,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     four layers, by at most 0.05 in bfloat16 and 2e-5 in float32 on
     features up to 6.
   - The Qwen3-VL tower takes the vision type names of Qwen4 (`qwen4`,
-    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`). A Qwen4 checkpoint
-    still gets no image frontend: the vision package has no family for
-    it.
+    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`).
 - Two tests keep their token ids inside the vocabulary of their tiny
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
