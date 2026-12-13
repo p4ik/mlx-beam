@@ -7,7 +7,7 @@ comes back with other content gets a new generation in its name, the
 manifest turns last, only then do the old files go. Anything the manifest
 does not name, or that is cut short or of another shape, is a miss and is
 removed. A process holds its namespace with a lock for its lifetime; the
-folder as a whole is capped, and whole foreign namespaces go first, the
+namespaces together are capped, and whole foreign namespaces go first, the
 least recently saved first, never one a process holds.
 """
 
