@@ -316,6 +316,36 @@ def test_a_packing_the_pack_states_must_be_every_module_s(tmp_path):
         load_bundled_head(model, folder)
 
 
+@pytest.mark.parametrize("layer", [None, 12], ids=["last layer", "layer 12"])
+def test_a_head_on_another_layer_s_hidden_state_is_refused(tmp_path, layer):
+    """The head reads the last layer's streams; a checkpoint that names
+    another layer for them would load and draft from the wrong state."""
+    model = trunk_model()
+    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    config = json.loads((folder / "config.json").read_text())
+    mtp = {**config["text_config"]["mtp"], "mtp_use_hidden_state_from_layer": layer}
+    config["text_config"] = {**config["text_config"], "mtp": mtp}
+    (folder / "config.json").write_text(json.dumps(config))
+    if layer is None:
+        load_bundled_head(model, folder)
+        return
+    with pytest.raises(ValueError, match="mtp_use_hidden_state_from_layer is 12"):
+        load_bundled_head(model, folder)
+
+
+def test_a_head_section_that_is_not_an_object_is_refused(tmp_path):
+    model = trunk_model()
+    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    config = json.loads((folder / "config.json").read_text())
+    config["text_config"] = {**config["text_config"], "mtp": "layer 1"}
+    (folder / "config.json").write_text(json.dumps(config))
+    # A ValueError is what the start turns into a refusal with its reason.
+    with pytest.raises(Exception) as refused:
+        load_bundled_head(model, folder)
+    assert type(refused.value) is ValueError
+    assert "text_config.mtp is a str, not an object" in str(refused.value)
+
+
 def test_the_head_norms_each_stream_whatever_the_environment(tmp_path, monkeypatch):
     model = trunk_model()
     folder = head_only(tmp_path, head_checkpoint_tensors(model))
