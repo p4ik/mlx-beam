@@ -540,11 +540,18 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
 
 
-def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "flags, steps",
+    [((), ["render", "load"]), (("--stream-ngram-table",), ["render", "load", "stream"])],
+    ids=["resident", "streamed"],
+)
+def test_the_format_weights_and_table_come_from_one_download(
+    tmp_path, monkeypatch, flags, steps
+):
     """A remote that moves gives each resolution of a branch another commit,
     with the files that call asked for: the renderer, the weights, the
-    streamed table and the draft head the checkpoint names come from the
-    commit of the weights."""
+    streamed table if asked for and the draft head the checkpoint names come
+    from the commit of the weights."""
     from mlx_beam import renderer
 
     folder = served_checkpoint(tmp_path / "ck")
@@ -592,8 +599,8 @@ def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypat
     argv = ["serve", "--model", "tiny-org/qwen4-ngram", "--port", free_port()]
     # A load from a snapshot without the weights fails; the folders say which.
     with pytest.raises((Past, FileNotFoundError)) as ended:
-        cli.main([*argv, "--stream-ngram-table"])
-    assert [name for name, _ in used] == ["render", "load", "stream"]
+        cli.main([*argv, *flags])
+    assert [name for name, _ in used] == steps
     loaded = used[1][1]
     assert {path for _, path in used} == {loaded}, [(n, p.name) for n, p in used]
     # `--draft-model bundled` reads the head from the folder of the weights.
