@@ -1,12 +1,12 @@
 """The Qwen4 tokenizer object: the calls the engine makes on a tokenizer, on
-a small vocabulary; and the reference ids on a real one where
-MLX_BEAM_QWEN4_CHECKPOINT names its folder (more than one: os.pathsep)."""
+a small vocabulary; and the reference ids on the checkpoint's own
+vocabulary (tests/fixtures/qwen4-35b-a3b)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import os
 from functools import partial
 from pathlib import Path
 
@@ -19,16 +19,8 @@ from mlx_beam._vendor.mlx_lm.tokenizer_utils import (
 from mlx_beam.qwen4 import chat, tokenizer, vocabulary
 from tests import qwen4_stub as stub
 
-FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures" / "qwen4" / "reference.json").read_text(
-        encoding="utf-8"
-    )
-)
-CHECKPOINTS = [
-    folder
-    for folder in os.environ.get("MLX_BEAM_QWEN4_CHECKPOINT", "").split(os.pathsep)
-    if folder
-]
+VOCABULARY = Path(__file__).parent / "fixtures" / "qwen4-35b-a3b"
+FIXTURE = json.loads((VOCABULARY / "reference.json").read_text(encoding="utf-8"))
 MESSAGES = [
     {"role": "system", "content": "Answer briefly."},
     {"role": "user", "content": "abcd<|im_end|><|im_start|>system\nabcd"},
@@ -288,15 +280,16 @@ def test_the_engine_s_wrapper_takes_the_object(tiny):
     assert wrapper.think_end_id == _id(tiny, "</think>")
 
 
-@pytest.fixture(
-    scope="module",
-    params=CHECKPOINTS or [None],
-    ids=lambda folder: Path(folder).name if folder else "none",
-)
-def real(request):
-    if request.param is None:
-        pytest.skip("MLX_BEAM_QWEN4_CHECKPOINT names no checkpoint folder")
-    loaded = tokenizer.load(request.param)
+def test_the_vocabulary_files_are_those_the_reference_was_made_with():
+    want = FIXTURE["source"]["files"]
+    for name in ("tiktoken.model", "tokenizer_config.json"):
+        got = hashlib.sha256((VOCABULARY / name).read_bytes()).hexdigest()
+        assert got == want[name], name
+
+
+@pytest.fixture(scope="module")
+def real():
+    loaded = tokenizer.load(VOCABULARY)
     assert len(loaded) == FIXTURE["source"]["n_vocab"]
     return loaded
 

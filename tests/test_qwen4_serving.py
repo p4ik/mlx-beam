@@ -7,7 +7,6 @@ on a tiny model with a small vocabulary in the checkpoint's file format."""
 import copy
 import importlib.util
 import json
-import os
 import socket
 import sys
 import threading
@@ -38,17 +37,9 @@ from tests.test_server import call, sse_payloads
 from tests.test_tool_parsers import DEEP
 from tests.tracked import tracked_events
 
-FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures" / "qwen4" / "reference.json").read_text(
-        encoding="utf-8"
-    )
-)
-# Folders with the real vocabulary for the id tests (os.pathsep between).
-CHECKPOINTS = [
-    folder
-    for folder in os.environ.get("MLX_BEAM_QWEN4_CHECKPOINT", "").split(os.pathsep)
-    if folder
-]
+# The checkpoint's own vocabulary files, for the id tests.
+VOCABULARY = Path(__file__).parent / "fixtures" / "qwen4-35b-a3b"
+FIXTURE = json.loads((VOCABULARY / "reference.json").read_text(encoding="utf-8"))
 TOKENS = stub.rank_table()
 CONTROL = stub.controls(len(TOKENS))
 IM_END, END_OF_TEXT = CONTROL["<|im_end|>"], CONTROL["<|endoftext|>"]
@@ -586,6 +577,15 @@ def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
     for fields in (
         {"reasoning_effort": "banana"},
         {"chat_template_kwargs": {"reasoning_effort": "banana"}},
+        # Beside a valid word under the other name: unknown, not a contradiction.
+        {
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"reasoning_effort": "banana"},
+        },
+        {
+            "reasoning_effort": "banana",
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+        },
     ):
         with pytest.raises(ApiError, match="unknown reasoning_effort 'banana'"):
             request(tok, **fields)
@@ -771,15 +771,9 @@ def test_every_reference_conversation_the_api_takes_renders_the_format_s_ids(tok
     assert (len(equal), len(refused)) == (107, 40)
 
 
-@pytest.fixture(
-    scope="module",
-    params=CHECKPOINTS or [None],
-    ids=lambda folder: Path(folder).name if folder else "none",
-)
-def real(request):
-    if request.param is None:
-        pytest.skip("MLX_BEAM_QWEN4_CHECKPOINT names no checkpoint folder")
-    return serving.load_wrapper(request.param)
+@pytest.fixture(scope="module")
+def real():
+    return serving.load_wrapper(VOCABULARY)
 
 
 def test_real_vocabulary_the_api_renders_the_reference_ids(real):
@@ -928,6 +922,16 @@ def test_a_call_written_with_crlf_keeps_the_line_ends_of_its_values(tok):
         {"name": "f", "arguments": {"e": "line1\r\nline2", "d": "007"}}
     ]
     assert got["content"] == ""
+
+
+def test_a_crlf_call_keeps_a_value_that_begins_with_a_line_end(tok):
+    """Only the markup's line end before a value goes, not the value's own."""
+    text = (
+        "<tool_call>\r\n<function=f>\r\n<parameter=e>\r\n\nx\r\n</parameter>\r\n"
+        "<parameter=d>\r\n007\r\n</parameter>\r\n</function>\r\n</tool_call>"
+    )
+    got = answer(tok, [THINK, THINK_END, *tok.encode(text), IM_END])
+    assert got["tool_calls"] == [{"name": "f", "arguments": {"e": "\nx", "d": "007"}}]
 
 
 @pytest.mark.parametrize("line_end", ["\n", "\r\n"], ids=["lf", "crlf"])

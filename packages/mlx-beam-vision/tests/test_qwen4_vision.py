@@ -283,6 +283,43 @@ def test_a_checkpoint_without_a_preprocessor_config_is_refused(tmp_path, front):
         load_image_processor(tmp_path, front.tower)
 
 
+@pytest.mark.parametrize("remote_code", [False, True])
+def test_the_checkpoint_s_image_processor_is_never_imported(
+    model, tok, tmp_path, remote_code
+):
+    """preprocessor_config.json names an image processor of the checkpoint's
+    own: transformers' class for its image_processor_type serves, with remote
+    code allowed or not."""
+    folder = write_folder(tmp_path / "ck")
+    own = {"AutoImageProcessor": "image_processing_qwen4.Qwen4ImageProcessor"}
+    config = {**PREPROCESSOR, "auto_map": {**PREPROCESSOR["auto_map"], **own}}
+    (folder / "preprocessor_config.json").write_text(json.dumps(config))
+    (folder / "image_processing_qwen4.py").write_text(CODE)
+    front = provider.load(model, folder, CONFIG, tok, trust_remote_code=remote_code)
+    assert not ours("image_processing_qwen4")
+    assert front.describe()["processor"]["class"] == "Qwen2VLImageProcessor"
+
+
+def test_a_preprocessor_config_that_is_not_the_tower_s_is_refused(model, tok, tmp_path):
+    """A patch size other than the vision config's would give other grids
+    than the tower computes."""
+    folder = write_folder(tmp_path / "ck")
+    config = {**PREPROCESSOR, "patch_size": 14}
+    (folder / "preprocessor_config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="has patch_size 14, the tower 16"):
+        provider.load(model, folder, CONFIG, tok)
+
+
+def test_a_pad_that_is_not_an_image_s_is_refused(front):
+    start, pad, end = TRIPLE
+    assert front.native.expand([5, start, pad, end, 6], [(1, 4, 4)]) == (
+        [5, start] + [pad] * 4 + [end, 6]
+    )
+    for ids in ([5, start, pad, end, pad, 6], [5, pad, end, 6]):
+        with pytest.raises(RuntimeError, match="image placeholders for 1 images"):
+            front.native.expand(ids, [(1, 4, 4)])
+
+
 def test_video_and_audio_parts_are_refused(front, tok):
     for kind in ("video", "audio", "video_url", "audio_url"):
         messages = [{"role": "user", "content": [{"type": kind}]}]
