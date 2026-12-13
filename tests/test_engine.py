@@ -17,7 +17,7 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor.mlx_lm.models import qwen3_next
-from mlx_beam._vendor.mlx_lm.models.cache import ChunkedKVCache, KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import ChunkedKVCache
 from mlx_beam.engine import (
     Engine,
     EngineDead,

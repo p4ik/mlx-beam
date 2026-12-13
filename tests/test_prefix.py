@@ -591,7 +591,9 @@ def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
     parts = []
     for n in (6, 6):
         kv = KVCache()
-        kv.update_and_fetch(mx.random.normal((1, 2, n, 8)), mx.random.normal((1, 2, n, 8)))
+        kv.update_and_fetch(
+            mx.random.normal((1, 2, n, 8)), mx.random.normal((1, 2, n, 8))
+        )
         parts.append(kv)
     mx.eval([p.state for p in parts])
     entry = Entry([CacheList(*parts), kv_entry(6).cache[0]], 6, {}, "system")
@@ -611,7 +613,9 @@ def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
     ]
     assert persist.unsupported([Pairs(KVCache())]) == ["Pairs"]
     arrays, metadata = mx.load(str(path), return_metadata=True)
-    metadata["classes"] = metadata["classes"].replace('"KVCache"', '"ChunkedKVCache"', 1)
+    metadata["classes"] = metadata["classes"].replace(
+        '"KVCache"', '"ChunkedKVCache"', 1
+    )
     mx.save_safetensors(str(tmp_path / "foreign.1.safetensors"), arrays, metadata)
     with pytest.raises(IncompatibleEntry):
         read_entry(str(tmp_path / "foreign.1.safetensors"), {})
