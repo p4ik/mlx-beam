@@ -314,7 +314,9 @@ def test_lookup_under_sampling_matches_the_seeded_transcript(forced, seed):
 
 def soft_period(context, logits):
     """Lifts `1 + t % 5` at position t by a bias the weights can outweigh:
-    the logits decide, so copies hold and are refused where the model says."""
+    the logits decide, so copies hold and are refused where the model says.
+    Where the bias wins, the break `[7, 8, 9]` in the second prompt is what
+    refuses a copy."""
     return logits + 6.0 * (mx.arange(logits.shape[-1]) == 1 + context.size % 5)
 
 
@@ -327,7 +329,7 @@ UNFORCED = {
 
 
 @pytest.mark.exactness
-@pytest.mark.parametrize("seed", [None, 17], ids=["greedy", "seeded"])
+@pytest.mark.parametrize("seed", [None, 18], ids=["greedy", "seeded"])
 @pytest.mark.parametrize(
     "family,verify",
     [(name, "positions") for name in UNFORCED] + [("qwen3_5", "off")],
@@ -362,6 +364,13 @@ def test_the_lookup_unforced_equals_plain_decoding(forced, family, verify, seed)
         out, out_hit = turn(engine, first), turn(engine, second)
     assert out_hit[2] == truth_hit[2] == len(second) - 3
     assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
+    if seed is not None:
+        # The model itself refuses a copy: a sampled token leaves the period.
+        assert any(
+            token != 1 + (len(prompt) + i) % 5
+            for prompt, tokens in ((first, out[0]), (second, out_hit[0]))
+            for i, token in enumerate(tokens)
+        )
     assert (out[0], out_hit[0]) == (truth[0], truth_hit[0])
     got, want = out[1] + out_hit[1], truth[1] + truth_hit[1]
     if verify == "positions":
