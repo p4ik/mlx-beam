@@ -377,18 +377,32 @@ def test_request_aliases_override_the_server_template_args(server, body, expecte
         assert req.template_kwargs == expected
 
 
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"reasoning_effort": "low"},
+        {"thinking_budget": 512},
+        {"reasoning_strength": "high"},
+    ],
+)
 @pytest.mark.parametrize("word", ["none", "off", "false", False])
-def test_responses_effort_none_clears_a_server_effort_word_as_chat_does(word):
+def test_responses_effort_none_clears_a_server_effort_word_as_chat_does(word, server):
     from mlx_beam.api.defaults import RequestDefaults
 
-    d = RequestDefaults.resolve(
-        flags={"chat_template_args": {"reasoning_effort": "low"}}
-    )
+    d = RequestDefaults.resolve(flags={"chat_template_args": server})
     r = responses.parse_responses_request(
         {"input": "w1", "reasoning": {"effort": word}}, "m", d
     )
     c = chat.parse_chat_request({"messages": MSGS, "reasoning_effort": word}, "m", d)
     assert r.chat.template_kwargs == c.template_kwargs == {"enable_thinking": False}
+    # Beside the request's own switch the server's effort settings go too.
+    r = responses.parse_responses_request(
+        {"input": "w1", "reasoning": {"effort": word}, "enable_thinking": True}, "m", d
+    )
+    c = chat.parse_chat_request(
+        {"messages": MSGS, "reasoning_effort": word, "enable_thinking": True}, "m", d
+    )
+    assert r.chat.template_kwargs == c.template_kwargs == {"enable_thinking": True}
 
 
 def test_responses_take_the_prompt_cap_and_the_reserve():
