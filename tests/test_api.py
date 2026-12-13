@@ -801,6 +801,38 @@ def test_the_prompt_s_opener_waits_for_text_before_a_textual_call(tok, prompt, o
     assert "".join(d.content for d in deltas) == "w11 "
 
 
+@pytest.mark.parametrize(
+    "tok, prompt, close, opened",
+    [
+        (StubTokenizer, [THINK_START], THINK_END, "<think>"),
+        (ChannelStubTokenizer, [CHANNEL_OPEN], CHANNEL_CLOSE, "<|channel>"),
+    ],
+)
+def test_the_prompt_s_opener_comes_before_held_text_a_marker_releases(
+    tok, prompt, close, opened
+):
+    """Reasoning not routed apart: text held as the possible start of a
+    call goes out behind the opener the prompt wrote, when the block's end
+    or a call's opener releases it."""
+    tok = tok()
+    tok._words[30], tok._words[31] = "<tool", "x<tool_call>"
+    prompt = [6, 1, 7] + prompt
+    for ids, content, called in (
+        ([30, close, 11], f"{opened}<tool{tok._words[close]}w11 ", []),
+        ([30, 31, 20, TOOL_END, 11], f"{opened}<toolxw11 ", ["w20"]),
+    ):
+        asm = TextAssembler(
+            tok,
+            prompt_tokens=prompt,
+            tools=[{"type": "function"}],
+            route_thinking=False,
+        )
+        evs = tracked_events(limits_for(tok, prompt, tools=True), ids)
+        deltas = [asm.feed(e) for e in evs]
+        assert "".join(d.content for d in deltas) == content
+        assert [c["function"]["name"] for d in deltas for c in d.tool_calls] == called
+
+
 class _BracketThinkTokenizer(StubTokenizer):
     """A marker pair that does not begin with `<`."""
 

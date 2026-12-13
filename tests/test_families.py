@@ -730,18 +730,26 @@ def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(
     assert not any(shown for _, shown in asm.pending_events)
 
 
+@pytest.mark.parametrize(
+    "opener",
+    [[" to=", "get_weather"], [" to", "=get_weather"], [" to", "=", "get_weather"]],
+    ids=["opener-whole", "opener-split", "opener-in-three"],
+)
 @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
-def test_a_muse_recipient_in_parts_is_hidden_only_when_it_names_a_tool(streaming):
-    """Routing off, Muse's recipient over two tokens: one that names a tool
-    is the call's header, parsed and not shown, and its tokens' log
-    probabilities stay out of the content; `self` goes out as written."""
+def test_a_muse_recipient_in_parts_is_hidden_only_when_it_names_a_tool(
+    streaming, opener
+):
+    """Routing off, Muse's recipient over two tokens or more, the opener
+    itself split as the vocabulary writes it: one that names a tool is the
+    call's header, parsed and not shown, and its tokens' log probabilities
+    stay out of the content; `self` goes out as written."""
     block = (
         '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
         '<atem:parameter name="city">Kiel</atem:parameter>\n'
         "</atem:invoke>\n</atem:function_calls>"
     )
     head = ["<|start|>", "assistant"]
-    call = [" to=", "get_weather", "<|message|>", block[:30], block[30:]]
+    call = [*opener, "<|message|>", block[:30], block[30:]]
     tok = ScriptTokenizer(MUSE, [*head, *call])
     content, reasoning, calls, asm = run(
         tok,
