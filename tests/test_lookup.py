@@ -659,6 +659,7 @@ def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
             spec.regulator.applies_to,
             spec.isolates,
             spec.begin_takes_tokens,
+            spec.begin_takes_covered,
             spec._capped,
         )
 

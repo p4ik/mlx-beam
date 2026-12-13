@@ -17,7 +17,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
   directory holds only what the cache writes: anything else in it stops
-  the start. Its caches are capped by `--prompt-cache-disk-bytes`
+  the start, and so does a mode or an ACL entry that lets others in; a new
+  directory is made with mode 0700 and without the ACL entries it would
+  inherit. Its caches are capped by `--prompt-cache-disk-bytes`
   (default 100 GB): at the start and at each save, whole caches of other
   configurations go while they exceed the cap, the least recently saved
   first, never one another process holds.
@@ -634,6 +636,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Under speculative decoding, every sampled request without a `seed` drew
   its random noise from the same seed, 0, so two equal requests often gave
   the same text. Each such request now draws a seed of its own.
+- When a prompt brought 8192 new tokens or more after a prefix-cache
+  hit, the draft head resumed the stored history and then took only the
+  last 8192 positions of the prompt: the positions between the two were
+  missing from its history. A stored history that ends at or before the
+  start of the window is now dropped, and the head starts from the
+  window as a fresh head does.
 - When a stop string ended the output and only its text matched (not the
   token ids), the last token and the tokens held back for the stop string
   were missing from the log probabilities: from `/v1/completions`, and
