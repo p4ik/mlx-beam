@@ -249,7 +249,8 @@ call comes through the label (`tool_call_via_label`) and the parser's name
 (JSON body after the header) and `atem.py` (the `<atem:invoke>` block,
 values typed by the tool's schema). Routing by label is in
 `mlx_beam/api/text.py`. Tests: `tests/test_families.py` against the models'
-own chat templates (`tests/fixtures/templates`). Upstream has a parser of
+own chat templates (`tests/fixtures/gpt-oss-20b/`,
+`tests/fixtures/muse-glimmer-30b/`). Upstream has a parser of
 its own for the `<atem:invoke>` block since mlx-lm #1976
 (`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
 says: a string argument that holds JSON text fails its schema, `1e3`

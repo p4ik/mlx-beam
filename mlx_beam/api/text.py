@@ -944,14 +944,12 @@ class TextAssembler:
             delta.content += "".join(unparsed)
 
     def _shown(self, state: str | None, text: str) -> bool:
-        """Text released in `state` went to the content: the answer's
-        always (text at the frame of a family whose opener is textual is
-        the answer's), a block's and its label when the reasoning is not
-        routed apart (the client gets the block as written); a tool call's
-        never."""
+        """Text released in `state` went to the content: the answer's and
+        the text at a message's frame always, a block's and its label when
+        the reasoning is not routed apart (the client gets the block as
+        written); a tool call's never."""
         return bool(text) and (
-            state == "normal"
-            or (state == "frame" and self._frame_window)
+            state in ("normal", "frame")
             or (not self._route and state in ("reasoning", "label"))
         )
 
