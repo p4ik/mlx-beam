@@ -3,6 +3,7 @@ prompt cache reuse, health with evidence, a dying worker that says so, and
 the prompt cache that outlives a restart through --prompt-cache-dir."""
 
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -1052,7 +1053,8 @@ def test_a_lock_released_in_time_lets_the_engine_start(tmp_path, monkeypatch):
 
 
 def foreign_namespace(tmp_path, name, saved_at, files):
-    ns = tmp_path / name
+    # Named as the cache names a namespace: the sweep takes no other folder.
+    ns = tmp_path / hashlib.sha256(name.encode()).hexdigest()
     ns.mkdir(mode=0o700)
     (ns / "lock").touch()
     (ns / "manifest.json").write_text(
