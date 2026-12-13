@@ -768,6 +768,24 @@ def test_a_prompt_cache_dir_whose_acl_lets_others_in_stops_the_start(tmp_path):
         prepare_prompt_cache_dir(str(old))
 
 
+def test_a_new_prompt_cache_dir_that_is_not_empty_stops_the_start(
+    tmp_path, monkeypatch
+):
+    """What gets into a new cache folder before its ACL is gone - another
+    user's folder under a namespace's name, say - stops the start."""
+    from mlx_beam import cli
+
+    drop_acl = cli.drop_acl
+
+    def planted(path):
+        (path / ("b" * 64)).mkdir()
+        drop_acl(path)
+
+    monkeypatch.setattr(cli, "drop_acl", planted)
+    with pytest.raises(cli.StartupError, match="not empty"):
+        cli.prepare_prompt_cache_dir(str(tmp_path / "new"))
+
+
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
     # A checkout that moves over a new pin keeps its engine version until it
     # is installed again; the model code that wrote the states is another.
