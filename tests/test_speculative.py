@@ -5,6 +5,7 @@ finishes inside a block cut the block short."""
 
 import copy
 import json
+import sys
 from pathlib import Path
 
 import mlx.core as mx
@@ -1246,6 +1247,33 @@ def test_unseeded_sampled_row_speculates():
         assert engine.speculator.cycles > before
 
 
+def test_unseeded_sampled_rows_get_seeds_of_their_own(monkeypatch):
+    """Two rows without a seed couple their draws to seeds of their own: the
+    same seed would give them the same noise and often the same text."""
+    from mlx_beam.engine import core
+
+    seeds = []
+
+    class Recording(core.SeededSampler):
+        def __init__(self, p, seed=None):
+            super().__init__(p, seed)
+            seeds.append(self.seed)
+
+    monkeypatch.setattr(core, "SeededSampler", Recording)
+    model = tiny_qwen35()
+    engine = run_speculative(model, FixedDraftProposer([1, 2, 3]))
+    sampling = SamplingParams(temperature=0.8)
+    with engine:
+        for _ in range(2):
+            collect(
+                engine.submit(
+                    GenerationRequest([3, 7, 11], max_tokens=4, sampling=sampling)
+                )
+            )
+    assert len(seeds) == 2 and seeds[0] != seeds[1]
+    assert all(0 <= s < 2**62 for s in seeds)
+
+
 def test_every_draft_leaves_the_sampled_transcript_alone():
     """The enumeration oracle: with the first draft run through the whole
     vocabulary, the committed tokens are the target's own draws every time
@@ -2247,7 +2275,7 @@ def gdn_layer(family: str, head_dim: int, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2370,7 +2398,7 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2807,7 +2835,8 @@ def test_width_check_at_two_rows():
     )
     assert two["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
     assert two["argmax_equal"]
-    if mx.default_device() == mx.cpu:
+    # Linux's CPU backend runs the block bit for bit, the Mac's does not.
+    if mx.default_device() == mx.cpu and sys.platform == "linux":
         assert two["block_equals_positions"]
 
     def recurrent(way):

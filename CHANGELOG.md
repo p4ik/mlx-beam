@@ -16,9 +16,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   vision packages, vendored tower commit and processor settings); anything
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
-  directory is capped by `--prompt-cache-disk-bytes` (default 100 GB):
-  when a save would exceed it, whole caches of other configurations go,
-  the least recently saved first, never one another process holds.
+  directory holds only what the cache writes: anything else in it stops
+  the start. Its caches are capped by `--prompt-cache-disk-bytes`
+  (default 100 GB): at the start and at each save, whole caches of other
+  configurations go while they exceed the cap, the least recently saved
+  first, never one another process holds.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
@@ -152,8 +154,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     (its `mtp.*` tensors): one decoder layer with hyper-connections that
     reads the trunk's streams before their final mix, each stream normed
     on its own, packed module by module as its tensors are; a tensor of
-    the head that no module takes, or a module without its tensor, stops
-    the start. The head keeps its history in the window the other heads
+    the head that no module takes, a module without its tensor, or a
+    config that names another layer than the last for the head's hidden
+    state (`mtp_use_hidden_state_from_layer`) stops the start. The head
+    keeps its history in the window the other heads
     keep, its indexer cache cut in step with its attention cache, and the
     entries of chained drafts that held. `/health.speculative.proposer`
     names the form (`qwen4_mtp`) and the packings found (`packings`,
@@ -374,9 +378,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     four layers, by at most 0.05 in bfloat16 and 2e-5 in float32 on
     features up to 6.
   - The Qwen3-VL tower takes the vision type names of Qwen4 (`qwen4`,
-    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`). A Qwen4 checkpoint
-    still gets no image frontend: the vision package has no family for
-    it.
+    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`).
 - Two tests keep their token ids inside the vocabulary of their tiny
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
@@ -617,6 +619,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- Text that gpt-oss (Harmony) writes at the start of a message, before
+  any channel, went to the message content, but the log probabilities of
+  its tokens were missing from `logprobs.content`. They are there now.
+- Under speculative decoding, every sampled request without a `seed` drew
+  its random noise from the same seed, 0, so two equal requests often gave
+  the same text. Each such request now draws a seed of its own.
 
 ## [0.1.0a12] - 2026-11-05
 
