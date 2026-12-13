@@ -362,8 +362,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--prompt-cache-dir",
         metavar="DIR",
         help="directory the store is written to on a clean stop and read back "
-        "from after start, one folder per model revision and KV layout "
-        "(default: none; the store lives in RAM only)",
+        "from after start, one folder per model revision and KV layout; "
+        "anything else in it stops the start (default: none; the store lives "
+        "in RAM only)",
     )
     cache.add_argument(
         "--prompt-cache-save-seconds",
@@ -377,9 +378,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--prompt-cache-disk-bytes",
         type=_positive_int,
         default=100 * 1024**3,
-        help="cap on the whole --prompt-cache-dir across model revisions and "
-        "layouts: when a save would exceed it, other folders go, the least "
-        "recently saved first, never one another process holds",
+        help="cap on the prompt cache's folders in --prompt-cache-dir across "
+        "model revisions and layouts: at the start and at each save, other "
+        "folders go while they exceed it, the least recently saved first, "
+        "never one another process holds",
     )
     memory = p.add_argument_group(
         "weights on disk",
@@ -607,8 +609,11 @@ def policy_with_package_prefill(policy, args, model_path: Path, log):
 
 def prepare_prompt_cache_dir(path: str) -> Path:
     """The directory --prompt-cache-dir names, created with mode 0700; one
-    that exists must be ours and private, or the server does not start:
-    the cache is the conversations in another form."""
+    that exists must be ours, private and hold only what the cache writes,
+    or the server does not start: the cache is the conversations in
+    another form, and its sweep deletes."""
+    from mlx_beam.engine import persist
+
     directory = Path(path)
     if not directory.exists():
         directory.mkdir(parents=True, mode=0o700)
@@ -626,6 +631,12 @@ def prepare_prompt_cache_dir(path: str) -> Path:
     if mode & 0o077:
         raise StartupError(
             f"--prompt-cache-dir {path}: mode {mode:04o} lets others in; make it 0700"
+        )
+    foreign = persist.foreign_entries(path)
+    if foreign:
+        raise StartupError(
+            f"--prompt-cache-dir {path}: holds {len(foreign)} entries the prompt "
+            f"cache did not write, {foreign[0]!r} first; name a directory of its own"
         )
     return directory
 

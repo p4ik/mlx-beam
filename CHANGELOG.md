@@ -16,9 +16,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   vision packages, vendored tower commit and processor settings); anything
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
-  directory is capped by `--prompt-cache-disk-bytes` (default 100 GB):
-  when a save would exceed it, whole caches of other configurations go,
-  the least recently saved first, never one another process holds.
+  directory holds only what the cache writes: anything else in it stops
+  the start. Its caches are capped by `--prompt-cache-disk-bytes`
+  (default 100 GB): at the start and at each save, whole caches of other
+  configurations go while they exceed the cap, the least recently saved
+  first, never one another process holds.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
