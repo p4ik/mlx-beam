@@ -413,6 +413,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   verify block and names the ways out.
   `/health.speculative.active` is true while a proposer runs, and the
   `mlx_beam_speculative_*` metrics are rendered only then.
+- A key in `chat_template_kwargs` sent as `null` counts as not sent: it
+  replaces neither a default from `--chat-template-args` nor the switch
+  or effort word the request sends at the top.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the
@@ -608,6 +611,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   download, the start could fail, because these files and the weights
   were in two snapshot folders. These files now come from the revision of
   the weights.
+- `enable_thinking` sent as a word other than `true` or `false`, such
+  as `"no"`, `"off"` or `"0"`, or as a number other than 0, switched
+  thinking on. The usual words (`true`/`false`, `yes`/`no`,
+  `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
+  numbers 1 and 0 are read as the switch now; any other value is a 400
+  that names the field.
 
 ## [0.1.0a12] - 2026-11-05
 
