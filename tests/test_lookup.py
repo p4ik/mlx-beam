@@ -376,7 +376,7 @@ def test_the_lookup_unforced_equals_plain_decoding(forced, family, verify, seed)
     if verify == "positions":
         assert got == want
     else:
-        # The block rollback tests' tolerance; 4.8e-7 here (2026-12-07, M4 Pro 64 GB).
+        # The block rollback tests' tolerance; 4.8e-7 here (2026-12-07, M4 Pro 64 GB, seed 17).
         assert mx.allclose(mx.array(got), mx.array(want), atol=1e-5, rtol=1e-4).item()
 
 
