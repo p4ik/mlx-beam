@@ -157,6 +157,8 @@ def test_the_streamed_table_gives_the_resident_bits(checkpoints, layout, device)
     ids = mx.array([PROMPT, [3, 1, 63, 0, 2, 2, 2, 8, 9, 10, 1, 7]])
     with mx.stream(getattr(mx, device)):
         tables = [m.model.layers[1].ple.ple_embedding for m in (resident, model)]
+        # The layer turns a padded position into this id before the lookup.
+        assert tables[1].eos_token_id == tables[0].eos_token_id
         want, got = (t(ids) for t in tables)
         assert want.dtype == mx.bfloat16 and same_bits(got, want)
         # A prefill in chunks and single steps, two rows at once.
@@ -222,6 +224,26 @@ def test_a_table_kept_out_of_the_parameters_stops_the_swap(checkpoints, monkeypa
     folder = checkpoints[ngram.ROW_SHARDS]
     model, _ = utils.load_model(folder, lazy=True)
     with pytest.raises(ValueError, match="the n-gram table is still held: 3 arrays"):
+        ngram.stream_tables(model, folder)
+
+
+def test_an_array_of_its_own_under_the_placeholder_stops_the_swap(
+    checkpoints, monkeypatch
+):
+    """Under the streamed embedding only the hash's constants may stay; the
+    engine's walk evaluates any other array, also one the table never had."""
+
+    class Copying(ngram.StreamedNGramEmbedding):
+        def __init__(self, resident, table):
+            super().__init__(resident, table)
+            self._rows = mx.zeros((4,), dtype=mx.float32)
+
+    monkeypatch.setattr(ngram, "StreamedNGramEmbedding", Copying)
+    folder = checkpoints[ngram.ROW_SHARDS]
+    model, _ = utils.load_model(folder, lazy=True)
+    with pytest.raises(
+        ValueError, match="the n-gram table is still held: 1 arrays, 16 bytes"
+    ):
         ngram.stream_tables(model, folder)
 
 
@@ -331,19 +353,120 @@ def rewrite(folder, edit):
             },
             "layer 1 has no n-gram table in the checkpoint's files",
         ),
+        (
+            lambda t: {
+                k: v[:2] if ".ngram_embedding.shards." in k else v for k, v in t.items()
+            },
+            r"the table holds 16 rows, its heads address 420",
+        ),
+        (
+            lambda t: {
+                **t,
+                SHARDS + "shards.0.weight": t[SHARDS + "shards.0.weight"][:, 1:],
+            },
+            r"shards\.0\.weight is U32 \[\d+, 7\], not U32 \[\d+, 8\]",
+        ),
+        (
+            lambda t: {
+                **t,
+                SHARDS + "shards.0.scales": t[SHARDS + "shards.0.scales"][:, 1:],
+            },
+            r"shards\.0\.scales has shape \[\d+, 1\], not \[\d+, 2\]",
+        ),
+        (
+            lambda t: {
+                **t,
+                SHARDS + "weight_scale": mx.array([1.0, 1.0], dtype=mx.bfloat16),
+            },
+            r"weight_scale is BF16 \[2\], not one float",
+        ),
+        (
+            lambda t: {
+                **t,
+                **{
+                    f"model.{TABLE}shards.8.{p}": t[f"{SHARDS}shards.0.{p}"]
+                    for p in ("weight", "scales", "biases")
+                },
+            },
+            "stored in more than one layout",
+        ),
     ],
-    ids=["missing shard", "missing part", "two layouts", "unknown part", "no table"],
+    ids=[
+        "missing shard",
+        "missing part",
+        "two layouts",
+        "unknown part",
+        "no table",
+        "rows short",
+        "code tensor",
+        "scales shape",
+        "scale shape",
+        "two prefixes",
+    ],
 )
 def test_a_table_layout_the_reader_does_not_know_is_refused(
     checkpoints, tmp_path, edit, said
 ):
     """The reader's own checks, on a model from the intact files. A start
     loads the altered files themselves: there the loader stops first on all
-    of these but the table in two layouts."""
+    of these but the two layouts, the two prefixes and the scale shape."""
     model, _ = utils.load_model(checkpoints[ngram.ROW_SHARDS], lazy=True)
     folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
     rewrite(folder, edit)
     assert re.search(said, refusal(model, folder))
+
+
+def test_a_head_table_missing_from_the_files_is_refused(checkpoints, tmp_path):
+    model, _ = utils.load_model(checkpoints[ngram.PER_HEAD], lazy=True)
+    folder = shutil.copytree(checkpoints[ngram.PER_HEAD], tmp_path / "ck")
+    rewrite(
+        folder, lambda t: {k: v for k, v in t.items() if f".{TABLE}3." not in f".{k}"}
+    )
+    assert "layer 1: 3 head tables for 4 heads" in refusal(model, folder)
+
+
+def test_a_quantization_map_of_another_mode_is_refused(checkpoints, tmp_path):
+    folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
+    config = json.loads((folder / "config.json").read_text())
+    config["quantization"][SHARDS + "shards.3"] = {
+        "bits": 4,
+        "group_size": 32,
+        "mode": "mxfp4",
+    }
+    (folder / "config.json").write_text(json.dumps(config))
+    model, _ = utils.load_model(folder, lazy=True)
+    assert "shards.3.weight: the quantization map says" in refusal(model, folder)
+
+
+@pytest.mark.parametrize(
+    "edit, said",
+    [
+        (
+            lambda heads: setattr(heads[0], "weight", heads[0].weight[:-1]),
+            "head 0's table is not 101 packed rows",
+        ),
+        (
+            lambda heads: setattr(heads[0], "weight", heads[0].weight.astype(mx.int32)),
+            "head 0's table is not 101 packed rows",
+        ),
+        (
+            lambda heads: setattr(heads[0], "bits", 8),
+            "the heads' tables are packed differently",
+        ),
+        (
+            lambda heads: [setattr(h, "group_size", 64) for h in heads],
+            "rows of 64 are not whole groups of 64",
+        ),
+    ],
+    ids=["head rows", "head type", "mixed packing", "whole groups"],
+)
+def test_a_loaded_table_the_files_do_not_match_is_refused(checkpoints, edit, said):
+    """The loader builds the heads from the files' own shapes; a model it
+    left otherwise is changed here in memory."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    model, _ = utils.load_model(folder, lazy=True)
+    edit(model.model.layers[1].ple.ple_embedding.ngram_embedding)
+    assert said in refusal(model, folder)
 
 
 def test_row_shards_of_unequal_length_are_refused(checkpoints, tmp_path):
@@ -460,7 +583,9 @@ def test_speculative_rows_commit_the_resident_tokens(checkpoints, verify):
             spec = engine.speculator.describe()
             assert spec["cycles"] > 0
             assert spec["mode"] == {"positions": "positions", "off": "block"}[verify]
-    assert out[0] == out[1] and len(out[0]) == 12
+    with Engine(resident) as engine:
+        plain = collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
+    assert out[0] == out[1] == plain and len(plain) == 12
 
 
 def test_a_read_error_fails_the_request_and_is_counted(checkpoints, tmp_path):
@@ -522,6 +647,36 @@ def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
     assert type(started["model"].model.layers[1].ple.ple_embedding) is NGramEmbedding
 
 
+def test_the_start_hands_the_engine_the_streamed_table(tmp_path, monkeypatch):
+    """The engine gets the stream the start swapped in: /health reports the
+    table on disk from it, and the stop closes its files."""
+    import mlx_beam.engine
+
+    folder = served_checkpoint(tmp_path / "ck")
+    swapped, built = [], {}
+    real_stream = ngram.stream_tables
+
+    def stream(model, path):
+        swapped.append(real_stream(model, path))
+        return swapped[-1]
+
+    def engine(*a, **k):
+        built.update(k)
+        raise Past
+
+    monkeypatch.setattr(ngram, "stream_tables", stream)
+    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
+    monkeypatch.setattr(mlx_beam.engine, "Engine", engine)
+    argv = ["serve", "--model", str(folder), "--port", free_port()]
+    try:
+        with pytest.raises(Past):
+            cli.main([*argv, "--stream-ngram-table"])
+        assert built["streamed"] == {"ngram_table": swapped[0]}
+    finally:
+        for part in swapped:
+            part.close()
+
+
 def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     """The table's scale is read when the table is swapped in; a failed read
     is the start's error, not a traceback."""
@@ -540,11 +695,21 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
 
 
-def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "flags, steps",
+    [
+        ((), ["render", "load"]),
+        (("--stream-ngram-table",), ["render", "load", "stream"]),
+    ],
+    ids=["resident", "streamed"],
+)
+def test_the_format_weights_and_table_come_from_one_download(
+    tmp_path, monkeypatch, flags, steps
+):
     """A remote that moves gives each resolution of a branch another commit,
     with the files that call asked for: the renderer, the weights, the
-    streamed table and the draft head the checkpoint names come from the
-    commit of the weights."""
+    streamed table if asked for and the draft head the checkpoint names come
+    from the commit of the weights."""
     from mlx_beam import renderer
 
     folder = served_checkpoint(tmp_path / "ck")
@@ -592,8 +757,8 @@ def test_the_format_weights_and_table_come_from_one_download(tmp_path, monkeypat
     argv = ["serve", "--model", "tiny-org/qwen4-ngram", "--port", free_port()]
     # A load from a snapshot without the weights fails; the folders say which.
     with pytest.raises((Past, FileNotFoundError)) as ended:
-        cli.main([*argv, "--stream-ngram-table"])
-    assert [name for name, _ in used] == ["render", "load", "stream"]
+        cli.main([*argv, *flags])
+    assert [name for name, _ in used] == steps
     loaded = used[1][1]
     assert {path for _, path in used} == {loaded}, [(n, p.name) for n, p in used]
     # `--draft-model bundled` reads the head from the folder of the weights.

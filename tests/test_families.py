@@ -2,7 +2,7 @@
 
 The reasoning, the answer and a tool call all sit behind a label - the
 channel or the recipient - and the text assembler routes by what the label
-says. The chat templates are the models' own (tests/fixtures/templates)."""
+says. The chat templates are the models' own (tests/fixtures/<model>/)."""
 
 import json
 import re
@@ -29,7 +29,12 @@ from tests.stub_tokenizer import (
 from tests.test_thinking import Seeding, Steps
 from tests.tracked import limits_for, tracked_events
 
-TEMPLATES = Path(__file__).parent / "fixtures" / "templates"
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def chat_template(model: str) -> str:
+    return (FIXTURES / model / "chat_template.jinja").read_text()
+
 
 HARMONY_SPECIALS = (
     "<|start|>",
@@ -111,7 +116,7 @@ def _split_specials(text, specials):
 
 
 def wrapper(specials, template_name, cls=FakeHF):
-    template = (TEMPLATES / template_name).read_text()
+    template = chat_template(template_name)
     hf = cls(specials, template)
     parser = tu._infer_tool_parser(hf)
     module = harmony if parser == "harmony" else atem
@@ -126,7 +131,7 @@ def wrapper(specials, template_name, cls=FakeHF):
 
 
 def test_harmony_is_inferred_from_vocab_and_template():
-    t = wrapper(HARMONY_SPECIALS, "gpt-oss-20b.jinja")
+    t = wrapper(HARMONY_SPECIALS, "gpt-oss-20b")
     assert t.think_family == "harmony" and t.tool_parser_type == "harmony"
     assert t.think_start == "<|channel|>" and t.think_end == "<|end|>"
     assert t.think_openers == ("<|channel|>", " to=")
@@ -145,7 +150,7 @@ def test_harmony_is_inferred_from_vocab_and_template():
 
 
 def test_muse_is_inferred_from_vocab_and_template():
-    t = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja")
+    t = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
     assert t.think_family == "muse" and t.tool_parser_type == "atem"
     assert t.think_start == " to=" and t.think_end == "<|eom|>"
     assert t.think_label_end == "<|message|>" and t.think_openers == (" to=",)
@@ -179,7 +184,7 @@ class MergingHF(FakeHF):
 def test_muse_opener_tokens_follow_the_vocabulary():
     """The budget matches tokens: with the label merged into the opener's
     last token, the opener's token form is the pair and no label follows."""
-    hf = MergingHF(MUSE_SPECIALS, (TEMPLATES / "muse-glimmer-30b.jinja").read_text())
+    hf = MergingHF(MUSE_SPECIALS, chat_template("muse-glimmer-30b"))
     assert hf.encode(" to=self") != hf.encode(" to=") + hf.encode("self")
     t = tu.TokenizerWrapper(hf, tool_parser=atem.parse_tool_call,
                             tool_call_start=atem.tool_call_start,
@@ -278,12 +283,21 @@ class ScriptTokenizer:
         return self._rfind(tokens, self.think_end_tokens or (-1,))
 
 
-def run(tok, pieces, tools=None, tools_enabled=True, prompt=(), limits=None, **kw):
+def run(
+    tok,
+    pieces,
+    tools=None,
+    tools_enabled=True,
+    prompt=(),
+    limits=None,
+    streaming=False,
+    **kw,
+):
     asm = TextAssembler(
         tok,
         prompt_tokens=list(prompt),
         tools=tools,
-        streaming=False,
+        streaming=streaming,
         tools_enabled=tools_enabled,
         **kw,
     )
@@ -303,8 +317,8 @@ def run(tok, pieces, tools=None, tools_enabled=True, prompt=(), limits=None, **k
     return content, reasoning, calls, asm
 
 
-HARMONY = wrapper(HARMONY_SPECIALS, "gpt-oss-20b.jinja")
-MUSE = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja")
+HARMONY = wrapper(HARMONY_SPECIALS, "gpt-oss-20b")
+MUSE = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
 TOOLS = [
     {
         "type": "function",
@@ -678,6 +692,128 @@ def test_harmony_text_at_the_frame_keeps_its_log_probabilities():
     assert shown[:2] == [(t, True) for t in tok.ids(["Hi", " there"])]
 
 
+CALL_LABEL = [
+    "commentary", " to=", "functions.get_weather", " ", "<|constrain|>", "json",
+    "<|message|>", '{"city": "Oslo"}', "<|call|>",
+]  # fmt: skip
+
+
+class MarkedScriptTokenizer(ScriptTokenizer):
+    """Harmony's control tokens as markers: with a stop string the text is
+    matched as written, part by part."""
+
+    @property
+    def marker_tokens(self):
+        return {self._ids[p]: p for p in self._pieces if p in HARMONY_SPECIALS}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("cls", [ScriptTokenizer, MarkedScriptTokenizer])
+@pytest.mark.parametrize("stop", [None, ["zzz"]])
+@pytest.mark.parametrize("lead", [True, False], ids=["prompt-opened", "model-opened"])
+def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(
+    lead, stop, cls, streaming
+):
+    """Reasoning not routed apart: a label that comes in several tokens and
+    names a recipient is the call's header, parsed and not shown - nor is
+    the opener before it, the prompt's or the model's; the log
+    probabilities of its tokens stay out of the content too."""
+    head = ["<|start|>", "assistant"] + (["<|channel|>"] if lead else [])
+    model = CALL_LABEL if lead else ["<|channel|>", *CALL_LABEL]
+    tok = cls(HARMONY, [*head, *model, "<|end|>"])
+    content, reasoning, calls, asm = run(
+        tok,
+        model,
+        TOOLS,
+        prompt=tok.ids(head),
+        route_thinking=False,
+        stop_words=stop,
+        streaming=streaming,
+    )
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
+    assert content == "" and reasoning == ""
+    assert not any(shown for _, shown in asm.pending_events)
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [[" to=", "get_weather"], [" to", "=get_weather"], [" to", "=", "get_weather"]],
+    ids=["opener-whole", "opener-split", "opener-in-three"],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+def test_a_muse_recipient_in_parts_is_hidden_only_when_it_names_a_tool(
+    streaming, opener
+):
+    """Routing off, Muse's recipient over two tokens or more, the opener
+    itself split as the vocabulary writes it: one that names a tool is the
+    call's header, parsed and not shown, and its tokens' log probabilities
+    stay out of the content; `self` goes out as written."""
+    block = (
+        '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+        '<atem:parameter name="city">Kiel</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>"
+    )
+    head = ["<|start|>", "assistant"]
+    call = [*opener, "<|message|>", block[:30], block[30:]]
+    tok = ScriptTokenizer(MUSE, [*head, *call])
+    content, reasoning, calls, asm = run(
+        tok,
+        call,
+        TOOLS,
+        prompt=tok.ids(head),
+        route_thinking=False,
+        streaming=streaming,
+    )
+    assert content == "" and reasoning == ""
+    assert calls[0]["function"]["arguments"] == '{"city": "Kiel"}'
+    assert not any(shown for _, shown in asm.pending_events)
+    plan = [" to=", "self", "<|message|>", "plan ", "first", "<|eom|>"]
+    answer = ["<|start|>", "assistant", "<|message|>", "Done."]
+    tok = ScriptTokenizer(MUSE, [*head, *plan, *answer])
+    content, _, calls, _ = run(
+        tok,
+        [*plan, *answer],
+        TOOLS,
+        prompt=tok.ids(head),
+        route_thinking=False,
+        streaming=streaming,
+    )
+    assert content == " to=self<|message|>plan first<|eom|>Done." and not calls
+
+
+@pytest.mark.parametrize("cut", ["length", "stop"])
+def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
+    """Routing off, a label the stream ends in before its end - at the
+    length limit or a stop string - goes out as the model wrote it, and the
+    log probabilities of its tokens with it."""
+    head = ["<|start|>", "assistant"]
+    model = ["<|channel|>", *CALL_LABEL[:3]]
+    tok = ScriptTokenizer(HARMONY, [*head, *model, "<|end|>"])
+    prompt = tok.ids(head)
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        tools=TOOLS,
+        route_thinking=False,
+        stop_words=["functions"] if cut == "stop" else None,
+    )
+    evs = tracked_events(
+        limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos
+    )
+    if cut == "length":
+        # The limit ends the stream on the label's last token, no stop token.
+        evs = [*evs[:-2], replace(evs[-2], finish_reason="length")]
+    deltas = [asm.feed(e) for e in evs]
+    written = "<|channel|>commentary to=" + (
+        "functions.get_weather" if cut == "length" else ""
+    )
+    assert "".join(d.content for d in deltas) == written
+    assert not [c for d in deltas for c in d.tool_calls]
+    assert [shown for _, shown in asm.pending_events] == [True] * (
+        4 if cut == "length" else 3
+    )
+
+
 def test_text_held_before_a_recipient_keeps_the_call():
     """Harmony's recipient before the channel, a `<` held before it: the
     recipient is read after the opener, the call is a call."""
@@ -720,7 +856,7 @@ def test_muse_limits_carry_the_frame_and_the_head():
     the budget's opener is the token the two forms share (` to`), the
     head runs to `<|message|>`, and every recipient the assembler routes
     as reasoning is one - judged by its text, not by a list of forms."""
-    t = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja", cls=MergingHF)
+    t = wrapper(MUSE_SPECIALS, "muse-glimmer-30b", cls=MergingHF)
     hf = t._tokenizer
 
     def ids(text):
@@ -809,7 +945,7 @@ def muse_checkpoint(root, **config):
     hf = PreTrainedTokenizerFast(
         tokenizer_object=backend, unk_token="<unk>", eos_token="<|eot|>"
     )
-    hf.chat_template = (TEMPLATES / "muse-glimmer-30b.jinja").read_text()
+    hf.chat_template = chat_template("muse-glimmer-30b")
     hf.save_pretrained(root)
     path = root / "tokenizer_config.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), **config}))
@@ -876,7 +1012,7 @@ def test_the_budget_asks_the_router_which_labels_are_reasoning():
     limits carry into the engine - so a label the API shows as reasoning
     is one the budget counts. The mask gets the label as the vocabulary
     writes it, with and without the leading space."""
-    t = wrapper(HARMONY_SPECIALS, "gpt-oss-20b.jinja")
+    t = wrapper(HARMONY_SPECIALS, "gpt-oss-20b")
     hf = t._tokenizer
     hf._vocab[" analysis"] = len(hf._vocab) + 1
     limits = chat.reasoning_limits(t, [], 4)
@@ -1721,11 +1857,11 @@ def test_a_default_budget_that_holds_no_block_is_refused_at_start():
     class NoSwitch(Seeding):
         thinking_switch = None
 
-    switched = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja")
+    switched = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
     switched._thinking_switch = "template"
     for tok in (HARMONY, Seeding(), NoSwitch(), switched):
         assert not refused(tok, 1)
-    opens = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja", cls=OpensTheBlock)
+    opens = wrapper(MUSE_SPECIALS, "muse-glimmer-30b", cls=OpensTheBlock)
     for value in (1, 2):
         d = RequestDefaults.resolve(flags={"max_reasoning_tokens": value})
         gen = _generation(opens, "chat", {}, d)
@@ -1790,7 +1926,7 @@ def test_a_family_that_can_leave_the_block_out_keeps_a_budget_of_zero():
         assert gen.reasoning.max_tokens == 0 and gen.reasoning.mask_opener, fields
         assert not gen.reasoning.seeded
 
-    switched = wrapper(MUSE_SPECIALS, "muse-glimmer-30b.jinja")
+    switched = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
     switched._thinking_switch = "template"
     for fields, defaults in (
         ({"max_reasoning_tokens": 0}, DEFAULTS),

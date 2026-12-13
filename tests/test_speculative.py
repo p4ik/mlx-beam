@@ -5,6 +5,7 @@ finishes inside a block cut the block short."""
 
 import copy
 import json
+import sys
 from pathlib import Path
 
 import mlx.core as mx
@@ -1246,6 +1247,33 @@ def test_unseeded_sampled_row_speculates():
         assert engine.speculator.cycles > before
 
 
+def test_unseeded_sampled_rows_get_seeds_of_their_own(monkeypatch):
+    """Two rows without a seed couple their draws to seeds of their own: the
+    same seed would give them the same noise and often the same text."""
+    from mlx_beam.engine import core
+
+    seeds = []
+
+    class Recording(core.SeededSampler):
+        def __init__(self, p, seed=None):
+            super().__init__(p, seed)
+            seeds.append(self.seed)
+
+    monkeypatch.setattr(core, "SeededSampler", Recording)
+    model = tiny_qwen35()
+    engine = run_speculative(model, FixedDraftProposer([1, 2, 3]))
+    sampling = SamplingParams(temperature=0.8)
+    with engine:
+        for _ in range(2):
+            collect(
+                engine.submit(
+                    GenerationRequest([3, 7, 11], max_tokens=4, sampling=sampling)
+                )
+            )
+    assert len(seeds) == 2 and seeds[0] != seeds[1]
+    assert all(0 <= s < 2**62 for s in seeds)
+
+
 def test_every_draft_leaves_the_sampled_transcript_alone():
     """The enumeration oracle: with the first draft run through the whole
     vocabulary, the committed tokens are the target's own draws every time
@@ -2032,6 +2060,43 @@ def test_history_window_and_queue_cap(tmp_path, monkeypatch):
         assert not proposer._pending
 
 
+@pytest.mark.parametrize("new", [4, 6], ids=["at the window", "before the window"])
+def test_a_restored_history_that_ends_at_or_before_the_window_is_dropped(
+    tmp_path, monkeypatch, new
+):
+    """A prompt that brings the window or more new tokens after a prefix
+    hit: the head holds what a fresh head primed over the window holds, not
+    the old pairs before it. A history that ends inside the window is
+    resumed."""
+    from mlx_beam.engine import proposer as proposer_mod
+
+    monkeypatch.setattr(proposer_mod, "HEAD_HISTORY", 4)
+    model = tiny_qwen35()
+    first = [3, 7, 11, 13, 5, 9]
+    engine, proposer = head_engine(tmp_path, model)
+
+    def turn(prompt):
+        restored = proposer.restored
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=3))
+        out = collect(stream)
+        entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
+        keys, _, _ = entry.checkpoints[len(prompt) + len(out)][HEAD]
+        return out, stream.prompt_cached, proposer.restored - restored, keys.shape[2]
+
+    with engine:
+        out, _, _, _ = turn(first)
+        far = first + out + [2, 8, 6, 4, 10, 12][:new]
+        out, cached, restored, pairs = turn(far)
+        assert cached == len(first) + 3 and restored == 0
+        # The window's pairs and the steps' pairs, the last one open.
+        assert pairs == 4 + len(out) - 1
+        near = far + out + [1]
+        out, cached, restored, pairs = turn(near)
+        assert cached == len(far) + 3 and restored == 1
+        # The restored history cut to the window, the new token's pair, the steps'.
+        assert pairs == 4 + 1 + len(out)
+
+
 @pytest.mark.parametrize("kind", ["qwen", "qwen_yarn", "mla"])
 def test_a_restored_history_past_the_window_keeps_its_relative_positions(
     monkeypatch, kind
@@ -2073,7 +2138,7 @@ def test_a_restored_history_past_the_window_keeps_its_relative_positions(
     mx.eval(prop._feed(0, h, ids)[0])
     snapshot = prop.snapshot(0)
     assert snapshot[0].shape[2] == 8
-    prop.begin(1, 9, snapshot)
+    prop.begin(1, 9, snapshot, covered=9)
     assert prop._cache[1][0].offset == 4
     # A one-layer head's rows depend on each pair alone: a head fed the
     # last four pairs from scratch is the reference.
@@ -2247,7 +2312,7 @@ def gdn_layer(family: str, head_dim: int, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2370,7 +2435,7 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2807,7 +2872,8 @@ def test_width_check_at_two_rows():
     )
     assert two["max_abs_logit_diff"] == max(w["max_abs_logit_diff"] for w in ways)
     assert two["argmax_equal"]
-    if mx.default_device() == mx.cpu:
+    # Linux's CPU backend runs the block bit for bit, the Mac's does not.
+    if mx.default_device() == mx.cpu and sys.platform == "linux":
         assert two["block_equals_positions"]
 
     def recurrent(way):

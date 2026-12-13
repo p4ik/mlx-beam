@@ -1011,7 +1011,7 @@ def same_kernels(keep: int, dtype) -> bool:
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
@@ -1072,7 +1072,7 @@ def ple_run(layer, rows, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_n_gram_layer_rolls_back_all_four_slots_on_metal(dtype, keep):
@@ -1106,7 +1106,7 @@ def stash_rows(stash: dict, rows: list[int]) -> dict:
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
     """Four rows of one verify keep 1, 3, 4 and 2 tokens: every row holds,
@@ -1148,7 +1148,7 @@ def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_attention_pair_trims_past_the_indexer_budget_on_metal(dtype, keep):
@@ -1300,7 +1300,7 @@ def test_the_history_keeps_the_window_of_the_other_forms(monkeypatch):
         ][HEAD]
     window = len(PROMPT) - 4
     assert {a.shape[2] for a in snapshot[:-1]} == {len(seen) - 1 - window}
-    proposer.begin(3, len(seen) + 2, snapshot)
+    proposer.begin(3, len(seen) + 2, snapshot, covered=len(seen))
     assert offsets(proposer._cache[3][0]) == [4, 4]
     assert proposer.describe()["history_window"] == 4
 
@@ -1336,12 +1336,12 @@ def test_a_cut_history_is_the_one_a_head_started_at_the_window_holds(monkeypatch
         return fresh
 
     mx.eval(proposer._feed(0, hidden[:, :23], ids[:, :23])[0])
-    proposer.begin(1, 24, proposer.snapshot(0))
+    proposer.begin(1, 24, proposer.snapshot(0), covered=24)
     # 9 dropped, not a whole block of the indexer.
     assert offsets(proposer._cache[1][0]) == [14, 14]
     from_scratch(1, 9, 23)
     mx.eval(proposer._feed(1, hidden[:, 23:31], ids[:, 23:31])[0])
-    proposer.begin(2, 32, proposer.snapshot(1))
+    proposer.begin(2, 32, proposer.snapshot(1), covered=32)
     fresh = from_scratch(2, 17, 31)
     got = proposer._feed(2, hidden[:, 31:], ids[:, 31:])[0]
     want = proposer.head(hidden[:, 31:], ids[:, 31:], embed, fresh)

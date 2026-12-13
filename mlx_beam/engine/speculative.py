@@ -60,7 +60,7 @@ from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_upd
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
 from mlx_beam.engine.exact import exact_forward
 from mlx_beam.engine.layout import text_model
-from mlx_beam.engine.proposer import Proposer, takes_tokens, trunk
+from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
 from mlx_beam.engine.regulator import Regulator
 
 
@@ -179,7 +179,8 @@ class Speculator:
         capped = applies_to if applies_to != kind or not free else None
         # A chain can leave a cycle to the regulated part alone.
         isolates = hasattr(proposer, "regulated_only")
-        begin_takes_tokens = takes_tokens(proposer)
+        begin_takes_tokens = begin_takes(proposer, "tokens")
+        begin_takes_covered = begin_takes(proposer, "covered")
         regulator.applies_to = applies_to
         self._proposer = proposer
         self.regulator = regulator
@@ -189,6 +190,7 @@ class Speculator:
         self._capped = capped
         self.isolates = isolates
         self.begin_takes_tokens = begin_takes_tokens
+        self.begin_takes_covered = begin_takes_covered
 
     def source(self, uid: int) -> str | None:
         """The kind that drafted the row's last proposal."""

@@ -328,12 +328,39 @@ def _no_post_processor(data):
     data["post_processor"] = None
 
 
+def _decoder_prefix_space(data):
+    data["decoder"]["add_prefix_space"] = True
+
+
+def _decoder_trim_offsets(data):
+    data["decoder"]["trim_offsets"] = True
+
+
+def _decoder_regex(data):
+    data["decoder"]["use_regex"] = True
+
+
+def _post_processor_trim_offsets(data):
+    data["post_processor"]["trim_offsets"] = True
+
+
 def _truncation(data):
     data["truncation"] = {
         "direction": "Right",
         "max_length": 8,
         "strategy": "LongestFirst",
         "stride": 0,
+    }
+
+
+def _padding(data):
+    data["padding"] = {
+        "strategy": "BatchLongest",
+        "direction": "Right",
+        "pad_to_multiple_of": None,
+        "pad_id": 0,
+        "pad_type_id": 0,
+        "pad_token": "<|endoftext|>",
     }
 
 
@@ -381,12 +408,20 @@ def _truncation(data):
         ),
         (_other_decoder, "its decoder is not the family's ByteLevel decoder"),
         (_no_decoder, "its decoder is not the family's ByteLevel decoder"),
+        (_decoder_prefix_space, "its decoder is not the family's ByteLevel decoder"),
+        (_decoder_trim_offsets, "its decoder is not the family's ByteLevel decoder"),
+        (_decoder_regex, "its decoder is not the family's ByteLevel decoder"),
+        (
+            _post_processor_trim_offsets,
+            "its post_processor is not the family's ByteLevel one",
+        ),
         (
             _adding_post_processor,
             "its post_processor is not the family's ByteLevel one",
         ),
         (_no_post_processor, "its post_processor is not the family's ByteLevel one"),
         (_truncation, "it truncates or pads"),
+        (_padding, "it truncates or pads"),
     ],
     ids=lambda value: getattr(value, "__name__", None),
 )

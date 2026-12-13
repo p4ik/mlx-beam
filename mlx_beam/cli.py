@@ -1,6 +1,8 @@
 """The `beam` command line."""
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -362,8 +364,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--prompt-cache-dir",
         metavar="DIR",
         help="directory the store is written to on a clean stop and read back "
-        "from after start, one folder per model revision and KV layout "
-        "(default: none; the store lives in RAM only)",
+        "from after start, one folder per model revision and KV layout; "
+        "anything else in it stops the start (default: none; the store lives "
+        "in RAM only)",
     )
     cache.add_argument(
         "--prompt-cache-save-seconds",
@@ -377,9 +380,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--prompt-cache-disk-bytes",
         type=_positive_int,
         default=100 * 1024**3,
-        help="cap on the whole --prompt-cache-dir across model revisions and "
-        "layouts: when a save would exceed it, other folders go, the least "
-        "recently saved first, never one another process holds",
+        help="cap on the prompt cache's folders in --prompt-cache-dir across "
+        "model revisions and layouts: at the start and at each save, other "
+        "folders go while they exceed it, the least recently saved first, "
+        "never one another process holds",
     )
     memory = p.add_argument_group(
         "weights on disk",
@@ -605,14 +609,91 @@ def policy_with_package_prefill(policy, args, model_path: Path, log):
     return replace(policy, prefill=mode, prefill_source="manifest")
 
 
+# <sys/acl.h> on macOS.
+ACL_TYPE_EXTENDED, ACL_EXTENDED_ALLOW, ACL_FIRST_ENTRY, ACL_NEXT_ENTRY = 0x100, 1, 0, -1
+
+
+def _libc_acl() -> ctypes.CDLL:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_file.restype = ctypes.c_void_p
+    libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_entry.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_init.argtypes = [ctypes.c_int]
+    libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    return libc
+
+
+def _acl_error(path: Path) -> OSError:
+    code = ctypes.get_errno()
+    return OSError(code, os.strerror(code), str(path))
+
+
+def acl_allow_entries(path: Path) -> int:
+    """Allow entries in the folder's extended ACL. On macOS they give access
+    past the mode bits; on Linux the mode's group bits mask a POSIX ACL, so
+    mode 0700 shuts it already."""
+    if sys.platform != "darwin":
+        return 0
+    libc = _libc_acl()
+    acl = libc.acl_get_file(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        if ctypes.get_errno() == errno.ENOENT:  # no extended ACL
+            return 0
+        raise _acl_error(path)
+    try:
+        allow, entry, which = 0, ctypes.c_void_p(), ACL_FIRST_ENTRY
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            tag = ctypes.c_int()
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                raise _acl_error(path)
+            allow += tag.value == ACL_EXTENDED_ALLOW
+            which = ACL_NEXT_ENTRY
+        return allow
+    finally:
+        libc.acl_free(acl)
+
+
+def drop_acl(path: Path) -> None:
+    """Remove the folder's extended ACL, such as entries inherited from its
+    parent (macOS)."""
+    if sys.platform != "darwin":
+        return
+    libc = _libc_acl()
+    empty = libc.acl_init(0)
+    if not empty:
+        raise _acl_error(path)
+    try:
+        if libc.acl_set_file(os.fsencode(path), ACL_TYPE_EXTENDED, empty) != 0:
+            raise _acl_error(path)
+    finally:
+        libc.acl_free(empty)
+
+
 def prepare_prompt_cache_dir(path: str) -> Path:
-    """The directory --prompt-cache-dir names, created with mode 0700; one
-    that exists must be ours and private, or the server does not start:
-    the cache is the conversations in another form."""
+    """The directory --prompt-cache-dir names, created with mode 0700 and no
+    ACL; one that exists must be ours, private and hold only what the cache
+    writes, or the server does not start: the cache is the conversations in
+    another form, and its sweep deletes."""
+    from mlx_beam.engine import persist
+
     directory = Path(path)
     if not directory.exists():
         directory.mkdir(parents=True, mode=0o700)
         directory.chmod(0o700)
+        drop_acl(directory)
+        # Until its ACL was gone, others could put entries into it.
+        if any(directory.iterdir()):
+            raise StartupError(
+                f"--prompt-cache-dir {path}: not empty right after it was made; "
+                "remove it and start again"
+            )
         return directory
     if not directory.is_dir():
         raise StartupError(f"--prompt-cache-dir {path}: not a directory")
@@ -626,6 +707,18 @@ def prepare_prompt_cache_dir(path: str) -> Path:
     if mode & 0o077:
         raise StartupError(
             f"--prompt-cache-dir {path}: mode {mode:04o} lets others in; make it 0700"
+        )
+    allow = acl_allow_entries(directory)
+    if allow:
+        raise StartupError(
+            f"--prompt-cache-dir {path}: its ACL holds {allow} allow entries, "
+            f"which can let others in; remove the ACL with chmod -N {path}"
+        )
+    foreign = persist.foreign_entries(path)
+    if foreign:
+        raise StartupError(
+            f"--prompt-cache-dir {path}: holds {len(foreign)} entries the prompt "
+            f"cache did not write, {foreign[0]!r} first; name a directory of its own"
         )
     return directory
 

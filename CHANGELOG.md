@@ -16,9 +16,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   vision packages, vendored tower commit and processor settings); anything
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
-  directory is capped by `--prompt-cache-disk-bytes` (default 100 GB):
-  when a save would exceed it, whole caches of other configurations go,
-  the least recently saved first, never one another process holds.
+  directory holds only what the cache writes: anything else in it stops
+  the start, and so does a mode or an ACL entry that lets others in; a new
+  directory is made with mode 0700 and without the ACL entries it would
+  inherit. Its caches are capped by `--prompt-cache-disk-bytes`
+  (default 100 GB): at the start and at each save, whole caches of other
+  configurations go while they exceed the cap, the least recently saved
+  first, never one another process holds.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
@@ -375,9 +379,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     four layers, by at most 0.05 in bfloat16 and 2e-5 in float32 on
     features up to 6.
   - The Qwen3-VL tower takes the vision type names of Qwen4 (`qwen4`,
-    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`). A Qwen4 checkpoint
-    still gets no image frontend: the vision package has no family for
-    it.
+    `qwen4_vision`, `qwen4_moe`, `qwen4_moe_vision`).
 - Two tests keep their token ids inside the vocabulary of their tiny
   model. A lookup past the embedding table reads memory that is not the
   table's: on the GPU the test went on with arbitrary rows, on the CPU
@@ -618,9 +620,28 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- With `--reasoning-field none`, a think block that the prompt opened
+  showed its opener in the content when the model began a tool call that
+  it wrote as plain text over several tokens: the call was parsed, the
+  opener stayed. The opener now goes out with the block's first text.
+- With `--reasoning-field none`, a gpt-oss (Harmony) or Muse label that
+  named a tool and came in several tokens went to the content piece by
+  piece, although the call was parsed: the content held the channel opener
+  and the call's header, and `logprobs.content` their tokens. Such a label
+  is now held until its end shows where it goes; a call is parsed and not
+  shown, any other label goes out as the model wrote it.
 - Text that gpt-oss (Harmony) writes at the start of a message, before
   any channel, went to the message content, but the log probabilities of
   its tokens were missing from `logprobs.content`. They are there now.
+- Under speculative decoding, every sampled request without a `seed` drew
+  its random noise from the same seed, 0, so two equal requests often gave
+  the same text. Each such request now draws a seed of its own.
+- When a prompt brought 8192 new tokens or more after a prefix-cache
+  hit, the draft head resumed the stored history and then took only the
+  last 8192 positions of the prompt: the positions between the two were
+  missing from its history. A stored history that ends at or before the
+  start of the window is now dropped, and the head starts from the
+  window as a fresh head does.
 - When the reasoning budget cut a character in the middle and the first
   token of the forced close was a stop string, the cut character stayed
   in the text as U+FFFD. It is dropped as when no stop string ends the
