@@ -74,9 +74,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     `xhigh` (another word as the nearest of them); `off`, `none` or
     `enable_thinking: false` switch the block off. A word in
     `chat_template_kwargs` is read as the same word at the top, a server
-    budget of 0 included; a `null` there counts as not sent. A server
-    default from `--chat-template-args` yields to the request's own switch
-    or word; a request that switches
+    budget of 0 included; a `null` there does not replace the switch or
+    word at the top. A server default from `--chat-template-args` yields
+    to the request's own switch or word; a request that switches
     thinking off and names a level, or switches it on and says `off`, is
     a 400 that names both fields, and so is one that sends its switch or
     its word both at the top and in `chat_template_kwargs` with two
