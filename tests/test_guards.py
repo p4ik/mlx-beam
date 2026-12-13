@@ -7,8 +7,12 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
+WORKFLOWS = TOOLS.parent / ".github" / "workflows"
+# The pull request events that bring a new head; a required check runs on each.
+HEAD_EVENTS = {"opened", "synchronize", "reopened"}
 
 
 def _load(name):
@@ -233,3 +237,32 @@ def test_identity_range_with_a_zero_base_checks_the_whole_history(repo, monkeypa
     # author and committer of the older commit: two identities, never shown
     assert r.returncode == 1 and "2 identit" in r.stderr
     assert "example.com" not in r.stderr
+
+
+def _pull_request_types(workflow):
+    # YAML 1.1 reads the key `on` as True.
+    triggers = workflow.get(True, workflow.get("on"))
+    if isinstance(triggers, str):
+        triggers = [triggers]
+    if isinstance(triggers, list):
+        return set(HEAD_EVENTS) if "pull_request" in triggers else set()
+    if not isinstance(triggers, dict) or "pull_request" not in triggers:
+        return set()
+    return set((triggers["pull_request"] or {}).get("types", HEAD_EVENTS))
+
+
+def test_an_edited_pull_request_text_runs_the_text_check_alone():
+    # A run replaces the results of its workflow on the head, so an edit must
+    # not run a commit check or a test; the text check is required on every head.
+    checks = {}
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        workflow = yaml.safe_load(path.read_text("utf-8"))
+        types = _pull_request_types(workflow)
+        for job_id, job in workflow["jobs"].items():
+            checks.setdefault(job.get("name", job_id), []).append(types)
+    on_edit = {
+        name for name, runs in checks.items() if any("edited" in t for t in runs)
+    }
+    assert on_edit == {"pr-text"}
+    [types] = checks["pr-text"]
+    assert HEAD_EVENTS <= types
