@@ -688,6 +688,12 @@ def prepare_prompt_cache_dir(path: str) -> Path:
         directory.mkdir(parents=True, mode=0o700)
         directory.chmod(0o700)
         drop_acl(directory)
+        # Until its ACL was gone, others could put entries into it.
+        if any(directory.iterdir()):
+            raise StartupError(
+                f"--prompt-cache-dir {path}: not empty right after it was made; "
+                "remove it and start again"
+            )
         return directory
     if not directory.is_dir():
         raise StartupError(f"--prompt-cache-dir {path}: not a directory")
@@ -705,8 +711,8 @@ def prepare_prompt_cache_dir(path: str) -> Path:
     allow = acl_allow_entries(directory)
     if allow:
         raise StartupError(
-            f"--prompt-cache-dir {path}: its ACL lets others in ({allow} allow "
-            f"entries); remove the ACL with chmod -N {path}"
+            f"--prompt-cache-dir {path}: its ACL holds {allow} allow entries, "
+            f"which can let others in; remove the ACL with chmod -N {path}"
         )
     foreign = persist.foreign_entries(path)
     if foreign:
