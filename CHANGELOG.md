@@ -17,7 +17,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
   directory holds only what the cache writes: anything else in it stops
-  the start. Its caches are capped by `--prompt-cache-disk-bytes`
+  the start, and so does a mode or an ACL entry that lets others in; a new
+  directory is made with mode 0700 and without the ACL entries it would
+  inherit. Its caches are capped by `--prompt-cache-disk-bytes`
   (default 100 GB): at the start and at each save, whole caches of other
   configurations go while they exceed the cap, the least recently saved
   first, never one another process holds.
