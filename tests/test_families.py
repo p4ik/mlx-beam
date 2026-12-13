@@ -684,21 +684,61 @@ CALL_LABEL = [
 ]  # fmt: skip
 
 
+class MarkedScriptTokenizer(ScriptTokenizer):
+    """Harmony's control tokens as markers: with a stop string the text is
+    matched as written, part by part."""
+
+    @property
+    def marker_tokens(self):
+        return {self._ids[p]: p for p in self._pieces if p in HARMONY_SPECIALS}
+
+
+@pytest.mark.parametrize("cls", [ScriptTokenizer, MarkedScriptTokenizer])
+@pytest.mark.parametrize("stop", [None, ["zzz"]])
 @pytest.mark.parametrize("lead", [True, False], ids=["prompt-opened", "model-opened"])
-def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(lead):
+def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(
+    lead, stop, cls
+):
     """Reasoning not routed apart: a label that comes in several tokens and
     names a recipient is the call's header, parsed and not shown - nor is
     the opener before it, the prompt's or the model's; the log
     probabilities of its tokens stay out of the content too."""
     head = ["<|start|>", "assistant"] + (["<|channel|>"] if lead else [])
     model = CALL_LABEL if lead else ["<|channel|>", *CALL_LABEL]
-    tok = ScriptTokenizer(HARMONY, [*head, *model, "<|end|>"])
+    tok = cls(HARMONY, [*head, *model, "<|end|>"])
     content, reasoning, calls, asm = run(
-        tok, model, TOOLS, prompt=tok.ids(head), route_thinking=False
+        tok, model, TOOLS, prompt=tok.ids(head), route_thinking=False, stop_words=stop
     )
     assert [c["function"]["name"] for c in calls] == ["get_weather"]
     assert content == "" and reasoning == ""
     assert not any(shown for _, shown in asm.pending_events)
+
+
+@pytest.mark.parametrize("cut", ["length", "stop"])
+def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
+    """Routing off, a label the stream ends in before its end - at the
+    length limit or a stop string - goes out as the model wrote it, and the
+    log probabilities of its tokens with it."""
+    head = ["<|start|>", "assistant"]
+    model = ["<|channel|>", *CALL_LABEL[:3]]
+    tok = ScriptTokenizer(HARMONY, [*head, *model, "<|end|>"])
+    prompt = tok.ids(head)
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        tools=TOOLS,
+        route_thinking=False,
+        stop_words=["functions"] if cut == "stop" else None,
+    )
+    evs = tracked_events(limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos)
+    if cut == "length":
+        # The limit ends the stream on the label's last token, no stop token.
+        evs = [*evs[:-2], replace(evs[-2], finish_reason="length")]
+    deltas = [asm.feed(e) for e in evs]
+    written = "<|channel|>commentary to=" + ("functions.get_weather" if cut == "length" else "")
+    assert "".join(d.content for d in deltas) == written
+    assert not [c for d in deltas for c in d.tool_calls]
+    assert [shown for _, shown in asm.pending_events] == [True] * (4 if cut == "length" else 3)
 
 
 def test_text_held_before_a_recipient_keeps_the_call():
