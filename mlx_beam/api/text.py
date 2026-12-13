@@ -861,7 +861,11 @@ class TextAssembler:
                 if self._prev == "reasoning" and self._route:
                     delta.reasoning = before
                 elif not (self._prev == "label" and self._route):
-                    delta.content = before  # a routed label is no text
+                    # A routed label is no text; held text goes out behind
+                    # the opener the prompt wrote.
+                    opened = self._take_lead() if before else ""
+                    delta.content = opened + before
+                    self._opener_shown |= bool(opened)
                 # A block the prompt opened and the call ends at once was
                 # never shown: its opener does not come out later.
                 self._lead = ""
@@ -901,7 +905,7 @@ class TextAssembler:
                 else:
                     # A block the prompt opened may close on the first token.
                     head = (
-                        self._flush_label() + head + self._take_lead() + self._think_end
+                        self._flush_label() + self._take_lead() + head + self._think_end
                     )
                 self._opener_shown = False
             elif self._raw and markers:
@@ -933,10 +937,13 @@ class TextAssembler:
             own = parts if parts is not None else [(current, clean)]
             held = own_text = any(self._shown(st, tx) for st, tx in own)
         mid_label = self._prev == "label"
+        # Entering a label with no text before its opener, the held tokens
+        # spelled the opener: they go where the label goes.
+        opener_held = not mid_label and not before
         if hold is False:
             # The label turned out a call: none of its text is content.
             own_text = False
-            held = held and not mid_label
+            held = held and not mid_label and not opener_held
         if isinstance(hold, bool):
             self._release_label(hold, unit)
         booked = len(self.pending_events)
@@ -952,7 +959,9 @@ class TextAssembler:
             if hold == "defer":
                 # Mid-label every token booked here is the label's; entering
                 # it, the tokens before the opener are the old state's.
-                first = booked if mid_label else len(self.pending_events) - 1
+                first = (
+                    booked if mid_label or opener_held else len(self.pending_events) - 1
+                )
                 first = max(first, booked)
                 self._label_events += self.pending_events[first:]
                 del self.pending_events[first:]
