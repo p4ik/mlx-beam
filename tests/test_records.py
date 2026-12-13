@@ -340,6 +340,40 @@ def test_a_header_the_index_cannot_trust_is_refused(tmp_path):
         TensorIndex(bad)
 
 
+def test_a_file_replaced_with_the_same_size_and_time_is_refused(tmp_path):
+    """Size and modification time can match; the device and inode tell
+    another file apart."""
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 11))])
+    before = path.stat()
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    other = write(tmp_path / "other.safetensors", [("w", rows(4, 4, 12))])
+    os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(other, path)
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    with pytest.raises(ReadError, match="not the file the index read"):
+        records.read(np.array([0]))
+
+
+def raw_file(path, header: bytes, data: bytes, length=None):
+    """A file with `header` as written and a header length of `length`."""
+    path.parent.mkdir()
+    n = len(header) if length is None else length
+    path.write_bytes(n.to_bytes(8, "little") + header + data)
+    return path
+
+
+def test_offsets_or_a_header_length_that_do_not_fit_are_refused(tmp_path):
+    entry = {"dtype": "U32", "shape": [4, 4], "data_offsets": [0, 4]}
+    header = json.dumps({"w": entry}).encode().ljust(64)
+    raw_file(tmp_path / "short" / "model.safetensors", header, bytes(64))
+    with pytest.raises(ValueError, match="w has offsets that do not fit its shape"):
+        TensorIndex(tmp_path / "short")
+    raw_file(tmp_path / "long" / "model.safetensors", b"{}", b"", length=1000)
+    with pytest.raises(ValueError, match="header length 1000 runs past the file"):
+        TensorIndex(tmp_path / "long")
+
+
 def test_a_stacked_expert_tensor_reads_as_one_record_per_expert(tmp_path):
     experts = rows(6 * 5, 8, 16).reshape(6, 5, 8)
     scales = rows(6 * 5, 2, 17, "<u2").reshape(6, 5, 2)

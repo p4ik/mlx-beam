@@ -152,8 +152,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     (its `mtp.*` tensors): one decoder layer with hyper-connections that
     reads the trunk's streams before their final mix, each stream normed
     on its own, packed module by module as its tensors are; a tensor of
-    the head that no module takes, or a module without its tensor, stops
-    the start. The head keeps its history in the window the other heads
+    the head that no module takes, a module without its tensor, or a
+    config that names another layer than the last for the head's hidden
+    state (`mtp_use_hidden_state_from_layer`) stops the start. The head
+    keeps its history in the window the other heads
     keep, its indexer cache cut in step with its attention cache, and the
     entries of chained drafts that held. `/health.speculative.proposer`
     names the form (`qwen4_mtp`) and the packings found (`packings`,
@@ -616,6 +618,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- Text that gpt-oss (Harmony) writes at the start of a message, before
+  any channel, went to the message content, but the log probabilities of
+  its tokens were missing from `logprobs.content`. They are there now.
 - Under speculative decoding, every sampled request without a `seed` drew
   its random noise from the same seed, 0, so two equal requests often gave
   the same text. Each such request now draws a seed of its own.

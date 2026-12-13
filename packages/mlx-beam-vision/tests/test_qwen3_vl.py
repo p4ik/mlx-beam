@@ -4,6 +4,7 @@ placeholder runs, the feature cache by digest, the provider's dispatch,
 and the whole path through mlx-beam's engine against a direct forward."""
 
 import io
+import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1367,9 +1368,10 @@ def test_gemma4_family_pools_and_projects_per_image():
     small = mx.array(np.random.RandomState(1).randn(3, 48, 96).astype(np.float32))
     encoded = t.encode([big, small], None)
     assert [e.features.shape for e in encoded] == [(4, 32), (2, 32)]
-    # The E-series holds the same contract: divided by sqrt(hidden).
+    # The E-series holds the same contract: divided by sqrt(hidden), the
+    # factor taken from the config, not from the tower under test.
     assert mx.allclose(
-        encoded[0].features * t.embed_scale,
+        encoded[0].features * math.sqrt(config["text_config"]["hidden_size"]),
         t.embedder(t.model(big[None], None)[0]),
         atol=1e-3,
     )
