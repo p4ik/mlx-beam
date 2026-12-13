@@ -4,8 +4,9 @@ on:
   push:
     branches: ['**']
   pull_request:
-    # edited: a changed title or description is checked by the content job.
-    types: [opened, synchronize, reopened, edited]
+    # Without edited: a changed title or description runs pr-text.yml alone,
+    # so an edit cannot replace a result of this workflow.
+    types: [opened, synchronize, reopened]
 
 # The guard jobs run on every push so a branch is checked before a pull
 # request exists; lint, tests and build run for pull requests and main.
@@ -41,13 +42,11 @@ jobs:
     # secret LEAK_PATTERNS, which a run triggered by a fork or by Dependabot
     # does not get (Dependabot runs see only Dependabot secrets): the check is
     # required for this repository's own commits and passes with a notice
-    # otherwise. The pull request's title and body are checked too. A match
-    # is reported by place and count, never shown.
+    # otherwise. The pull request's title and body are checked by
+    # pr-text.yml. A match is reported by place and count, never shown.
     runs-on: ubuntu-latest
     env:
       LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
-      PR_TITLE: ${{ github.event.pull_request.title }}
-      PR_BODY: ${{ github.event.pull_request.body }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,10 +66,6 @@ jobs:
           [ "${{ github.actor }}" = "dependabot[bot]" ] && required=0
           [ -n "$LEAK_PATTERNS" ] || unset LEAK_PATTERNS
           LEAK_PATTERNS_REQUIRED=$required python3 tools/check_content.py --range "$range"
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pull-request-text"
-            LEAK_PATTERNS_REQUIRED=$required python3 tools/check_content.py "$RUNNER_TEMP/pull-request-text"
-          fi
 
   lint:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'

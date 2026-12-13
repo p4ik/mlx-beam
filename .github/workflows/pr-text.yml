@@ -1,0 +1,33 @@
+name: PR text
+
+on:
+  pull_request:
+    # A required check must run on every head; an edit runs this workflow alone.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-text:
+    # The title and body become the squash commit on main, so they meet the
+    # private denylist like a commit. Fork and Dependabot runs do not get the
+    # secret and pass with a notice, as in the content job. A match is
+    # reported by place and count, never shown.
+    runs-on: ubuntu-latest
+    env:
+      LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
+    steps:
+      - uses: actions/checkout@v7
+      # The text comes from the event file: the runner writes the env of a
+      # step to the log.
+      - run: |
+          [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ] && required=1 || required=0
+          [ "${{ github.actor }}" = "dependabot[bot]" ] && required=0
+          [ -n "$LEAK_PATTERNS" ] || unset LEAK_PATTERNS
+          python3 - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/pull-request-text" <<'EOF'
+          import json, pathlib, sys
+          pr = json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8"))["pull_request"]
+          pathlib.Path(sys.argv[2]).write_text(pr["title"] + "\n" + (pr["body"] or "") + "\n", "utf-8")
+          EOF
+          LEAK_PATTERNS_REQUIRED=$required python3 tools/check_content.py "$RUNNER_TEMP/pull-request-text"

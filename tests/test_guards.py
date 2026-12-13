@@ -2,13 +2,21 @@
 
 import ast
 import importlib.util
+import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
+WORKFLOWS = TOOLS.parent / ".github" / "workflows"
+# The pull request events that bring a new head; a required check runs on each.
+HEAD_EVENTS = {"opened", "synchronize", "reopened"}
+PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
 
 
 def _load(name):
@@ -233,3 +241,99 @@ def test_identity_range_with_a_zero_base_checks_the_whole_history(repo, monkeypa
     # author and committer of the older commit: two identities, never shown
     assert r.returncode == 1 and "2 identit" in r.stderr
     assert "example.com" not in r.stderr
+
+
+def _workflow_paths():
+    return sorted(p for p in WORKFLOWS.iterdir() if p.suffix in {".yml", ".yaml"})
+
+
+def _pull_request_triggers(workflow):
+    """The pull request events of a workflow, each with its settings."""
+    # YAML 1.1 reads the key `on` as True.
+    triggers = workflow.get(True, workflow.get("on")) or {}
+    if isinstance(triggers, str):
+        triggers = [triggers]
+    if isinstance(triggers, list):
+        triggers = dict.fromkeys(triggers)
+    return {e: triggers[e] or {} for e in PULL_REQUEST_EVENTS if e in triggers}
+
+
+def _types(settings):
+    types = settings.get("types", HEAD_EVENTS)
+    return {types} if isinstance(types, str) else set(types)
+
+
+def test_an_edited_pull_request_text_runs_the_text_check_alone():
+    # A run replaces the results of its workflow on the head, so an edit must
+    # not run a commit check or a test; the text check is required on every head.
+    checks = {}
+    for path in _workflow_paths():
+        workflow = yaml.safe_load(path.read_text("utf-8"))
+        triggers = _pull_request_triggers(workflow)
+        types = set().union(*map(_types, triggers.values()))
+        for job_id, job in workflow["jobs"].items():
+            name = job.get("name", job_id)
+            checks.setdefault(name, []).append((types, triggers, job))
+    on_edit = {
+        name for name, runs in checks.items() if any("edited" in r[0] for r in runs)
+    }
+    assert on_edit == {"pr-text"}
+    [(types, triggers, job)] = checks["pr-text"]
+    assert HEAD_EVENTS <= types
+    # A filter stops the required check; a skipped or ignored failure passes it.
+    assert all(set(settings) <= {"types"} for settings in triggers.values())
+    for part in [job, *job["steps"]]:
+        assert not {"if", "continue-on-error"} & set(part)
+
+
+def test_no_workflow_hands_the_pull_request_text_to_a_step():
+    # The runner writes the env of a step to the log, and an expression in a
+    # command runs the text as shell code.
+    text = re.compile(r"github\.event\W+pull_request\W+(title|body)\b")
+    for path in _workflow_paths():
+        assert not text.search(path.read_text("utf-8")), path.name
+
+
+def _run_the_pr_text_step(tmp_path, pull_request):
+    """The pr-text step on a fake event, as for a pull request of this repository."""
+    workflow = yaml.safe_load((WORKFLOWS / "pr-text.yml").read_text("utf-8"))
+    [step] = [s for s in workflow["jobs"]["pr-text"]["steps"] if "run" in s]
+    # The runner fills in the expressions before the shell starts.
+    values = {
+        "github.event.pull_request.head.repo.full_name": "owner/repo",
+        "github.repository": "owner/repo",
+        "github.actor": "someone",
+    }
+    script = re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"])
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": pull_request}), "utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GITHUB_EVENT_PATH": str(event),
+        "RUNNER_TEMP": str(tmp_path),
+        "LEAK_PATTERNS": "forbidden",
+    }
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=TOOLS.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "pull_request, code",
+    [
+        ({"title": "a forbidden title", "body": None}, 1),
+        ({"title": "fix", "body": "line\r\nForbidden\r\n"}, 1),
+        ({"title": "fix", "body": None}, 0),
+    ],
+)
+def test_the_text_check_reads_title_and_body_from_the_event(
+    tmp_path, pull_request, code
+):
+    r = _run_the_pr_text_step(tmp_path, pull_request)
+    assert r.returncode == code, r.stderr
+    assert "forbidden" not in (r.stdout + r.stderr).lower()
