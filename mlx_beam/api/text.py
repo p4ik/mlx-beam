@@ -733,6 +733,9 @@ class TextAssembler:
             # text before it is the previous state's, the rest the state
             # the stop word was matched in (a block that closed, then text).
             head, tail = (before, after) if markers[:-1] else (clean, "")
+            # The tokens' own text in the content: not the prompt's opener
+            # or a held label that goes out with it.
+            spoken = ""
             if self._prev == "reasoning" and self._route:
                 delta.reasoning = head
             elif self._prev == "label" and self._route:
@@ -741,6 +744,7 @@ class TextAssembler:
                 delta.reasoning = self._after_label(head) or ""
             elif self._prev != "tool":
                 delta.content = self._flush_label() + self._take_lead() + head
+                spoken = head
             else:
                 # The call's last text before the stop word: it belongs to
                 # the cut-off block, which goes back as text unrepaired.
@@ -754,13 +758,14 @@ class TextAssembler:
                 elif self._prev in ("reasoning", "label") and not self._route:
                     tail = self._take_lead() + self._think_end + tail
                 delta.content += tail
+                spoken += tail
             self.stopped = True
             if unit.parts is None:
                 # The tokens held for the stop word are booked with it; this
                 # one is shown if its own text came out before the word.
-                own = bool(delta.content) and len(clean) > held_text
+                own = bool(spoken) and len(clean) > held_text
                 own = own and event.finish_reason != "stop"
-                self._book(event, segment, bool(delta.content), own=own)
+                self._book(event, segment, bool(spoken), own=own)
             else:
                 self._settle(unit, bool(delta.content), bool(delta.content))
             self._prev = "normal"

@@ -809,8 +809,9 @@ def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
     )
     assert "".join(d.content for d in deltas) == written
     assert not [c for d in deltas for c in d.tool_calls]
-    assert [shown for _, shown in asm.pending_events] == [True] * (
-        4 if cut == "length" else 3
+    # The stop string's token is booked too; none of its text came out.
+    assert [shown for _, shown in asm.pending_events] == (
+        [True] * 4 if cut == "length" else [True, True, True, False]
     )
 
 
