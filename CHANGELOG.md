@@ -193,9 +193,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     Qwen4 MoE classes on the same weights, where torch and a transformers
     that has the family are installed.
 - `--prompt-cache-dir` refuses the start, and names the classes, when the
-  store on disk does not carry a cache class of the loaded model; until
-  now the start went on and only the save at stop counted what it had
-  skipped.
+  store on disk does not carry a cache class of the loaded model.
 - `--lookup` drafts from the request's own context: when its last
   `--min-lookup-match` tokens (default 3, from 2 to 16) occurred before -
   in the prompt, the part the prompt cache covered included, or in what the
