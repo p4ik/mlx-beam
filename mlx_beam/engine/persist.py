@@ -203,12 +203,17 @@ def _get_cache(arrays: dict, name: str, classes: str | list, spec, layer: int):
     if isinstance(classes, list):
         parts = zip(classes, spec, strict=True)
         return CacheList(
-            *(_get_cache(arrays, f"{name}.{j}", c, s, layer) for j, (c, s) in enumerate(parts))
+            *(
+                _get_cache(arrays, f"{name}.{j}", c, s, layer)
+                for j, (c, s) in enumerate(parts)
+            )
         )
     cls = CLASSES.get(classes)
     if cls is None:
         raise IncompatibleEntry(f"layer {layer}: cache class {classes} is not carried")
-    return cls.from_state(tuple(_get(arrays, f"{name}.{f}", spec[f]) for f in FIELDS[classes]))
+    return cls.from_state(
+        tuple(_get(arrays, f"{name}.{f}", spec[f]) for f in FIELDS[classes])
+    )
 
 
 def _window(classes: list[str], layer: int) -> str:
