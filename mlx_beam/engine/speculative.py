@@ -159,6 +159,13 @@ class Speculator:
                 "regulator to pick a depth for and does not draft on its own "
                 "depth (free_depth): no cycle would ask it"
             )
+        own = getattr(proposer, "depth", None) if free else 0
+        if free and not (isinstance(own, int) and own >= 1):
+            raise ValueError(
+                f"proposer {type(proposer).__name__} drafts on its own depth "
+                f"(free_depth) but its depth is {own!r}, not 1 or more: no "
+                "block would hold a draft"
+            )
         # The regulated part's cap; without one the draft cap sizes nothing.
         cap = self._draft_cap if applies_to is not None else None
         regulator = self.regulator
@@ -166,7 +173,6 @@ class Speculator:
             regulator = Regulator(cap)
         # The widest block the warm-up checks: the regulated part is asked
         # for the cap at most, a part on its own depth drafts up to that.
-        own = (getattr(proposer, "depth", 0) or 0) if free else 0
         max_width = max(cap or 0, own)
         # The part that drafts as deep as the regulator asks: a chain's head,
         # or a proposer itself unless it drafts on its own depth.

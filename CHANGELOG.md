@@ -386,10 +386,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   own `depth`, and `/health.speculative.proposer` gives the head's
   `depth` as that cap. A proposer
   needs a `kind` for the regulator to pick a depth for, or `free_depth` to
-  draft on its own; one with neither is refused by name when the engine
-  is built. The proposer is set before the engine starts: the warm-up's
-  checks are for the one it finds, and setting `speculator.proposer`
-  after the start raises `ValueError`.
+  draft on its own, then with a `depth` of 1 or more; one with neither,
+  or with `free_depth` and no such depth, is refused by name when the
+  engine is built or the proposer is set. The proposer is set before the
+  engine starts: the warm-up's checks are for the one it finds, and
+  setting `speculator.proposer` after the start raises `ValueError`.
 - `--exact-verify` takes `auto`, its new default: `auto` speculates only
   where the verify is exact or lossless up to rounding; otherwise it
   starts without speculation, and `/health.speculative` names the reason

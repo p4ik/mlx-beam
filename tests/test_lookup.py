@@ -609,12 +609,32 @@ def test_a_proposer_is_set_before_the_start_not_after():
 
 REFUSED = [
     (type("Unasked", (FixedDraftProposer,), {"kind": None})([1]), ValueError),
+    # Drafting on its own depth with none to draft: every block would be empty.
+    *[
+        (
+            type(
+                name,
+                (),
+                {"free_depth": True, "begin": lambda self, *a, **k: None, **attrs},
+            )(),
+            ValueError,
+        )
+        for name, attrs in (
+            ("Depthless", {"kind": None}),
+            ("Shallow", {"kind": None, "depth": 0}),
+            ("KindShallow", {"kind": "mtp", "depth": 0}),
+        )
+    ],
     # A kind but no `begin`: what the setter reads of it fails.
     (type("Beginless", (), {"kind": "bare", "depth": 4})(), AttributeError),
 ]
 
 
-@pytest.mark.parametrize("refused,error", REFUSED, ids=["unasked", "beginless"])
+@pytest.mark.parametrize(
+    "refused,error",
+    REFUSED,
+    ids=["unasked", "depthless", "shallow", "kind-shallow", "beginless"],
+)
 def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
     """A replacement the setter refuses changes nothing: the proposer before
     it stays, and so do its regulator, widths and `begin` form."""
