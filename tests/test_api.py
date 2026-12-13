@@ -382,6 +382,47 @@ def test_text_level_stop_word_ends_the_stream():
     assert asm.stopped and deltas[2].empty() and deltas[2].finish_reason is None
 
 
+# Words no stop string's ids name, so only the text match can end the answer.
+TEXT_ONLY_WORDS = {30: "ab", 31: "cd", 32: "abcd"}
+
+
+@pytest.mark.parametrize(
+    "prompt, stops, ids, content, shown",
+    [
+        ([], ["abcx", "bcd"], [10, 30, 31], "w10 a", [True, True, False]),
+        ([], ["abc"], [10, 30, 31], "w10 ", [True, False, False]),
+        ([], ["bc"], [10, 32], "w10 a", [True, True]),
+        ([THINK_START], ["abc"], [30, 31], "<think>", [False, False]),
+    ],
+    ids=[
+        "held-in-part-shown",
+        "held-all-stop",
+        "inside-the-last-token",
+        "behind-the-prompt-s-opener",
+    ],
+)
+def test_a_stop_word_only_the_text_finds_books_every_token(
+    prompt, stops, ids, content, shown
+):
+    """The text match ends the answer: the tokens held for the stop word and
+    the one that completes it are booked - the completions endpoint lists
+    all of them; the last one is shown if its own text came out before the
+    word."""
+    tok = StubTokenizer()
+    for t, word in TEXT_ONLY_WORDS.items():
+        tok._words[t] = word
+    assert not any(tok.encode(s) for s in stops)
+    prompt = [6, 1, 7, *prompt]
+    asm = TextAssembler(
+        tok, prompt_tokens=prompt, stop_words=stops, route_thinking=False
+    )
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == content
+    assert deltas[-1].finish_reason == "stop"
+    assert asm.pending_events == list(zip(evs, shown, strict=True))
+
+
 def test_non_finite_numbers_are_rejected():
     with pytest.raises(ApiError) as exc:
         chat.parse_chat_request(
@@ -1996,6 +2037,29 @@ def test_forced_close_drops_a_byte_fragment_but_keeps_a_real_replacement_char(
     out = chat.ChatResponder(tok, req, prompt).complete(iter(evs), 0)
     reasoning = out["choices"][0]["message"]["reasoning"]
     assert reasoning == ("\n" if held == "fragment" else "�\n")
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
+@pytest.mark.parametrize("held", ["fragment", "real"])
+def test_a_stop_at_the_forced_close_drops_a_byte_fragment_too(kind, held, route):
+    """The forced close's first token is the stop string: the fragment it
+    flushes is dropped as without the stop, a real U+FFFD stays."""
+    tok = ByteTokenizer(kind)
+    token = 40 if held == "fragment" else 10
+    asm = TextAssembler(
+        tok, prompt_tokens=[6, 1, 7], stop_words=["</think>"], route_thinking=route
+    )
+    evs = [
+        TokenEvent(THINK_START, -0.1),
+        TokenEvent(token, -0.1),
+        TokenEvent(THINK_END, 0.0, "stop", forced=True),
+    ]
+    deltas = [asm.feed(e) for e in evs]
+    text = "".join(d.reasoning if route else d.content for d in deltas)
+    shown = "" if held == "fragment" else "\ufffd"
+    assert text == (shown if route else "<think>" + shown)
+    assert deltas[-1].finish_reason == "stop"
 
 
 def test_text_held_back_at_the_eos_is_not_lost():

@@ -634,13 +634,12 @@ class TextAssembler:
         # start comes out as text; what stays held at the end is what the model said.
         stop = event.finish_reason == "stop"
         unread = stop and event.token in self._eos
-        if not stop:
-            if event.forced and not self._fragment_checked:
-                # The budget may cut a byte-level tokenizer mid-character:
-                # the detokenizer then flushes the fragment as U+FFFD with
-                # the first forced token. Only a real fragment is dropped.
-                self._fragment = holds_incomplete_bytes(self._detok)
-            self._fragment_checked = event.forced
+        if event.forced and not self._fragment_checked:
+            # The budget may cut a byte-level tokenizer mid-character:
+            # the detokenizer then flushes the fragment as U+FFFD with
+            # the first forced token. Only a real fragment is dropped.
+            self._fragment = holds_incomplete_bytes(self._detok)
+        self._fragment_checked = event.forced
         if not unread:
             self._detok.add_token(event.token)
         if stop or event.finish_reason == "length":
@@ -690,15 +689,18 @@ class TextAssembler:
             # left of it is text too.
             segment = segment[:-1] + cut.text[: cut.out] + STOPPED
             unit.parts.append(cut)
+        # Text the automaton held from earlier tokens: what a stop match
+        # releases past it is this token's own.
+        held_text = len(self._state[3]) if self._state is not None else 0
         clean, before, after, markers, current = self._step(segment)
+        if event.forced and self._fragment and unit.parts is None:
+            clean = clean.replace("\ufffd", "", 1)
+            before = before.replace("\ufffd", "", 1)
+            self._fragment = False
         if event.finish_reason == "stop":
             if last and current is not None:
                 clean, before, after = self._flush(clean, before, after, markers)
         else:
-            if event.forced and self._fragment and unit.parts is None:
-                clean = clean.replace("\ufffd", "", 1)
-                before = before.replace("\ufffd", "", 1)
-                self._fragment = False
             if last and event.finish_reason == "length" and current is not None:
                 # A stop word already matched leaves its tail in the buffer;
                 # that tail is not output.
@@ -730,6 +732,9 @@ class TextAssembler:
             # text before it is the previous state's, the rest the state
             # the stop word was matched in (a block that closed, then text).
             head, tail = (before, after) if markers[:-1] else (clean, "")
+            # The tokens' own text in the content: not the prompt's opener
+            # or a held label that goes out with it.
+            spoken = ""
             if self._prev == "reasoning" and self._route:
                 delta.reasoning = head
             elif self._prev == "label" and self._route:
@@ -738,6 +743,7 @@ class TextAssembler:
                 delta.reasoning = self._after_label(head) or ""
             elif self._prev != "tool":
                 delta.content = self._flush_label() + self._take_lead() + head
+                spoken = head
             else:
                 # The call's last text before the stop word: it belongs to
                 # the cut-off block, which goes back as text unrepaired.
@@ -751,9 +757,14 @@ class TextAssembler:
                 elif self._prev in ("reasoning", "label") and not self._route:
                     tail = self._take_lead() + self._think_end + tail
                 delta.content += tail
+                spoken += tail
             self.stopped = True
             if unit.parts is None:
-                self._book(event, "", bool(delta.content), own=False)
+                # The tokens held for the stop word are booked with it; this
+                # one is shown if its own text came out before the word.
+                own = bool(spoken) and len(clean) > held_text
+                own = own and event.finish_reason != "stop"
+                self._book(event, segment, bool(spoken), own=own)
             else:
                 self._settle(unit, bool(delta.content), bool(delta.content))
             self._prev = "normal"
