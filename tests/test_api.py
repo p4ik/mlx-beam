@@ -1931,6 +1931,29 @@ def test_forced_close_drops_a_byte_fragment_but_keeps_a_real_replacement_char(
     assert reasoning == ("\n" if held == "fragment" else "�\n")
 
 
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
+@pytest.mark.parametrize("held", ["fragment", "real"])
+def test_a_stop_at_the_forced_close_drops_a_byte_fragment_too(kind, held, route):
+    """The forced close's first token is the stop string: the fragment it
+    flushes is dropped as without the stop, a real U+FFFD stays."""
+    tok = ByteTokenizer(kind)
+    token = 40 if held == "fragment" else 10
+    asm = TextAssembler(
+        tok, prompt_tokens=[6, 1, 7], stop_words=["</think>"], route_thinking=route
+    )
+    evs = [
+        TokenEvent(THINK_START, -0.1),
+        TokenEvent(token, -0.1),
+        TokenEvent(THINK_END, 0.0, "stop", forced=True),
+    ]
+    deltas = [asm.feed(e) for e in evs]
+    text = "".join(d.reasoning if route else d.content for d in deltas)
+    shown = "" if held == "fragment" else "\ufffd"
+    assert text == (shown if route else "<think>" + shown)
+    assert deltas[-1].finish_reason == "stop"
+
+
 def test_text_held_back_at_the_eos_is_not_lost():
     """A ' <' the automaton keeps as a possible marker start, and a lone
     space the detokenizer holds, are the model's text when the eos comes."""
