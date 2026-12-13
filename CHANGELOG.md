@@ -616,6 +616,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- Under speculative decoding, every sampled request without a `seed` drew
+  its random noise from the same seed, 0, so two equal requests often gave
+  the same text. Each such request now draws a seed of its own.
 
 ## [0.1.0a12] - 2026-11-05
 
