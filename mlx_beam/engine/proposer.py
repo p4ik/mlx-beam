@@ -591,6 +591,17 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
         or {}
     )
     if form == "qwen4_mtp":
+        mtp = config.get("text_config", config).get("mtp") or {}
+        if not isinstance(mtp, dict):
+            raise ValueError(
+                f"config.json: text_config.mtp is a {type(mtp).__name__}, not an object"
+            )
+        layer = mtp.get("mtp_use_hidden_state_from_layer")
+        if layer is not None:
+            raise ValueError(
+                f"config.json: mtp_use_hidden_state_from_layer is {layer}; the "
+                "draft head reads the hidden state of the last layer only"
+            )
         head, found = _hyper_connection_head(
             inner, args, weights, quant, shifted=convention != "mlx"
         )

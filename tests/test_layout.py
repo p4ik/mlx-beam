@@ -4,6 +4,7 @@ what the engine builds from them - the trunk, the sizes, the KV check - holds
 on a tiny random-weight model of each."""
 
 import json
+import sys
 
 import mlx.core as mx
 import pytest
@@ -136,11 +137,17 @@ WRAPPERS = {
 NESTED = ("granite4_vision",)
 DIRECT = ("qwen4_exp",)
 # mlx-lm runs muse_spark's attention through Metal kernels, no other path.
-METAL = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels only")
+METAL = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal kernels only")
+# gemma4's head and its forward round alike on the GPU and Linux's CPU only.
+GEMMA4_ROUNDING = pytest.mark.skipif(
+    mx.default_device() == mx.cpu and sys.platform == "darwin",
+    reason="the Mac's CPU backend rounds gemma4's head and forward apart",
+)
 
 
 def cases(names):
-    return [pytest.param(n, marks=METAL) if n == "muse_spark" else n for n in names]
+    marks = {"muse_spark": METAL, "gemma4": GEMMA4_ROUNDING}
+    return [pytest.param(n, marks=marks[n]) if n in marks else n for n in names]
 
 
 def wrapped(name, **text):
@@ -233,6 +240,7 @@ def test_a_mistral_text_model_that_names_no_length_has_the_family_s(caplog):
             engine.submit(GenerationRequest([3] * 131072, max_tokens=1))
 
 
+@GEMMA4_ROUNDING
 def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
     """Who calls the wrapper gets the image-block mask as who calls the text
     model: the trunk's logits with the ids, and others than without them."""
