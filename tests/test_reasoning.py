@@ -41,6 +41,40 @@ def test_aliases_resolve_and_the_explicit_name_wins():
     }
 
 
+@pytest.mark.parametrize(
+    "value, on",
+    [
+        ("no", False),
+        ("off", False),
+        ("0", False),
+        ("F", False),
+        ("N", False),
+        ("Yes", True),
+        ("ON", True),
+        ("1", True),
+        ("t", True),
+        ("y", True),
+        (0, False),
+        (1, True),
+        (True, True),
+    ],
+)
+def test_the_switch_reads_the_usual_words_as_a_boolean(value, on):
+    assert read_aliases({"enable_thinking": value}) == {"enable_thinking": on}
+    req = chat.parse_chat_request({"messages": MSGS, "enable_thinking": value}, "m")
+    assert req.template_kwargs["enable_thinking"] is on
+
+
+@pytest.mark.parametrize("value", ["nein", 2, "", "maybe", 1.5, [True]])
+def test_any_other_switch_is_refused_by_its_field(value):
+    for parse in (chat.parse_chat_request, responses.parse_responses_request):
+        body = {"messages": MSGS, "input": "w1", "enable_thinking": value}
+        with pytest.raises(ApiError) as refused:
+            parse(body, "m")
+        assert refused.value.status == 400 and refused.value.param == "enable_thinking"
+        assert "enable_thinking" in refused.value.message
+
+
 def test_effort_words():
     assert normalise_effort(None) is None
     assert normalise_effort("none") is None and normalise_effort("off") is None
@@ -325,6 +359,8 @@ def test_mirroring_fills_only_the_keys_the_renderer_reads_and_the_client_left():
             {"enable_thinking": False},
         ),
         ({"lang": "de"}, {}, {"lang": "de"}),
+        ({"enable_thinking": False}, {}, {"enable_thinking": False}),
+        ({"reasoning_effort": "low"}, {}, {"reasoning_effort": "low"}),
     ],
 )
 def test_request_aliases_override_the_server_template_args(server, body, expected):
@@ -333,27 +369,40 @@ def test_request_aliases_override_the_server_template_args(server, body, expecte
     d = RequestDefaults.resolve(flags={"chat_template_args": server})
     req = chat.parse_chat_request({"messages": MSGS, **body}, "m", d)
     assert req.template_kwargs == expected
-    # Explicit chat_template_kwargs still sit on top of both.
-    req = chat.parse_chat_request(
-        {"messages": MSGS, **body, "chat_template_kwargs": {"enable_thinking": None}},
-        "m",
-        d,
-    )
-    assert req.template_kwargs["enable_thinking"] is None
+    # A null in chat_template_kwargs is no value: it replaces neither.
+    for name in ("enable_thinking", "reasoning_effort"):
+        req = chat.parse_chat_request(
+            {"messages": MSGS, **body, "chat_template_kwargs": {name: None}}, "m", d
+        )
+        assert req.template_kwargs == expected
 
 
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"reasoning_effort": "low"},
+        {"thinking_budget": 512},
+        {"reasoning_strength": "high"},
+    ],
+)
 @pytest.mark.parametrize("word", ["none", "off", "false", False])
-def test_responses_effort_none_clears_a_server_effort_word_as_chat_does(word):
+def test_responses_effort_none_clears_a_server_effort_word_as_chat_does(word, server):
     from mlx_beam.api.defaults import RequestDefaults
 
-    d = RequestDefaults.resolve(
-        flags={"chat_template_args": {"reasoning_effort": "low"}}
-    )
+    d = RequestDefaults.resolve(flags={"chat_template_args": server})
     r = responses.parse_responses_request(
         {"input": "w1", "reasoning": {"effort": word}}, "m", d
     )
     c = chat.parse_chat_request({"messages": MSGS, "reasoning_effort": word}, "m", d)
     assert r.chat.template_kwargs == c.template_kwargs == {"enable_thinking": False}
+    # Beside the request's own switch the server's effort settings go too.
+    r = responses.parse_responses_request(
+        {"input": "w1", "reasoning": {"effort": word}, "enable_thinking": True}, "m", d
+    )
+    c = chat.parse_chat_request(
+        {"messages": MSGS, "reasoning_effort": word, "enable_thinking": True}, "m", d
+    )
+    assert r.chat.template_kwargs == c.template_kwargs == {"enable_thinking": True}
 
 
 def test_responses_take_the_prompt_cap_and_the_reserve():

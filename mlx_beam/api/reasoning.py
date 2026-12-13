@@ -323,6 +323,25 @@ def settle_effort_switch(
     return asked
 
 
+# The words clients send for the switch, read as vllm-mlx and oMLX read them.
+SWITCH_WORDS = {
+    **dict.fromkeys(("true", "yes", "on", "1", "t", "y"), True),
+    **dict.fromkeys(("false", "no", "off", "0", "f", "n"), False),
+}
+
+
+def read_switch(value, field: str = "enable_thinking") -> bool:
+    """The thinking switch as a bool: JSON true or false, 1 or 0, or one of
+    `SWITCH_WORDS` in any case; anything else is a 400 that names `field`."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.lower() in SWITCH_WORDS:
+        return SWITCH_WORDS[value.lower()]
+    raise ApiError(f"{field} must be true or false, not {value!r}", param=field)
+
+
 def read_aliases(body: dict) -> dict:
     """The four request aliases, resolved to our names. An explicit name wins
     over its alias, so a client sending both gets what it wrote out."""
@@ -341,10 +360,7 @@ def read_aliases(body: dict) -> dict:
         if reasoning.get("max_tokens") is not None:
             out["max_reasoning_tokens"] = reasoning["max_tokens"]
     if body.get("enable_thinking") is not None:
-        value = body["enable_thinking"]
-        if isinstance(value, str) and value.lower() in ("true", "false"):
-            value = value.lower() == "true"  # some clients send the word
-        out["enable_thinking"] = bool(value)
+        out["enable_thinking"] = read_switch(body["enable_thinking"])
     return out
 
 

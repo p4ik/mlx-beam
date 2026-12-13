@@ -18,7 +18,6 @@ import functools
 import inspect
 import json
 import logging
-import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -292,22 +291,20 @@ class HyperConnectionHead(nn.Module):
     embedding of the token just placed through `fc_embedding`, added to
     every stream; one decoder layer of the trunk's attention kind with its
     hyper-connections. It returns its streams, which feed the next chained
-    draft; its own mixer merges them for the trunk's lm_head.
-
-    `hidden_norm` "global" takes one RMS over all streams (mlx-vlm's
-    drafter), "per_stream" one per stream (transformers' `MtpLayerHC`)."""
+    draft; its own mixer merges them for the trunk's lm_head."""
 
     # A chained draft that held keeps the entry it wrote; only the entries
     # of rejected drafts are trimmed.
     keeps_chain = True
 
-    def __init__(self, args, layer_class, mixer_class, norm_class, hidden_norm: str):
+    def __init__(self, args, layer_class, mixer_class, norm_class):
         super().__init__()
         d, eps = args.hidden_size, args.rms_norm_eps
         self.hc = args.hc_count
-        group = {"global": None, "per_stream": d}[hidden_norm]
         self.pre_fc_norm_embedding = norm_class(d, eps=eps)
-        self.pre_fc_norm_hidden = norm_class(self.hc * d, group_size=group, eps=eps)
+        # One RMS per stream, as transformers' `MtpLayerHC`: on random weights
+        # within 7.2e-7 of it except at tied indexer scores (2026-12-07, M4 Pro 64 GB).
+        self.pre_fc_norm_hidden = norm_class(self.hc * d, group_size=d, eps=eps)
         self.fc_embedding = nn.Linear(d, d, bias=False)
         self.fc_hidden = nn.Linear(d, d, bias=False)
         attention = args.layer_types.index("full_attention")
@@ -488,11 +485,6 @@ HYPER_HEAD_NORMS = (
     "layers.0.self_attn.indexer.q_layernorm.weight",
     "layers.0.self_attn.indexer.k_layernorm.weight",
 )
-# How the Qwen4 head norms the trunk's streams; no serve option. Default
-# per_stream: Transformers' `MtpLayerHC` norms so; on random weights within
-# 7.2e-7 of it except at tied indexer scores (2026-12-07, M4 Pro 64 GB).
-# The real-run comparison with global: placeholder.
-HIDDEN_NORM_ENV = "MLX_BEAM_MTP_HIDDEN_NORM"
 
 
 def _hyper_connection_head(
@@ -500,16 +492,10 @@ def _hyper_connection_head(
 ) -> tuple[nn.Module, dict]:
     """Qwen4's head from its stripped tensors, in eval mode, and what /health
     reports of it. ValueError for a tensor no module takes, a module without
-    its tensor, a packing other than the checkpoint states, or a norm form in
-    `HIDDEN_NORM_ENV` other than global or per_stream."""
+    its tensor, or a packing other than the checkpoint states."""
     from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _merge_linears
     from mlx_beam._vendor.mlx_lm.utils import infer_quant_config
 
-    hidden_norm = os.environ.get(HIDDEN_NORM_ENV) or "per_stream"
-    if hidden_norm not in ("global", "per_stream"):
-        raise ValueError(
-            f"{HIDDEN_NORM_ENV} must be global or per_stream, got {hidden_norm!r}"
-        )
     mixer = inner.hyper_connection_mixer
     attention = args.layer_types.index("full_attention")
     head = HyperConnectionHead(
@@ -517,7 +503,6 @@ def _hyper_connection_head(
         type(inner.layers[attention]),
         type(mixer),
         type(mixer.hc_norm),
-        hidden_norm,
     )
     weights = dict(weights)
     for hc in ("attn_hyper_connection", "mlp_hyper_connection"):
@@ -561,7 +546,6 @@ def _hyper_connection_head(
         "unpacked": unpacked,
         "prequantized": bool(packings),
         "norms_shifted": shifted,
-        "hidden_norm": hidden_norm,
     }
 
 
@@ -607,6 +591,17 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
         or {}
     )
     if form == "qwen4_mtp":
+        mtp = config.get("text_config", config).get("mtp") or {}
+        if not isinstance(mtp, dict):
+            raise ValueError(
+                f"config.json: text_config.mtp is a {type(mtp).__name__}, not an object"
+            )
+        layer = mtp.get("mtp_use_hidden_state_from_layer")
+        if layer is not None:
+            raise ValueError(
+                f"config.json: mtp_use_hidden_state_from_layer is {layer}; the "
+                "draft head reads the hidden state of the last layer only"
+            )
         head, found = _hyper_connection_head(
             inner, args, weights, quant, shifted=convention != "mlx"
         )

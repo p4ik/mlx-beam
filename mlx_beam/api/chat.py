@@ -401,7 +401,12 @@ def parse_chat_request(
         # Effort none: off, and no server-default effort word either.
         for name in EFFORT_KWARGS:
             template_kwargs.pop(name, None)
-    explicit = object_field(body, "chat_template_kwargs")
+    # JSON null is no value: it replaces neither a server default nor an alias.
+    explicit = {
+        k: v
+        for k, v in object_field(body, "chat_template_kwargs").items()
+        if v is not None
+    }
     template_kwargs.update(explicit)
     # The switch the template gets: an explicit kwarg beats the alias.
     switch = explicit["enable_thinking"] if "enable_thinking" in explicit else thinking

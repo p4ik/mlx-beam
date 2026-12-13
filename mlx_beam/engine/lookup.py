@@ -37,7 +37,6 @@ HEAD_IDENTITY = (
     "group_size",
     "norms_shifted",
     "packings",
-    "hidden_norm",
     "source",
 )
 
