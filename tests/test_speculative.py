@@ -1247,6 +1247,33 @@ def test_unseeded_sampled_row_speculates():
         assert engine.speculator.cycles > before
 
 
+def test_unseeded_sampled_rows_get_seeds_of_their_own(monkeypatch):
+    """Two rows without a seed couple their draws to seeds of their own: the
+    same seed would give them the same noise and often the same text."""
+    from mlx_beam.engine import core
+
+    seeds = []
+
+    class Recording(core.SeededSampler):
+        def __init__(self, p, seed=None):
+            super().__init__(p, seed)
+            seeds.append(self.seed)
+
+    monkeypatch.setattr(core, "SeededSampler", Recording)
+    model = tiny_qwen35()
+    engine = run_speculative(model, FixedDraftProposer([1, 2, 3]))
+    sampling = SamplingParams(temperature=0.8)
+    with engine:
+        for _ in range(2):
+            collect(
+                engine.submit(
+                    GenerationRequest([3, 7, 11], max_tokens=4, sampling=sampling)
+                )
+            )
+    assert len(seeds) == 2 and seeds[0] != seeds[1]
+    assert all(0 <= s < 2**62 for s in seeds)
+
+
 def test_every_draft_leaves_the_sampled_transcript_alone():
     """The enumeration oracle: with the first draft run through the whole
     vocabulary, the committed tokens are the target's own draws every time

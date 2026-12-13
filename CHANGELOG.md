@@ -621,6 +621,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Text that gpt-oss (Harmony) writes at the start of a message, before
   any channel, went to the message content, but the log probabilities of
   its tokens were missing from `logprobs.content`. They are there now.
+- Under speculative decoding, every sampled request without a `seed` drew
+  its random noise from the same seed, 0, so two equal requests often gave
+  the same text. Each such request now draws a seed of its own.
 
 ## [0.1.0a12] - 2026-11-05
 
