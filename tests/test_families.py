@@ -784,15 +784,21 @@ def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
         route_thinking=False,
         stop_words=["functions"] if cut == "stop" else None,
     )
-    evs = tracked_events(limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos)
+    evs = tracked_events(
+        limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos
+    )
     if cut == "length":
         # The limit ends the stream on the label's last token, no stop token.
         evs = [*evs[:-2], replace(evs[-2], finish_reason="length")]
     deltas = [asm.feed(e) for e in evs]
-    written = "<|channel|>commentary to=" + ("functions.get_weather" if cut == "length" else "")
+    written = "<|channel|>commentary to=" + (
+        "functions.get_weather" if cut == "length" else ""
+    )
     assert "".join(d.content for d in deltas) == written
     assert not [c for d in deltas for c in d.tool_calls]
-    assert [shown for _, shown in asm.pending_events] == [True] * (4 if cut == "length" else 3)
+    assert [shown for _, shown in asm.pending_events] == [True] * (
+        4 if cut == "length" else 3
+    )
 
 
 def test_text_held_before_a_recipient_keeps_the_call():
