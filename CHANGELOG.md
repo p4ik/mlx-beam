@@ -623,8 +623,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   token ids), the last token and the tokens held back for the stop string
   were missing from the log probabilities: from `/v1/completions`, and
   from `logprobs.content` where part of a token's text came before the
-  stop string. All of them are there now; a token counts as content when
-  its text came out before the stop string.
+  stop string. All of them are there now.
 
 ## [0.1.0a12] - 2026-11-05
 

@@ -405,8 +405,9 @@ def test_a_stop_word_only_the_text_finds_books_every_token(
     prompt, stops, ids, content, shown
 ):
     """The text match ends the answer: the tokens held for the stop word and
-    the one that completes it are booked, each as shown if its own text came
-    out before the word - the completions endpoint lists all of them."""
+    the one that completes it are booked - the completions endpoint lists
+    all of them; the last one is shown if its own text came out before the
+    word."""
     tok = StubTokenizer()
     for t, word in TEXT_ONLY_WORDS.items():
         tok._words[t] = word
