@@ -953,9 +953,9 @@ start, the instance and its weights untouched) projects through
 `scaled_dot_product_attention` attends one query at a time under the same
 switch (`EXACT_PER_QUERY`, the `exact verify` change to mlx-lm's
 `layers/attention.py`).
-The engine measures at warm-up whether that is bit-equal to single forwards
-(`speculative.width_check`) and keeps the block verify otherwise, saying so
-in `/health.speculative.exact`. Tests: `tests/test_speculative.py`
+The engine measures nothing of it at start: `/health.speculative.exact`
+names the path and the classes swapped, and a model the switch does not
+cover is refused (`exact.kernels_gap`). Tests: `tests/test_speculative.py`
 (`test_exact_install_…`, `test_width_check_…`), the `kernels` mode of
 `tests/test_model_classes.py`; the tiny models of those tests do not reach
 the Metal block kernel (unquantized, or not 512 wide), which

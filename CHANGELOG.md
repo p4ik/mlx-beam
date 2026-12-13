@@ -266,7 +266,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the draft head, at whatever width: 0 where it chose none - a plain step,
   every step of a parked width, and every step without a draft head; a
   chosen cycle that did not run (no row could draft) and the plain steps
-  of a batch that `--exact-verify` holds back leave it as it was. A lookup
+  of a batch that the engine's `positions` verify holds back leave it as
+  it was. A lookup
   drafts up to its own cap at any depth recorded there, 0 included.
   `mlx_beam_speculative_parked` follows the top `parked`: it is the draft
   head that parks, a lookup beside it drafts on.
@@ -408,8 +409,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   nothing of them, and `/health.speculative.exact` is
   `{"path": "kernels", "installed": ...}`. A model whose attention takes
   a sparse path the kernels do not reach is refused at start, before the
-  download; an engine whose start fails takes the kernels off the model
-  again.
+  download.
 - A key in `chat_template_kwargs` sent as `null` counts as not sent: it
   replaces neither a default from `--chat-template-args` nor the switch
   or effort word the request sends at the top.
@@ -636,6 +636,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   missing from its history. A stored history that ends at or before the
   start of the window is now dropped, and the head starts from the
   window as a fresh head does.
+- After a failed start under `--exact-verify kernels`, the exact
+  projection classes stayed on the model the engine was given. The engine
+  now takes them off again.
 
 ## [0.1.0a12] - 2026-11-05
 

@@ -2786,8 +2786,7 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
     assert kernels["path"] == "kernels"
     # The probe reports, it does not promise: on the CPU the per-position
     # projections and per-query attention are bit-equal by construction, on
-    # Metal 0.32.2 they are not (measured 2026-09-25) and the engine falls
-    # back to the block verify with the reason in health. What must hold is
+    # Metal 0.32.2 they are not (measured 2026-09-25). What must hold is
     # that the two readings agree.
     assert isinstance(kernels["block_equals_positions"], bool)
     assert kernels["block_equals_positions"] == (kernels["max_abs_logit_diff"] == 0.0)

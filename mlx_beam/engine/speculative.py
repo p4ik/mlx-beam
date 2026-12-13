@@ -152,8 +152,9 @@ class Speculator:
         regulator = self.regulator
         if regulator is None or regulator.cap != cap:
             regulator = Regulator(cap)
-        # The widest block the warm-up checks: the regulated part is asked
-        # for the cap at most, a part on its own depth drafts up to that.
+        # The widest block, which the warm-up checks under the block verify:
+        # the regulated part is asked for the cap at most, a part on its own
+        # depth drafts up to that.
         max_width = max(cap or 0, own)
         # The part that drafts as deep as the regulator asks: a chain's head,
         # or a proposer itself unless it drafts on its own depth.
