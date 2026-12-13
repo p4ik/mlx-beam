@@ -2,6 +2,7 @@
 
 import ast
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 WORKFLOWS = TOOLS.parent / ".github" / "workflows"
 # The pull request events that bring a new head; a required check runs on each.
 HEAD_EVENTS = {"opened", "synchronize", "reopened"}
+PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
 
 
 def _load(name):
@@ -239,30 +241,52 @@ def test_identity_range_with_a_zero_base_checks_the_whole_history(repo, monkeypa
     assert "example.com" not in r.stderr
 
 
-def _pull_request_types(workflow):
+def _workflow_paths():
+    return sorted(p for p in WORKFLOWS.iterdir() if p.suffix in {".yml", ".yaml"})
+
+
+def _pull_request_triggers(workflow):
+    """The pull request events of a workflow, each with its settings."""
     # YAML 1.1 reads the key `on` as True.
-    triggers = workflow.get(True, workflow.get("on"))
+    triggers = workflow.get(True, workflow.get("on")) or {}
     if isinstance(triggers, str):
         triggers = [triggers]
     if isinstance(triggers, list):
-        return set(HEAD_EVENTS) if "pull_request" in triggers else set()
-    if not isinstance(triggers, dict) or "pull_request" not in triggers:
-        return set()
-    return set((triggers["pull_request"] or {}).get("types", HEAD_EVENTS))
+        triggers = dict.fromkeys(triggers)
+    return {e: triggers[e] or {} for e in PULL_REQUEST_EVENTS if e in triggers}
+
+
+def _types(settings):
+    types = settings.get("types", HEAD_EVENTS)
+    return {types} if isinstance(types, str) else set(types)
 
 
 def test_an_edited_pull_request_text_runs_the_text_check_alone():
     # A run replaces the results of its workflow on the head, so an edit must
     # not run a commit check or a test; the text check is required on every head.
     checks = {}
-    for path in sorted(WORKFLOWS.glob("*.yml")):
+    for path in _workflow_paths():
         workflow = yaml.safe_load(path.read_text("utf-8"))
-        types = _pull_request_types(workflow)
+        triggers = _pull_request_triggers(workflow)
+        types = set().union(*map(_types, triggers.values()))
         for job_id, job in workflow["jobs"].items():
-            checks.setdefault(job.get("name", job_id), []).append(types)
+            name = job.get("name", job_id)
+            checks.setdefault(name, []).append((types, triggers, job))
     on_edit = {
-        name for name, runs in checks.items() if any("edited" in t for t in runs)
+        name for name, runs in checks.items() if any("edited" in r[0] for r in runs)
     }
     assert on_edit == {"pr-text"}
-    [types] = checks["pr-text"]
+    [(types, triggers, job)] = checks["pr-text"]
     assert HEAD_EVENTS <= types
+    # A filter stops the required check; a skipped or ignored failure passes it.
+    assert all(set(settings) <= {"types"} for settings in triggers.values())
+    for part in [job, *job["steps"]]:
+        assert not {"if", "continue-on-error"} & set(part)
+
+
+def test_no_workflow_hands_the_pull_request_text_to_a_step():
+    # The runner writes the env of a step to the log, and an expression in a
+    # command runs the text as shell code.
+    text = re.compile(r"github\.event\.pull_request\W+(title|body)\b")
+    for path in _workflow_paths():
+        assert not text.search(path.read_text("utf-8")), path.name

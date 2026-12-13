@@ -17,13 +17,17 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
-      PR_TITLE: ${{ github.event.pull_request.title }}
-      PR_BODY: ${{ github.event.pull_request.body }}
     steps:
       - uses: actions/checkout@v7
+      # The text comes from the event file: the runner writes the env of a
+      # step to the log.
       - run: |
           [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ] && required=1 || required=0
           [ "${{ github.actor }}" = "dependabot[bot]" ] && required=0
           [ -n "$LEAK_PATTERNS" ] || unset LEAK_PATTERNS
-          printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pull-request-text"
+          python3 - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/pull-request-text" <<'EOF'
+          import json, pathlib, sys
+          pr = json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8"))["pull_request"]
+          pathlib.Path(sys.argv[2]).write_text(pr["title"] + "\n" + (pr["body"] or "") + "\n", "utf-8")
+          EOF
           LEAK_PATTERNS_REQUIRED=$required python3 tools/check_content.py "$RUNNER_TEMP/pull-request-text"
