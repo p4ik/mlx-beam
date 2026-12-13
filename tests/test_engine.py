@@ -1306,6 +1306,23 @@ def test_the_sweep_at_start_has_its_own_deadline(tmp_path, monkeypatch):
         os.close(fd)
 
 
+def test_the_sweep_leaves_what_the_cache_did_not_write(tmp_path):
+    """A folder that comes into the directory after the start is neither
+    counted against the cap nor cleared; a namespace over it still goes."""
+    stale = tmp_path / ("a" * 64)
+    stale.mkdir()
+    (stale / "0.1.safetensors").write_bytes(b"x" * 4096)
+    foreign = tmp_path / "photos"
+    foreign.mkdir()
+    (foreign / "one.jpg").write_bytes(b"y" * 4096)
+    report = persist.sweep(
+        str(tmp_path), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
+    )
+    assert (foreign / "one.jpg").is_file()
+    assert report.total_before == 4096 and report.total_after == 0
+    assert report.evicted == 1 and not (stale / "0.1.safetensors").exists()
+
+
 def test_a_stopped_engine_frees_its_namespace_for_the_next_one(tmp_path, monkeypatch):
     model = tiny_hybrid_q()
     monkeypatch.setattr(persist, "LOCK_WAIT_S", 0.3)
