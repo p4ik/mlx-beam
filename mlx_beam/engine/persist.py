@@ -7,7 +7,7 @@ comes back with other content gets a new generation in its name, the
 manifest turns last, only then do the old files go. Anything the manifest
 does not name, or that is cut short or of another shape, is a miss and is
 removed. A process holds its namespace with a lock for its lifetime; the
-folder as a whole is capped, and whole foreign namespaces go first, the
+namespaces together are capped, and whole foreign namespaces go first, the
 least recently saved first, never one a process holds.
 """
 
@@ -17,6 +17,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import struct
 import time
 from dataclasses import dataclass
@@ -44,6 +45,8 @@ LOCK_POLL_S = 0.1
 MANIFEST = "manifest.json"
 LOCK = "lock"
 BUDGET_LOCK = "budget.lock"
+# A namespace folder is named by its sha256 (namespace()).
+NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
 # Written and read back as they are, alone or as the parts of a CacheList;
 # another class is skipped at the save and incompatible at the load.
 CLASSES = {
@@ -93,6 +96,22 @@ def namespace_parts(identity: dict, policy: KVPolicy, applied: list | None) -> d
 def namespace(parts: dict) -> str:
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _is_namespace(e: os.DirEntry) -> bool:
+    return e.is_dir(follow_symlinks=False) and bool(NAMESPACE_NAME.fullmatch(e.name))
+
+
+def foreign_entries(dir: str) -> list[str]:
+    """The names in `dir` the prompt cache did not write: all but its budget
+    lock file and its namespace folders, sorted."""
+    with os.scandir(dir) as it:
+        return sorted(
+            e.name
+            for e in it
+            if not _is_namespace(e)
+            and not (e.name == BUDGET_LOCK and e.is_file(follow_symlinks=False))
+        )
 
 
 def key_sha(key: list[int]) -> str:
@@ -494,8 +513,9 @@ def _mb(n: int) -> float:
 
 
 def sweep(dir: str, own_ns: str, cap_bytes: int, deadline: float, log) -> SweepReport:
-    """Bring the folder under the cap: real bytes of every namespace folder,
-    then whole foreign namespaces go, the least recently saved first, never
+    """Bring the folder under the cap: real bytes of every namespace folder
+    (anything else in the folder is neither counted nor touched), then
+    whole foreign namespaces go, the least recently saved first, never
     the own one or one a process holds. Under the folder's budget lock,
     waited for until `deadline`; past it the run is skipped and says so."""
     r = SweepReport()
@@ -507,7 +527,7 @@ def sweep(dir: str, own_ns: str, cap_bytes: int, deadline: float, log) -> SweepR
         found = {}
         with os.scandir(dir) as it:
             for e in it:
-                if e.is_dir(follow_symlinks=False):
+                if _is_namespace(e):
                     has_manifest = os.path.isfile(os.path.join(e.path, MANIFEST))
                     found[e.name] = (
                         _namespace_bytes(e.path),

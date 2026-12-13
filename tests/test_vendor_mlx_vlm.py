@@ -95,7 +95,7 @@ def block_input(dtype, width: int, seed: int, scale: float, wide: int = 512):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["f16", "bf16"])
 @pytest.mark.parametrize("bits", [4, 5, 8])
 def test_the_block_kernel_gives_the_bytes_of_single_row_calls(dtype, bits):
@@ -121,7 +121,7 @@ def test_the_block_kernel_gives_the_bytes_of_single_row_calls(dtype, bits):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 def test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal(monkeypatch):
     """The engine's subclass inside `exact_forward()`: the block takes the
     kernel and equals the single rows. The per-position fallback gives the

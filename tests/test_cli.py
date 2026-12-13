@@ -710,6 +710,32 @@ def test_serve_flags_prompt_cache_dir(tmp_path):
     assert check.returncode == 0, check.stdout + check.stderr
 
 
+@pytest.mark.parametrize(
+    "foreign",
+    ["photos/", "notes.txt", "a" * 64, "budget.lock/"],
+    ids=["folder", "file", "file-named-as-a-namespace", "folder-named-as-the-lock"],
+)
+def test_a_prompt_cache_dir_with_anything_else_in_it_stops_the_start(tmp_path, foreign):
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    (cache / "budget.lock").touch()
+    namespace = cache / ("0" * 64)
+    namespace.mkdir()
+    (namespace / "lock").touch()
+    # What the cache writes itself, a namespace with only its lock included.
+    assert prepare_prompt_cache_dir(str(cache)) == cache
+    if foreign.endswith("/"):
+        if foreign == "budget.lock/":
+            (cache / "budget.lock").unlink()
+        (cache / foreign.rstrip("/")).mkdir()
+    else:
+        (cache / foreign).write_text("x")
+    with pytest.raises(StartupError, match="did not write"):
+        prepare_prompt_cache_dir(str(cache))
+
+
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
     # A checkout that moves over a new pin keeps its engine version until it
     # is installed again; the model code that wrote the states is another.

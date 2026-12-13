@@ -3,6 +3,7 @@ prompt cache reuse, health with evidence, a dying worker that says so, and
 the prompt cache that outlives a restart through --prompt-cache-dir."""
 
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -1062,7 +1063,8 @@ def test_a_lock_released_in_time_lets_the_engine_start(tmp_path, monkeypatch):
 
 
 def foreign_namespace(tmp_path, name, saved_at, files):
-    ns = tmp_path / name
+    # Named as the cache names a namespace: the sweep takes no other folder.
+    ns = tmp_path / hashlib.sha256(name.encode()).hexdigest()
     ns.mkdir(mode=0o700)
     (ns / "lock").touch()
     (ns / "manifest.json").write_text(
@@ -1314,6 +1316,23 @@ def test_the_sweep_at_start_has_its_own_deadline(tmp_path, monkeypatch):
             assert persistent(c)["budget_wait_ms"] == 100
     finally:
         os.close(fd)
+
+
+def test_the_sweep_leaves_what_the_cache_did_not_write(tmp_path):
+    """A folder that comes into the directory after the start is neither
+    counted against the cap nor cleared; a namespace over it still goes."""
+    stale = tmp_path / ("a" * 64)
+    stale.mkdir()
+    (stale / "0.1.safetensors").write_bytes(b"x" * 4096)
+    foreign = tmp_path / "photos"
+    foreign.mkdir()
+    (foreign / "one.jpg").write_bytes(b"y" * 4096)
+    report = persist.sweep(
+        str(tmp_path), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
+    )
+    assert (foreign / "one.jpg").is_file()
+    assert report.total_before == 4096 and report.total_after == 0
+    assert report.evicted == 1 and not (stale / "0.1.safetensors").exists()
 
 
 def test_a_stopped_engine_frees_its_namespace_for_the_next_one(tmp_path, monkeypatch):
