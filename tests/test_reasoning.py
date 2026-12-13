@@ -359,6 +359,8 @@ def test_mirroring_fills_only_the_keys_the_renderer_reads_and_the_client_left():
             {"enable_thinking": False},
         ),
         ({"lang": "de"}, {}, {"lang": "de"}),
+        ({"enable_thinking": False}, {}, {"enable_thinking": False}),
+        ({"reasoning_effort": "low"}, {}, {"reasoning_effort": "low"}),
     ],
 )
 def test_request_aliases_override_the_server_template_args(server, body, expected):
@@ -367,13 +369,12 @@ def test_request_aliases_override_the_server_template_args(server, body, expecte
     d = RequestDefaults.resolve(flags={"chat_template_args": server})
     req = chat.parse_chat_request({"messages": MSGS, **body}, "m", d)
     assert req.template_kwargs == expected
-    # Explicit chat_template_kwargs still sit on top of both.
-    req = chat.parse_chat_request(
-        {"messages": MSGS, **body, "chat_template_kwargs": {"enable_thinking": None}},
-        "m",
-        d,
-    )
-    assert req.template_kwargs["enable_thinking"] is None
+    # A null in chat_template_kwargs is no value: it replaces neither.
+    for name in ("enable_thinking", "reasoning_effort"):
+        req = chat.parse_chat_request(
+            {"messages": MSGS, **body, "chat_template_kwargs": {name: None}}, "m", d
+        )
+        assert req.template_kwargs == expected
 
 
 @pytest.mark.parametrize("word", ["none", "off", "false", False])

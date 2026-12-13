@@ -463,6 +463,22 @@ def test_a_null_in_the_template_kwargs_leaves_the_name_at_the_top(tok, fields, e
     assert effort_of(tok, request(tok, **fields)) == effort
 
 
+@pytest.mark.parametrize(
+    "server, name, effort",
+    [
+        ({"enable_thinking": False}, "enable_thinking", "off"),
+        ({"reasoning_effort": "low"}, "reasoning_effort", "low"),
+        ({"reasoning_effort": "off"}, "reasoning_effort", "off"),
+    ],
+)
+def test_a_null_in_the_template_kwargs_leaves_a_server_default(
+    tok, server, name, effort
+):
+    defaults = RequestDefaults(chat_template_args=server)
+    generation = request(tok, defaults, chat_template_kwargs={name: None})
+    assert effort_of(tok, generation) == effort
+
+
 def test_a_server_default_yields_to_what_the_request_says(tok):
     low = RequestDefaults(chat_template_args={"reasoning_effort": "low"})
     assert effort_of(tok, request(tok, low)) == "low"
