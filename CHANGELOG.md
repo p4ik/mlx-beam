@@ -618,6 +618,16 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
   numbers 1 and 0 are read as the switch now; any other value is a 400
   that names the field.
+- With `--reasoning-field none`, a think block that the prompt opened
+  showed its opener in the content when the model began a tool call that
+  it wrote as plain text over several tokens: the call was parsed, the
+  opener stayed. The opener now goes out with the block's first text.
+- With `--reasoning-field none`, a gpt-oss (Harmony) or Muse label that
+  named a tool and came in several tokens went to the content piece by
+  piece, although the call was parsed: the content held the channel opener
+  and the call's header, and `logprobs.content` their tokens. Such a label
+  is now held until its end shows where it goes; a call is parsed and not
+  shown, any other label goes out as the model wrote it.
 - Text that gpt-oss (Harmony) writes at the start of a message, before
   any channel, went to the message content, but the log probabilities of
   its tokens were missing from `logprobs.content`. They are there now.

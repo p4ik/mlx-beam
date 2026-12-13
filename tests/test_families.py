@@ -283,12 +283,21 @@ class ScriptTokenizer:
         return self._rfind(tokens, self.think_end_tokens or (-1,))
 
 
-def run(tok, pieces, tools=None, tools_enabled=True, prompt=(), limits=None, **kw):
+def run(
+    tok,
+    pieces,
+    tools=None,
+    tools_enabled=True,
+    prompt=(),
+    limits=None,
+    streaming=False,
+    **kw,
+):
     asm = TextAssembler(
         tok,
         prompt_tokens=list(prompt),
         tools=tools,
-        streaming=False,
+        streaming=streaming,
         tools_enabled=tools_enabled,
         **kw,
     )
@@ -681,6 +690,128 @@ def test_harmony_text_at_the_frame_keeps_its_log_probabilities():
     assert content == "Hi thereBye" and reasoning == "" and not calls
     shown = [(e.token, s) for e, s in asm.pending_events]
     assert shown[:2] == [(t, True) for t in tok.ids(["Hi", " there"])]
+
+
+CALL_LABEL = [
+    "commentary", " to=", "functions.get_weather", " ", "<|constrain|>", "json",
+    "<|message|>", '{"city": "Oslo"}', "<|call|>",
+]  # fmt: skip
+
+
+class MarkedScriptTokenizer(ScriptTokenizer):
+    """Harmony's control tokens as markers: with a stop string the text is
+    matched as written, part by part."""
+
+    @property
+    def marker_tokens(self):
+        return {self._ids[p]: p for p in self._pieces if p in HARMONY_SPECIALS}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("cls", [ScriptTokenizer, MarkedScriptTokenizer])
+@pytest.mark.parametrize("stop", [None, ["zzz"]])
+@pytest.mark.parametrize("lead", [True, False], ids=["prompt-opened", "model-opened"])
+def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(
+    lead, stop, cls, streaming
+):
+    """Reasoning not routed apart: a label that comes in several tokens and
+    names a recipient is the call's header, parsed and not shown - nor is
+    the opener before it, the prompt's or the model's; the log
+    probabilities of its tokens stay out of the content too."""
+    head = ["<|start|>", "assistant"] + (["<|channel|>"] if lead else [])
+    model = CALL_LABEL if lead else ["<|channel|>", *CALL_LABEL]
+    tok = cls(HARMONY, [*head, *model, "<|end|>"])
+    content, reasoning, calls, asm = run(
+        tok,
+        model,
+        TOOLS,
+        prompt=tok.ids(head),
+        route_thinking=False,
+        stop_words=stop,
+        streaming=streaming,
+    )
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
+    assert content == "" and reasoning == ""
+    assert not any(shown for _, shown in asm.pending_events)
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [[" to=", "get_weather"], [" to", "=get_weather"], [" to", "=", "get_weather"]],
+    ids=["opener-whole", "opener-split", "opener-in-three"],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+def test_a_muse_recipient_in_parts_is_hidden_only_when_it_names_a_tool(
+    streaming, opener
+):
+    """Routing off, Muse's recipient over two tokens or more, the opener
+    itself split as the vocabulary writes it: one that names a tool is the
+    call's header, parsed and not shown, and its tokens' log probabilities
+    stay out of the content; `self` goes out as written."""
+    block = (
+        '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+        '<atem:parameter name="city">Kiel</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>"
+    )
+    head = ["<|start|>", "assistant"]
+    call = [*opener, "<|message|>", block[:30], block[30:]]
+    tok = ScriptTokenizer(MUSE, [*head, *call])
+    content, reasoning, calls, asm = run(
+        tok,
+        call,
+        TOOLS,
+        prompt=tok.ids(head),
+        route_thinking=False,
+        streaming=streaming,
+    )
+    assert content == "" and reasoning == ""
+    assert calls[0]["function"]["arguments"] == '{"city": "Kiel"}'
+    assert not any(shown for _, shown in asm.pending_events)
+    plan = [" to=", "self", "<|message|>", "plan ", "first", "<|eom|>"]
+    answer = ["<|start|>", "assistant", "<|message|>", "Done."]
+    tok = ScriptTokenizer(MUSE, [*head, *plan, *answer])
+    content, _, calls, _ = run(
+        tok,
+        [*plan, *answer],
+        TOOLS,
+        prompt=tok.ids(head),
+        route_thinking=False,
+        streaming=streaming,
+    )
+    assert content == " to=self<|message|>plan first<|eom|>Done." and not calls
+
+
+@pytest.mark.parametrize("cut", ["length", "stop"])
+def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
+    """Routing off, a label the stream ends in before its end - at the
+    length limit or a stop string - goes out as the model wrote it, and the
+    log probabilities of its tokens with it."""
+    head = ["<|start|>", "assistant"]
+    model = ["<|channel|>", *CALL_LABEL[:3]]
+    tok = ScriptTokenizer(HARMONY, [*head, *model, "<|end|>"])
+    prompt = tok.ids(head)
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        tools=TOOLS,
+        route_thinking=False,
+        stop_words=["functions"] if cut == "stop" else None,
+    )
+    evs = tracked_events(
+        limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos
+    )
+    if cut == "length":
+        # The limit ends the stream on the label's last token, no stop token.
+        evs = [*evs[:-2], replace(evs[-2], finish_reason="length")]
+    deltas = [asm.feed(e) for e in evs]
+    written = "<|channel|>commentary to=" + (
+        "functions.get_weather" if cut == "length" else ""
+    )
+    assert "".join(d.content for d in deltas) == written
+    assert not [c for d in deltas for c in d.tool_calls]
+    assert [shown for _, shown in asm.pending_events] == [True] * (
+        4 if cut == "length" else 3
+    )
 
 
 def test_text_held_before_a_recipient_keeps_the_call():
