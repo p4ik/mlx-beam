@@ -157,6 +157,8 @@ def test_the_streamed_table_gives_the_resident_bits(checkpoints, layout, device)
     ids = mx.array([PROMPT, [3, 1, 63, 0, 2, 2, 2, 8, 9, 10, 1, 7]])
     with mx.stream(getattr(mx, device)):
         tables = [m.model.layers[1].ple.ple_embedding for m in (resident, model)]
+        # The layer turns a padded position into this id before the lookup.
+        assert tables[1].eos_token_id == tables[0].eos_token_id
         want, got = (t(ids) for t in tables)
         assert want.dtype == mx.bfloat16 and same_bits(got, want)
         # A prefill in chunks and single steps, two rows at once.
