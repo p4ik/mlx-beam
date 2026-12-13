@@ -619,6 +619,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Text that gpt-oss (Harmony) writes at the start of a message, before
   any channel, went to the message content, but the log probabilities of
   its tokens were missing from `logprobs.content`. They are there now.
+- When a stop string ended the output and only its text matched (not the
+  token ids), the last token and the tokens held back for the stop string
+  were missing from the log probabilities: from `/v1/completions`, and
+  from `logprobs.content` where part of a token's text came before the
+  stop string. All of them are there now; a token counts as content when
+  its text came out before the stop string.
 
 ## [0.1.0a12] - 2026-11-05
 

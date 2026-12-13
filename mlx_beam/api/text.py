@@ -678,6 +678,9 @@ class TextAssembler:
             # left of it is text too.
             segment = segment[:-1] + cut.text[: cut.out] + STOPPED
             unit.parts.append(cut)
+        # Text the automaton held from earlier tokens: what a stop match
+        # releases past it is this token's own.
+        held_text = len(self._state[3]) if self._state is not None else 0
         clean, before, after, markers, current = self._step(segment)
         if event.finish_reason == "stop":
             if last and current is not None:
@@ -739,7 +742,11 @@ class TextAssembler:
                 delta.content += tail
             self.stopped = True
             if unit.parts is None:
-                self._book(event, "", bool(delta.content), own=False)
+                # The tokens held for the stop word are booked with it; this
+                # one is shown if its own text came out before the word.
+                own = bool(delta.content) and len(clean) > held_text
+                own = own and event.finish_reason != "stop"
+                self._book(event, segment, bool(delta.content), own=own)
             else:
                 self._settle(unit, bool(delta.content), bool(delta.content))
             self._prev = "normal"
