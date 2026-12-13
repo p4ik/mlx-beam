@@ -577,6 +577,15 @@ def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
     for fields in (
         {"reasoning_effort": "banana"},
         {"chat_template_kwargs": {"reasoning_effort": "banana"}},
+        # Beside a valid word under the other name: unknown, not a contradiction.
+        {
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"reasoning_effort": "banana"},
+        },
+        {
+            "reasoning_effort": "banana",
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+        },
     ):
         with pytest.raises(ApiError, match="unknown reasoning_effort 'banana'"):
             request(tok, **fields)
@@ -923,6 +932,7 @@ def test_a_crlf_call_keeps_a_value_that_begins_with_a_line_end(tok):
     )
     got = answer(tok, [THINK, THINK_END, *tok.encode(text), IM_END])
     assert got["tool_calls"] == [{"name": "f", "arguments": {"e": "\nx", "d": "007"}}]
+
 
 @pytest.mark.parametrize("line_end", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_a_value_with_a_literal_end_tag_keeps_its_own_line_ends(tok, line_end):
