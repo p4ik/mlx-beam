@@ -460,7 +460,9 @@ def test_speculative_rows_commit_the_resident_tokens(checkpoints, verify):
             spec = engine.speculator.describe()
             assert spec["cycles"] > 0
             assert spec["mode"] == {"positions": "positions", "off": "block"}[verify]
-    assert out[0] == out[1] and len(out[0]) == 12
+    with Engine(resident) as engine:
+        plain = collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
+    assert out[0] == out[1] == plain and len(plain) == 12
 
 
 def test_a_read_error_fails_the_request_and_is_counted(checkpoints, tmp_path):
