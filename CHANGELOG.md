@@ -167,7 +167,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     layer's context and short conv from what their forward stashed, both
     caches of each attention layer by trimming.
   - Refused at start: `--kv-bits` (no layer takes a quantized KV cache).
-    `--prompt-cache-dir` keeps this model's entries across a restart,
+  - `--prompt-cache-dir` keeps this model's entries across a restart,
     both caches of each attention layer and the draft head's history
     included.
   - `--stream-ngram-table` leaves the n-gram table in the checkpoint's
