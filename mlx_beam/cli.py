@@ -378,10 +378,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--prompt-cache-disk-bytes",
         type=_positive_int,
         default=100 * 1024**3,
-        help="cap on the whole --prompt-cache-dir across model revisions and "
-        "layouts: at the start and at each save, other folders go while the "
-        "directory exceeds it, the least recently saved first, never one "
-        "another process holds",
+        help="cap on the prompt cache's folders in --prompt-cache-dir across "
+        "model revisions and layouts: at the start and at each save, other "
+        "folders go while they exceed it, the least recently saved first, "
+        "never one another process holds",
     )
     memory = p.add_argument_group(
         "weights on disk",

@@ -17,9 +17,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
   directory holds only what the cache writes: anything else in it stops
-  the start. It is capped by `--prompt-cache-disk-bytes` (default
-  100 GB): at the start and at each save, whole caches of other
-  configurations go while it exceeds the cap, the least recently saved
+  the start. Its caches are capped by `--prompt-cache-disk-bytes`
+  (default 100 GB): at the start and at each save, whole caches of other
+  configurations go while they exceed the cap, the least recently saved
   first, never one another process holds.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
