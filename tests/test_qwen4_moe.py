@@ -418,6 +418,27 @@ def test_a_config_the_kernels_coverage_cannot_read_stops_the_start(tmp_path):
         check_kernels_coverage(tmp_path, args)
 
 
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "a_family_of_its_own"])
+def test_a_checkpoint_with_its_own_class_is_left_to_the_engine(tmp_path, model_type):
+    """A checkpoint that builds its own class (`model_file`, under
+    --trust-remote-code) is not read through a vendored class before the
+    load: the engine checks the class it loads."""
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import StartupError, check_kernels_coverage
+
+    config = {**MOE, "model_type": model_type, "model_file": "model.py"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    try:
+        check_kernels_coverage(tmp_path, args)
+    except StartupError as e:
+        refused = str(e)
+    else:
+        refused = None
+    assert refused is None
+
+
 class Started(Exception):
     """The engine started; the test holds it."""
 
