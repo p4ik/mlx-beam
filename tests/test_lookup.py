@@ -611,7 +611,14 @@ REFUSED = [
     (type("Unasked", (FixedDraftProposer,), {"kind": None})([1]), ValueError),
     # Drafting on its own depth with none to draft: every block would be empty.
     *[
-        (type(name, (), {"free_depth": True, "begin": lambda self, *a, **k: None, **attrs})(), ValueError)
+        (
+            type(
+                name,
+                (),
+                {"free_depth": True, "begin": lambda self, *a, **k: None, **attrs},
+            )(),
+            ValueError,
+        )
         for name, attrs in (
             ("Depthless", {"kind": None}),
             ("Shallow", {"kind": None, "depth": 0}),
