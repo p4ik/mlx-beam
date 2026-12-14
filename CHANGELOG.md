@@ -157,8 +157,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     reads the trunk's streams before their final mix, each stream normed
     on its own, packed module by module as its tensors are; a tensor of
     the head that no module takes, a module without its tensor, or a
-    config that names another layer than the last for the head's hidden
-    state (`mtp_use_hidden_state_from_layer`) stops the start. The head
+    config that sets `mtp_use_hidden_state_from_layer` to any value (the
+    head reads the hidden state of the last layer and takes no setting
+    for it) stops the start. The head
     keeps its history in the window the other heads
     keep, its indexer cache cut in step with its attention cache, and the
     entries of chained drafts that held. `/health.speculative.proposer`
