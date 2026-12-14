@@ -670,8 +670,8 @@ def drop_acl(path: Path) -> None:
 def prepare_prompt_cache_dir(path: str) -> Path:
     """The directory --prompt-cache-dir names, created with mode 0700 and no
     ACL; one that exists must be ours, private and hold only what the cache
-    writes, or the server does not start: the cache is the conversations in
-    another form, and its sweep deletes."""
+    writes (and Finder's own file), or the server does not start: the cache
+    is the conversations in another form, and its sweep deletes."""
     from mlx_beam.engine import persist
 
     directory = Path(path)

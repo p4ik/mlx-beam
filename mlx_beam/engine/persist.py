@@ -45,8 +45,8 @@ LOCK_POLL_S = 0.1
 MANIFEST = "manifest.json"
 LOCK = "lock"
 BUDGET_LOCK = "budget.lock"
-# Finder writes this file into each folder it shows: a look at the folder
-# must not stop the start.
+# Finder writes this file into each folder it shows: a look at a folder
+# must not stop the start, and the cache neither counts nor deletes it.
 FINDER_FILE = ".DS_Store"
 # A namespace folder is named by its sha256 (namespace()).
 NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
@@ -447,7 +447,9 @@ def _file_size(path: str) -> int | None:
 
 def _files(ns_dir: str) -> list:
     with os.scandir(ns_dir) as it:
-        return [e for e in it if e.is_file(follow_symlinks=False)]
+        return [
+            e for e in it if e.is_file(follow_symlinks=False) and e.name != FINDER_FILE
+        ]
 
 
 def _namespace_bytes(ns_dir: str) -> int:
