@@ -619,8 +619,8 @@ def test_a_proposer_is_set_before_the_start_not_after():
 
 REFUSED = [
     (type("Unasked", (FixedDraftProposer,), {"kind": None})([1]), ValueError),
-    # Drafting on its own depth needs an int depth of 1 or more: that depth
-    # sizes the widest block the warm-up checks.
+    # Drafting on its own depth needs a depth that is an int of 1 or more,
+    # not a bool: that depth sizes the widest block the warm-up checks.
     *[
         (
             type(
