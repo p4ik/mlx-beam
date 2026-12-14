@@ -889,7 +889,7 @@ class BundledHeadProposer:
             logger.warning(
                 "head history dropped: begin got no covered position for a "
                 "prompt of %d tokens, longer than the window of %d; a begin "
-                "that takes covered resumes it",
+                "that takes covered keeps it where it reaches into the window",
                 prompt_len,
                 HEAD_HISTORY,
             )
