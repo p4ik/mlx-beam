@@ -23,12 +23,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   made at the start or by a save when it went in operation, gets mode 0700
   and none of the ACL entries it would inherit; it is made under a name of
   its own and takes its name only when it is still private and empty, so
-  one that others opened or wrote into is never used. Its caches are capped by
-  `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
-  save, whole caches of other
-  configurations go while they exceed the cap, the least recently saved
-  first, never one another process holds. A model with a cache class the
-  store does not carry is refused at start, with the classes named.
+  one that others opened or wrote into is never used. Its caches are capped
+  by `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
+  save, whole caches of other configurations go while they exceed the cap,
+  the least recently saved first, never one another process holds. A model
+  with a cache class the store does not carry is refused at start, with the
+  classes named.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
