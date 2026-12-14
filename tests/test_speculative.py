@@ -2094,16 +2094,41 @@ def test_a_checkpoint_one_token_into_the_window_keeps_the_open_state(
     model = tiny_qwen35()
     first = [3, 7, 11, 13, 5, 9]
     engine, head = head_engine(tmp_path, model)
+    primed, fed = {}, []
+    prime, feed = head.prime, head._feed
+
+    def spy_prime(uid, hidden, tokens, start):
+        primed[start] = (hidden, list(tokens))
+        prime(uid, hidden, tokens, start)
+
+    def spy_feed(uid, hidden, tokens):
+        fed.append((hidden, tokens))
+        return feed(uid, hidden, tokens)
+
     with engine:
         out = collect(engine.submit(GenerationRequest(first, max_tokens=3)))
         # 13 tokens, window 9: the hit covers 9 and the boundary sits at 10.
         far = first + out + [2, 8, 6, 4]
-        collect(engine.submit(GenerationRequest(far, max_tokens=3, boundaries=[10])))
+        head.prime = spy_prime
+        out_far = collect(
+            engine.submit(GenerationRequest(far, max_tokens=3, boundaries=[10]))
+        )
+        # The checkpoint holds, bit for bit, the state prime got for position 9.
+        hidden, tokens = primed[9]
+        assert tokens == [far[9]]
+        stored = engine.prefix_store._trie.get(engine.model_key, far + out_far)
+        (tail,) = stored.checkpoints[10][HEAD]
+        assert mx.array_equal(tail, hidden).item()
         again = far[:10] + [12, 1, 10]
+        head._feed = spy_feed
         before = head.restored
         stream = engine.submit(GenerationRequest(again, max_tokens=3))
         out = collect(stream)
         assert stream.prompt_cached == 10 and head.restored - before == 1
+        # The first pair after the hit starts with that state and the token at 10.
+        first_hidden, first_tokens = fed[0]
+        assert mx.array_equal(first_hidden[:, :1], tail).item()
+        assert int(first_tokens[0, 0].item()) == again[10]
         entry = engine.prefix_store._trie.get(engine.model_key, again + out)
         keys, _, _ = entry.checkpoints[len(again) + len(out)][HEAD]
     # The window's pairs and the steps' pairs, the last one open.
@@ -3173,7 +3198,7 @@ def test_a_chain_without_covered_leaves_each_part_its_own_default():
 
     class Part:
         def begin(self, uid, prompt_len, snapshot, covered=0):
-            seen.append(covered + 1)
+            seen.append(covered)
 
         def __getattr__(self, name):
             return lambda *a, **k: None
@@ -3181,4 +3206,4 @@ def test_a_chain_without_covered_leaves_each_part_its_own_default():
     chain = ChainedProposer(LookupProposer(3, 16), Part())
     chain.begin(1, 4, None, tokens=[1, 2, 3, 4])
     chain.begin(2, 4, None, tokens=[1, 2, 3, 4], covered=2)
-    assert seen == [1, 3]
+    assert seen == [0, 2]

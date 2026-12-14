@@ -245,8 +245,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `regulator.sources` the cycles each kind drafted in, per batch width,
   and `regulator.cost_ms.copies` the cost of the cycles with a copy, by
   the block that ran (`cost_ms.cycle` holds the head's own cycles).
-  A proposer's `begin` may take the prompt's tokens (`tokens=`); one
-  written without the argument is called as before.
+  A proposer's `begin` may take the prompt's tokens (`tokens=`) and the
+  position the prefix cache covered (`covered=`); one written without an
+  argument is called as before, and a `begin` with `**kwargs` gets
+  `tokens` only. The draft head, called without `covered` for a prompt
+  longer than its history window, drops the stored history and logs a
+  warning.
 
 ### Changed
 - `/health.speculative` reports per batch width, which changes the form of
