@@ -4,7 +4,10 @@
 
 ## AI usage
 
-<!-- How AI was used, in one line. -->
+<!-- How AI was used, as a list with the model of each tool:
+- Code and tests: <tool> (<model>)
+- Review: <tool> (<model>), <tool> (<model>)
+-->
 
 ## Checklist
 
