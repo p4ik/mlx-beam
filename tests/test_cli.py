@@ -786,6 +786,31 @@ def test_the_finder_file_in_a_prompt_cache_dir_is_no_foreign_entry(tmp_path):
     assert (cache / ".DS_Store").read_bytes() == b"f" * 4096
 
 
+def test_the_finder_file_in_a_namespace_folder_is_not_the_cache_s(tmp_path):
+    """Finder leaves its file in a namespace folder it shows too: the sweep
+    neither counts nor deletes it, and a folder with only its lock and that
+    file is no namespace yet."""
+    from mlx_beam.engine import persist
+
+    cache = private_cache(tmp_path)
+    shown = cache / ("b" * 64)
+    shown.mkdir()
+    (shown / "lock").touch()
+    (shown / ".DS_Store").write_bytes(b"f" * 4096)
+    stale = cache / ("a" * 64)
+    stale.mkdir()
+    (stale / "0.1.safetensors").write_bytes(b"x" * 1024)
+    (stale / ".DS_Store").write_bytes(b"f" * 4096)
+    report = persist.sweep(
+        str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
+    )
+    assert report.total_before == 1024
+    assert report.other_namespaces == 1 and report.evicted == 1
+    assert not (stale / "0.1.safetensors").exists()
+    assert (stale / ".DS_Store").read_bytes() == b"f" * 4096
+    assert (shown / ".DS_Store").read_bytes() == b"f" * 4096
+
+
 @pytest.mark.parametrize(
     "entries, remove",
     [
