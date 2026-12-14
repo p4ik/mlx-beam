@@ -373,8 +373,10 @@ def test_a_head_on_another_layer_s_hidden_state_is_refused(
         load_bundled_head(model, folder)
     assert str(refused.value) == (
         "config.json: text_config.mtp.mtp_use_hidden_state_from_layer is set; "
-        "this draft head reads the hidden state of the last layer and takes no "
-        "value for this setting; remove it or set it to null"
+        "this draft head reads only the hidden state of the last layer and takes "
+        "no value for this setting. If the head reads the last layer, remove the "
+        "setting or set it to null; a head that reads another layer is not "
+        "supported"
     )
 
 
