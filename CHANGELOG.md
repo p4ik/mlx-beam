@@ -624,8 +624,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   and the call's header, and `logprobs.content` their tokens. Such a label
   is now held until its end shows where it goes; a call is parsed and not
   shown, any other label goes out as the model wrote it.
-- Text that gpt-oss (Harmony) or Muse writes at the start of a message,
-  before any channel, went to the message content, but the log
+- Text that gpt-oss (Harmony) writes at the start of a message before any
+  channel, and text that Muse writes there and that was held until a
+  recipient or a marker followed, went to the message content, but the log
   probabilities of its tokens were missing from `logprobs.content`. They
   are there now.
 - Under speculative decoding, every sampled request without a `seed` drew
