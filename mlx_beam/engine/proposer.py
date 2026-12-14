@@ -888,7 +888,8 @@ class BundledHeadProposer:
             # join the window's as if no token lay between them.
             logger.warning(
                 "head history dropped: begin got no covered position for a "
-                "prompt of %d tokens, longer than the window of %d",
+                "prompt of %d tokens, longer than the window of %d; a begin "
+                "that takes covered resumes it",
                 prompt_len,
                 HEAD_HISTORY,
             )
@@ -964,7 +965,8 @@ class BundledHeadProposer:
                 uid, mx.concatenate(hs, axis=1), mx.array([ts], dtype=mx.int32)
             )
         tail = self._tail.get(uid)
-        # A chunk of one token leaves no pair yet, only the tail.
+        # No pair in the window yet (a chunk before it, or of one token):
+        # only the tail.
         if cache is None and tail is None:
             return None
         # Contiguous copies: the tail is a slice of a whole prefill chunk's
