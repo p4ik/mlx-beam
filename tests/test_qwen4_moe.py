@@ -733,7 +733,7 @@ def test_the_store_on_disk_carries_the_class_across_a_restart(tmp_path):
             e for _, e in first.prefix_store.entries() if e.cache_type == "system"
         ]
     stopped = persistent(first)
-    assert stopped["save_skipped_unsupported"] == 0 and stopped["saved_entries"] == 2
+    assert stopped["saved_entries"] == 2
     with stored() as second:
         wait_loaded(second)
         assert persistent(second)["loaded_entries"] == 2
@@ -743,3 +743,21 @@ def test_the_store_on_disk_carries_the_class_across_a_restart(tmp_path):
         assert_same_entry(got, kept)
         out, cached = run(second, SYSTEM + B, boundaries=[n], system_end=n)
     assert cached == want_cached == n and out == want
+
+
+def test_the_server_refuses_a_store_that_cannot_carry_a_class(
+    checkpoint, tmp_path, monkeypatch, caplog
+):
+    """`beam serve` with a store on disk that cannot write the model's
+    caches ends with exit code 3 and the reason, and writes no cache."""
+    from mlx_beam.engine import persist
+
+    monkeypatch.delitem(persist.CLASSES, "KVCache")
+    folder, _ = checkpoint
+    loaded, _ = utils.load_model(folder)
+    cache = tmp_path / "cache"
+    flags = ["--prompt-cache-dir", str(cache)]
+    assert serve_until_started(monkeypatch, folder, loaded, *flags) == 3
+    said = r"store on disk does not carry .*\(KVCache\).*--prompt-cache-dir"
+    assert re.search(said, caplog.text)
+    assert list(cache.iterdir()) == []
