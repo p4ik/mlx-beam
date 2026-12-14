@@ -805,7 +805,8 @@ def test_the_finder_file_in_a_namespace_folder_is_not_the_cache_s(tmp_path):
         str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
     )
     assert report.total_before == 1024
-    assert report.other_namespaces == 1 and report.evicted == 1
+    # The stale one is gone; the one Finder showed is no namespace.
+    assert report.evicted == 1 and report.other_namespaces == 0
     assert not (stale / "0.1.safetensors").exists()
     assert (stale / ".DS_Store").read_bytes() == b"f" * 4096
     assert (shown / ".DS_Store").read_bytes() == b"f" * 4096
