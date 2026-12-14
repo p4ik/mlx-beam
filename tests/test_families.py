@@ -674,22 +674,26 @@ def test_text_held_before_the_opener_stays_the_answers():
     [
         (HARMONY, [], ["Hi", "<"] + HELD[1:], ("Hi<Bye", "thought")),
         (HARMONY, [], ["Hi", "<"], ("Hi<", "")),
+        (HARMONY, [], ["Hi", "<", "html>"], ("Hi<html>", "")),
         (MUSE, ["<|start|>", "assistant"], ["<", "<|message|>", "Bye"], ("<Bye", "")),
         (MUSE, ["<|start|>", "assistant"], ["<"], ("<", "")),
+        (MUSE, ["<|start|>", "assistant"], ["<", "html>"], ("<html>", "")),
     ],
     ids=[
         "released by the opener",
         "released at the end",
+        "released by text",
         "Muse, released by a marker",
         "Muse, released at the end",
+        "Muse, released by text",
     ],
 )
 def test_a_token_held_at_the_frame_keeps_its_log_probabilities(
     family, frame, pieces, answer
 ):
     """A token whose whole text is held at the frame gets its verdict when
-    the opener, a marker or the end of the stream releases that text into
-    the content."""
+    the opener, a marker, text or the end of the stream releases that text
+    into the content."""
     tok = ScriptTokenizer(family, pieces)
     prompt = tok.ids(frame)
     assert initial_state(tok, prompt)[0] == "frame"
