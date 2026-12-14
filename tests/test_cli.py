@@ -721,6 +721,8 @@ def test_serve_flags_prompt_cache_dir(tmp_path):
         "a" * 65 + "/",
         "a" * 64 + "g/",
         "a" * 63 + "/",
+        "g" * 64 + "/",
+        "A" * 64 + "/",
         ".DS_Store/",
     ],
     ids=[
@@ -731,6 +733,8 @@ def test_serve_flags_prompt_cache_dir(tmp_path):
         "folder-of-65-hex-characters",
         "folder-of-64-hex-characters-and-more",
         "folder-of-63-hex-characters",
+        "folder-of-64-characters-not-hex",
+        "folder-of-64-upper-case-hex-characters",
         "folder-named-as-the-finder-file",
     ],
 )
@@ -778,20 +782,41 @@ def test_the_finder_file_in_a_prompt_cache_dir_is_no_foreign_entry(tmp_path):
     assert (cache / ".DS_Store").read_bytes() == b"f" * 4096
 
 
-@pytest.mark.parametrize("many", [False, True], ids=["one-file", "two-files"])
-def test_the_refusal_says_to_remove_one_foreign_file(tmp_path, many):
+@pytest.mark.parametrize(
+    "entries, remove",
+    [(["notes.txt"], True), (["notes.txt", "todo.txt"], False), (["notes/"], False)],
+    ids=["one-file", "two-files", "one-folder"],
+)
+def test_the_refusal_says_to_remove_one_foreign_file(tmp_path, entries, remove):
     from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
 
     cache = private_cache(tmp_path)
-    (cache / "notes.txt").write_text("x")
-    if many:
-        (cache / "todo.txt").write_text("x")
+    for name in entries:
+        if name.endswith("/"):
+            (cache / name.rstrip("/")).mkdir()
+        else:
+            (cache / name).write_text("x")
     with pytest.raises(StartupError) as refused:
         prepare_prompt_cache_dir(str(cache))
     message = str(refused.value)
-    assert "'notes.txt'" in message
-    assert ("remove it" in message) is not many
+    assert f"'{entries[0].rstrip('/')}'" in message
+    assert ("remove it" in message) is remove
     assert "name a directory of its own" in message
+
+
+@pytest.mark.parametrize("name", ["budget.lock", ".DS_Store"])
+def test_a_link_named_as_a_file_the_cache_keeps_is_foreign(tmp_path, name):
+    """The budget lock and the Finder file count only as regular files: a
+    symlink with their name stops the start."""
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x")
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    (cache / name).symlink_to(outside)
+    with pytest.raises(StartupError, match="did not write"):
+        prepare_prompt_cache_dir(str(cache))
 
 
 def test_a_link_named_as_a_namespace_is_foreign_and_never_followed(tmp_path):
