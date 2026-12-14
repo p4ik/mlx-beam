@@ -874,6 +874,25 @@ def test_a_link_named_as_a_namespace_is_foreign_and_never_followed(tmp_path):
     assert (outside / "0.1.safetensors").read_bytes() == b"x" * 4096
 
 
+def test_a_link_in_a_namespace_is_neither_counted_nor_followed(tmp_path):
+    """The sweep that clears a namespace counts and removes its own files
+    only; a symlink in it leaves what it points to alone."""
+    from mlx_beam.engine import persist
+
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"y" * 5000)
+    cache = private_cache(tmp_path)
+    stale = cache / ("a" * 64)
+    stale.mkdir()
+    (stale / "0.1.safetensors").write_bytes(b"x" * 1000)
+    (stale / "1.1.safetensors").symlink_to(outside)
+    report = persist.sweep(
+        str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
+    )
+    assert report.evicted == 1 and report.evicted_bytes == 1000
+    assert outside.read_bytes() == b"y" * 5000
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin", reason="an ACL past the mode bits is macOS's"
 )
