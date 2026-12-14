@@ -4,12 +4,20 @@ The acceptance: a hybrid that resumes from a checkpoint decodes the same
 tokens as a cold run, and the store never hands out a state it cannot vouch
 for."""
 
+import json
 import logging
 
 import mlx.core as mx
 import pytest
 
-from mlx_beam._vendor.mlx_lm.models.cache import CacheList, ChunkedKVCache, KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import (
+    ArraysCache,
+    CacheList,
+    ChunkedKVCache,
+    KVCache,
+    RotatingKVCache,
+)
+from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.api import chat
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy, persist
 from mlx_beam.engine import prefix as prefix_module
@@ -583,19 +591,38 @@ def test_a_damaged_or_partial_file_is_refused(tmp_path):
     assert not stray.exists()
 
 
+def mixed_parts() -> list:
+    """One cache of each class the format carries, and a nested CacheList,
+    each of another size."""
+    kv = KVCache()
+    kv.update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+    window = RotatingKVCache(max_size=4, keep=1)
+    for _ in range(6):
+        window.update_and_fetch(
+            mx.random.normal((1, 2, 1, 8)), mx.random.normal((1, 2, 1, 8))
+        )
+    state = ArraysCache(3)
+    state[0] = mx.random.normal((1, 3, 8)).astype(mx.float16)
+    state[2] = mx.array([[5, 6, 7]], dtype=mx.int32)
+    packed = MergeableQuantizedKVCache(group_size=32, bits=8)
+    packed.update_and_fetch(
+        mx.random.normal((1, 2, 5, 32)), mx.random.normal((1, 2, 5, 32))
+    )
+    inner = KVCache()
+    inner.update_and_fetch(
+        mx.random.normal((1, 1, 3, 4)), mx.random.normal((1, 1, 3, 4))
+    )
+    parts = [kv, window, state, packed, CacheList(inner)]
+    mx.eval([p.state for p in parts])
+    return parts
+
+
 def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
     """A layer that holds several caches (an attention's keys and values
-    and its indexer's) is written part by part and read back bit-equal; a
-    part the format does not carry is named as such and refused at the
-    load."""
-    parts = []
-    for n in (6, 6):
-        kv = KVCache()
-        kv.update_and_fetch(
-            mx.random.normal((1, 2, n, 8)), mx.random.normal((1, 2, n, 8))
-        )
-        parts.append(kv)
-    mx.eval([p.state for p in parts])
+    and its indexer's) is written part by part and read back bit-equal,
+    each part with its own class and arrays; a part the format does not
+    carry is named as such and refused at the load."""
+    parts = mixed_parts()
     entry = Entry([CacheList(*parts), kv_entry(6).cache[0]], 6, {}, "system")
     assert persist.unsupported(entry.cache) == []
     key = list(range(6))
@@ -603,6 +630,7 @@ def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
     n = write_entry(str(path), key, entry)
     got_key, got = read_entry(str(path), {"bytes": n})
     assert got_key == key and isinstance(got.cache[0], CacheList)
+    assert [type(c) for c in got.cache[0].caches] == [type(c) for c in parts]
     assert_same_entry(got, entry)
 
     class Pairs(CacheList):
@@ -619,6 +647,73 @@ def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
     mx.save_safetensors(str(tmp_path / "foreign.1.safetensors"), arrays, metadata)
     with pytest.raises(IncompatibleEntry):
         read_entry(str(tmp_path / "foreign.1.safetensors"), {})
+
+
+def saved_cache_lists(tmp_path) -> tuple:
+    """A namespace with two entries that each hold a layer of two caches;
+    the folder and the manifest."""
+    store = PrefixStore()
+    for kind, key in (("system", [1, 2, 3, 4]), ("assistant", [1, 2, 3, 4, 5])):
+        pair = CacheList(*(kv_entry(len(key)).cache[0] for _ in range(2)))
+        store.insert("m", key, [pair, kv_entry(len(key)).cache[0]], {}, kind)
+    log = logging.getLogger("t")
+    saved = persist.save_store(store, str(tmp_path), "ns", {}, 30.0, 2**30, log)
+    assert saved.entries == 2
+    ns = tmp_path / "ns"
+    return ns, manifest(ns)
+
+
+def emptied(metadata: dict) -> None:
+    scalars = json.loads(metadata["scalars"])
+    scalars["0"] = []
+    metadata["scalars"] = json.dumps(scalars)
+    metadata["classes"] = json.dumps([[], "KVCache"])
+
+
+def nested(depth: int):
+    def damage(metadata: dict) -> None:
+        metadata["classes"] = "[" * depth + "]" * depth
+
+    return damage
+
+
+@pytest.mark.parametrize(
+    "damage",
+    # 5 000 is past the interpreter's recursion limit and inside the JSON
+    # decoder's; 100 000 is past both.
+    [emptied, nested(5_000), nested(100_000)],
+    ids=["empty", "deep", "deeper than the decoder"],
+)
+def test_a_damaged_cache_list_is_a_corrupt_entry(tmp_path, damage):
+    """A file whose layer is an empty or a deeply nested CacheList is a
+    corrupt entry: removed and counted, and the next entry still loads."""
+    ns, written = saved_cache_lists(tmp_path)
+    rec = written["entries"][0]
+    path = ns / rec["file"]
+    arrays, metadata = mx.load(str(path), return_metadata=True)
+    damage(metadata)
+    mx.save_safetensors(str(path), arrays, metadata)
+    rec["bytes"] = path.stat().st_size
+    (ns / "manifest.json").write_text(json.dumps(written))
+    report = persist.load_store(
+        PrefixStore(), str(tmp_path), "ns", {}, "m", None, logging.getLogger("t")
+    )
+    assert (report.corrupt, report.entries, report.failures) == (1, 1, 0)
+    assert not path.exists()
+
+
+def test_a_reader_of_the_format_before_cache_lists_finds_their_file_incompatible(
+    tmp_path, monkeypatch
+):
+    """A file with a layer of several caches is of a format that a reader
+    of the format before cannot read: it is a miss of another format, not a
+    damaged file."""
+    entry = Entry([CacheList(*mixed_parts())], 6, {}, "system")
+    path = tmp_path / "pair.1.safetensors"
+    write_entry(str(path), list(range(6)), entry)
+    monkeypatch.setattr(persist, "FORMAT", 1)
+    with pytest.raises(IncompatibleEntry):
+        read_entry(str(path), {})
 
 
 def test_an_image_entry_needs_the_same_vision_identity(tmp_path):

@@ -40,7 +40,7 @@ from mlx_beam.engine.speculative import (
     width_check,
 )
 from tests.test_cli import serve_args
-from tests.test_engine import IDENTITY, wait_loaded
+from tests.test_engine import IDENTITY, assert_same_entry, run, wait_loaded
 from tests.test_model_classes import SYSTEM, A, B
 from tests.test_qwen4_moe import (
     MOE,
@@ -1541,6 +1541,39 @@ def test_the_store_on_disk_writes_the_family_and_the_head_s_sidecar(tmp_path):
         for f in tmp_path.rglob("*.safetensors")
     ]
     assert "head" in digests
+
+
+def test_the_head_s_history_comes_back_from_the_store_on_disk(tmp_path):
+    """After a restart every entry comes back bit-equal, the head's history
+    in its sidecar with it, and the next turn resumes the head from it."""
+    model = trunk_model()
+    identity = {**IDENTITY, "head_digest": "head"}
+    n = len(SYSTEM)
+
+    def stored():
+        return Engine(
+            model,
+            proposer=proposer_of(model),
+            exact_verify="positions",
+            prompt_cache_dir=str(tmp_path),
+            cache_identity=identity,
+        )
+
+    with stored() as first:
+        wait_loaded(first)
+        out, _ = run(first, SYSTEM + A, boundaries=[n], system_end=n)
+        kept = {tuple(k): e for k, e in first.prefix_store.entries()}
+    assert any(HEAD in snap for e in kept.values() for snap in e.checkpoints.values())
+    turn = SYSTEM + A + out
+    with stored() as second:
+        wait_loaded(second)
+        got = {tuple(k): e for k, e in second.prefix_store.entries()}
+        assert got.keys() == kept.keys()
+        for key, entry in kept.items():
+            assert_same_entry(got[key], entry)
+        _, cached = run(second, turn + B, boundaries=[n, len(turn)], system_end=n)
+        head = second.speculator.proposer
+        assert cached > n and head.describe()["histories_restored"] == 1
 
 
 # -- the start ---------------------------------------------------------------
