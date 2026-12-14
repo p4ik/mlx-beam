@@ -995,7 +995,7 @@ def test_a_new_prompt_cache_dir_that_is_not_empty_stops_the_start(
 )
 @pytest.mark.parametrize(
     "entry",
-    ["user:{owner} allow list,search,add_file", "group:everyone deny delete"],
+    ["user:{owner} allow list,search,add_file", "group:everyone deny add_file"],
     ids=["owner-only", "deny-only"],
 )
 def test_an_acl_that_lets_no_one_else_in_starts(tmp_path, entry):
@@ -1167,6 +1167,34 @@ def test_an_acl_entry_for_another_user_stops_the_start(tmp_path):
     cache = tmp_path / "cache"
     cache.mkdir(mode=0o700)
     subprocess.run(["chmod", "+a", "user:root allow list", str(cache)], check=True)
+    got = started(cache)
+    assert isinstance(got, StartupError) and "ACL" in str(got)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the ACL is macOS's")
+def test_an_acl_entry_for_a_group_with_the_owner_s_number_stops_the_start(
+    tmp_path, monkeypatch
+):
+    """A group whose number is the owner's uid is someone else."""
+    from mlx_beam.cli import StartupError
+    from mlx_beam.engine import private_dir
+
+    libc = private_dir._libc()
+
+    class OwnersNumberAsGroup:
+        def __getattr__(self, name):
+            return getattr(libc, name)
+
+        @staticmethod
+        def mbr_uuid_to_id(guid, found, kind):
+            found._obj.value = os.getuid()
+            kind._obj.value = 1  # ID_TYPE_GID in <membership.h>
+            return 0
+
+    monkeypatch.setattr(private_dir, "_libc", OwnersNumberAsGroup)
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    subprocess.run(["chmod", "+a", "group:staff allow list", str(cache)], check=True)
     got = started(cache)
     assert isinstance(got, StartupError) and "ACL" in str(got)
 
