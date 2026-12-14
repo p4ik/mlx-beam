@@ -710,16 +710,26 @@ def nested(depth: int):
     return damage
 
 
+def not_json(metadata: dict) -> None:
+    metadata["classes"] = "[[KVCache"
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [None, [["KVCache", "KVCache"], "KVCache"]],
+    ids=["without the model's tree", "with the model's tree"],
+)
 @pytest.mark.parametrize(
     "damage",
     # 5 000 is past the interpreter's recursion limit and inside the JSON
     # decoder's; 100 000 is past both.
-    [emptied, nested(5_000), nested(100_000)],
-    ids=["empty", "deep", "deeper than the decoder"],
+    [emptied, nested(5_000), nested(100_000), not_json],
+    ids=["empty", "deep", "deeper than the decoder", "not JSON"],
 )
-def test_a_damaged_cache_list_is_a_corrupt_entry(tmp_path, damage):
-    """A file whose layer is an empty or a deeply nested CacheList is a
-    corrupt entry: removed and counted, and the next entry still loads."""
+def test_a_damaged_cache_list_is_a_corrupt_entry(tmp_path, damage, classes):
+    """A file whose layer is an empty or a deeply nested CacheList, or whose
+    classes are not JSON, is a corrupt entry: removed and counted, and the
+    next entry still loads."""
     ns, written = saved_cache_lists(tmp_path)
     rec = written["entries"][0]
     path = ns / rec["file"]
@@ -729,7 +739,14 @@ def test_a_damaged_cache_list_is_a_corrupt_entry(tmp_path, damage):
     rec["bytes"] = path.stat().st_size
     (ns / "manifest.json").write_text(json.dumps(written))
     report = persist.load_store(
-        PrefixStore(), str(tmp_path), "ns", {}, "m", None, logging.getLogger("t")
+        PrefixStore(),
+        str(tmp_path),
+        "ns",
+        {},
+        "m",
+        None,
+        logging.getLogger("t"),
+        classes=classes,
     )
     assert (report.corrupt, report.entries, report.failures) == (1, 1, 0)
     assert not path.exists()
