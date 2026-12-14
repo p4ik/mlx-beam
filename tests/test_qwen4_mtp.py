@@ -325,8 +325,24 @@ def with_head_layer(folder, layer):
 
 @pytest.mark.parametrize(
     "layer",
-    [None, 0, 1, TEXT["num_hidden_layers"] - 1, -1, "1\nERROR a line of its own"],
-    ids=["unset", "layer 0", "layer 1", "the last layer", "-1", "a line break"],
+    [
+        None,
+        0,
+        1,
+        TEXT["num_hidden_layers"] - 1,
+        -1,
+        TEXT["num_hidden_layers"],
+        "1\nERROR a line of its own",
+    ],
+    ids=[
+        "unset",
+        "layer 0",
+        "layer 1",
+        "the last layer",
+        "-1",
+        "past the last layer",
+        "a line break",
+    ],
 )
 @pytest.mark.parametrize("way", ["mtp_file", "weight files"])
 def test_a_head_on_another_layer_s_hidden_state_is_refused(
@@ -344,7 +360,6 @@ def test_a_head_on_another_layer_s_hidden_state_is_refused(
     with_head_layer(folder, layer)
     if way == "weight files":
         model, _ = utils.load_model(folder)
-    assert not isinstance(layer, int) or layer < TEXT["num_hidden_layers"]
     if layer is None:
         load_bundled_head(model, folder)
         return
