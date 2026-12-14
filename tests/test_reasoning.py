@@ -71,6 +71,21 @@ def test_the_switch_reads_the_usual_words_as_a_boolean(value, on):
     assert req.template_kwargs["enable_thinking"] is on
 
 
+def test_a_null_switch_is_the_same_as_no_switch():
+    assert read_aliases({"enable_thinking": None}) == {}
+    for parse, body in (
+        (chat.parse_chat_request, {"messages": MSGS}),
+        (
+            lambda body, model: responses.parse_responses_request(body, model).chat,
+            {"input": "hi"},
+        ),
+    ):
+        nulled = parse({**body, "enable_thinking": None}, "m")
+        plain = parse(body, "m")
+        assert nulled.template_kwargs == plain.template_kwargs == {}
+        assert nulled.asked_switch is plain.asked_switch is None
+
+
 @pytest.mark.parametrize("value", ["nein", 2, "", "maybe", 1.5, [True]])
 def test_any_other_switch_is_refused_by_its_field(value):
     for parse in (chat.parse_chat_request, responses.parse_responses_request):
@@ -383,6 +398,7 @@ def test_request_aliases_override_the_server_template_args(server, body, expecte
         )
         assert nulled.template_kwargs == expected
         assert nulled.thinking_requested == req.thinking_requested
+        assert nulled.asked_switch == req.asked_switch
 
 
 @pytest.mark.parametrize(
