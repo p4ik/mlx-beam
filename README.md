@@ -43,7 +43,7 @@ Everything the engine does, with where each piece stands.
 | **Multi-token prediction** | An own draft head predicts ahead, verified exactly, per row of the batch. | built |
 | **Batched MTP** | Several requests speculate at once. | built |
 | **Prompt lookup** | Repeated text is drafted from the request's own context, with no draft head. | built |
-| **N-gram table streaming** | With `--stream-ngram-table`, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. A table in a layout it cannot read by rows stops the start. | built |
+| **N-gram table streaming** | With `--stream-ngram-table`, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. A table it cannot stream stops the start with the reason. | built |
 | **Expert streaming** | Models larger than memory run with experts streamed from SSD. | planned |
 | **Reasoning control** | Thinking on or off, a budget per request, effort levels, marker families. | built |
 | **Tool calling** | Parsers per model family and a repair ladder that reports every step. | built |
