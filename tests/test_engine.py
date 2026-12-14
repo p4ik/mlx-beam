@@ -1346,6 +1346,34 @@ def test_the_sweep_leaves_what_the_cache_did_not_write(tmp_path):
     assert report.evicted == 1 and not (stale / "0.1.safetensors").exists()
 
 
+def test_an_entry_with_caches_the_model_does_not_build_is_corrupt(tmp_path):
+    """A file that wraps a layer's cache in a CacheList the model never builds
+    is a corrupt entry at the next start, and the engine serves."""
+    from mlx_beam._vendor.mlx_lm.models.cache import CacheList
+
+    model = tiny_hybrid_q()
+    with persistent_engine(model, tmp_path) as a:
+        run(a, SYS + U1)
+    saved = persistent(a)["saved_entries"]
+    assert saved >= 1
+    (ns,) = [d for d in tmp_path.iterdir() if d.is_dir()]
+    written = json.loads((ns / "manifest.json").read_text())
+    for rec in written["entries"]:
+        path = ns / rec["file"]
+        key, entry = persist.read_entry(str(path), {})
+        entry.cache[0] = CacheList(entry.cache[0])
+        arrays, metadata = persist.entry_to_tensors(key, entry)
+        mx.save_safetensors(str(path), arrays, metadata)
+        rec["bytes"] = path.stat().st_size
+        rec["tensors"] = persist.tensor_specs(arrays)
+    (ns / "manifest.json").write_text(json.dumps(written))
+    with persistent_engine(model, tmp_path) as b:
+        wait_loaded(b)
+        p = persistent(b)
+        assert (p["loaded_entries"], p["skipped"]["corrupt"]) == (0, saved)
+        run(b, SYS + U1)
+
+
 def test_a_stopped_engine_frees_its_namespace_for_the_next_one(tmp_path, monkeypatch):
     model = tiny_hybrid_q()
     monkeypatch.setattr(persist, "LOCK_WAIT_S", 0.3)

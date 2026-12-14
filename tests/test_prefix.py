@@ -663,6 +663,39 @@ def saved_cache_lists(tmp_path) -> tuple:
     return ns, manifest(ns)
 
 
+def test_a_cache_list_the_model_does_not_build_is_a_corrupt_entry(tmp_path):
+    """Well-formed files whose layers differ from the caches the model builds
+    for the store are corrupt entries, whatever the depth; files that match
+    load."""
+    tree = [["KVCache", "KVCache"], "KVCache"]
+    log = logging.getLogger("t")
+    good = tmp_path / "good"
+    saved_cache_lists(good)
+    report = persist.load_store(
+        PrefixStore(), str(good), "ns", {}, "m", None, log, classes=tree
+    )
+    assert (report.entries, report.corrupt) == (2, 0)
+
+    def kv(n):
+        return kv_entry(n).cache[0]
+
+    store = PrefixStore()
+    for key, layer in (
+        ([1, 2, 3, 4], CacheList(CacheList(kv(4), kv(4)), kv(4))),
+        ([5, 6, 7, 8, 9], CacheList(kv(5))),
+    ):
+        store.insert("m", key, [layer, kv(len(key))], {}, "system")
+    assert (
+        persist.save_store(store, str(tmp_path), "ns", {}, 30.0, 2**30, log).entries
+        == 2
+    )
+    report = persist.load_store(
+        PrefixStore(), str(tmp_path), "ns", {}, "m", None, log, classes=tree
+    )
+    assert (report.entries, report.corrupt) == (0, 2)
+    assert not list((tmp_path / "ns").glob("*.safetensors"))
+
+
 def emptied(metadata: dict) -> None:
     scalars = json.loads(metadata["scalars"])
     scalars["0"] = []
