@@ -876,7 +876,7 @@ def test_a_link_named_as_a_namespace_is_foreign_and_never_followed(tmp_path):
 
 def test_a_link_in_a_namespace_is_neither_counted_nor_followed(tmp_path):
     """The sweep that clears a namespace counts and removes its own files
-    only; a symlink in it leaves what it points to alone."""
+    only; a symlink named as a data file leaves what it points to alone."""
     from mlx_beam.engine import persist
 
     outside = tmp_path / "outside.safetensors"
@@ -889,6 +889,7 @@ def test_a_link_in_a_namespace_is_neither_counted_nor_followed(tmp_path):
     report = persist.sweep(
         str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
     )
+    assert report.total_before == 1000
     assert report.evicted == 1 and report.evicted_bytes == 1000
     assert outside.read_bytes() == b"y" * 5000
 
