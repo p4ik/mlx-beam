@@ -597,13 +597,14 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
             raise ValueError(
                 f"config.json: text_config.mtp is a {type(mtp).__name__}, not an object"
             )
-        # Any value is refused: the head reads the last layer's streams and
+        # Any value but null is refused: the head reads the last layer's streams and
         # takes no setting for them. The value stays out of the start log.
         if mtp.get("mtp_use_hidden_state_from_layer") is not None:
             raise ValueError(
                 "config.json: text_config.mtp.mtp_use_hidden_state_from_layer "
                 "is set; this draft head reads the hidden state of the last "
-                "layer and takes no value for this setting"
+                "layer and takes no value for this setting; remove it or set it "
+                "to null"
             )
         head, found = _hyper_connection_head(
             inner, args, weights, quant, shifted=convention != "mlx"
