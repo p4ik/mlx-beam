@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -173,7 +174,14 @@ def make_private_dir(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh = Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
     drop_acl(fresh)
-    # Until its ACL was gone, others could put entries into it.
+    # Until its ACL was gone, others could open it or put entries into it.
+    st = fresh.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise NotPrivate(
+            f"{fresh}, made for it, was open to others right after it was made "
+            f"(mode {stat.S_IMODE(st.st_mode):04o}): an ACL of {path.parent} "
+            f"lets others change it; remove {fresh} and that ACL entry"
+        )
     if any(fresh.iterdir()):
         raise NotPrivate(
             f"{fresh}, made for it, was not empty right after it was made: an "
@@ -182,6 +190,14 @@ def make_private_dir(path: Path) -> None:
         )
     try:
         os.rename(fresh, path)
-    except OSError:
-        fresh.rmdir()
-        raise
+    except OSError as e:
+        left = ""
+        try:
+            fresh.rmdir()
+        except OSError as kept:
+            left = f", and remove {fresh} ({kept.strerror})"
+        raise OSError(
+            e.errno,
+            f"{fresh}, made in {path.parent}, cannot take the name {path.name} "
+            f"({e.strerror}); make {path} with mode 0700 by hand{left}",
+        ) from e
