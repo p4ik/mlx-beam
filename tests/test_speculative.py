@@ -2117,6 +2117,7 @@ def test_a_history_without_covered_is_dropped_only_where_it_can_miss_the_window(
     prompt longer than the window it drops the history and says so; for a
     shorter one each history lies inside the window and is resumed."""
     from mlx_beam.engine import proposer as mod
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
 
     monkeypatch.setattr(mod, "HEAD_HISTORY", 4)
     model = tiny_qwen35()
@@ -2127,11 +2128,19 @@ def test_a_history_without_covered_is_dropped_only_where_it_can_miss_the_window(
     mx.eval(prop._feed(0, h, mx.array([[3, 7, 11]]))[0])
     snapshot = prop.snapshot(0)
     with caplog.at_level("WARNING", logger="beam.proposer"):
-        prop.begin(1, 9, snapshot)
+        prop.begin(1, 5, snapshot)
     assert prop.restored == 0 and 1 not in prop._cache
     assert "head history dropped" in caplog.text
     prop.begin(2, 4, snapshot)
     assert prop.restored == 1 and prop._cache[2][0].offset == 3
+    chain = ChainedProposer(LookupProposer(3, 16), prop)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="beam.proposer"):
+        chain.begin(3, 5, snapshot, tokens=[1, 2, 3, 4, 5])
+    assert prop.restored == 1 and 3 not in prop._cache
+    assert "head history dropped" in caplog.text
+    chain.begin(4, 4, snapshot, tokens=[1, 2, 3, 4])
+    assert prop.restored == 2
 
 
 def test_covered_goes_only_to_a_begin_that_names_it():
@@ -2152,9 +2161,14 @@ def test_covered_goes_only_to_a_begin_that_names_it():
         def begin(self, uid, prompt_len, snapshot, tokens=None, covered=None, /):
             pass
 
+    class KeywordOnly:
+        def begin(self, uid, prompt_len, snapshot, *, tokens=None, covered=None):
+            pass
+
     wrapper = Wrapper()
     assert begin_takes(wrapper, "tokens") and not begin_takes(wrapper, "covered")
     assert not begin_takes(Positional(), "covered")
+    assert begin_takes(KeywordOnly(), "covered")
     assert begin_takes(BundledHeadProposer, "covered")
 
 
