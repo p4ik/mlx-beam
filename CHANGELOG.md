@@ -16,8 +16,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   vision packages, vendored tower commit and processor settings); anything
   partial, damaged or from another configuration is a miss and is removed.
   A second process on the same configuration is refused at start. The
-  directory holds only what the cache writes: anything else in it stops
-  the start, and so does a mode or an ACL entry that lets others in; a new
+  directory holds only what the cache writes: anything else in it but
+  Finder's `.DS_Store` file stops the start, and so does a mode or an ACL
+  entry that lets others in; a new
   directory is made with mode 0700 and without the ACL entries it would
   inherit. Its caches are capped by `--prompt-cache-disk-bytes`
   (default 100 GB): at the start and at each save, whole caches of other
