@@ -102,6 +102,7 @@ choice["message"]["content"] = text if text else None
 
 - AI-generated code is allowed. You are responsible for every line and disclose
   how AI was used in the pull request's AI usage section.
-- PR descriptions and issues may be drafted by an agent; the human author reads,
-  edits and approves them before they go out, and keeps them short: what
-  changed and why, no narrative. Replies to people are written by people.
+- In a contribution, PR descriptions and issues may be drafted by an agent;
+  the human author reads, edits and approves them before they go out, so that
+  the proposal is final when submitted. Keep them short: what changed and why,
+  no narrative. Replies to people are written by people.

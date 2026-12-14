@@ -145,7 +145,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     this family decodes without drafts, whatever the proposer (a verify
     cycle over such a row is not proven), the draft head keeps no history
     for it, and `/health.speculative.image_rows` says so.
-    Video and audio parts are a 400. `/health.vision` names the tower
+    Video and audio parts are a 400, and so is an argument in
+    `chat_template_kwargs` that asks for another output than one list of
+    ids (`padding`, `truncation`, `return_tensors`, `return_dict`) in a
+    `/v1/chat/completions` request with an image; `max_length` alone is not refused and changes
+    nothing. `/health.vision` names the tower
     family `qwen3_vl`, `positions: mrope`, the vendored commit and the
     processor (`source: transformers`, its class and backend). A
     checkpoint whose rope parameters name no interleaved MRoPE section

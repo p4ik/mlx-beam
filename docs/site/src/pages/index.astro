@@ -61,10 +61,9 @@ const featureGroups = [
       },
       {
         "name": "Prefix cache SSD tier",
-        "text": "A second tier on SSD lets entries outlive eviction from RAM and restarts.",
+        "text": "With --prompt-cache-dir, the prompt cache is saved at a clean stop, within its time and disk budgets, and restored at the next start; a tier for entries that RAM evicts is planned.",
         "state": "partially built",
-        "built": true,
-        "tip": "Built: the prompt cache is saved at a clean stop and restored at the next start. Planned: a tier on SSD for entries that RAM evicts."
+        "built": false
       },
       {
         "name": "Mixed-precision KV cache",
@@ -92,7 +91,7 @@ const featureGroups = [
       },
       {
         "name": "N-gram table streaming",
-        "text": "The n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens.",
+        "text": "With --stream-ngram-table, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. A table it cannot stream stops the start with the reason.",
         "state": "built",
         "built": true
       },
@@ -240,7 +239,7 @@ const features = ["Robust prefix cache", "Expert streaming", "No bloat"];
                     <li class={r.built ? "built" : "planned"}>
                       <span class="fhead">
                         <span class="fname">{r.name}</span>
-                        <span class="fstate">{r.tip ? <span class="hint" tabindex="0" data-tip={r.tip}>{r.state}</span> : r.state}<i class="mark" aria-hidden="true"></i></span>
+                        <span class="fstate">{r.state}<i class="mark" aria-hidden="true"></i></span>
                       </span>
                       <span class="ftext">{r.text}</span>
                     </li>
