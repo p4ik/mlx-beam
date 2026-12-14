@@ -106,8 +106,8 @@ def compact_kv(cache: list[Any]) -> None:
 
 
 # The key of the draft head's history in a checkpoint, beside the layer
-# indices: (keys, values, tail hidden) of the head's cache at that position,
-# taken back by the proposer when a request resumes exactly there.
+# indices: keys and values of each head cache that holds pairs, then the open
+# hidden state; the proposer takes it back when a request resumes there.
 HEAD = "head"
 
 
