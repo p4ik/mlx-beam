@@ -36,7 +36,9 @@ from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
 
-FORMAT = 1
+# Raised when a reader of the format before would misread a file (2: a
+# layer can be a CacheList).
+FORMAT = 2
 # How long a start waits for a namespace or the budget lock held by another
 # process, polled every LOCK_POLL_S (placeholder: not measured; an evictor
 # holds a lock for one directory listing and a few unlinks).
@@ -48,8 +50,8 @@ BUDGET_LOCK = "budget.lock"
 # A namespace folder is named by its sha256 (namespace()).
 NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
 # Written and read back as they are, alone or as the parts of a CacheList;
-# another class refuses the start, fails the save and is incompatible at
-# the load.
+# another class refuses the start, fails the save and is refused at the
+# load.
 CLASSES = {
     c.__name__: c
     for c in (KVCache, MergeableQuantizedKVCache, ArraysCache, RotatingKVCache)
@@ -72,7 +74,8 @@ class PartialEntry(Exception):
 
 
 class CorruptEntry(Exception):
-    """The entry's file is truncated or unreadable."""
+    """The entry's file is truncated, unreadable or holds caches the model
+    does not build."""
 
 
 class NamespaceLocked(RuntimeError):
@@ -209,6 +212,11 @@ def _class_names(c) -> str | list:
     return type(c).__name__
 
 
+def class_tree(caches: list) -> list:
+    """The class names of a layer list, as an entry's metadata holds them."""
+    return [_class_names(c) for c in caches]
+
+
 def _put_cache(arrays: dict, name: str, c) -> dict | list:
     """The cache's fields for the metadata; a CacheList's part `j` under
     `name.j`."""
@@ -220,6 +228,8 @@ def _put_cache(arrays: dict, name: str, c) -> dict | list:
 
 def _get_cache(arrays: dict, name: str, classes: str | list, spec, layer: int):
     if isinstance(classes, list):
+        if not classes:
+            raise ValueError(f"layer {layer}: a CacheList without parts")
         parts = zip(classes, spec, strict=True)
         return CacheList(
             *(
@@ -249,7 +259,7 @@ def entry_to_tensors(
     if missing:
         raise TypeError(f"cache classes not stored: {', '.join(missing)}")
     arrays: dict[str, mx.array] = {"key": mx.array(key, dtype=mx.int64)}
-    classes = [_class_names(c) for c in entry.cache]
+    classes = class_tree(entry.cache)
     scalars = {
         str(i): _put_cache(arrays, f"layer.{i}", c) for i, c in enumerate(entry.cache)
     }
@@ -354,8 +364,9 @@ def write_entry(
 
 def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
     """The entry in `path`, checked against `expected`: its `bytes` and
-    `tensors` from the manifest, the `format`, for an image entry the
-    `vision` identity, and the `head_digest` its sidecar must match. Every
+    `tensors` from the manifest, the `format`, the `classes` the model
+    builds for the store, for an image entry the `vision` identity, and the
+    `head_digest` its sidecar must match. Every
     array is read here, so a bad file fails here and not in a request."""
     try:
         size = os.stat(path).st_size
@@ -373,6 +384,14 @@ def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
     tensors = expected.get("tensors")
     if tensors is not None and tensor_specs(arrays) != tensors:
         raise IncompatibleEntry(f"{path}: tensors differ from the manifest")
+    classes = expected.get("classes")
+    if classes is not None:
+        try:
+            written = json.loads(metadata.get("classes", "null"))
+        except (ValueError, RecursionError) as e:
+            raise CorruptEntry(f"{path}: classes {e!r}") from None
+        if written != classes:
+            raise CorruptEntry(f"{path}: cache classes the model does not build")
     try:
         key = [int(k) for k in arrays["key"].tolist()]
     except Exception as e:  # noqa: BLE001
@@ -389,7 +408,7 @@ def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
         key, entry = entry_from_tensors(arrays, metadata, expected.get("head_digest"))
     except IncompatibleEntry:
         raise
-    except (KeyError, ValueError, TypeError) as e:
+    except (KeyError, ValueError, TypeError, RecursionError) as e:
         raise CorruptEntry(f"{path}: {e!r}") from None
     entry.file = os.path.basename(path)
     return key, entry
@@ -758,6 +777,7 @@ def load_store(
     log,
     *,
     vision: Any = None,
+    classes: list | None = None,
 ) -> LoadReport:
     """The namespace folder into the store: what the manifest names and the
     caps would keep, each file read whole and checked; a miss is counted,
@@ -806,6 +826,7 @@ def load_store(
         expected = {
             **rec,
             "format": FORMAT,
+            "classes": classes,
             "vision": vision,
             "head_digest": head_digest,
         }
