@@ -363,11 +363,13 @@ def test_a_head_on_another_layer_s_hidden_state_is_refused(
     if layer is None:
         load_bundled_head(model, folder)
         return
-    with pytest.raises(
-        ValueError, match="mtp_use_hidden_state_from_layer is set"
-    ) as refused:
+    with pytest.raises(ValueError) as refused:
         load_bundled_head(model, folder)
-    assert str(layer) not in str(refused.value)
+    assert str(refused.value) == (
+        "config.json: text_config.mtp.mtp_use_hidden_state_from_layer is set; "
+        "this draft head reads the hidden state of the last layer and takes no "
+        "value for this setting"
+    )
 
 
 def test_a_head_section_that_is_not_an_object_is_refused(tmp_path):
