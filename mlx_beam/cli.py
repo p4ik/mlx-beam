@@ -859,12 +859,15 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
             # Its own class comes with the download; the engine checks it.
             return
         _, args_class = _get_classes(config)
-        gap = kernels_gap(args_class.from_dict(config))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        model_args = args_class.from_dict(config)
+    # A class may refuse a value in any way (NotImplementedError included);
+    # each is a reason not to start.
+    except Exception as e:  # noqa: BLE001
         raise StartupError(
             f"--exact-verify kernels: cannot read {config_dir / 'config.json'} "
             f"for the coverage of the exact kernels: {e!r}"
         ) from e
+    gap = kernels_gap(model_args)
     if gap is not None:
         raise StartupError(
             f"--exact-verify kernels cannot serve {config['model_type']}: {gap}"
