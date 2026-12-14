@@ -513,7 +513,13 @@ def namespace_dir(dir: str, ns: str) -> str:
     """The namespace folder, made if missing. A cache folder gone in
     operation is made again as the start makes it: mode 0700, no ACL."""
     if not os.path.isdir(dir):
-        make_private_dir(Path(dir))
+        try:
+            make_private_dir(Path(dir))
+        except OSError:
+            # Another process made it first; a folder that is there is not
+            # checked in operation.
+            if not os.path.isdir(dir):
+                raise
     ns_dir = os.path.join(dir, ns)
     try:
         os.mkdir(ns_dir, 0o700)

@@ -173,7 +173,14 @@ def make_private_dir(path: Path) -> None:
     never becomes `path`, at this start or the next."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh = Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
-    drop_acl(fresh)
+    try:
+        drop_acl(fresh)
+    except OSError as e:
+        raise OSError(
+            e.errno,
+            f"{fresh}, made in {path.parent}, keeps the ACL entries it inherits "
+            f"({e.strerror}); make {path} with mode 0700 by hand{_removed(fresh)}",
+        ) from e
     # Until its ACL was gone, others could open it or put entries into it.
     st = fresh.stat()
     if st.st_uid != os.getuid() or st.st_mode & 0o077:
@@ -191,13 +198,17 @@ def make_private_dir(path: Path) -> None:
     try:
         os.rename(fresh, path)
     except OSError as e:
-        left = ""
-        try:
-            fresh.rmdir()
-        except OSError as kept:
-            left = f", and remove {fresh} ({kept.strerror})"
         raise OSError(
             e.errno,
             f"{fresh}, made in {path.parent}, cannot take the name {path.name} "
-            f"({e.strerror}); make {path} with mode 0700 by hand{left}",
+            f"({e.strerror}); make {path} with mode 0700 by hand{_removed(fresh)}",
         ) from e
+
+
+def _removed(fresh: Path) -> str:
+    """Remove the folder made for the name; the text names it if it stays."""
+    try:
+        fresh.rmdir()
+    except OSError as kept:
+        return f", and remove {fresh} ({kept.strerror})"
+    return ""
