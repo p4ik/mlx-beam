@@ -7,6 +7,7 @@ verify, and the head's history across cycles and the prefix store."""
 
 import copy
 import json
+import shutil
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -315,21 +316,68 @@ def test_a_packing_the_pack_states_must_be_every_module_s(tmp_path):
         load_bundled_head(model, folder)
 
 
-@pytest.mark.parametrize("layer", [None, 12], ids=["last layer", "layer 12"])
-def test_a_head_on_another_layer_s_hidden_state_is_refused(tmp_path, layer):
-    """The head reads the last layer's streams; a checkpoint that names
-    another layer for them would load and draft from the wrong state."""
-    model = trunk_model()
-    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+def with_head_layer(folder, layer):
     config = json.loads((folder / "config.json").read_text())
     mtp = {**config["text_config"]["mtp"], "mtp_use_hidden_state_from_layer": layer}
     config["text_config"] = {**config["text_config"], "mtp": mtp}
     (folder / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        None,
+        0,
+        1,
+        TEXT["num_hidden_layers"] - 1,
+        -1,
+        TEXT["num_hidden_layers"],
+        "1\nERROR a line of its own",
+    ],
+    ids=[
+        "unset",
+        "layer 0",
+        "layer 1",
+        "the last layer",
+        "-1",
+        "past the last layer",
+        "a line break",
+    ],
+)
+@pytest.mark.parametrize("way", ["mtp_file", "package manifest", "weight files"])
+def test_a_head_on_another_layer_s_hidden_state_is_refused(
+    tmp_path, checkpoint, way, layer
+):
+    """The head reads the last layer's streams and takes no setting for
+    them: any value but null is refused, the last layer's too. Each way to the head
+    reads the setting, and the value stays out of the message."""
+    if way != "weight files":
+        model = trunk_model()
+        form = "qwen4_mtp" if way == "package manifest" else None
+        folder = head_only(tmp_path, head_checkpoint_tensors(model), form)
+        if form:
+            # Only the manifest leads to the head file.
+            config = json.loads((folder / "config.json").read_text())
+            del config["mtp_file"]
+            (folder / "config.json").write_text(json.dumps(config))
+    else:
+        folder = tmp_path / "checkpoint"
+        shutil.copytree(checkpoint[0], folder)
+    with_head_layer(folder, layer)
+    if way == "weight files":
+        model, _ = utils.load_model(folder)
     if layer is None:
         load_bundled_head(model, folder)
         return
-    with pytest.raises(ValueError, match="mtp_use_hidden_state_from_layer is 12"):
+    with pytest.raises(ValueError) as refused:
         load_bundled_head(model, folder)
+    assert str(refused.value) == (
+        "config.json: text_config.mtp.mtp_use_hidden_state_from_layer is set; "
+        "this draft head reads only the hidden state of the last layer and takes "
+        "no value for this setting. If the head reads the last layer, remove the "
+        "setting or set it to null; a head that reads another layer is not "
+        "supported"
+    )
 
 
 def test_a_head_section_that_is_not_an_object_is_refused(tmp_path):
