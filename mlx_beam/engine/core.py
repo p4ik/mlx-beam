@@ -741,7 +741,6 @@ class Engine:
             "save_skipped_entries": 0,
             "save_skipped_no_space": 0,
             "save_skipped_over_cap": 0,
-            "save_skipped_unsupported": 0,
             "last_save": None,
             "disk_cap_bytes": self.prompt_cache_disk_bytes,
             "budget_wait_ms": 0,
@@ -870,7 +869,6 @@ class Engine:
         p["save_skipped_entries"] += report.skipped_entries
         p["save_skipped_no_space"] += report.skipped_no_space
         p["save_skipped_over_cap"] += report.skipped_over_cap
-        p["save_skipped_unsupported"] += report.skipped_unsupported
         p["failures"] += report.failures
         p["disk_bytes"] = report.disk_bytes
         if not (report.skipped_no_space or report.skipped_over_cap):
@@ -883,7 +881,7 @@ class Engine:
             report.bytes / 2**20,
             report.ms,
             self.prompt_cache_dir,
-            report.skipped_entries + report.skipped_unsupported,
+            report.skipped_entries,
         )
 
     # -- the worker -------------------------------------------------------
@@ -1293,13 +1291,6 @@ class Engine:
 
     def _warmup(self, gen: BatchGenerator) -> None:
         cache = make_request_cache(self.model, self.kv_policy)
-        (uid,) = gen.insert([list(self.warmup_tokens)], max_tokens=[1], caches=[cache])
-        while True:
-            _, generated = gen.next()
-            if any(r.uid == uid and r.finish_reason for r in generated):
-                break
-        self._forget_row(uid)
-        self._applied_caches = describe_caches(cache)
         if self._persist is not None:
             classes = persist.unsupported(for_store(cache))
             if classes:
@@ -1309,6 +1300,13 @@ class Engine:
                     f"classes of this model ({', '.join(classes)}); leave "
                     "--prompt-cache-dir unset"
                 )
+        (uid,) = gen.insert([list(self.warmup_tokens)], max_tokens=[1], caches=[cache])
+        while True:
+            _, generated = gen.next()
+            if any(r.uid == uid and r.finish_reason for r in generated):
+                break
+        self._forget_row(uid)
+        self._applied_caches = describe_caches(cache)
         if self.speculator is not None or self.image_capabilities["position_ids"]:
             # The trunk's head must give the model's own logits: a family
             # whose post-processing it does not compose is refused here.

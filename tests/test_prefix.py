@@ -586,8 +586,8 @@ def test_a_damaged_or_partial_file_is_refused(tmp_path):
 def test_a_layer_of_several_caches_round_trips_part_by_part(tmp_path):
     """A layer that holds several caches (an attention's keys and values
     and its indexer's) is written part by part and read back bit-equal; a
-    part the format does not carry is skipped at the save and refused at
-    the load."""
+    part the format does not carry is named as such and refused at the
+    load."""
     parts = []
     for n in (6, 6):
         kv = KVCache()

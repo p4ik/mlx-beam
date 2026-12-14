@@ -1535,7 +1535,7 @@ def test_the_store_on_disk_writes_the_family_and_the_head_s_sidecar(tmp_path):
         )
         collect(engine.submit(request))
     stopped = engine.health()["prompt_cache"]["persistent"]
-    assert stopped["saved_entries"] >= 1 and stopped["save_skipped_unsupported"] == 0
+    assert stopped["saved_entries"] >= 1
     digests = [
         mx.load(str(f), return_metadata=True)[1].get("head_digest")
         for f in tmp_path.rglob("*.safetensors")

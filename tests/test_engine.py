@@ -934,7 +934,6 @@ def test_health_reports_the_persistent_store(tmp_path):
         "save_skipped_entries",
         "save_skipped_no_space",
         "save_skipped_over_cap",
-        "save_skipped_unsupported",
         "last_save",
         "disk_cap_bytes",
         "budget_wait_ms",
@@ -958,35 +957,47 @@ def test_health_reports_the_persistent_store(tmp_path):
     assert h["disk_cap_bytes"] == 100 * 1024**3
 
 
-def test_an_unsupported_cache_class_is_skipped_at_save(tmp_path, caplog):
+def test_an_entry_of_a_class_the_store_does_not_carry_fails_the_save(tmp_path, caplog):
+    """The start refuses a model with such a class, so an entry of one is a
+    defect: the save fails and names the class, and the saved store stays."""
     model = tiny_hybrid_q()
-    a = persistent_engine(model, tmp_path)
-    with a:
+    with persistent_engine(model, tmp_path) as a:
         wait_loaded(a)
         run(a, SYS + U1, boundaries=[len(SYS)], system_end=len(SYS))
+    saved = manifest(the_namespace(tmp_path))
+    with persistent_engine(model, tmp_path) as b:
+        wait_loaded(b)
         kv = ChunkedKVCache(8)
         k = mx.zeros((1, 1, 4, 8))
         kv.update_and_fetch(k, k)
-        a.prefix_store.insert(a.model_key, [50, 51, 52], [kv])
-        assert a.health()["prompt_cache"]["entries"] == 3
-    h = persistent(a)
-    assert h["save_skipped_unsupported"] == 1 and h["saved_entries"] == 2
-    ns = the_namespace(tmp_path)
-    m = manifest(ns)
-    assert sorted(e["length"] for e in m["entries"]) == [len(SYS), len(SYS + U1) + 4]
-    assert "ChunkedKVCache" in caplog.text
+        b.prefix_store.insert(b.model_key, [50, 51, 52], [kv])
+    assert persistent(b)["failures"] == 1
+    assert "cache classes not stored: ChunkedKVCache" in caplog.text
+    assert manifest(the_namespace(tmp_path)) == saved
 
 
 def test_a_store_that_cannot_carry_a_cache_class_refuses_the_start(
     tmp_path, monkeypatch
 ):
     """A store on disk that would write nothing of the model: the start
-    fails with the classes named, and the folder stays untouched."""
+    fails before the warm-up with the classes named, and the folder stays
+    untouched."""
+    from mlx_beam.engine import core
+
+    rows = []
+    insert = core.BatchGenerator.insert
+
+    def counted(gen, prompts, *args, **kwargs):
+        rows.extend(prompts)
+        return insert(gen, prompts, *args, **kwargs)
+
+    monkeypatch.setattr(core.BatchGenerator, "insert", counted)
     monkeypatch.delitem(persist.CLASSES, "ArraysCache")
-    with pytest.raises(EngineDead, match="ArraysCache"):
+    said = r"store on disk does not carry .*\(ArraysCache\).*--prompt-cache-dir"
+    with pytest.raises(EngineDead, match=said):
         with persistent_engine(tiny_hybrid_q(), tmp_path):
             pass
-    assert list(tmp_path.iterdir()) == []
+    assert rows == [] and list(tmp_path.iterdir()) == []
 
 
 def test_the_loader_reads_only_what_the_caps_keep(tmp_path, monkeypatch):

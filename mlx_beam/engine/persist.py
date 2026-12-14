@@ -48,7 +48,8 @@ BUDGET_LOCK = "budget.lock"
 # A namespace folder is named by its sha256 (namespace()).
 NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
 # Written and read back as they are, alone or as the parts of a CacheList;
-# another class is skipped at the save and incompatible at the load.
+# another class refuses the start, fails the save and is incompatible at
+# the load.
 CLASSES = {
     c.__name__: c
     for c in (KVCache, MergeableQuantizedKVCache, ArraysCache, RotatingKVCache)
@@ -138,7 +139,6 @@ class SaveReport:
     skipped_entries: int = 0
     skipped_no_space: int = 0
     skipped_over_cap: int = 0
-    skipped_unsupported: int = 0
     failures: int = 0
     disk_bytes: int = 0
     sweep: SweepReport | None = None
@@ -679,13 +679,7 @@ def save_store(
         )
         return r
     gen = _generation(ns_dir, old)
-    not_carried: set[str] = set()
     for key, entry in pending:
-        classes = unsupported(entry.cache)
-        if classes:
-            not_carried.update(classes)
-            r.skipped_unsupported += 1
-            continue
         if monotonic() >= deadline:
             r.skipped_entries += 1
             continue
@@ -706,12 +700,6 @@ def save_store(
         }
         r.entries += 1
         r.bytes += size
-    if not_carried:
-        log.warning(
-            "prompt cache: %d entries not saved, their cache classes are not carried: %s",
-            r.skipped_unsupported,
-            ", ".join(sorted(not_carried)),
-        )
     # The manifest in the store's own order: system first, oldest first.
     ordered = []
     for kind in ("system", "assistant"):
