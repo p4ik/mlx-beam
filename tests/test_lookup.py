@@ -694,8 +694,10 @@ def test_the_refusal_names_what_a_depth_must_be(depth):
         {"free_depth": True, "kind": None, "depth": depth, "begin": lambda *a: None},
     )()
     spec = speculative.Speculator(LookupProposer(3, 16), 3, lambda uid, tokens: True)
-    with pytest.raises(ValueError, match="an int of 1 or more, not a bool"):
+    with pytest.raises(ValueError, match="an int of 1 or more, not a bool") as refused:
         spec.proposer = proposer
+    # numpy before 2 prints an np.int64 like an int: the type tells them apart.
+    assert f"({type(depth).__name__})" in str(refused.value)
 
 
 @pytest.mark.parametrize("n", [2, 3, 5])
