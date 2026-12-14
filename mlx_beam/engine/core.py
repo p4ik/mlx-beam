@@ -233,9 +233,9 @@ class Engine:
         takes = self.image_capabilities["position_ids"]
         self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
-        # What the exact kernels swapped (/health); set when the worker puts
-        # them in under `kernels`.
-        self._exact_installed: dict | None = None
+        # The projections this start swapped for the exact kernels, the ones
+        # it gives back at the end; set by the worker under `kernels`.
+        self._exact_swapped: list | None = None
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
@@ -397,6 +397,8 @@ class Engine:
             if not self._thread.is_alive():
                 raise EngineDead(self._death_message())
             if timeout is not None and time.monotonic() - self._started_at > timeout:
+                # The worker ends at the warm-up's end instead of serving.
+                self._stop.set()
                 raise EngineDead("engine warm-up did not finish in time")
         return self
 
@@ -895,12 +897,24 @@ class Engine:
         except BaseException as e:  # noqa: BLE001 - the death itself is the finding
             self._error = e
             traceback.print_exc()
-            if self._exact_installed is not None and not self._ready.is_set():
-                # A failed start hands the caller's model back as it came.
-                exact.uninstall(self.model)
+            self._hand_back_kernels()
             self._fail_everything(e)
         else:
+            self._hand_back_kernels()
             self._fail_everything(RuntimeError("engine stopped"))
+
+    def _hand_back_kernels(self) -> None:
+        """The caller's model gets back the classes this start swapped."""
+        if self._exact_swapped is None:
+            return
+        exact.uninstall(self._exact_swapped)
+        report = self.speculator.exact
+        if report is not None and report.get("path") == "kernels":
+            self.speculator.exact = {
+                **report,
+                "installed": exact.counts(self.model),
+            }
+        self._exact_swapped = None
 
     def _fail_everything(self, error: BaseException) -> None:
         with self._lock:
@@ -1335,7 +1349,10 @@ class Engine:
             if spec.mode == "kernels":
                 # Nothing of the kernels is measured here; the tests hold
                 # them to plain decoding.
-                spec.exact = {"path": "kernels", "installed": self._exact_installed}
+                spec.exact = {
+                    "path": "kernels",
+                    "installed": exact.counts(self.model),
+                }
             else:
                 spec.exact = width_check(self.model, self.kv_policy, *probe)
                 spec.exact["rows"] = {1: dict(spec.exact)}
@@ -1405,7 +1422,7 @@ class Engine:
         gap = exact.kernels_gap(text_model(self.model).args)
         if gap is not None:
             raise RuntimeError(f"the exact kernels do not cover this model: {gap}")
-        self._exact_installed = exact.install(self.model)
+        self._exact_swapped = exact.install(self.model)
 
     def _exact_reason(self, reason: str) -> None:
         report = self.speculator.exact
@@ -1468,8 +1485,6 @@ class Engine:
             if self.speculator is not None or self.image_capabilities["position_ids"]
             else None
         )
-        if self.speculator is not None and self.speculator.mode == "kernels":
-            self._install_kernels()
         gen = BatchGenerator(
             self.model,
             stop_tokens=[],
@@ -1483,7 +1498,11 @@ class Engine:
         lock_fd = None
         clean = False
         try:
+            if self.speculator is not None and self.speculator.mode == "kernels":
+                self._install_kernels()
             self._warmup(gen)
+            if self._stop.is_set():
+                return  # the caller stopped waiting for the start
             if self._persist is not None:
                 lock_fd = self._lock_namespace()
             self._ready.set()

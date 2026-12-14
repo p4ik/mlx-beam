@@ -2922,14 +2922,15 @@ def test_exact_install_swaps_the_quantized_projections_and_back():
     model = tiny("gpt_oss")
     nn.quantize(model, group_size=32, bits=8)
     mx.eval(model.parameters())
-    counts = exact.install(model)
+    swapped = exact.install(model)
+    counts = exact.counts(model)
     assert counts["linear"] > 0 and counts["switch"] > 0
     kinds = {type(m).__name__ for _, m in model.named_modules()}
     assert "ExactQuantizedLinear" in kinds and "QuantizedLinear" not in kinds
     x = mx.array([[3, 7, 11, 13]])
     # Outside the context the swapped classes run the stock path: same bytes.
     before = model(x)
-    exact.uninstall(model)
+    exact.uninstall(swapped)
     kinds = {type(m).__name__ for _, m in model.named_modules()}
     assert "ExactQuantizedLinear" not in kinds and "QuantizedLinear" in kinds
     assert mx.array_equal(before, model(x))

@@ -95,18 +95,27 @@ class ExactQuantizedSwitchLinear(QuantizedSwitchLinear):
         return mx.concatenate(outs, axis=1)
 
 
-def install(model) -> dict:
+def install(model) -> list:
     """Swap the model's quantized projections for the exact subclasses.
-    Returns what was swapped, for /health."""
-    counts = {"linear": 0, "switch": 0}
+    Returns the modules it swapped; one swapped before is not among them."""
+    swapped = []
     for _, module in model.named_modules():
         if type(module) is nn.QuantizedLinear:
             module.__class__ = ExactQuantizedLinear
-            counts["linear"] += 1
+            swapped.append(module)
         elif type(module) is QuantizedSwitchLinear:
             module.__class__ = ExactQuantizedSwitchLinear
-            counts["switch"] += 1
-    return counts
+            swapped.append(module)
+    return swapped
+
+
+def counts(model) -> dict:
+    """How many of the model's projections are exact classes now, for /health."""
+    kinds = [type(m) for _, m in model.named_modules()]
+    return {
+        "linear": kinds.count(ExactQuantizedLinear),
+        "switch": kinds.count(ExactQuantizedSwitchLinear),
+    }
 
 
 # The flags by which mlx-lm's attention classes turn on a sparse path that
@@ -127,8 +136,9 @@ def kernels_gap(args) -> str | None:
     return None
 
 
-def uninstall(model) -> None:
-    for _, module in model.named_modules():
+def uninstall(swapped: list) -> None:
+    """Swap back the modules one `install` swapped."""
+    for module in swapped:
         if type(module) is ExactQuantizedLinear:
             module.__class__ = nn.QuantizedLinear
         elif type(module) is ExactQuantizedSwitchLinear:

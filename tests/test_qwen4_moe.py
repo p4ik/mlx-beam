@@ -346,13 +346,14 @@ def test_the_engine_decodes_a_loaded_checkpoint_as_its_own_forward(checkpoint):
 def test_the_exact_switch_counts_every_packed_projection(checkpoint):
     loaded, _ = utils.load_model(checkpoint[0])
     kinds = collections.Counter(type(m).__name__ for _, m in loaded.named_modules())
-    counts = exact.install(loaded)
+    swapped = exact.install(loaded)
+    counts = exact.counts(loaded)
     # Three expert projections a layer; the router is not packed.
     assert counts == {"linear": kinds["QuantizedLinear"], "switch": 3 * 4}
     assert counts["linear"] == 57
     after = {type(m).__name__ for _, m in loaded.named_modules()}
     assert not after & {"QuantizedLinear", "QuantizedSwitchLinear"}
-    exact.uninstall(loaded)
+    exact.uninstall(swapped)
 
 
 def test_the_bundled_head_is_found_and_an_incomplete_one_refused(checkpoint):
