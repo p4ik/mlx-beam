@@ -141,11 +141,13 @@ class Speculator:
                 "depth (free_depth): no cycle would ask it"
             )
         own = getattr(proposer, "depth", None) if free else 0
-        if free and not (isinstance(own, int) and own >= 1):
+        is_depth = isinstance(own, int) and not isinstance(own, bool) and own >= 1
+        if free and not is_depth:
             raise ValueError(
                 f"proposer {type(proposer).__name__} drafts on its own depth "
-                f"(free_depth) but its depth is {own!r}, not 1 or more: no "
-                "block would hold a draft"
+                f"(free_depth), and its depth is {own!r} ({type(own).__name__}): "
+                "that depth must be an int of 1 or more, not a bool, as it sizes "
+                "the widest block the warm-up checks"
             )
         # The regulated part's cap; without one the draft cap sizes nothing.
         cap = self._draft_cap if applies_to is not None else None

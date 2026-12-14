@@ -10,6 +10,7 @@ import time
 import tracemalloc
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mlx_beam.api.metrics import render
@@ -618,7 +619,8 @@ def test_a_proposer_is_set_before_the_start_not_after():
 
 REFUSED = [
     (type("Unasked", (FixedDraftProposer,), {"kind": None})([1]), ValueError),
-    # Drafting on its own depth with none to draft: every block would be empty.
+    # Drafting on its own depth needs a depth that is an int of 1 or more,
+    # not a bool: that depth sizes the widest block the warm-up checks.
     *[
         (
             type(
@@ -632,6 +634,10 @@ REFUSED = [
             ("Depthless", {"kind": None}),
             ("Shallow", {"kind": None, "depth": 0}),
             ("KindShallow", {"kind": "mtp", "depth": 0}),
+            ("Negative", {"kind": None, "depth": -1}),
+            ("Fractional", {"kind": "mtp", "depth": 1.5}),
+            ("Boolean", {"kind": None, "depth": True}),
+            ("NumpyInt", {"kind": "mtp", "depth": np.int64(2)}),
         )
     ],
     # A kind but no `begin`: what the setter reads of it fails.
@@ -642,7 +648,17 @@ REFUSED = [
 @pytest.mark.parametrize(
     "refused,error",
     REFUSED,
-    ids=["unasked", "depthless", "shallow", "kind-shallow", "beginless"],
+    ids=[
+        "unasked",
+        "depthless",
+        "shallow",
+        "kind-shallow",
+        "negative",
+        "fractional",
+        "boolean",
+        "numpy-int",
+        "beginless",
+    ],
 )
 def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
     """A replacement the setter refuses changes nothing: the proposer before
@@ -668,6 +684,20 @@ def test_a_refused_proposer_leaves_the_one_before_it(refused, error):
         spec.proposer = refused
     assert spec.proposer is earlier
     assert derived() == before and spec.describe() == described
+
+
+@pytest.mark.parametrize("depth", [1.5, np.int64(2), True, -1])
+def test_the_refusal_names_what_a_depth_must_be(depth):
+    proposer = type(
+        "OwnDepth",
+        (),
+        {"free_depth": True, "kind": None, "depth": depth, "begin": lambda *a: None},
+    )()
+    spec = speculative.Speculator(LookupProposer(3, 16), 3, lambda uid, tokens: True)
+    with pytest.raises(ValueError, match="an int of 1 or more, not a bool") as refused:
+        spec.proposer = proposer
+    # numpy before 2 prints an np.int64 like an int: the type tells them apart.
+    assert f"({type(depth).__name__})" in str(refused.value)
 
 
 @pytest.mark.parametrize("n", [2, 3, 5])
