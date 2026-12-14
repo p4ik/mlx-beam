@@ -44,6 +44,10 @@ def test_aliases_resolve_and_the_explicit_name_wins():
 @pytest.mark.parametrize(
     "value, on",
     [
+        ("true", True),
+        ("false", False),
+        ("TRUE", True),
+        ("False", False),
         ("no", False),
         ("off", False),
         ("0", False),
@@ -56,6 +60,8 @@ def test_aliases_resolve_and_the_explicit_name_wins():
         ("y", True),
         (0, False),
         (1, True),
+        (0.0, False),
+        (1.0, True),
         (True, True),
     ],
 )
@@ -63,6 +69,21 @@ def test_the_switch_reads_the_usual_words_as_a_boolean(value, on):
     assert read_aliases({"enable_thinking": value}) == {"enable_thinking": on}
     req = chat.parse_chat_request({"messages": MSGS, "enable_thinking": value}, "m")
     assert req.template_kwargs["enable_thinking"] is on
+
+
+def test_a_null_switch_is_the_same_as_no_switch():
+    assert read_aliases({"enable_thinking": None}) == {}
+    for parse, body in (
+        (chat.parse_chat_request, {"messages": MSGS}),
+        (
+            lambda body, model: responses.parse_responses_request(body, model).chat,
+            {"input": "hi"},
+        ),
+    ):
+        nulled = parse({**body, "enable_thinking": None}, "m")
+        plain = parse(body, "m")
+        assert nulled.template_kwargs == plain.template_kwargs == {}
+        assert nulled.asked_switch is plain.asked_switch is None
 
 
 @pytest.mark.parametrize("value", ["nein", 2, "", "maybe", 1.5, [True]])
@@ -369,12 +390,15 @@ def test_request_aliases_override_the_server_template_args(server, body, expecte
     d = RequestDefaults.resolve(flags={"chat_template_args": server})
     req = chat.parse_chat_request({"messages": MSGS, **body}, "m", d)
     assert req.template_kwargs == expected
-    # A null in chat_template_kwargs is no value: it replaces neither.
+    # A null in chat_template_kwargs is no value: it replaces neither, in the
+    # template's kwargs and in the switch the request asks for.
     for name in ("enable_thinking", "reasoning_effort"):
-        req = chat.parse_chat_request(
+        nulled = chat.parse_chat_request(
             {"messages": MSGS, **body, "chat_template_kwargs": {name: None}}, "m", d
         )
-        assert req.template_kwargs == expected
+        assert nulled.template_kwargs == expected
+        assert nulled.thinking_requested == req.thinking_requested
+        assert nulled.asked_switch == req.asked_switch
 
 
 @pytest.mark.parametrize(

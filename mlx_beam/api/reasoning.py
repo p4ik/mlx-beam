@@ -331,11 +331,12 @@ SWITCH_WORDS = {
 
 
 def read_switch(value, field: str = "enable_thinking") -> bool:
-    """The thinking switch as a bool: JSON true or false, 1 or 0, or one of
-    `SWITCH_WORDS` in any case; anything else is a 400 that names `field`."""
+    """The thinking switch as a bool: JSON true or false, 1 or 0 (also as
+    1.0 or 0.0), or one of `SWITCH_WORDS` in any case; anything else is a
+    400 that names `field`."""
     if isinstance(value, bool):
         return value
-    if isinstance(value, int) and value in (0, 1):
+    if isinstance(value, (int, float)) and value in (0, 1):
         return bool(value)
     if isinstance(value, str) and value.lower() in SWITCH_WORDS:
         return SWITCH_WORDS[value.lower()]
