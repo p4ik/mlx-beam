@@ -1066,13 +1066,13 @@ USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x
 NO_ID = 0xFFFFFFFF
 
 
-def default_acl(*named):
+def default_acl(*named, group_class=0, other=0):
     """A default ACL with `named` entries, in the order the kernel checks."""
     base = [
         (USER_OBJ, 7, NO_ID),
-        (GROUP_OBJ, 0, NO_ID),
+        (GROUP_OBJ, group_class, NO_ID),
         (MASK, 7, NO_ID),
-        (OTHER, 0, NO_ID),
+        (OTHER, other, NO_ID),
     ]
     return posix_acl(*sorted([*base, *named], key=lambda e: (e[0], e[2])))
 
@@ -1097,24 +1097,33 @@ def linux_xattrs(monkeypatch, xattrs: dict):
 
 
 @pytest.mark.parametrize(
-    "named, refused",
+    "named, classes, refused",
     [
-        (((GROUP, 5, 20),), True),
-        (((USER, 7, 1),), True),
-        ((), False),
+        (((GROUP, 5, 20),), {}, True),
+        (((USER, 7, 1),), {}, True),
+        (((GROUP, 7, os.getuid()),), {}, True),
+        ((), {"group_class": 5}, True),
+        ((), {"other": 4}, True),
+        ((), {}, False),
     ],
-    ids=["a-group", "another-user", "none"],
+    ids=[
+        "a-group",
+        "another-user",
+        "a-group-with-the-owner-s-id",
+        "the-group-class",
+        "others",
+        "none",
+    ],
 )
 def test_a_default_acl_for_others_stops_the_start_on_linux(
-    tmp_path, monkeypatch, named, refused
+    tmp_path, monkeypatch, named, classes, refused
 ):
     """On Linux the mode masks a folder's own ACL, but each folder and file
     made in it inherits its default ACL."""
     cache = tmp_path / "cache"
     cache.mkdir(mode=0o700)
-    linux_xattrs(
-        monkeypatch, {(str(cache), "system.posix_acl_default"): default_acl(*named)}
-    )
+    acl = default_acl(*named, **classes)
+    linux_xattrs(monkeypatch, {(str(cache), "system.posix_acl_default"): acl})
     got = started(cache)
     assert (got != cache) is refused
     if refused:
@@ -1151,17 +1160,78 @@ def test_a_new_cache_folder_drops_the_default_acl_it_inherits(tmp_path):
     assert "setfacl -k" in str(started(old))
 
 
-def test_a_cache_folder_gone_in_operation_is_made_again_private(tmp_path):
+@pytest.mark.skipif(sys.platform != "darwin", reason="the ACL is macOS's")
+def test_an_acl_entry_for_another_user_stops_the_start(tmp_path):
+    from mlx_beam.cli import StartupError
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    subprocess.run(["chmod", "+a", "user:root allow list", str(cache)], check=True)
+    got = started(cache)
+    assert isinstance(got, StartupError) and "ACL" in str(got)
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["removed", "left"])
+def test_a_new_cache_folder_that_cannot_take_its_name_says_what_to_do(
+    tmp_path, monkeypatch, left
+):
+    """A parent that lets the account make a folder but not rename it: the
+    start says to make the folder by hand, and names one it could not
+    remove."""
+    import errno
+
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+
+    def refuse(*_):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(os, "rename", refuse)
+    if left:
+        monkeypatch.setattr(Path, "rmdir", refuse)
+    cache = tmp_path / "cache"
+    with pytest.raises(StartupError, match="--prompt-cache-dir") as refused:
+        prepare_prompt_cache_dir(str(cache))
+    message = str(refused.value)
+    assert f"make {cache} with mode 0700 by hand" in message
+    stray = list(tmp_path.iterdir())
+    assert len(stray) == left and all(str(f) in message for f in stray)
+
+
+def test_a_new_cache_folder_that_others_opened_is_never_used(tmp_path, monkeypatch):
+    """A folder whose mode others changed before its ACL went is not
+    private: it never takes the name."""
+    from mlx_beam.engine import private_dir
+
+    drop_acl = private_dir.drop_acl
+
+    def opened(path):
+        os.chmod(path, 0o777)
+        drop_acl(path)
+
+    monkeypatch.setattr(private_dir, "drop_acl", opened)
+    cache = tmp_path / "cache"
+    assert started(cache) != cache and not cache.exists()
+
+
+@pytest.mark.parametrize("way", ["lock", "save", "load"])
+def test_a_cache_folder_gone_in_operation_is_made_again_private(tmp_path, way):
     """A save or load after the cache folder went makes it again as the
     start does: mode 0700, without the entries it would inherit."""
     from mlx_beam.engine import persist
+    from mlx_beam.engine.prefix import PrefixStore
 
     shared = tmp_path / "shared"
     shared.mkdir()
     if sys.platform == "darwin":
         subprocess.run(["chmod", "+a", INHERITED, str(shared)], check=True)
     cache = shared / "cache"
-    persist.unlock_namespace(persist.lock_namespace(str(cache), "a" * 64))
+    ns, log = "a" * 64, logging.getLogger("test")
+    if way == "lock":
+        persist.unlock_namespace(persist.lock_namespace(str(cache), ns))
+    elif way == "save":
+        persist.save_store(PrefixStore(), str(cache), ns, {}, 1.0, 10**12, log)
+    else:
+        persist.load_store(PrefixStore(), str(cache), ns, {}, "m", None, log)
     assert stat.S_IMODE(cache.stat().st_mode) == 0o700
     if sys.platform == "darwin":
         assert acl_entries(cache) == [] and acl_entries(cache / ("a" * 64)) == []
