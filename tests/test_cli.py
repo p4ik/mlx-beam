@@ -1209,11 +1209,12 @@ def test_a_new_cache_folder_that_cannot_take_its_name_says_what_to_do(
     import errno
 
     from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+    from mlx_beam.engine import private_dir
 
     def refuse(*_):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
-    monkeypatch.setattr(os, "rename", refuse)
+    monkeypatch.setattr(private_dir, "rename_exclusive", refuse)
     if left:
         monkeypatch.setattr(Path, "rmdir", refuse)
     cache = tmp_path / "cache"

@@ -609,9 +609,11 @@ def prepare_prompt_cache_dir(path: str) -> Path:
     if not directory.exists():
         try:
             private_dir.make_private_dir(directory)
+            return directory
+        except FileExistsError:
+            pass  # Another process made it meanwhile: check it as one that exists.
         except (private_dir.NotPrivate, OSError) as e:
             raise StartupError(f"--prompt-cache-dir {path}: {e}") from e
-        return directory
     if not directory.is_dir():
         raise StartupError(f"--prompt-cache-dir {path}: not a directory")
     st = directory.stat()

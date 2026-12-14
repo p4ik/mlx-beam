@@ -24,6 +24,8 @@ POSIX_ACL_XATTR_VERSION = 2
 ACL_USER_OBJ, ACL_USER, ACL_MASK = 0x01, 0x02, 0x10
 # A file system without ACLs has none to read or remove.
 NO_ACL_SUPPORT = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
+# <sys/stdio.h> on macOS, <linux/fs.h> and <fcntl.h> on Linux.
+RENAME_EXCL, RENAME_NOREPLACE, AT_FDCWD = 0x4, 0x1, -100
 
 
 def _libc() -> ctypes.CDLL:
@@ -166,11 +168,28 @@ class NotPrivate(ValueError):
     """A folder made private had entries of another account."""
 
 
+def rename_exclusive(source: Path, target: Path) -> None:
+    """Rename `source` to `target`, or raise FileExistsError if `target`
+    exists: `os.rename` puts a folder in the place of an empty one."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin":
+        failed = libc.renamex_np(old, new, RENAME_EXCL)
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        failed = libc.renameat2(AT_FDCWD, old, AT_FDCWD, new, RENAME_NOREPLACE)
+    else:
+        raise OSError(errno.ENOSYS, "no rename that keeps a target", str(target))
+    if failed:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source), None, str(target))
+
+
 def make_private_dir(path: Path) -> None:
     """Make `path` with mode 0700 and without the ACL entries it would
     inherit. The folder is made under a name of its own and takes `path`
     only when it is private and empty: a folder another account wrote into
-    never becomes `path`, at this start or the next."""
+    never becomes `path`, at this start or the next. FileExistsError: another
+    process made `path` meanwhile; it stays as that process made it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh = Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
     try:
@@ -183,7 +202,12 @@ def make_private_dir(path: Path) -> None:
         ) from e
     # Until its ACL was gone, others could open it or put entries into it.
     st = fresh.stat()
-    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+    if st.st_uid != os.getuid():
+        raise NotPrivate(
+            f"{fresh}, made for it, is owned by uid {st.st_uid}; the server runs "
+            f"as uid {os.getuid()}: remove {fresh}"
+        )
+    if st.st_mode & 0o077:
         raise NotPrivate(
             f"{fresh}, made for it, was open to others right after it was made "
             f"(mode {stat.S_IMODE(st.st_mode):04o}): an ACL of {path.parent} "
@@ -196,7 +220,11 @@ def make_private_dir(path: Path) -> None:
             "that ACL entry"
         )
     try:
-        os.rename(fresh, path)
+        rename_exclusive(fresh, path)
+    except FileExistsError as e:
+        raise FileExistsError(
+            e.errno, f"{path} was made meanwhile{_removed(fresh)}", str(path)
+        ) from e
     except OSError as e:
         raise OSError(
             e.errno,
