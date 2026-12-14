@@ -3167,6 +3167,8 @@ def test_positions_verify_hands_the_penalties_the_cycle_so_far():
 def test_a_chain_without_covered_leaves_each_part_its_own_default():
     """A chain called without `covered` does not hand its own None to a part
     that names `covered`; the part keeps its default."""
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
+
     seen = []
 
     class Part:
