@@ -7,6 +7,7 @@ verify, and the head's history across cycles and the prefix store."""
 
 import copy
 import json
+import shutil
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -315,20 +316,35 @@ def test_a_packing_the_pack_states_must_be_every_module_s(tmp_path):
         load_bundled_head(model, folder)
 
 
-@pytest.mark.parametrize("layer", [None, 12], ids=["last layer", "layer 12"])
-def test_a_head_on_another_layer_s_hidden_state_is_refused(tmp_path, layer):
-    """The head reads the last layer's streams; a checkpoint that names
-    another layer for them would load and draft from the wrong state."""
-    model = trunk_model()
-    folder = head_only(tmp_path, head_checkpoint_tensors(model))
+def with_head_layer(folder, layer):
     config = json.loads((folder / "config.json").read_text())
     mtp = {**config["text_config"]["mtp"], "mtp_use_hidden_state_from_layer": layer}
     config["text_config"] = {**config["text_config"], "mtp": mtp}
     (folder / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("layer", [None, 0, 1], ids=["unset", "layer 0", "layer 1"])
+@pytest.mark.parametrize("way", ["mtp_file", "weight files"])
+def test_a_head_on_another_layer_s_hidden_state_is_refused(
+    tmp_path, checkpoint, way, layer
+):
+    """The head reads the last layer's streams; a checkpoint that sets the
+    layer for them, to any layer the trunk has, would load and draft from
+    the wrong state. Both ways to the head read the setting."""
+    if way == "mtp_file":
+        model = trunk_model()
+        folder = head_only(tmp_path, head_checkpoint_tensors(model))
+    else:
+        folder = tmp_path / "checkpoint"
+        shutil.copytree(checkpoint[0], folder)
+    with_head_layer(folder, layer)
+    if way == "weight files":
+        model, _ = utils.load_model(folder)
+    assert layer is None or layer < TEXT["num_hidden_layers"] - 1
     if layer is None:
         load_bundled_head(model, folder)
         return
-    with pytest.raises(ValueError, match="mtp_use_hidden_state_from_layer is 12"):
+    with pytest.raises(ValueError, match="mtp_use_hidden_state_from_layer is set"):
         load_bundled_head(model, folder)
 
 
