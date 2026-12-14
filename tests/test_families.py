@@ -667,10 +667,18 @@ def test_text_held_before_the_opener_stays_the_answers():
     assert content == "Hi <Bye" and reasoning == "thought"
     # The opener, `analysis`, `<|message|>` and the thought.
     assert asm.reasoning_tokens == 4
-    # The held text came out at the frame, in the content: so do its
-    # log probabilities.
-    event, shown = asm.pending_events[0]
-    assert event.token == tok.ids(["Hi <"])[0] and shown
+
+
+def test_a_token_held_at_the_frame_keeps_its_log_probabilities():
+    """A token whose whole text is held at the frame gets its verdict when
+    the opener releases that text into the content."""
+    pieces = ["Hi", "<"] + HELD[1:]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    assert initial_state(tok, [])[0] == "frame"
+    content, reasoning, _, asm = run(tok, pieces)
+    assert content == "Hi<Bye" and reasoning == "thought"
+    shown = [(e.token, s) for e, s in asm.pending_events[:2]]
+    assert shown == [(t, True) for t in tok.ids(["Hi", "<"])]
 
 
 def test_text_held_before_the_opener_stays_in_order_without_routing():
