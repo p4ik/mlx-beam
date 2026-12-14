@@ -669,14 +669,19 @@ def test_text_held_before_the_opener_stays_the_answers():
     assert asm.reasoning_tokens == 4
 
 
-def test_a_token_held_at_the_frame_keeps_its_log_probabilities():
+@pytest.mark.parametrize(
+    "pieces, answer",
+    [(["Hi", "<"] + HELD[1:], ("Hi<Bye", "thought")), (["Hi", "<"], ("Hi<", ""))],
+    ids=["released by the opener", "released at the end"],
+)
+def test_a_token_held_at_the_frame_keeps_its_log_probabilities(pieces, answer):
     """A token whose whole text is held at the frame gets its verdict when
-    the opener releases that text into the content."""
-    pieces = ["Hi", "<"] + HELD[1:]
+    the opener or the end of the stream releases that text into the
+    content."""
     tok = ScriptTokenizer(HARMONY, pieces)
     assert initial_state(tok, [])[0] == "frame"
     content, reasoning, _, asm = run(tok, pieces)
-    assert content == "Hi<Bye" and reasoning == "thought"
+    assert (content, reasoning) == answer
     shown = [(e.token, s) for e, s in asm.pending_events[:2]]
     assert shown == [(t, True) for t in tok.ids(["Hi", "<"])]
 
