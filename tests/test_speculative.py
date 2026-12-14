@@ -1040,6 +1040,31 @@ def test_kernels_mode_measures_nothing_and_cycles_every_batch(monkeypatch):
     assert outs == truth
 
 
+def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model():
+    """Under `kernels` a quantized model runs its batches on the exact
+    classes: three rows cycle and the engine stays alive. The tokens are not
+    held to plain decoding here: on Metal the exact and the stock matmul
+    differ in the last bits."""
+    model = quantized_gpt_oss()
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(
+        model, oracle, exact_verify="kernels", prompt_concurrency=3
+    )
+    with engine:
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        health = engine.health()
+    spec = health["speculative"]
+    assert health["alive"] and health["error"] is None
+    assert spec["exact"]["installed"]["linear"] > 0
+    assert spec["exact"]["installed"]["switch"] > 0
+    assert cycles_at(spec, 3) > 0
+    assert all(outs)
+
+
 def budget_that_arms(model, prompt, n):
     """A request whose seeded reasoning block is cut at its budget: for a
     stretch before the forced close the row may not draft."""
@@ -2936,6 +2961,29 @@ def test_exact_install_swaps_the_quantized_projections_and_back():
     assert mx.array_equal(before, model(x))
 
 
+@pytest.mark.parametrize("bits", [None, 8], ids=["model precision", "kv bits"])
+def test_width_check_at_one_row_with_and_without_kv_bits(bits):
+    """At one row the check runs on the caches a row decodes with: under
+    --kv-bits the full-attention layers hold quantized caches on both ways
+    a batch comes to them."""
+    from mlx_beam.engine import KVPolicy
+    from mlx_beam.engine.kv import BatchQuantizedKVCache
+    from mlx_beam.engine.speculative import probe_caches, width_check
+    from tests.test_model_classes import tiny
+
+    model = tiny("mistral3")
+    policy = KVPolicy(bits=bits, group_size=32)
+    prompt = [3, 7, 11, 13, 17, 19, 23, 29]
+    checked = width_check(model, policy, prompt, 4, rows=1)
+    assert checked["rows"] == 1 and checked["width"] == 4
+    assert checked["path"] == "block" and {"packed", "masked"} <= set(checked)
+    for way in ("packed", "masked"):
+        caches = probe_caches(model, policy, prompt, 1, way)
+        attention = [c for c in caches if not isinstance(c, ArraysCache)]
+        quantized = [isinstance(c, BatchQuantizedKVCache) for c in attention]
+        assert attention and quantized == [bits is not None] * len(attention)
+
+
 def test_width_check_reports_the_probe_and_the_kernel_path():
     from mlx_beam.engine import KVPolicy, exact
     from mlx_beam.engine.speculative import width_check
@@ -3236,6 +3284,49 @@ def test_a_failed_start_leaves_the_classes_swapped_before_it(monkeypatch):
     finally:
         engine.stop()
     assert exact_kinds(model) == before
+
+
+def test_a_batch_bound_under_kernels_meets_the_exact_classes():
+    """A batch bound outside the engine under `kernels` refuses a model whose
+    quantized projections are not the exact classes, and takes one whose
+    are."""
+    from mlx_beam.engine import exact
+    from mlx_beam.engine.speculative import SpeculativeGenerationBatch
+
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    bound = SpeculativeGenerationBatch.bound(engine.speculator)
+
+    def sampler(logprobs):
+        return mx.argmax(logprobs, axis=-1)
+
+    with pytest.raises(RuntimeError, match="not the exact classes"):
+        bound.empty(model, sampler)
+    exact.install(model)
+    bound.empty(model, sampler)
+
+
+@pytest.mark.parametrize("name", ["dsa", "qsa"])
+def test_a_sparse_flag_of_one_is_a_gap_of_the_kernels(tmp_path, name):
+    """The attention takes its sparse path on any true value of the flag;
+    the coverage reads the flag the same way."""
+    import copy
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import StartupError, check_kernels_coverage
+    from tests.test_layout import QWEN4_EXP
+
+    if name == "dsa":
+        config, flag = {**TINY_DSA, "sparse_prefill": 1}, "sparse_prefill"
+    else:
+        config, flag = copy.deepcopy(QWEN4_EXP), "sparse_attention"
+        config["text_config"]["sparse_attention"] = 1
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    with pytest.raises(StartupError, match=flag):
+        check_kernels_coverage(tmp_path, args)
 
 
 def test_positions_verify_stops_feeding_at_the_length_limit():
