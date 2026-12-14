@@ -920,6 +920,29 @@ def test_a_link_in_a_namespace_is_neither_counted_nor_followed(tmp_path):
     assert outside.read_bytes() == b"y" * 5000
 
 
+def acl_entries(path):
+    listing = subprocess.run(
+        ["ls", "-led", str(path)], capture_output=True, text=True, check=True
+    )
+    return listing.stdout.splitlines()[1:]
+
+
+INHERITED = (
+    "group:everyone allow list,add_file,search,add_subdirectory,"
+    "file_inherit,directory_inherit"
+)
+
+
+def started(path):
+    """The cache folder a start takes, or the reason it refuses one."""
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+
+    try:
+        return prepare_prompt_cache_dir(str(path))
+    except (StartupError, OSError) as refused:
+        return refused
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin", reason="an ACL past the mode bits is macOS's"
 )
@@ -929,19 +952,9 @@ def test_a_prompt_cache_dir_whose_acl_lets_others_in_stops_the_start(tmp_path):
     start, mode 0700 or not."""
     from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
 
-    def acl_entries(path):
-        listing = subprocess.run(
-            ["ls", "-led", str(path)], capture_output=True, text=True, check=True
-        )
-        return listing.stdout.splitlines()[1:]
-
     shared = tmp_path / "shared"
     shared.mkdir()
-    inherited = (
-        "group:everyone allow list,add_file,search,add_subdirectory,"
-        "file_inherit,directory_inherit"
-    )
-    subprocess.run(["chmod", "+a", inherited, str(shared)], check=True)
+    subprocess.run(["chmod", "+a", INHERITED, str(shared)], check=True)
     made = prepare_prompt_cache_dir(str(shared / "new"))
     assert acl_entries(made) == []
     old = shared / "old"
@@ -968,6 +981,189 @@ def test_a_new_prompt_cache_dir_that_is_not_empty_stops_the_start(
     monkeypatch.setattr(cli, "drop_acl", planted)
     with pytest.raises(cli.StartupError, match="not empty"):
         cli.prepare_prompt_cache_dir(str(tmp_path / "new"))
+    # The refused folder never becomes the cache folder: the next start
+    # makes a new one and finds nothing of it.
+    assert not (tmp_path / "new").exists()
+    monkeypatch.setattr(cli, "drop_acl", drop_acl)
+    assert started(tmp_path / "new") == tmp_path / "new"
+    assert list((tmp_path / "new").iterdir()) == []
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="an ACL past the mode bits is macOS's"
+)
+@pytest.mark.parametrize(
+    "entry",
+    ["user:{owner} allow list,search,add_file", "group:everyone deny delete"],
+    ids=["owner-only", "deny-only"],
+)
+def test_an_acl_that_lets_no_one_else_in_starts(tmp_path, entry):
+    import pwd
+
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    subprocess.run(["chmod", "+a", entry.format(owner=owner), str(cache)], check=True)
+    assert len(acl_entries(cache)) == 1
+    assert started(cache) == cache
+
+
+class NoAclVolume:
+    """libc on a file system without ACLs: each ACL call fails with ENOTSUP."""
+
+    def _unsupported(self, *args):
+        import ctypes
+        import errno
+
+        ctypes.set_errno(errno.ENOTSUP)
+        return None
+
+    acl_get_file = _unsupported
+
+    def acl_set_file(self, *args):
+        self._unsupported()
+        return -1
+
+    def acl_init(self, *args):
+        return 1
+
+    def acl_free(self, *args):
+        return 0
+
+
+def no_acl_support(monkeypatch):
+    import errno
+
+    from mlx_beam import cli
+
+    def unsupported(*args):
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+    monkeypatch.setattr(cli, "_libc_acl", NoAclVolume)
+    monkeypatch.setattr(os, "getxattr", unsupported, raising=False)
+    monkeypatch.setattr(os, "removexattr", unsupported, raising=False)
+
+
+def test_a_file_system_without_acls_starts_the_first_time(tmp_path, monkeypatch):
+    """Without ACLs there is nothing to remove: the first start takes the
+    new folder, and so does the next."""
+    no_acl_support(monkeypatch)
+    assert started(tmp_path / "new") == tmp_path / "new"
+    assert started(tmp_path / "new") == tmp_path / "new"
+
+
+def posix_acl(*entries):
+    """A POSIX ACL in its xattr form (<linux/posix_acl_xattr.h>): version 2,
+    then (tag, permissions, id) per entry, little endian."""
+    import struct
+
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+
+
+# <linux/posix_acl.h>
+USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+NO_ID = 0xFFFFFFFF
+
+
+def default_acl(*named):
+    """A default ACL with `named` entries, in the order the kernel checks."""
+    base = [
+        (USER_OBJ, 7, NO_ID),
+        (GROUP_OBJ, 0, NO_ID),
+        (MASK, 7, NO_ID),
+        (OTHER, 0, NO_ID),
+    ]
+    return posix_acl(*sorted([*base, *named], key=lambda e: (e[0], e[2])))
+
+
+def linux_xattrs(monkeypatch, xattrs: dict):
+    """Linux on any host: the folders' extended attributes from `xattrs`."""
+    import errno
+
+    def get(path, name):
+        try:
+            return xattrs[(str(path), name)]
+        except KeyError:
+            raise OSError(errno.ENODATA, os.strerror(errno.ENODATA)) from None
+
+    def remove(path, name):
+        get(path, name)
+        del xattrs[(str(path), name)]
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "getxattr", get, raising=False)
+    monkeypatch.setattr(os, "removexattr", remove, raising=False)
+
+
+@pytest.mark.parametrize(
+    "named, refused",
+    [
+        (((GROUP, 5, 20),), True),
+        (((USER, 7, 1),), True),
+        ((), False),
+    ],
+    ids=["a-group", "another-user", "none"],
+)
+def test_a_default_acl_for_others_stops_the_start_on_linux(
+    tmp_path, monkeypatch, named, refused
+):
+    """On Linux the mode masks a folder's own ACL, but each folder and file
+    made in it inherits its default ACL."""
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    linux_xattrs(
+        monkeypatch, {(str(cache), "system.posix_acl_default"): default_acl(*named)}
+    )
+    got = started(cache)
+    assert (got != cache) is refused
+    if refused:
+        assert "setfacl -k" in str(got)
+
+
+def test_a_default_acl_for_the_owner_alone_starts_on_linux(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    owner = (USER, 7, os.getuid())
+    linux_xattrs(
+        monkeypatch, {(str(cache), "system.posix_acl_default"): default_acl(owner)}
+    )
+    assert started(cache) == cache
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="a POSIX default ACL is Linux's"
+)
+def test_a_new_cache_folder_drops_the_default_acl_it_inherits(tmp_path):
+    """On the host's own file system: a new folder under a default ACL for a
+    group is made without it, an existing one with it stops the start."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    group = default_acl((GROUP, 7, os.getgid()))
+    os.setxattr(shared, "system.posix_acl_default", group)
+    made = started(shared / "new")
+    assert made == shared / "new"
+    with pytest.raises(OSError):
+        os.getxattr(made, "system.posix_acl_default")
+    old = shared / "old"
+    old.mkdir(mode=0o700)
+    assert os.getxattr(old, "system.posix_acl_default") == group
+    assert "setfacl -k" in str(started(old))
+
+
+def test_a_cache_folder_gone_in_operation_is_made_again_private(tmp_path):
+    """A save or load after the cache folder went makes it again as the
+    start does: mode 0700, without the entries it would inherit."""
+    from mlx_beam.engine import persist
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    if sys.platform == "darwin":
+        subprocess.run(["chmod", "+a", INHERITED, str(shared)], check=True)
+    cache = shared / "cache"
+    persist.unlock_namespace(persist.lock_namespace(str(cache), "a" * 64))
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+    if sys.platform == "darwin":
+        assert acl_entries(cache) == [] and acl_entries(cache / ("a" * 64)) == []
 
 
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
