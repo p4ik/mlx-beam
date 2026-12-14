@@ -1284,6 +1284,33 @@ def test_a_cache_folder_another_process_made_in_operation_is_used(
     assert [f.name for f in tmp_path.iterdir()] == ["cache"]
 
 
+@pytest.mark.parametrize("way", ["start", "operation"])
+def test_an_empty_cache_folder_another_process_made_meanwhile_is_kept(
+    tmp_path, monkeypatch, way
+):
+    """Another process takes the name while this one makes its folder, and
+    its folder is still empty: this one does not put its own in its place,
+    it uses the one that is there."""
+    from mlx_beam.cli import prepare_prompt_cache_dir
+    from mlx_beam.engine import persist, private_dir
+
+    cache, drop_acl, made = tmp_path / "cache", private_dir.drop_acl, []
+
+    def raced(path):
+        drop_acl(path)
+        cache.mkdir(0o700)
+        made.append(cache.stat().st_ino)
+
+    monkeypatch.setattr(private_dir, "drop_acl", raced)
+    if way == "start":
+        assert prepare_prompt_cache_dir(str(cache)) == cache
+    else:
+        ns_dir = persist.namespace_dir(str(cache), "a" * 64)
+        assert ns_dir == str(cache / ("a" * 64))
+    assert cache.stat().st_ino == made[0]
+    assert [f.name for f in tmp_path.iterdir()] == ["cache"]
+
+
 def test_a_new_cache_folder_whose_acl_cannot_go_is_removed(tmp_path, monkeypatch):
     """An inherited ACL that cannot be dropped stops the start with the
     reason, and the folder made for the name does not stay."""
@@ -1310,9 +1337,12 @@ def test_a_new_cache_folder_of_another_account_is_never_used(tmp_path, monkeypat
 
     me = os.getuid()
     monkeypatch.setattr(private_dir.os, "getuid", lambda: me + 1)
-    with pytest.raises(private_dir.NotPrivate):
+    with pytest.raises(private_dir.NotPrivate) as refused:
         private_dir.make_private_dir(tmp_path / "cache")
     assert not (tmp_path / "cache").exists()
+    message = str(refused.value)
+    assert f"owned by uid {me}" in message and f"runs as uid {me + 1}" in message
+    assert "ACL" not in message
 
 
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
