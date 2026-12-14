@@ -349,12 +349,17 @@ def test_a_head_on_another_layer_s_hidden_state_is_refused(
     tmp_path, checkpoint, way, layer
 ):
     """The head reads the last layer's streams and takes no setting for
-    them: any value is refused, the last layer's too. Each way to the head
+    them: any value but null is refused, the last layer's too. Each way to the head
     reads the setting, and the value stays out of the message."""
     if way != "weight files":
         model = trunk_model()
         form = "qwen4_mtp" if way == "package manifest" else None
         folder = head_only(tmp_path, head_checkpoint_tensors(model), form)
+        if form:
+            # Only the manifest leads to the head file.
+            config = json.loads((folder / "config.json").read_text())
+            del config["mtp_file"]
+            (folder / "config.json").write_text(json.dumps(config))
     else:
         folder = tmp_path / "checkpoint"
         shutil.copytree(checkpoint[0], folder)
@@ -369,7 +374,7 @@ def test_a_head_on_another_layer_s_hidden_state_is_refused(
     assert str(refused.value) == (
         "config.json: text_config.mtp.mtp_use_hidden_state_from_layer is set; "
         "this draft head reads the hidden state of the last layer and takes no "
-        "value for this setting"
+        "value for this setting; remove it or set it to null"
     )
 
 
