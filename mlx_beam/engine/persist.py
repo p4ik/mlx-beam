@@ -47,6 +47,9 @@ LOCK_POLL_S = 0.1
 MANIFEST = "manifest.json"
 LOCK = "lock"
 BUDGET_LOCK = "budget.lock"
+# Finder writes this file into each folder it shows: a look at a folder
+# must not stop the start, and the cache neither counts nor deletes it.
+FINDER_FILE = ".DS_Store"
 # A namespace folder is named by its sha256 (namespace()).
 NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
 # Written and read back as they are, alone or as the parts of a CacheList;
@@ -108,13 +111,16 @@ def _is_namespace(e: os.DirEntry) -> bool:
 
 def foreign_entries(dir: str) -> list[str]:
     """The names in `dir` the prompt cache did not write: all but its budget
-    lock file and its namespace folders, sorted."""
+    lock file, its namespace folders and Finder's `.DS_Store` file, sorted."""
     with os.scandir(dir) as it:
         return sorted(
             e.name
             for e in it
             if not _is_namespace(e)
-            and not (e.name == BUDGET_LOCK and e.is_file(follow_symlinks=False))
+            and not (
+                e.name in (BUDGET_LOCK, FINDER_FILE)
+                and e.is_file(follow_symlinks=False)
+            )
         )
 
 
@@ -460,7 +466,9 @@ def _file_size(path: str) -> int | None:
 
 def _files(ns_dir: str) -> list:
     with os.scandir(ns_dir) as it:
-        return [e for e in it if e.is_file(follow_symlinks=False)]
+        return [
+            e for e in it if e.is_file(follow_symlinks=False) and e.name != FINDER_FILE
+        ]
 
 
 def _namespace_bytes(ns_dir: str) -> int:

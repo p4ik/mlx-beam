@@ -356,8 +356,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         metavar="DIR",
         help="directory the store is written to on a clean stop and read back "
         "from after start, one folder per model revision and KV layout; "
-        "anything else in it stops the start (default: none; the store lives "
-        "in RAM only)",
+        "anything else in it but Finder's .DS_Store file stops the start "
+        "(default: none; the store lives in RAM only)",
     )
     cache.add_argument(
         "--prompt-cache-save-seconds",
@@ -670,8 +670,8 @@ def drop_acl(path: Path) -> None:
 def prepare_prompt_cache_dir(path: str) -> Path:
     """The directory --prompt-cache-dir names, created with mode 0700 and no
     ACL; one that exists must be ours, private and hold only what the cache
-    writes, or the server does not start: the cache is the conversations in
-    another form, and its sweep deletes."""
+    writes (and Finder's own file), or the server does not start: the cache
+    is the conversations in another form, and its sweep deletes."""
     from mlx_beam.engine import persist
 
     directory = Path(path)
@@ -706,6 +706,14 @@ def prepare_prompt_cache_dir(path: str) -> Path:
             f"which can let others in; remove the ACL with chmod -N {path}"
         )
     foreign = persist.foreign_entries(path)
+    if len(foreign) == 1:
+        # lstat: a link is never followed to find out what it points to.
+        is_file = stat.S_ISREG((directory / foreign[0]).lstat().st_mode)
+        remedy = "remove it or name" if is_file else "name"
+        raise StartupError(
+            f"--prompt-cache-dir {path}: holds an entry the prompt cache did not "
+            f"write, {foreign[0]!r}; {remedy} a directory of its own"
+        )
     if foreign:
         raise StartupError(
             f"--prompt-cache-dir {path}: holds {len(foreign)} entries the prompt "
