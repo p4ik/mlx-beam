@@ -801,6 +801,9 @@ class Engine:
                 self.cache_identity.get("head_digest"),
                 logger,
                 vision=self.cache_identity.get("vision"),
+                classes=persist.class_tree(
+                    for_store(make_request_cache(self.model, self.kv_policy))
+                ),
             )
         except Exception:  # noqa: BLE001 - counted; the engine serves cold
             p["failures"] += 1

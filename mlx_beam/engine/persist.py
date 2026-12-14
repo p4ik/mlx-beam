@@ -211,6 +211,11 @@ def _class_names(c) -> str | list:
     return type(c).__name__
 
 
+def class_tree(caches: list) -> list:
+    """The class names of a layer list, as an entry's metadata holds them."""
+    return [_class_names(c) for c in caches]
+
+
 def _put_cache(arrays: dict, name: str, c) -> dict | list:
     """The cache's fields for the metadata; a CacheList's part `j` under
     `name.j`."""
@@ -253,7 +258,7 @@ def entry_to_tensors(
     if missing:
         raise TypeError(f"cache classes not stored: {', '.join(missing)}")
     arrays: dict[str, mx.array] = {"key": mx.array(key, dtype=mx.int64)}
-    classes = [_class_names(c) for c in entry.cache]
+    classes = class_tree(entry.cache)
     scalars = {
         str(i): _put_cache(arrays, f"layer.{i}", c) for i, c in enumerate(entry.cache)
     }
@@ -358,8 +363,9 @@ def write_entry(
 
 def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
     """The entry in `path`, checked against `expected`: its `bytes` and
-    `tensors` from the manifest, the `format`, for an image entry the
-    `vision` identity, and the `head_digest` its sidecar must match. Every
+    `tensors` from the manifest, the `format`, the `classes` the model
+    builds for the store, for an image entry the `vision` identity, and the
+    `head_digest` its sidecar must match. Every
     array is read here, so a bad file fails here and not in a request."""
     try:
         size = os.stat(path).st_size
@@ -377,6 +383,14 @@ def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
     tensors = expected.get("tensors")
     if tensors is not None and tensor_specs(arrays) != tensors:
         raise IncompatibleEntry(f"{path}: tensors differ from the manifest")
+    classes = expected.get("classes")
+    if classes is not None:
+        try:
+            written = json.loads(metadata.get("classes", "null"))
+        except (ValueError, RecursionError) as e:
+            raise CorruptEntry(f"{path}: classes {e!r}") from None
+        if written != classes:
+            raise CorruptEntry(f"{path}: cache classes the model does not build")
     try:
         key = [int(k) for k in arrays["key"].tolist()]
     except Exception as e:  # noqa: BLE001
@@ -762,6 +776,7 @@ def load_store(
     log,
     *,
     vision: Any = None,
+    classes: list | None = None,
 ) -> LoadReport:
     """The namespace folder into the store: what the manifest names and the
     caps would keep, each file read whole and checked; a miss is counted,
@@ -810,6 +825,7 @@ def load_store(
         expected = {
             **rec,
             "format": FORMAT,
+            "classes": classes,
             "vision": vision,
             "head_digest": head_digest,
         }
