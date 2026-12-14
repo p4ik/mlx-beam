@@ -251,8 +251,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `regulator.sources` the cycles each kind drafted in, per batch width,
   and `regulator.cost_ms.copies` the cost of the cycles with a copy, by
   the block that ran (`cost_ms.cycle` holds the head's own cycles).
-  A proposer's `begin` may take the prompt's tokens (`tokens=`); one
-  written without the argument is called as before.
+  A proposer's `begin` may take the prompt's tokens (`tokens=`) and the
+  position the prefix cache covered (`covered=`); one written without an
+  argument is called as before, and a `begin` with `**kwargs` gets
+  `tokens` only. The draft head, called without `covered` for a prompt
+  longer than its history window, drops the stored history and logs a
+  warning.
 
 ### Changed
 - `/health.speculative` reports per batch width, which changes the form of
@@ -642,7 +646,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   last 8192 positions of the prompt: the positions between the two were
   missing from its history. A stored history that ends at or before the
   start of the window is now dropped, and the head starts from the
-  window as a fresh head does.
+  window as a fresh head does. A checkpoint one token into the window
+  keeps the hidden state of that token, so a head that resumes there
+  also has the first pair of the window.
 - When a stop string ended the output and only its text matched (not the
   token ids), the last token and the tokens held back for the stop string
   were missing from the log probabilities: from `/v1/completions`, and

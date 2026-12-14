@@ -2041,6 +2041,167 @@ def test_a_restored_history_that_ends_at_or_before_the_window_is_dropped(
         assert pairs == 4 + 1 + len(out)
 
 
+def window_engine(tmp_path, model, chained):
+    """An engine with the head alone or behind the lookup; and the head."""
+    if not chained:
+        return head_engine(tmp_path, model)
+    from tests.test_lookup import chain_engine
+
+    engine, _, head, _ = chain_engine(tmp_path, model)
+    return engine, head
+
+
+@pytest.mark.parametrize("chained", [False, True], ids=["head", "lookup and head"])
+@pytest.mark.parametrize("new", [3, 4], ids=["inside by one", "at the window"])
+def test_the_window_decides_a_restored_history_through_the_chain(
+    tmp_path, monkeypatch, chained, new
+):
+    """A history that ends one token inside the new prompt's window is
+    resumed, one that ends at its start is dropped - also behind the
+    lookup, which hands `covered` on to the head."""
+    from mlx_beam.engine import proposer as proposer_mod
+
+    monkeypatch.setattr(proposer_mod, "HEAD_HISTORY", 4)
+    model = tiny_qwen35()
+    first = [3, 7, 11, 13, 5, 9]
+    engine, head = window_engine(tmp_path, model, chained)
+    with engine:
+        out = collect(engine.submit(GenerationRequest(first, max_tokens=3)))
+        prompt = first + out + [2, 8, 6, 4][:new]
+        before = head.restored
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=3))
+        out = collect(stream)
+        assert stream.prompt_cached == len(first) + 3
+        entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
+        keys, _, _ = entry.checkpoints[len(prompt) + len(out)][HEAD]
+    if new == 3:
+        # The restored history cut to the window, the new tokens' pairs, the steps'.
+        assert head.restored - before == 1 and keys.shape[2] == 4 + new + len(out)
+    else:
+        assert head.restored - before == 0 and keys.shape[2] == 4 + len(out) - 1
+
+
+def test_a_checkpoint_one_token_into_the_window_keeps_the_open_state(
+    tmp_path, monkeypatch
+):
+    """A prefill chunk of one token at the window's start leaves no pair,
+    only the open hidden state the next pair starts with: the checkpoint
+    after it keeps that state, so a prompt that resumes there holds what a
+    fresh head primed over the window holds."""
+    from mlx_beam.engine import proposer as proposer_mod
+
+    monkeypatch.setattr(proposer_mod, "HEAD_HISTORY", 4)
+    model = tiny_qwen35()
+    first = [3, 7, 11, 13, 5, 9]
+    engine, head = head_engine(tmp_path, model)
+    primed, fed = {}, []
+    prime, feed = head.prime, head._feed
+
+    def spy_prime(uid, hidden, tokens, start):
+        primed[start] = (hidden, list(tokens))
+        prime(uid, hidden, tokens, start)
+
+    def spy_feed(uid, hidden, tokens):
+        fed.append((hidden, tokens))
+        return feed(uid, hidden, tokens)
+
+    with engine:
+        out = collect(engine.submit(GenerationRequest(first, max_tokens=3)))
+        # 13 tokens, window 9: the hit covers 9 and the boundary sits at 10.
+        far = first + out + [2, 8, 6, 4]
+        head.prime = spy_prime
+        out_far = collect(
+            engine.submit(GenerationRequest(far, max_tokens=3, boundaries=[10]))
+        )
+        # The checkpoint holds, bit for bit, the state prime got for position 9.
+        hidden, tokens = primed[9]
+        assert tokens == [far[9]]
+        stored = engine.prefix_store._trie.get(engine.model_key, far + out_far)
+        assert HEAD in stored.checkpoints[10]
+        (tail,) = stored.checkpoints[10][HEAD]
+        assert mx.array_equal(tail, hidden).item()
+        again = far[:10] + [12, 1, 10]
+        head._feed = spy_feed
+        before = head.restored
+        stream = engine.submit(GenerationRequest(again, max_tokens=3))
+        out = collect(stream)
+        assert stream.prompt_cached == 10 and head.restored - before == 1
+        # The first pair after the hit starts with that state and the token at 10.
+        first_hidden, first_tokens = fed[0]
+        assert mx.array_equal(first_hidden[:, :1], tail).item()
+        assert int(first_tokens[0, 0].item()) == again[10]
+        entry = engine.prefix_store._trie.get(engine.model_key, again + out)
+        keys, _, _ = entry.checkpoints[len(again) + len(out)][HEAD]
+    # The window's pairs and the steps' pairs, the last one open.
+    assert keys.shape[2] == 4 + len(out) - 1
+
+
+def test_a_history_without_covered_is_dropped_only_where_it_can_miss_the_window(
+    monkeypatch, caplog
+):
+    """`begin` without `covered` cannot tell where the history ends: for a
+    prompt longer than the window it drops the history and says so; for a
+    shorter one each history lies inside the window and is resumed."""
+    from mlx_beam.engine import proposer as mod
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
+
+    monkeypatch.setattr(mod, "HEAD_HISTORY", 4)
+    model = tiny_qwen35()
+    head = mod.MTPHead(model.args.text, type(model.layers[1]))
+    mx.eval(head.parameters())
+    prop = mod.BundledHeadProposer(model, head, 3, {})
+    h = mx.random.normal((1, 3, model.args.text.hidden_size))
+    mx.eval(prop._feed(0, h, mx.array([[3, 7, 11]]))[0])
+    snapshot = prop.snapshot(0)
+    with caplog.at_level("WARNING", logger="beam.proposer"):
+        prop.begin(1, 5, snapshot)
+    assert prop.restored == 0 and 1 not in prop._cache
+    assert "head history dropped" in caplog.text
+    assert (
+        "a begin that takes covered keeps it where it reaches into the window"
+        in caplog.text
+    )
+    prop.begin(2, 4, snapshot)
+    assert prop.restored == 1 and prop._cache[2][0].offset == 3
+    chain = ChainedProposer(LookupProposer(3, 16), prop)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="beam.proposer"):
+        chain.begin(3, 5, snapshot, tokens=[1, 2, 3, 4, 5])
+    assert prop.restored == 1 and 3 not in prop._cache
+    assert "head history dropped" in caplog.text
+    chain.begin(4, 4, snapshot, tokens=[1, 2, 3, 4])
+    assert prop.restored == 2
+
+
+def test_covered_goes_only_to_a_begin_that_names_it():
+    """A wrapper that hands `**kwargs` on to a proposer written before
+    `covered` gets `tokens` as before, never `covered`; nor does a `begin`
+    whose `covered` binds by position only."""
+    from mlx_beam.engine.lookup import LookupProposer
+    from mlx_beam.engine.proposer import begin_takes
+
+    class Wrapper:
+        def __init__(self):
+            self.inner = LookupProposer(3, 16)
+
+        def begin(self, *args, **kwargs):
+            self.inner.begin(*args, **kwargs)
+
+    class Positional:
+        def begin(self, uid, prompt_len, snapshot, tokens=None, covered=None, /):
+            pass
+
+    class KeywordOnly:
+        def begin(self, uid, prompt_len, snapshot, *, tokens=None, covered=None):
+            pass
+
+    wrapper = Wrapper()
+    assert begin_takes(wrapper, "tokens") and not begin_takes(wrapper, "covered")
+    assert not begin_takes(Positional(), "covered")
+    assert begin_takes(KeywordOnly(), "covered")
+    assert begin_takes(BundledHeadProposer, "covered")
+
+
 @pytest.mark.parametrize("kind", ["qwen", "qwen_yarn", "mla"])
 def test_a_restored_history_past_the_window_keeps_its_relative_positions(
     monkeypatch, kind
@@ -3027,3 +3188,23 @@ def test_positions_verify_hands_the_penalties_the_cycle_so_far():
     assert [e.logprob for e in got] == pytest.approx(
         [e.logprob for e in truth], abs=1e-6
     )
+
+
+def test_a_chain_without_covered_leaves_each_part_its_own_default():
+    """A chain called without `covered` does not hand its own None to a part
+    that names `covered`; the part keeps its default."""
+    from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
+
+    seen = []
+
+    class Part:
+        def begin(self, uid, prompt_len, snapshot, covered=0):
+            seen.append(covered)
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    chain = ChainedProposer(LookupProposer(3, 16), Part())
+    chain.begin(1, 4, None, tokens=[1, 2, 3, 4])
+    chain.begin(2, 4, None, tokens=[1, 2, 3, 4], covered=2)
+    assert seen == [0, 2]

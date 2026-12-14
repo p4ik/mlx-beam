@@ -85,15 +85,16 @@ class Proposer(Protocol):
         prompt_len: int,
         snapshot: list | None,
         tokens: list[int] | None = None,
-        covered: int = 0,
+        covered: int | None = None,
     ) -> None:
         """A row starts: its prompt length (for a proposer that bounds its
         history), the history to resume from, if the prefix store had one
         at the position the prefill starts, the request's prompt tokens,
-        the covered prefix included, and `covered`, that position; a
-        proposer that keeps no context ignores them, one written without
-        an argument is called without it (`begin_takes`). A proposer with
-        `sit_out(uid)` hears after `begin` of a row that never drafts."""
+        the covered prefix included, and `covered`, that position (None:
+        not known); a proposer that keeps no context ignores them, one
+        written without an argument is called without it (`begin_takes`).
+        A proposer with `sit_out(uid)` hears after `begin` of a row that
+        never drafts."""
 
     def prime(self, uid: int, hidden: mx.array, tokens: list[int], start: int) -> None:
         """A prefill chunk: `hidden` ((1, L, H)) the target's hidden state at
@@ -111,14 +112,23 @@ class Proposer(Protocol):
     def describe(self) -> dict: ...
 
 
+# The keyword a `begin` with `**kwargs` gets: a wrapper written before
+# `covered` hands its kwargs on to a `begin` that knows only `tokens`.
+KWARGS_KEYWORDS = frozenset({"tokens"})
+
+
 def begin_takes(proposer: Any, name: str) -> bool:
     """Whether `proposer.begin` takes the keyword `name`: a parameter of
-    that name or `**kwargs`."""
+    that name that binds by keyword, or `**kwargs` for `KWARGS_KEYWORDS`."""
     try:
         params = inspect.signature(proposer.begin).parameters.values()
     except (TypeError, ValueError):
         return False
-    return any(p.name == name or p.kind is p.VAR_KEYWORD for p in params)
+    return any(
+        (p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+        or (p.kind is p.VAR_KEYWORD and name in KWARGS_KEYWORDS)
+        for p in params
+    )
 
 
 # -- the bundled MTP head -------------------------------------------------
@@ -871,13 +881,29 @@ class BundledHeadProposer:
             kept[i] = moved.reshape(rows.shape)
         return tuple(kept)
 
-    def begin(self, uid, prompt_len, snapshot, tokens=None, covered=0):
+    def begin(self, uid, prompt_len, snapshot, tokens=None, covered=None):
         self.drop(uid)
         self._prompt_len[uid] = prompt_len
+        if snapshot is None:
+            return
+        window = prompt_len - HEAD_HISTORY
+        if covered is None and window > 0:
+            # The history can end before the window: its pairs would then
+            # join the window's as if no token lay between them.
+            logger.warning(
+                "head history dropped: begin got no covered position for a "
+                "prompt of %d tokens, longer than the window of %d; a begin "
+                "that takes covered keeps it where it reaches into the window",
+                prompt_len,
+                HEAD_HISTORY,
+            )
+            return
         # A history that ends at or before the window's start lies outside it.
-        if snapshot is not None and covered > prompt_len - HEAD_HISTORY:
-            # (keys, values) of each KV cache of the head's layer, the tail.
-            *arrays, tail = snapshot
+        if covered is not None and covered <= window:
+            return
+        # (keys, values) of each KV cache of the head's layer, the tail.
+        *arrays, tail = snapshot
+        if arrays:
             arrays = self._windowed(*arrays)
             cache = self._new_cache()
             for c, keys, values in zip(
@@ -890,9 +916,9 @@ class BundledHeadProposer:
                 # in-place writes the cache makes from here on.
                 c.state = (keys[:], values[:], keys.shape[2])
             self._cache[uid] = cache
-            if tail is not None:
-                self._tail[uid] = tail[:]
-            self.restored += 1
+        if tail is not None:
+            self._tail[uid] = tail[:]
+        self.restored += 1
 
     def sit_out(self, uid: int) -> None:
         """The row never drafts: no history for it, none for the store."""
@@ -935,8 +961,6 @@ class BundledHeadProposer:
         self._queue(uid, [hidden], [int(token.item())])
 
     def snapshot(self, uid):
-        if uid not in self._cache and uid not in self._pending:
-            return None
         cache = self._cache.get(uid)
         hs, ts = self._pending.pop(uid, ([], []))
         if ts:
@@ -945,11 +969,15 @@ class BundledHeadProposer:
                 uid, mx.concatenate(hs, axis=1), mx.array([ts], dtype=mx.int32)
             )
         tail = self._tail.get(uid)
+        # No pair in the window yet (a chunk before it, or of one token):
+        # only the tail.
+        if cache is None and tail is None:
+            return None
         # Contiguous copies: the tail is a slice of a whole prefill chunk's
         # hidden state, which would otherwise stay alive in the store.
         arrays = [
             mx.contiguous(a)
-            for c in getattr(cache[0], "caches", cache)
+            for c in ([] if cache is None else getattr(cache[0], "caches", cache))
             for a in c.keys_and_values()
         ]
         arrays.append(None if tail is None else mx.contiguous(tail))

@@ -383,12 +383,12 @@ class ChainedProposer:
         self.first.follow(uid, hidden, token)
         self.second.follow(uid, hidden, token)
 
-    def begin(self, uid, prompt_len, snapshot, tokens=None, covered=0):
+    def begin(self, uid, prompt_len, snapshot, tokens=None, covered=None):
         for part, (with_tokens, with_covered), state in zip(
             (self.first, self.second), self._takes, (None, snapshot), strict=True
         ):
             kw = {"tokens": tokens} if with_tokens else {}
-            if with_covered:
+            if with_covered and covered is not None:
                 kw["covered"] = covered
             part.begin(uid, prompt_len, state, **kw)
 
