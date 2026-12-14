@@ -63,7 +63,7 @@ const featureGroups = [
         "name": "Prefix cache SSD tier",
         "text": "The prompt cache is saved at a clean stop and restored at the next start; a tier for entries that RAM evicts is planned.",
         "state": "partially built",
-        "built": true
+        "built": false
       },
       {
         "name": "Mixed-precision KV cache",
@@ -232,7 +232,7 @@ const features = ["Robust prefix cache", "Expert streaming", "No bloat"];
               <section class="fgroup">
                 <header>
                   <h3>{g.group}</h3>
-                  <span class="count">{g.rows.filter((r) => r.state === "built").length} of {g.rows.length} built</span>
+                  <span class="count">{g.rows.filter((r) => r.built).length} of {g.rows.length} built</span>
                 </header>
                 <ul class="panel">
                   {g.rows.map((r) => (
