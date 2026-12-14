@@ -775,32 +775,66 @@ def test_the_finder_file_in_a_prompt_cache_dir_is_no_foreign_entry(tmp_path):
     cache = private_cache(tmp_path)
     (cache / ".DS_Store").write_bytes(b"f" * 4096)
     assert prepare_prompt_cache_dir(str(cache)) == cache
+    stale = cache / ("a" * 64)
+    stale.mkdir()
+    (stale / "0.1.safetensors").write_bytes(b"x" * 1024)
     report = persist.sweep(
         str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
     )
-    assert report.total_before == 0 and report.evicted == 0
+    assert report.total_before == 1024 and report.evicted == 1
+    assert not (stale / "0.1.safetensors").exists()
     assert (cache / ".DS_Store").read_bytes() == b"f" * 4096
 
 
 @pytest.mark.parametrize(
     "entries, remove",
-    [(["notes.txt"], True), (["notes.txt", "todo.txt"], False), (["notes/"], False)],
-    ids=["one-file", "two-files", "one-folder"],
+    [
+        (["notes.txt"], True),
+        (["notes.txt", "todo.txt"], False),
+        (["notes/"], False),
+        (["notes@file"], False),
+        (["notes@folder"], False),
+        (["notes@locked"], False),
+    ],
+    ids=[
+        "one-file",
+        "two-files",
+        "one-folder",
+        "a-link-to-a-file",
+        "a-link-to-a-folder",
+        "a-link-into-a-locked-folder",
+    ],
 )
 def test_the_refusal_says_to_remove_one_foreign_file(tmp_path, entries, remove):
+    """Only a regular file gets "remove it"; a link is never followed to
+    find out what it points to."""
     from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
 
+    targets = tmp_path / "targets"
+    (targets / "folder").mkdir(parents=True)
+    (targets / "file").write_text("x")
+    (targets / "locked").mkdir()
+    (targets / "locked" / "file").write_text("x")
     cache = private_cache(tmp_path)
     for name in entries:
         if name.endswith("/"):
             (cache / name.rstrip("/")).mkdir()
+        elif "@" in name:
+            target = {"file": "file", "folder": "folder", "locked": "locked/file"}
+            link, to = name.split("@")
+            (cache / link).symlink_to(targets / target[to])
         else:
             (cache / name).write_text("x")
-    with pytest.raises(StartupError) as refused:
-        prepare_prompt_cache_dir(str(cache))
+    (targets / "locked").chmod(0)
+    try:
+        with pytest.raises(StartupError) as refused:
+            prepare_prompt_cache_dir(str(cache))
+    finally:
+        (targets / "locked").chmod(0o700)
     message = str(refused.value)
-    assert f"'{entries[0].rstrip('/')}'" in message
+    assert f"'{entries[0].rstrip('/').split('@')[0]}'" in message
     assert ("remove it" in message) is remove
+    assert ("holds an entry " in message) is (len(entries) == 1)
     assert "name a directory of its own" in message
 
 
