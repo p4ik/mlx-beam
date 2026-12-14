@@ -36,7 +36,9 @@ from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
 
-FORMAT = 1
+# Raised when a reader of the format before would misread a file (2: a
+# layer can be a CacheList).
+FORMAT = 2
 # How long a start waits for a namespace or the budget lock held by another
 # process, polled every LOCK_POLL_S (placeholder: not measured; an evictor
 # holds a lock for one directory listing and a few unlinks).
@@ -220,6 +222,8 @@ def _put_cache(arrays: dict, name: str, c) -> dict | list:
 
 def _get_cache(arrays: dict, name: str, classes: str | list, spec, layer: int):
     if isinstance(classes, list):
+        if not classes:
+            raise ValueError(f"layer {layer}: a CacheList without parts")
         parts = zip(classes, spec, strict=True)
         return CacheList(
             *(
@@ -389,7 +393,7 @@ def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
         key, entry = entry_from_tensors(arrays, metadata, expected.get("head_digest"))
     except IncompatibleEntry:
         raise
-    except (KeyError, ValueError, TypeError) as e:
+    except (KeyError, ValueError, TypeError, RecursionError) as e:
         raise CorruptEntry(f"{path}: {e!r}") from None
     entry.file = os.path.basename(path)
     return key, entry
