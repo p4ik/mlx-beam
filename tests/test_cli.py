@@ -1265,6 +1265,56 @@ def test_a_cache_folder_gone_in_operation_is_made_again_private(tmp_path, way):
         assert acl_entries(cache) == [] and acl_entries(cache / ("a" * 64)) == []
 
 
+def test_a_cache_folder_another_process_made_in_operation_is_used(
+    tmp_path, monkeypatch
+):
+    """Two processes that make the cache folder again at the same time: the
+    one that cannot take the name uses the folder the other made."""
+    from mlx_beam.engine import persist, private_dir
+
+    cache, drop_acl = tmp_path / "cache", private_dir.drop_acl
+
+    def raced(path):
+        drop_acl(path)
+        (cache / ("b" * 64)).mkdir(0o700, parents=True)
+
+    monkeypatch.setattr(private_dir, "drop_acl", raced)
+    assert persist.namespace_dir(str(cache), "a" * 64) == str(cache / ("a" * 64))
+    assert sorted(f.name for f in cache.iterdir()) == ["a" * 64, "b" * 64]
+    assert [f.name for f in tmp_path.iterdir()] == ["cache"]
+
+
+def test_a_new_cache_folder_whose_acl_cannot_go_is_removed(tmp_path, monkeypatch):
+    """An inherited ACL that cannot be dropped stops the start with the
+    reason, and the folder made for the name does not stay."""
+    import errno
+
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+    from mlx_beam.engine import private_dir
+
+    def refuse(_):
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(private_dir, "drop_acl", refuse)
+    cache = tmp_path / "cache"
+    with pytest.raises(StartupError, match="--prompt-cache-dir") as refused:
+        prepare_prompt_cache_dir(str(cache))
+    assert f"make {cache} with mode 0700 by hand" in str(refused.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_new_cache_folder_of_another_account_is_never_used(tmp_path, monkeypatch):
+    """A folder that another account put in place of the new one before the
+    check is refused, even with mode 0700."""
+    from mlx_beam.engine import private_dir
+
+    me = os.getuid()
+    monkeypatch.setattr(private_dir.os, "getuid", lambda: me + 1)
+    with pytest.raises(private_dir.NotPrivate):
+        private_dir.make_private_dir(tmp_path / "cache")
+    assert not (tmp_path / "cache").exists()
+
+
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
     # A checkout that moves over a new pin keeps its engine version until it
     # is installed again; the model code that wrote the states is another.
