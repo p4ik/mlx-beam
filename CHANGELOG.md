@@ -18,10 +18,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   A second process on the same configuration is refused at start. The
   directory holds only what the cache writes: anything else in it but
   Finder's `.DS_Store` file stops the start, and so does a mode or an ACL
-  entry that lets others in; a new
-  directory is made with mode 0700 and without the ACL entries it would
-  inherit. Its caches are capped by `--prompt-cache-disk-bytes`
-  (default 100 GB): at the start and at each save, whole caches of other
+  entry that lets others than its owner in (on Linux an entry of its
+  default ACL, which what the cache writes would inherit). A new directory,
+  made at the start or by a save when it went in operation, gets mode 0700
+  and none of the ACL entries it would inherit; it is made under a name of
+  its own and takes its name only when it is still empty, so one that
+  others wrote into is never used. Its caches are capped by
+  `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
+  save, whole caches of other
   configurations go while they exceed the cap, the least recently saved
   first, never one another process holds. A model with a cache class the
   store does not carry is refused at start, with the classes named.

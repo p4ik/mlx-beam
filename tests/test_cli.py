@@ -971,20 +971,21 @@ def test_a_new_prompt_cache_dir_that_is_not_empty_stops_the_start(
     """What gets into a new cache folder before its ACL is gone - another
     user's folder under a namespace's name, say - stops the start."""
     from mlx_beam import cli
+    from mlx_beam.engine import private_dir
 
-    drop_acl = cli.drop_acl
+    drop_acl = private_dir.drop_acl
 
     def planted(path):
         (path / ("b" * 64)).mkdir()
         drop_acl(path)
 
-    monkeypatch.setattr(cli, "drop_acl", planted)
+    monkeypatch.setattr(private_dir, "drop_acl", planted)
     with pytest.raises(cli.StartupError, match="not empty"):
         cli.prepare_prompt_cache_dir(str(tmp_path / "new"))
     # The refused folder never becomes the cache folder: the next start
     # makes a new one and finds nothing of it.
     assert not (tmp_path / "new").exists()
-    monkeypatch.setattr(cli, "drop_acl", drop_acl)
+    monkeypatch.setattr(private_dir, "drop_acl", drop_acl)
     assert started(tmp_path / "new") == tmp_path / "new"
     assert list((tmp_path / "new").iterdir()) == []
 
@@ -1034,12 +1035,12 @@ class NoAclVolume:
 def no_acl_support(monkeypatch):
     import errno
 
-    from mlx_beam import cli
+    from mlx_beam.engine import private_dir
 
     def unsupported(*args):
         raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
 
-    monkeypatch.setattr(cli, "_libc_acl", NoAclVolume)
+    monkeypatch.setattr(private_dir, "_libc", NoAclVolume)
     monkeypatch.setattr(os, "getxattr", unsupported, raising=False)
     monkeypatch.setattr(os, "removexattr", unsupported, raising=False)
 

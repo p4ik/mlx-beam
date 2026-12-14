@@ -21,6 +21,7 @@ import re
 import struct
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic, sleep  # module names, so a test can feed a clock
 from typing import Any
 
@@ -35,6 +36,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
 from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
+from mlx_beam.engine.private_dir import make_private_dir
 
 # Raised when a reader of the format before would misread a file (2: a
 # layer can be a CacheList).
@@ -507,10 +509,22 @@ def _lock_until(fd: int, deadline: float) -> bool:
         sleep(LOCK_POLL_S)
 
 
+def namespace_dir(dir: str, ns: str) -> str:
+    """The namespace folder, made if missing. A cache folder gone in
+    operation is made again as the start makes it: mode 0700, no ACL."""
+    if not os.path.isdir(dir):
+        make_private_dir(Path(dir))
+    ns_dir = os.path.join(dir, ns)
+    try:
+        os.mkdir(ns_dir, 0o700)
+    except FileExistsError:
+        pass
+    return ns_dir
+
+
 def lock_namespace(dir: str, ns: str) -> int:
     """Create the namespace folder and hold its lock; the fd keeps it."""
-    ns_dir = os.path.join(dir, ns)
-    os.makedirs(ns_dir, mode=0o700, exist_ok=True)
+    ns_dir = namespace_dir(dir, ns)
     fd = os.open(os.path.join(ns_dir, LOCK), os.O_RDWR | os.O_CREAT, 0o600)
     if _lock_until(fd, monotonic() + LOCK_WAIT_S):
         return fd
@@ -656,8 +670,7 @@ def save_store(
     r = SaveReport()
     started = monotonic()
     deadline = started + budget_s
-    ns_dir = os.path.join(dir, ns)
-    os.makedirs(ns_dir, mode=0o700, exist_ok=True)
+    ns_dir = namespace_dir(dir, ns)
     entries = list(store.entries())
     nbytes = sum(e.nbytes for _, e in entries)
     if nbytes > cap_bytes:
@@ -793,8 +806,7 @@ def load_store(
     leftovers of a save that never published them."""
     r = LoadReport()
     started = monotonic()
-    ns_dir = os.path.join(dir, ns)
-    os.makedirs(ns_dir, mode=0o700, exist_ok=True)
+    ns_dir = namespace_dir(dir, ns)
     try:
         manifest = read_manifest(ns_dir)
     except (OSError, ValueError) as e:
