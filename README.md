@@ -38,7 +38,7 @@ Everything the engine does, with where each piece stands.
 | **CLI** | `beam serve` takes mlx-lm's flag names; `beam doctor` checks the machine. | built |
 | **Continuous batching** | Short requests are answered beside a long prefill, capped by a valve. | built |
 | **Prefix cache** | The KV of a shared prefix is reused, for recurrent and window layers too. | built |
-| **Prefix cache SSD tier** | The prompt cache is saved at a clean stop and restored at the next start; a tier for entries that RAM evicts is planned. | partially built |
+| **Prefix cache SSD tier** | With `--prompt-cache-dir`, the prompt cache is saved at a clean stop and restored at the next start; a tier for entries that RAM evicts is planned. | partially built |
 | **Mixed-precision KV cache** | Bits per layer come from the conversion; quantized after or during prefill. | built |
 | **Multi-token prediction** | An own draft head predicts ahead, verified exactly, per row of the batch. | built |
 | **Batched MTP** | Several requests speculate at once. | built |
