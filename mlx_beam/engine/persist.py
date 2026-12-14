@@ -45,7 +45,8 @@ LOCK_POLL_S = 0.1
 MANIFEST = "manifest.json"
 LOCK = "lock"
 BUDGET_LOCK = "budget.lock"
-# Finder writes this file into each folder it shows; it holds no conversation.
+# Finder writes this file into each folder it shows: a look at the folder
+# must not stop the start.
 FINDER_FILE = ".DS_Store"
 # A namespace folder is named by its sha256 (namespace()).
 NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")

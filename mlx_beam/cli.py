@@ -706,10 +706,13 @@ def prepare_prompt_cache_dir(path: str) -> Path:
             f"which can let others in; remove the ACL with chmod -N {path}"
         )
     foreign = persist.foreign_entries(path)
-    if len(foreign) == 1 and not (directory / foreign[0]).is_dir():
+    if len(foreign) == 1:
+        # lstat: a link is never followed to find out what it points to.
+        is_file = stat.S_ISREG((directory / foreign[0]).lstat().st_mode)
+        remedy = "remove it or name" if is_file else "name"
         raise StartupError(
             f"--prompt-cache-dir {path}: holds an entry the prompt cache did not "
-            f"write, {foreign[0]!r}; remove it or name a directory of its own"
+            f"write, {foreign[0]!r}; {remedy} a directory of its own"
         )
     if foreign:
         raise StartupError(
