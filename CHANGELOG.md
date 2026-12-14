@@ -22,7 +22,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   inherit. Its caches are capped by `--prompt-cache-disk-bytes`
   (default 100 GB): at the start and at each save, whole caches of other
   configurations go while they exceed the cap, the least recently saved
-  first, never one another process holds.
+  first, never one another process holds. A model with a cache class the
+  store does not carry is refused at start, with the classes named.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
@@ -198,8 +199,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     checkpoint's file formats; with images also against transformers' own
     Qwen4 MoE classes on the same weights, where torch and a transformers
     that has the family are installed.
-- `--prompt-cache-dir` refuses the start, and names the classes, when the
-  store on disk does not carry a cache class of the loaded model.
 - `--lookup` drafts from the request's own context: when its last
   `--min-lookup-match` tokens (default 3, from 2 to 16) occurred before -
   in the prompt, the part the prompt cache covered included, or in what the
