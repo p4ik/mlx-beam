@@ -1485,21 +1485,23 @@ class Engine:
             if self.speculator is not None or self.image_capabilities["position_ids"]
             else None
         )
-        gen = BatchGenerator(
-            self.model,
-            stop_tokens=[],
-            generation_batch=batch_class,
-            on_step=self._on_step,
-            prompt_batch=self._prompt_batch_class(),
-            prefill_valve=self.prefill_valve,
-            **self._gen_args,
-        )
-        self._gen = gen
+        gen = None
         lock_fd = None
         clean = False
         try:
             if self.speculator is not None and self.speculator.mode == "kernels":
+                # Before the generator: it builds its first batch at once.
                 self._install_kernels()
+            gen = BatchGenerator(
+                self.model,
+                stop_tokens=[],
+                generation_batch=batch_class,
+                on_step=self._on_step,
+                prompt_batch=self._prompt_batch_class(),
+                prefill_valve=self.prefill_valve,
+                **self._gen_args,
+            )
+            self._gen = gen
             self._warmup(gen)
             if self._stop.is_set():
                 return  # the caller stopped waiting for the start
@@ -1612,7 +1614,8 @@ class Engine:
                 if clean and self._persist_loaded:
                     self._save_persistent()
             finally:
-                gen.close()
+                if gen is not None:
+                    gen.close()
                 self._gen = None
                 for part in self.streamed.values():
                     part.close()

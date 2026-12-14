@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import platform
+import re
 import stat
 import sys
 from pathlib import Path
@@ -899,6 +900,13 @@ def format_file(model: str) -> Path:
     return Path(utils.snapshot_download(model, allow_patterns=["config.json"]))
 
 
+def snapshot_commit(folder: Path) -> str | None:
+    """The commit a Hub snapshot folder is named after; None for a local folder."""
+    if folder.parent.name == "snapshots" and re.fullmatch(r"[0-9a-f]{40}", folder.name):
+        return folder.name
+    return None
+
+
 def probe_port(host: str, port: int) -> None:
     """Bind and release the listening socket once, before the load: an
     occupied port or a bad host fails in a second, not after the weights."""
@@ -974,9 +982,9 @@ def serve(args) -> int:
             from mlx_beam.qwen4 import ngram
 
             ngram.check_family(config_folder)
-        # The format, the weights, the tokenizer and the table come from this
-        # one download: a second resolution could name another revision.
-        model_path = _download(args.model)
+        # The format, the weights, the tokenizer and the table come from the
+        # commit whose config.json was checked: the name can move meanwhile.
+        model_path = _download(args.model, revision=snapshot_commit(config_folder))
         rendering = renderer.choose(model_path, template)
     except ValueError as e:
         log.error("%s", e)

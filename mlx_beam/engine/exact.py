@@ -109,6 +109,12 @@ def install(model) -> list:
     return swapped
 
 
+def stock_projections(model) -> int:
+    """How many of the model's quantized projections are not exact classes."""
+    stock = (nn.QuantizedLinear, QuantizedSwitchLinear)
+    return sum(type(m) in stock for _, m in model.named_modules())
+
+
 def counts(model) -> dict:
     """How many of the model's projections are exact classes now, for /health."""
     kinds = [type(m) for _, m in model.named_modules()]
@@ -119,7 +125,8 @@ def counts(model) -> dict:
 
 
 # The flags by which mlx-lm's attention classes turn on a sparse path that
-# does not call `scaled_dot_product_attention` (DSA, QSA).
+# does not call `scaled_dot_product_attention` (DSA, QSA); the attention
+# reads them by truth value, so 1 in config.json turns the path on too.
 SPARSE_FLAGS = ("sparse_prefill", "sparse_attention")
 
 
@@ -128,7 +135,7 @@ def kernels_gap(args) -> str | None:
     configuration args (a wrapper's text args under `.text`), or None."""
     args = getattr(args, "text", args)
     for flag in SPARSE_FLAGS:
-        if getattr(args, flag, None) is True:
+        if getattr(args, flag, None):
             return (
                 f"its attention takes a sparse path ({flag}) from a context "
                 "length on, which the exact kernels do not reach"
