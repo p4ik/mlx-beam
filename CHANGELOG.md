@@ -22,8 +22,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   default ACL, which what the cache writes would inherit). A new directory,
   made at the start or by a save when it went in operation, gets mode 0700
   and none of the ACL entries it would inherit; it is made under a name of
-  its own and takes its name only when it is still empty, so one that
-  others wrote into is never used. Its caches are capped by
+  its own and takes its name only when it is still private and empty, so
+  one that others opened or wrote into is never used. Its caches are capped by
   `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
   save, whole caches of other
   configurations go while they exceed the cap, the least recently saved
