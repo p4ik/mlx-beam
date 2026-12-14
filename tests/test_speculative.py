@@ -3153,6 +3153,90 @@ def test_a_failed_start_takes_the_exact_classes_off_the_model(monkeypatch):
     assert "ExactQuantizedLinear" not in kinds and "QuantizedLinear" in kinds
 
 
+def quantized_gpt_oss():
+    from tests.test_model_classes import tiny
+
+    model = tiny("gpt_oss")
+    nn.quantize(model, group_size=32, bits=8)
+    mx.eval(model.parameters())
+    return model
+
+
+def exact_kinds(model) -> set:
+    return {
+        type(m).__name__
+        for _, m in model.named_modules()
+        if type(m).__name__.startswith("Exact")
+    }
+
+
+def test_a_stopped_engine_hands_the_exact_classes_back():
+    """After a stop the model has its own classes again, and /health says
+    that no exact kernel is in place."""
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with engine:
+        assert exact_kinds(model)
+        installed = engine.health()["speculative"]["exact"]["installed"]
+        assert installed["linear"] > 0 and installed["switch"] > 0
+    assert not exact_kinds(model)
+    assert engine.health()["speculative"]["exact"]["installed"] == {
+        "linear": 0,
+        "switch": 0,
+    }
+
+
+def test_a_start_that_timed_out_never_turns_ready(monkeypatch):
+    """A warm-up the caller stopped waiting for ends the worker: it never
+    turns ready, and the model gets its own classes back."""
+    import time
+
+    from mlx_beam.engine import core
+
+    warmup = core.Engine._warmup
+
+    def slow(self, gen):
+        time.sleep(0.5)
+        warmup(self, gen)
+
+    monkeypatch.setattr(core.Engine, "_warmup", slow)
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with pytest.raises(EngineDead, match="did not finish in time"):
+        engine.start(timeout=0.0)
+    engine._thread.join(60)
+    assert not engine._thread.is_alive() and not engine._ready.is_set()
+    assert not exact_kinds(model)
+
+
+def test_a_failed_start_leaves_the_classes_swapped_before_it(monkeypatch):
+    """Classes the caller swapped before the start are not the start's to
+    take back."""
+    from mlx_beam.engine import core, exact
+
+    model = quantized_gpt_oss()
+    exact.install(model)
+    before = exact_kinds(model)
+
+    def refused(*args, **kwargs):
+        raise ValueError("a head this test refuses")
+
+    monkeypatch.setattr(core, "check_head", refused)
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    try:
+        with pytest.raises(EngineDead, match="a head this test refuses"):
+            engine.start()
+    finally:
+        engine.stop()
+    assert exact_kinds(model) == before
+
+
 def test_positions_verify_stops_feeding_at_the_length_limit():
     """The per-position verify checks the row's limits on each token before
     it feeds the next: what the store gets is exactly what was emitted, no
