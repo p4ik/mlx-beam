@@ -2131,6 +2131,7 @@ def test_a_history_without_covered_is_dropped_only_where_it_can_miss_the_window(
         prop.begin(1, 5, snapshot)
     assert prop.restored == 0 and 1 not in prop._cache
     assert "head history dropped" in caplog.text
+    assert "a begin that takes covered resumes it" in caplog.text
     prop.begin(2, 4, snapshot)
     assert prop.restored == 1 and prop._cache[2][0].offset == 3
     chain = ChainedProposer(LookupProposer(3, 16), prop)
