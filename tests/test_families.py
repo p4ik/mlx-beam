@@ -670,20 +670,35 @@ def test_text_held_before_the_opener_stays_the_answers():
 
 
 @pytest.mark.parametrize(
-    "pieces, answer",
-    [(["Hi", "<"] + HELD[1:], ("Hi<Bye", "thought")), (["Hi", "<"], ("Hi<", ""))],
-    ids=["released by the opener", "released at the end"],
+    "family, frame, pieces, answer",
+    [
+        (HARMONY, [], ["Hi", "<"] + HELD[1:], ("Hi<Bye", "thought")),
+        (HARMONY, [], ["Hi", "<"], ("Hi<", "")),
+        (MUSE, ["<|start|>", "assistant"], ["<", "<|message|>", "Bye"], ("<Bye", "")),
+        (MUSE, ["<|start|>", "assistant"], ["<"], ("<", "")),
+    ],
+    ids=[
+        "released by the opener",
+        "released at the end",
+        "Muse, released by a marker",
+        "Muse, released at the end",
+    ],
 )
-def test_a_token_held_at_the_frame_keeps_its_log_probabilities(pieces, answer):
+def test_a_token_held_at_the_frame_keeps_its_log_probabilities(
+    family, frame, pieces, answer
+):
     """A token whose whole text is held at the frame gets its verdict when
-    the opener or the end of the stream releases that text into the
-    content."""
-    tok = ScriptTokenizer(HARMONY, pieces)
-    assert initial_state(tok, [])[0] == "frame"
-    content, reasoning, _, asm = run(tok, pieces)
+    the opener, a marker or the end of the stream releases that text into
+    the content."""
+    tok = ScriptTokenizer(family, pieces)
+    prompt = tok.ids(frame)
+    assert initial_state(tok, prompt)[0] == "frame"
+    content, reasoning, _, asm = run(tok, pieces, prompt=prompt)
     assert (content, reasoning) == answer
-    shown = [(e.token, s) for e, s in asm.pending_events[:2]]
-    assert shown == [(t, True) for t in tok.ids(["Hi", "<"])]
+    # Muse leaves the frame after text, so its held token comes first.
+    text = pieces[: pieces.index("<") + 1]
+    shown = [(e.token, s) for e, s in asm.pending_events[: len(text)]]
+    assert shown == [(t, True) for t in tok.ids(text)]
 
 
 def test_text_held_before_the_opener_stays_in_order_without_routing():
