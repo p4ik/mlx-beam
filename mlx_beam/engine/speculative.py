@@ -145,9 +145,9 @@ class Speculator:
         if free and not is_depth:
             raise ValueError(
                 f"proposer {type(proposer).__name__} drafts on its own depth "
-                f"(free_depth), and its depth is {own!r}: that depth must be "
-                "an int of 1 or more, not a bool, as it sizes the widest block "
-                "the warm-up checks"
+                f"(free_depth), and its depth is {own!r} ({type(own).__name__}): "
+                "that depth must be an int of 1 or more, not a bool, as it sizes "
+                "the widest block the warm-up checks"
             )
         # The regulated part's cap; without one the draft cap sizes nothing.
         cap = self._draft_cap if applies_to is not None else None
