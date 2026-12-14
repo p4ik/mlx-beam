@@ -344,16 +344,17 @@ def with_head_layer(folder, layer):
         "a line break",
     ],
 )
-@pytest.mark.parametrize("way", ["mtp_file", "weight files"])
+@pytest.mark.parametrize("way", ["mtp_file", "package manifest", "weight files"])
 def test_a_head_on_another_layer_s_hidden_state_is_refused(
     tmp_path, checkpoint, way, layer
 ):
     """The head reads the last layer's streams and takes no setting for
-    them: any value is refused, the last layer's too. Both ways to the head
-    read the setting, and the value stays out of the message."""
-    if way == "mtp_file":
+    them: any value is refused, the last layer's too. Each way to the head
+    reads the setting, and the value stays out of the message."""
+    if way != "weight files":
         model = trunk_model()
-        folder = head_only(tmp_path, head_checkpoint_tensors(model))
+        form = "qwen4_mtp" if way == "package manifest" else None
+        folder = head_only(tmp_path, head_checkpoint_tensors(model), form)
     else:
         folder = tmp_path / "checkpoint"
         shutil.copytree(checkpoint[0], folder)
