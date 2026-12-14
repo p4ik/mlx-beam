@@ -48,7 +48,8 @@ BUDGET_LOCK = "budget.lock"
 # A namespace folder is named by its sha256 (namespace()).
 NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
 # Written and read back as they are, alone or as the parts of a CacheList;
-# another class is skipped at the save and incompatible at the load.
+# another class refuses the start, fails the save and is incompatible at
+# the load.
 CLASSES = {
     c.__name__: c
     for c in (KVCache, MergeableQuantizedKVCache, ArraysCache, RotatingKVCache)
