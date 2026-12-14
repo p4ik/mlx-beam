@@ -611,8 +611,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   as `"no"`, `"off"` or `"0"`, or as a number other than 0, switched
   thinking on. The usual words (`true`/`false`, `yes`/`no`,
   `on`/`off`, `1`/`0`, `t`/`f`, `y`/`n`, in any case) and the
-  numbers 1 and 0 are read as the switch now; any other value is a 400
-  that names the field.
+  numbers 1 and 0 (also as 1.0 and 0.0) are read as the switch now; a
+  `null` is the same as no field, and any other value is a 400 that
+  names the field.
 - With `--reasoning-field none`, a think block that the prompt opened
   showed its opener in the content when the model began a tool call that
   it wrote as plain text over several tokens: the call was parsed, the
