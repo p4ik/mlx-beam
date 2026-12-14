@@ -147,7 +147,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     Video and audio parts are a 400, and so is an argument in
     `chat_template_kwargs` that asks for another output than one list of
     ids (`padding`, `truncation`, `return_tensors`, `return_dict`) in a
-    request with an image; `max_length` alone is not refused and changes
+    `/v1/chat/completions` request with an image; `max_length` alone is not refused and changes
     nothing. `/health.vision` names the tower
     family `qwen3_vl`, `positions: mrope`, the vendored commit and the
     processor (`source: transformers`, its class and backend). A

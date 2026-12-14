@@ -61,7 +61,7 @@ const featureGroups = [
       },
       {
         "name": "Prefix cache SSD tier",
-        "text": "With --prompt-cache-dir, the prompt cache is saved at a clean stop and restored at the next start; a tier for entries that RAM evicts is planned.",
+        "text": "With --prompt-cache-dir, the prompt cache is saved at a clean stop, within its time and disk budgets, and restored at the next start; a tier for entries that RAM evicts is planned.",
         "state": "partially built",
         "built": false
       },
@@ -91,7 +91,7 @@ const featureGroups = [
       },
       {
         "name": "N-gram table streaming",
-        "text": "With --stream-ngram-table, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens.",
+        "text": "With --stream-ngram-table, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. A table in a layout it cannot read by rows stops the start.",
         "state": "built",
         "built": true
       },

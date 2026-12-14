@@ -38,12 +38,12 @@ Everything the engine does, with where each piece stands.
 | **CLI** | `beam serve` takes mlx-lm's flag names; `beam doctor` checks the machine. | built |
 | **Continuous batching** | Short requests are answered beside a long prefill, capped by a valve. | built |
 | **Prefix cache** | The KV of a shared prefix is reused, for recurrent and window layers too. | built |
-| **Prefix cache SSD tier** | With `--prompt-cache-dir`, the prompt cache is saved at a clean stop and restored at the next start; a tier for entries that RAM evicts is planned. | partially built |
+| **Prefix cache SSD tier** | With `--prompt-cache-dir`, the prompt cache is saved at a clean stop, within its time and disk budgets, and restored at the next start; a tier for entries that RAM evicts is planned. | partially built |
 | **Mixed-precision KV cache** | Bits per layer come from the conversion; quantized after or during prefill. | built |
 | **Multi-token prediction** | An own draft head predicts ahead, verified exactly, per row of the batch. | built |
 | **Batched MTP** | Several requests speculate at once. | built |
 | **Prompt lookup** | Repeated text is drafted from the request's own context, with no draft head. | built |
-| **N-gram table streaming** | With `--stream-ngram-table`, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. | built |
+| **N-gram table streaming** | With `--stream-ngram-table`, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. A table in a layout it cannot read by rows stops the start. | built |
 | **Expert streaming** | Models larger than memory run with experts streamed from SSD. | planned |
 | **Reasoning control** | Thinking on or off, a budget per request, effort levels, marker families. | built |
 | **Tool calling** | Parsers per model family and a repair ladder that reports every step. | built |
