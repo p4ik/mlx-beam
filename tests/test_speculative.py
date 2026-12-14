@@ -2131,7 +2131,10 @@ def test_a_history_without_covered_is_dropped_only_where_it_can_miss_the_window(
         prop.begin(1, 5, snapshot)
     assert prop.restored == 0 and 1 not in prop._cache
     assert "head history dropped" in caplog.text
-    assert "a begin that takes covered resumes it" in caplog.text
+    assert (
+        "a begin that takes covered keeps it where it reaches into the window"
+        in caplog.text
+    )
     prop.begin(2, 4, snapshot)
     assert prop.restored == 1 and prop._cache[2][0].offset == 3
     chain = ChainedProposer(LookupProposer(3, 16), prop)
@@ -3159,3 +3162,21 @@ def test_positions_verify_hands_the_penalties_the_cycle_so_far():
     assert [e.logprob for e in got] == pytest.approx(
         [e.logprob for e in truth], abs=1e-6
     )
+
+
+def test_a_chain_without_covered_leaves_each_part_its_own_default():
+    """A chain called without `covered` does not hand its own None to a part
+    that names `covered`; the part keeps its default."""
+    seen = []
+
+    class Part:
+        def begin(self, uid, prompt_len, snapshot, covered=0):
+            seen.append(covered + 1)
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    chain = ChainedProposer(LookupProposer(3, 16), Part())
+    chain.begin(1, 4, None, tokens=[1, 2, 3, 4])
+    chain.begin(2, 4, None, tokens=[1, 2, 3, 4], covered=2)
+    assert seen == [1, 3]
