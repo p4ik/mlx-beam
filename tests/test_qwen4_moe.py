@@ -418,6 +418,32 @@ def test_a_config_the_kernels_coverage_cannot_read_stops_the_start(tmp_path):
         check_kernels_coverage(tmp_path, args)
 
 
+def test_a_config_its_class_refuses_stops_the_start_with_the_reason(tmp_path):
+    """A configuration class that refuses what config.json asks for
+    (NotImplementedError) stops the start with its reason, not a traceback."""
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import StartupError, check_kernels_coverage
+
+    config = {
+        "model_type": "nanbeige",
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "loop_share_kv": True,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    with pytest.raises(StartupError) as refused:
+        check_kernels_coverage(tmp_path, args)
+    assert "config.json" in str(refused.value)
+    assert "NotImplementedError" in str(refused.value)
+
+
 @pytest.mark.parametrize("model_type", ["qwen4_moe", "a_family_of_its_own"])
 def test_a_checkpoint_with_its_own_class_is_left_to_the_engine(tmp_path, model_type):
     """A checkpoint that builds its own class (`model_file`, under
