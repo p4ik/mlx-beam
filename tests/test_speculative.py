@@ -2117,6 +2117,7 @@ def test_a_checkpoint_one_token_into_the_window_keeps_the_open_state(
         hidden, tokens = primed[9]
         assert tokens == [far[9]]
         stored = engine.prefix_store._trie.get(engine.model_key, far + out_far)
+        assert HEAD in stored.checkpoints[10]
         (tail,) = stored.checkpoints[10][HEAD]
         assert mx.array_equal(tail, hidden).item()
         again = far[:10] + [12, 1, 10]
