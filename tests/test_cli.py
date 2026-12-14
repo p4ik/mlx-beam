@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import socket
@@ -712,8 +713,26 @@ def test_serve_flags_prompt_cache_dir(tmp_path):
 
 @pytest.mark.parametrize(
     "foreign",
-    ["photos/", "notes.txt", "a" * 64, "budget.lock/"],
-    ids=["folder", "file", "file-named-as-a-namespace", "folder-named-as-the-lock"],
+    [
+        "photos/",
+        "notes.txt",
+        "a" * 64,
+        "budget.lock/",
+        "a" * 65 + "/",
+        "a" * 64 + "g/",
+        "a" * 63 + "/",
+        ".DS_Store/",
+    ],
+    ids=[
+        "folder",
+        "file",
+        "file-named-as-a-namespace",
+        "folder-named-as-the-lock",
+        "folder-of-65-hex-characters",
+        "folder-of-64-hex-characters-and-more",
+        "folder-of-63-hex-characters",
+        "folder-named-as-the-finder-file",
+    ],
 )
 def test_a_prompt_cache_dir_with_anything_else_in_it_stops_the_start(tmp_path, foreign):
     from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
@@ -734,6 +753,66 @@ def test_a_prompt_cache_dir_with_anything_else_in_it_stops_the_start(tmp_path, f
         (cache / foreign).write_text("x")
     with pytest.raises(StartupError, match="did not write"):
         prepare_prompt_cache_dir(str(cache))
+
+
+def private_cache(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    (cache / "budget.lock").touch()
+    return cache
+
+
+def test_the_finder_file_in_a_prompt_cache_dir_is_no_foreign_entry(tmp_path):
+    """Finder writes `.DS_Store` into any folder it shows: the start goes on
+    with it, and the sweep neither counts nor touches it."""
+    from mlx_beam.cli import prepare_prompt_cache_dir
+    from mlx_beam.engine import persist
+
+    cache = private_cache(tmp_path)
+    (cache / ".DS_Store").write_bytes(b"f" * 4096)
+    assert prepare_prompt_cache_dir(str(cache)) == cache
+    report = persist.sweep(
+        str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
+    )
+    assert report.total_before == 0 and report.evicted == 0
+    assert (cache / ".DS_Store").read_bytes() == b"f" * 4096
+
+
+@pytest.mark.parametrize("many", [False, True], ids=["one-file", "two-files"])
+def test_the_refusal_says_to_remove_one_foreign_file(tmp_path, many):
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+
+    cache = private_cache(tmp_path)
+    (cache / "notes.txt").write_text("x")
+    if many:
+        (cache / "todo.txt").write_text("x")
+    with pytest.raises(StartupError) as refused:
+        prepare_prompt_cache_dir(str(cache))
+    message = str(refused.value)
+    assert "'notes.txt'" in message
+    assert ("remove it" in message) is not many
+    assert "name a directory of its own" in message
+
+
+def test_a_link_named_as_a_namespace_is_foreign_and_never_followed(tmp_path):
+    """A symlink with a namespace's name stops the start; the sweep does not
+    take it for a namespace, so nothing behind it is counted or deleted."""
+    from mlx_beam.cli import StartupError, prepare_prompt_cache_dir
+    from mlx_beam.engine import persist
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "0.1.safetensors").write_bytes(b"x" * 4096)
+    (outside / "manifest.json").write_text("{}")
+    cache = private_cache(tmp_path)
+    (cache / ("a" * 64)).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StartupError, match="did not write"):
+        prepare_prompt_cache_dir(str(cache))
+    report = persist.sweep(
+        str(cache), "none", 1, persist.monotonic() + 5, logging.getLogger("test")
+    )
+    assert report.total_before == 0 and report.evicted == 0
+    assert (outside / "0.1.safetensors").read_bytes() == b"x" * 4096
 
 
 @pytest.mark.skipif(
