@@ -220,9 +220,9 @@ def make_private_dir(path: Path) -> None:
     inherit. The folder is made under a name of its own and takes `path`
     only when it is private and empty: a folder another account wrote into
     never becomes `path`, at this start or the next. On a file system
-    without ACLs and without a rename that keeps a target (FAT, exFAT) the
-    folder is made under its name. FileExistsError: another process made
-    `path` meanwhile; it stays as that process made it."""
+    without ACLs and without a rename that keeps a target (FAT, exFAT on
+    macOS) the folder is made under its name. FileExistsError: another
+    process made `path` meanwhile; it stays as that process made it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh = Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
     try:
@@ -239,6 +239,13 @@ def make_private_dir(path: Path) -> None:
         raise NotPrivate(
             f"{fresh}, made for it, is owned by uid {st.st_uid}; the server runs "
             f"as uid {os.getuid()}: remove {fresh}"
+        )
+    if st.st_mode & 0o077 and not carries_acls:
+        raise NotPrivate(
+            f"{path.parent} is on a file system without ACLs that gives a new "
+            f"folder mode {stat.S_IMODE(st.st_mode):04o}; mount it so that new "
+            f"folders get mode 0700, or name a folder on another file system"
+            f"{_removed(fresh)}"
         )
     if st.st_mode & 0o077:
         raise NotPrivate(
