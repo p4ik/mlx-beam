@@ -369,9 +369,24 @@ def rewrite(folder, edit):
         (
             lambda t: {
                 **t,
+                SHARDS
+                + "shards.0.weight": t[SHARDS + "shards.0.weight"].astype(mx.int32),
+            },
+            r"shards\.0\.weight is I32 \[\d+, 8\], not U32 \[\d+, 8\]",
+        ),
+        (
+            lambda t: {
+                **t,
                 SHARDS + "shards.0.scales": t[SHARDS + "shards.0.scales"][:, 1:],
             },
             r"shards\.0\.scales has shape \[\d+, 1\], not \[\d+, 2\]",
+        ),
+        (
+            lambda t: {
+                **t,
+                SHARDS + "shards.0.biases": t[SHARDS + "shards.0.biases"][:, 1:],
+            },
+            r"shards\.0\.biases has shape \[\d+, 1\], not \[\d+, 2\]",
         ),
         (
             lambda t: {
@@ -399,7 +414,9 @@ def rewrite(folder, edit):
         "no table",
         "rows short",
         "code tensor",
+        "code dtype",
         "scales shape",
+        "biases shape",
         "scale shape",
         "two prefixes",
     ],
@@ -457,8 +474,23 @@ def test_a_quantization_map_of_another_mode_is_refused(checkpoints, tmp_path):
             lambda heads: [setattr(h, "group_size", 64) for h in heads],
             "rows of 64 are not whole groups of 64",
         ),
+        (
+            lambda heads: [setattr(h, "group_size", 30) for h in heads],
+            "rows of 64 are not whole groups of 30",
+        ),
+        (
+            lambda heads: [setattr(h, "bits", 8) for h in heads],
+            "rows of 64 are not whole groups of 32",
+        ),
     ],
-    ids=["head rows", "head type", "mixed packing", "whole groups"],
+    ids=[
+        "head rows",
+        "head type",
+        "mixed packing",
+        "whole groups",
+        "partial group",
+        "packed width",
+    ],
 )
 def test_a_loaded_table_the_files_do_not_match_is_refused(checkpoints, edit, said):
     """The loader builds the heads from the files' own shapes; a model it
