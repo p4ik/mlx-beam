@@ -606,11 +606,12 @@ def prepare_prompt_cache_dir(path: str) -> Path:
 
     directory = Path(path)
     if not directory.exists():
+        # The folder that takes the name is checked as one that exists: another
+        # process can make it meanwhile, or another account swap it in.
         try:
             private_dir.make_private_dir(directory)
-            return directory
         except FileExistsError:
-            pass  # Another process made it meanwhile: check it as one that exists.
+            pass
         except (private_dir.NotPrivate, OSError) as e:
             raise StartupError(f"--prompt-cache-dir {path}: {e}") from e
     if not directory.is_dir():

@@ -516,11 +516,13 @@ def namespace_dir(dir: str, ns: str) -> str:
         try:
             make_private_dir(Path(dir))
         except FileExistsError:
-            # Another process made it meanwhile: held to what the start
-            # requires. A folder that was there is not checked in operation.
-            reason = why_open(Path(dir))
-            if reason:
-                raise NotPrivate(f"{dir}: {reason}") from None
+            pass
+        # Another process can make it meanwhile, or another account swap it
+        # in: held to what the start requires. A folder that was there is not
+        # checked in operation.
+        reason = why_open(Path(dir))
+        if reason:
+            raise NotPrivate(f"{dir}: {reason}")
     ns_dir = os.path.join(dir, ns)
     try:
         os.mkdir(ns_dir, 0o700)

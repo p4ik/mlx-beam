@@ -129,6 +129,20 @@ def _default_acl_grants(path: Path, owner: int) -> int:
     return posix_acl_grants(raw, owner)
 
 
+def _masks_the_owner_alone(path: Path, mode: int, owner: int) -> bool:
+    """On Linux the group bits of a folder with an ACL are its mask, which
+    lets no one in when the ACL gives a permission to the owner alone."""
+    if not sys.platform.startswith("linux") or mode & 0o007:
+        return False
+    try:
+        raw = os.getxattr(path, POSIX_ACL_ACCESS)
+    except OSError as e:
+        if e.errno in {errno.ENODATA, *NO_ACL_SUPPORT}:
+            return False
+        raise
+    return posix_acl_grants(raw, owner) == 0
+
+
 def acl_grants(path: Path) -> int:
     """ACL entries of the folder that give someone other than its owner
     access: allow entries of macOS's extended ACL; on Linux, entries of the
@@ -185,7 +199,7 @@ def why_open(path: Path) -> str | None:
     if st.st_uid != os.getuid():
         return f"owned by uid {st.st_uid}, the server runs as uid {os.getuid()}"
     mode = stat.S_IMODE(st.st_mode)
-    if mode & 0o077:
+    if mode & 0o077 and not _masks_the_owner_alone(path, mode, st.st_uid):
         return f"mode {mode:04o} lets others in; make it 0700"
     grants = acl_grants(path)
     if grants:
@@ -220,7 +234,9 @@ def make_private_dir(path: Path) -> None:
     """Make `path` with mode 0700 and without the ACL entries it would
     inherit. The folder is made under a name of its own and takes `path`
     only when it is private and empty: a folder another account wrote into
-    never becomes `path`, at this start or the next. On a file system
+    never becomes `path`, at this start or the next. An account that can
+    rename entries in the parent can still swap a folder in after the
+    check, so the caller checks `path` again. On a file system
     without ACLs and without a rename that keeps a target (FAT, exFAT on
     macOS) the folder is made under its name. FileExistsError: another
     process made `path` meanwhile; it stays as that process made it."""
@@ -254,14 +270,14 @@ def make_private_dir(path: Path) -> None:
             f"(mode {stat.S_IMODE(st.st_mode):04o}): an ACL of {path.parent} "
             f"lets others change it; remove {fresh} and that ACL entry"
         )
+    # A umask or an inherited ACL can leave the owner without access.
+    os.chmod(fresh, 0o700)
     if any(fresh.iterdir()):
         raise NotPrivate(
             f"{fresh}, made for it, was not empty right after it was made: an "
             f"ACL of {path.parent} lets others add entries; remove {fresh} and "
             "that ACL entry"
         )
-    # A umask or an inherited ACL can leave the owner without write access.
-    os.chmod(fresh, 0o700)
     try:
         rename_exclusive(fresh, path)
         return
