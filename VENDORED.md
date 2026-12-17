@@ -954,11 +954,13 @@ start, the instance and its weights untouched) projects through
 switch (`EXACT_PER_QUERY`, the `exact verify` change to mlx-lm's
 `layers/attention.py`).
 The engine measures nothing of it at start: `/health.speculative.exact`
-names the path and the classes swapped, and a model the switch does not
-cover is refused (`exact.kernels_gap`). Tests: `tests/test_speculative.py`
-(`test_exact_install_…`, `test_width_check_…`), the `kernels` mode of
-`tests/test_model_classes.py`; the tiny models of those tests do not reach
-the Metal block kernel (unquantized, or not 512 wide), which
-`tests/test_vendor_mlx_vlm.py` runs on a layer of its own. The Metal
+names the path and the exact classes on the model, and a model the switch
+does not cover is refused (`exact.kernels_gap`). Tests:
+`tests/test_speculative.py` (`test_exact_install_…`, `test_width_check_…`,
+`test_kernels_…`), the `kernels` mode of `tests/test_model_classes.py`;
+most tiny models of those tests do not reach the Metal block kernel
+(unquantized, or not 512 wide):
+`test_kernels_take_a_block_of_three_rows_through_the_metal_kernel` does,
+and `tests/test_vendor_mlx_vlm.py` runs it on a layer of its own. The Metal
 kernels themselves run on Apple silicon only; the CPU suite exercises the
 fallback path.

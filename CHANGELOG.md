@@ -428,7 +428,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   a sparse path the kernels do not reach is refused at start, before the
   download; a flag of `1` in `config.json` switches the path on as `true`
   does. A `config.json` that the model's class cannot read stops the start
-  with the reason.
+  with the reason. A second engine under `kernels` on a model that an
+  engine serves is refused at start.
 - A key in `chat_template_kwargs` sent as `null` counts as not sent: it
   replaces neither a default from `--chat-template-args` nor the switch
   or effort word the request sends at the top.
@@ -693,9 +694,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `--exact-verify kernels`, the exact projection classes stayed on the
   model the engine was given. The engine now takes back the classes it
   put in when its worker ends and keeps the ones the model had before;
-  `/health.speculative.exact.installed` then counts what is left. A
-  second engine under `kernels` on a model that an engine serves is
-  refused at start.
+  `/health.speculative.exact.installed` then counts what is left.
 - A start that timed out raised `EngineDead`, but its worker went on and
   served. The worker now ends at the end of its warm-up, also when the
   timeout runs out while it waits for the lock of the prompt cache on
