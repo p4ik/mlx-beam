@@ -1073,6 +1073,32 @@ def test_a_lock_released_in_time_lets_the_engine_start(tmp_path, monkeypatch):
     assert clock.sleeps == 5
 
 
+def test_a_start_that_timed_out_in_the_lock_wait_never_turns_ready(
+    tmp_path, monkeypatch
+):
+    """The caller's timeout can run out while the worker waits for the
+    namespace lock: the worker then ends without turning ready, reading or
+    writing the store."""
+    model = tiny_hybrid_q()
+    lock = Engine._lock_namespace
+    touched = []
+
+    def late(self):
+        self._stop.wait(30)  # until the caller gave up
+        return lock(self)
+
+    monkeypatch.setattr(Engine, "_warmup", lambda self, gen: None)
+    monkeypatch.setattr(Engine, "_lock_namespace", late)
+    monkeypatch.setattr(Engine, "_load_persistent", lambda self: touched.append("load"))
+    monkeypatch.setattr(Engine, "_save_persistent", lambda self: touched.append("save"))
+    engine = persistent_engine(model, tmp_path)
+    with pytest.raises(EngineDead, match="did not finish in time"):
+        engine.start(timeout=0.2)
+    engine._thread.join(60)
+    assert not engine._thread.is_alive()
+    assert not engine._ready.is_set() and touched == []
+
+
 def foreign_namespace(tmp_path, name, saved_at, files):
     # Named as the cache names a namespace: the sweep takes no other folder.
     ns = tmp_path / hashlib.sha256(name.encode()).hexdigest()

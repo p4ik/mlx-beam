@@ -1052,9 +1052,11 @@ def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model(monkeypatch):
 
     def noting(kind, real):
         def call(layer, x, *a, **k):
-            if exact._ACTIVE.get():
+            out = real(layer, x, *a, **k)
+            # The kernel gives None where it does not serve the block.
+            if out is not None and exact._ACTIVE.get():
                 entered.append((kind, x.shape[0], x.shape[1]))
-            return real(layer, x, *a, **k)
+            return out
 
         return call
 
@@ -3291,6 +3293,43 @@ def test_a_stopped_engine_hands_the_exact_classes_back():
         "linear": 0,
         "switch": 0,
     }
+
+
+def test_a_second_engine_under_kernels_on_one_model_is_refused():
+    """One engine at a time serves a model under `kernels`: a second one is
+    refused at start with the reason, and the first keeps its classes; once
+    the first ended, another engine starts."""
+    model = quantized_gpt_oss()
+    first = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with first:
+        second = run_speculative(
+            model, OracleProposer(lambda call: 0), exact_verify="kernels"
+        )
+        with pytest.raises(EngineDead, match="another engine serves this model"):
+            second.start()
+        second.stop()
+        assert exact_kinds(model) and first.alive
+    third = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with third:
+        assert exact_kinds(model)
+
+
+def test_an_ended_engine_reports_no_running_proposer():
+    """After the stop /health says that no proposer runs, and /metrics
+    renders no counters of the speculation."""
+    from mlx_beam.api.metrics import render
+
+    model = tiny_qwen35()
+    engine = run_speculative(model, OracleProposer(lambda call: 0))
+    with engine:
+        assert engine.health()["speculative"]["active"] is True
+    health = engine.health()
+    assert health["speculative"]["active"] is False
+    assert "mlx_beam_speculative_" not in render(health, "m")
 
 
 def test_a_start_that_timed_out_never_turns_ready(monkeypatch):
