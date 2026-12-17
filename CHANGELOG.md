@@ -635,7 +635,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With `--reasoning-field none`, a think block that the prompt opened
   showed its opener in the content when the model began a tool call that
   it wrote as plain text over several tokens: the call was parsed, the
-  opener stayed. The opener now goes out with the block's first text.
+  opener stayed; a stop string that ended the answer before any text of
+  the block showed the opener alone. The opener now goes out with the
+  block's first text, and not at all without it.
 - With `--reasoning-field none`, a gpt-oss (Harmony) or Muse label that
   named a tool and came in several tokens went to the content piece by
   piece, although the call was parsed: the content held the channel opener
