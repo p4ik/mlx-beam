@@ -742,7 +742,9 @@ class TextAssembler:
                 # before the stop word; only the label is dropped.
                 delta.reasoning = self._after_label(head) or ""
             elif self._prev != "tool":
-                delta.content = self._flush_label() + self._take_lead() + head
+                # The prompt's opener goes out only with text of the block.
+                lead = self._take_lead() if head else ""
+                delta.content = self._flush_label() + lead + head
                 spoken = head
             else:
                 # The call's last text before the stop word: it belongs to
