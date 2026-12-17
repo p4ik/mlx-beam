@@ -1040,11 +1040,37 @@ def test_kernels_mode_measures_nothing_and_cycles_every_batch(monkeypatch):
     assert outs == truth
 
 
-def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model():
+def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model(monkeypatch):
     """Under `kernels` a quantized model runs its batches on the exact
-    classes: three rows cycle and the engine stays alive. The tokens are not
-    held to plain decoding here: on Metal the exact and the stock matmul
-    differ in the last bits."""
+    classes: three rows cycle, a block of three rows takes the exact path and
+    the engine stays alive. The tokens are not held to plain decoding here:
+    on Metal the exact and the stock matmul differ in the last bits."""
+    from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
+    from mlx_beam.engine import exact
+
+    entered = []
+
+    def noting(kind, real):
+        def call(layer, x, *a, **k):
+            if exact._ACTIVE.get():
+                entered.append((kind, x.shape[0], x.shape[1]))
+            return real(layer, x, *a, **k)
+
+        return call
+
+    monkeypatch.setattr(
+        exact,
+        "optimized_affine_linear",
+        noting("linear", exact.optimized_affine_linear),
+    )
+    monkeypatch.setattr(
+        exact, "_exact_time_batch", noting("linear", exact._exact_time_batch)
+    )
+    monkeypatch.setattr(
+        QuantizedSwitchLinear,
+        "__call__",
+        noting("switch", QuantizedSwitchLinear.__call__),
+    )
     model = quantized_gpt_oss()
     prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
     requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
@@ -1063,6 +1089,28 @@ def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model():
     assert spec["exact"]["installed"]["switch"] > 0
     assert cycles_at(spec, 3) > 0
     assert all(outs)
+    # Three rows of a block go through the kernel; the experts one position
+    # at a time.
+    assert any(rows == 3 and t > 1 for kind, rows, t in entered if kind == "linear")
+    switch = [(rows, t) for kind, rows, t in entered if kind == "switch"]
+    assert (3, 1) in switch and all(t == 1 for _, t in switch)
+
+
+def test_an_exact_forward_projects_expert_rows_like_one_position_each():
+    """Inside `exact_forward()` the expert projection gives a block of three
+    rows the numbers the stock call gives each position alone."""
+    from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
+    from mlx_beam.engine import exact
+
+    mx.random.seed(0)
+    layer = QuantizedSwitchLinear(256, 64, 8, bias=False)
+    layer.__class__ = exact.ExactQuantizedSwitchLinear
+    x = mx.random.normal((3, 5, 1, 1, 256))
+    indices = mx.random.randint(0, 8, (3, 5, 2))
+    with exact.exact_forward():
+        block = layer(x, indices)
+    singles = [layer(x[:, t : t + 1], indices[:, t : t + 1]) for t in range(5)]
+    assert mx.array_equal(block, mx.concatenate(singles, axis=1)).item()
 
 
 def budget_that_arms(model, prompt, n):
@@ -2962,26 +3010,34 @@ def test_exact_install_swaps_the_quantized_projections_and_back():
 
 
 @pytest.mark.parametrize("bits", [None, 8], ids=["model precision", "kv bits"])
-def test_width_check_at_one_row_with_and_without_kv_bits(bits):
+def test_width_check_at_one_row_with_and_without_kv_bits(bits, monkeypatch):
     """At one row the check runs on the caches a row decodes with: under
     --kv-bits the full-attention layers hold quantized caches on both ways
     a batch comes to them."""
-    from mlx_beam.engine import KVPolicy
+    from mlx_beam.engine import KVPolicy, speculative
     from mlx_beam.engine.kv import BatchQuantizedKVCache
-    from mlx_beam.engine.speculative import probe_caches, width_check
     from tests.test_model_classes import tiny
 
     model = tiny("mistral3")
     policy = KVPolicy(bits=bits, group_size=32)
     prompt = [3, 7, 11, 13, 17, 19, 23, 29]
-    checked = width_check(model, policy, prompt, 4, rows=1)
-    assert checked["rows"] == 1 and checked["width"] == 4
-    assert checked["path"] == "block" and {"packed", "masked"} <= set(checked)
-    for way in ("packed", "masked"):
-        caches = probe_caches(model, policy, prompt, 1, way)
+    probed, real = [], speculative.probe_caches
+
+    def probe(model, policy, prompt, rows, way):
+        caches = real(model, policy, prompt, rows, way)
         attention = [c for c in caches if not isinstance(c, ArraysCache)]
         quantized = [isinstance(c, BatchQuantizedKVCache) for c in attention]
-        assert attention and quantized == [bits is not None] * len(attention)
+        probed.append((rows, way, quantized))
+        return caches
+
+    monkeypatch.setattr(speculative, "probe_caches", probe)
+    checked = speculative.width_check(model, policy, prompt, 4, rows=1)
+    assert checked["rows"] == 1 and checked["width"] == 4
+    assert checked["path"] == "block" and {"packed", "masked"} <= set(checked)
+    assert sorted(way for _, way, _ in probed) == ["masked", "packed"]
+    for rows, _, quantized in probed:
+        assert rows == 1 and quantized == [bits is not None] * len(quantized)
+        assert quantized
 
 
 def test_width_check_reports_the_probe_and_the_kernel_path():
