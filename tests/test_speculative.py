@@ -3351,6 +3351,14 @@ def test_a_second_engine_under_kernels_on_one_model_is_refused():
             second.start()
         second.stop()
         assert exact_kinds(model) and first.alive
+        # The refused engine's end leaves the first one's claim in place.
+        again = run_speculative(
+            model, OracleProposer(lambda call: 0), exact_verify="kernels"
+        )
+        with pytest.raises(EngineDead, match="another engine serves this model"):
+            again.start()
+        again.stop()
+        assert exact_kinds(model) and first.alive
     third = run_speculative(
         model, OracleProposer(lambda call: 0), exact_verify="kernels"
     )
