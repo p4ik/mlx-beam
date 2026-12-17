@@ -3122,6 +3122,71 @@ def test_logprobs_keep_the_byte_tokens_of_a_character(stream):
     assert [e["logprob"] for e in entries] == [-0.1, -0.2, -0.3]
 
 
+def test_a_space_the_detokenizer_held_is_its_own_token_s_at_a_text_stop():
+    """BPE waits with a lone space until the next token: released with the
+    token that completes a stop string, it is the space token's text, not
+    that token's."""
+    tok = _ByteTokenizer()
+    tok.raw[50], tok.raw[51], tok.raw[52] = b"x", b" ", b"STOP"
+    assert not tok.encode("STOP")
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    evs = [TokenEvent(t, -0.1) for t in (50, 51, 52)]
+    content = "".join(asm.feed(e).content for e in evs)
+    assert content == "x " and asm.stopped
+    assert asm.pending_events == list(zip(evs, [True, True, False], strict=True))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    "ids, stops, content",
+    [
+        ([TOOL_START, 10, 11], ["STOP"], "<tool_call>bad before"),
+        ([TOOL_START, 10, 12, 13], ["STOP"], "<tool_call>bad before"),
+        ([TOOL_START, 10, 12, TOOL_END, EOS], None, "<tool_call>bad be</tool_call>"),
+        ([TOOL_START, 10, 12], None, "<tool_call>bad be"),
+    ],
+    ids=["stop", "stop-in-a-held-token", "closed", "cut-by-the-length"],
+)
+def test_logprobs_list_the_tokens_of_a_call_that_goes_back_as_text(
+    stream, ids, stops, content
+):
+    """A call the parser rejects goes back into the content: each token
+    whose text it shows is listed, the eos token is not."""
+    tok = PickyTokenizer()
+    tok._words[10] = "bad "
+    tok._words[11] = "beforeSTOPafter"
+    tok._words[12] = "be"
+    tok._words[13] = "foreSTOPafter"
+    body = {
+        "messages": [{"role": "user", "content": "w1"}],
+        "logprobs": True,
+        "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "good"}}],
+    }
+    if stops:
+        body["stop"] = stops
+    req = chat.parse_chat_request(body, "m")
+    last = "stop" if ids[-1] == EOS else (None if stops else "length")
+    events = [
+        TokenEvent(t, -0.1 * (i + 1), last if i == len(ids) - 1 else None)
+        for i, t in enumerate(ids)
+    ]
+    responder = chat.ChatResponder(tok, req, [1])
+    if stream:
+        choices = [c["choices"][0] for c in responder.stream(iter(events), 0)]
+        got = "".join(c["delta"].get("content") or "" for c in choices)
+        entries = [
+            e for c in choices if c.get("logprobs") for e in c["logprobs"]["content"]
+        ]
+    else:
+        choice = responder.complete(iter(events), 0)["choices"][0]
+        got = choice["message"]["content"]
+        entries = choice["logprobs"]["content"]
+    assert got == content
+    listed = [e.logprob for e in events if e.token != EOS]
+    assert [e["logprob"] for e in entries] == listed
+
+
 def test_responses_take_a_null_tool_choice_as_auto():
     # Clients send the default explicitly as null; that is not a choice.
     req = responses.parse_responses_request({"input": "w1", "tool_choice": None}, "m")
