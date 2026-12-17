@@ -966,7 +966,8 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
     ids = list(range(30, 30 + len(words)))
     for t, word in zip(ids, words, strict=True):
         tok._words[t] = word
-    stops = ["X"]
+    # A longer stop string that the text does not end with cuts nothing.
+    stops = ["X", "Observation:"]
     assert not any(tok.encode(s) for s in stops)
     asm = TextAssembler(tok, stop_words=stops, **config)
     evs = [TokenEvent(t, -0.1) for t in ids]
@@ -983,6 +984,9 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         ([6, 1, 7, THINK_START], [30], ["</think>X", "X"], "", False),
         ([6, 1, 7, THINK_START], [10, 31], ["k>abX", "X"], "<think>w10 </thin", True),
         ([6, 1, 7, THINK_START], [10, 30], ["k>X", "X"], "<think>w10 </thin", True),
+        ([6, 1, 7, THINK_START], [10, 30], ["0 </think>X", "X"], "<think>w10 ", False),
+        ([6, 1, 7, THINK_START], [36, 31], ["k>abX", "X"], "<think><</thin", True),
+        ([6, 1, 7], [36, 31], ["k>abX", "X"], "<", False),
         (
             [6, 1, 7, THINK_START],
             [32, 33, 20, TOOL_END, 30],
@@ -991,9 +995,23 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
             False,
         ),
         (
+            [6, 1, 7, THINK_START],
+            [32, 33, 20, TOOL_END, 37],
+            ["y</think>X", "X"],
+            "<think><toolxy",
+            True,
+        ),
+        (
             [6, 1, 7],
             [TOOL_START, 34, 35],
             ["</tool_call>X", "X"],
+            "<tool_call>bad ",
+            False,
+        ),
+        (
+            [6, 1, 7],
+            [TOOL_START, 34, 35],
+            ["d </tool_call>X", "X"],
             "<tool_call>bad ",
             False,
         ),
@@ -1003,8 +1021,13 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         "right-away",
         "inside-the-marker",
         "inside-the-marker-right-before-it",
+        "before-the-marker",
+        "inside-after-a-held-text",
+        "inside-a-stray-end",
         "after-a-call",
+        "before-a-stray-end-after-a-call",
         "a-call-s-end",
+        "before-a-call-s-end",
     ],
 )
 def test_a_stop_string_that_holds_an_end_marker_cuts_it(
@@ -1016,7 +1039,8 @@ def test_a_stop_string_that_holds_an_end_marker_cuts_it(
     closed."""
     tok = PickyTokenizer()
     words = ["</think>X", "</think>abX", "<tool", "x<tool_call>", "bad "]
-    for t, word in enumerate([*words, "</tool_call>X"], start=30):
+    words += ["</tool_call>X", "<", "y</think>X"]
+    for t, word in enumerate(words, start=30):
         tok._words[t] = word
     asm = TextAssembler(
         tok,
@@ -1030,6 +1054,28 @@ def test_a_stop_string_that_holds_an_end_marker_cuts_it(
     assert "".join(d.content for d in deltas) == content
     assert asm.stopped_word == stops[0]
     assert asm.pending_events[-1] == (evs[-1], shown)
+
+
+@pytest.mark.parametrize(
+    "config, ids, stops, content",
+    [
+        (dict(OPENED, route_thinking=True), [10, 31], ["k>abX", "X"], ""),
+        (RAW, [10, 31], ["k>abX", "X"], "w10 </thin"),
+        (RAW, [10, 30], ["</think>X", "X"], "w10 "),
+    ],
+    ids=["routed", "completions", "completions-whole-marker"],
+)
+def test_a_stop_string_in_an_end_marker_cuts_its_text_on_every_path(
+    config, ids, stops, content
+):
+    """The stop string's text behind the marker is never output: with the
+    reasoning routed apart and on /v1/completions too."""
+    tok = PickyTokenizer()
+    tok._words[30], tok._words[31] = "</think>X", "</think>abX"
+    asm = TextAssembler(tok, stop_words=stops, **config)
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in ids]
+    assert "".join(d.content for d in deltas) == content
+    assert asm.stopped_word == stops[0]
 
 
 @pytest.mark.parametrize(
