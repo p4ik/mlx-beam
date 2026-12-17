@@ -5,6 +5,7 @@ on a tiny random-weight model of each."""
 
 import json
 import sys
+from functools import partial
 
 import mlx.core as mx
 import pytest
@@ -139,14 +140,15 @@ DIRECT = ("qwen4_exp",)
 # mlx-lm runs muse_spark's attention through Metal kernels, no other path.
 METAL = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal kernels only")
 # gemma4's head and its forward round alike on the GPU and Linux's CPU only.
+GEMMA4_ROUNDS_APART = mx.default_device() == mx.cpu and sys.platform == "darwin"
 GEMMA4_ROUNDING = pytest.mark.skipif(
-    mx.default_device() == mx.cpu and sys.platform == "darwin",
+    GEMMA4_ROUNDS_APART,
     reason="the Mac's CPU backend rounds gemma4's head and forward apart",
 )
 
 
-def cases(names):
-    marks = {"muse_spark": METAL, "gemma4": GEMMA4_ROUNDING}
+def cases(names, **marks):
+    marks = {"muse_spark": METAL, **marks}
     return [pytest.param(n, marks=marks[n]) if n in marks else n for n in names]
 
 
@@ -167,7 +169,7 @@ def test_a_text_model_is_its_own_owner():
 
 
 @pytest.mark.parametrize("name", cases(WRAPPERS))
-def test_a_wrapper_s_parts_are_found_and_its_trunk_gives_its_logits(name):
+def test_a_wrapper_s_parts_are_found(name):
     model = wrapped(name)
     owner, inner, args = text_model(model)
     if name in NESTED:
@@ -184,8 +186,12 @@ def test_a_wrapper_s_parts_are_found_and_its_trunk_gives_its_logits(name):
     # read a hidden state of another width, the sizes would come back None.
     assert args.hidden_size == inner.embed_tokens.weight.shape[1]
     assert model_vocab_size(model) == inner.embed_tokens.weight.shape[0] == 64
-    check_head(model, [3, 7, 11, 13])
     assert image_capabilities(model)["input_embeddings"]
+
+
+@pytest.mark.parametrize("name", cases(WRAPPERS, gemma4=GEMMA4_ROUNDING))
+def test_a_wrapper_s_trunk_gives_its_logits(name):
+    check_head(wrapped(name), [3, 7, 11, 13])
 
 
 def test_a_wrapper_with_tied_embeddings_has_a_trunk():
@@ -240,7 +246,6 @@ def test_a_mistral_text_model_that_names_no_length_has_the_family_s(caplog):
             engine.submit(GenerationRequest([3] * 131072, max_tokens=1))
 
 
-@GEMMA4_ROUNDING
 def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
     """Who calls the wrapper gets the image-block mask as who calls the text
     model: the trunk's logits with the ids, and others than without them."""
@@ -249,7 +254,8 @@ def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
     ids = mx.array([[3, 7, 11, 13, 17, 19, 5, 9]])
     blocks = mx.array([[-1, -1, 2, 2, 2, 2, -1, -1]], dtype=mx.int32)
     with_blocks = model(ids, block_ids=blocks)
-    assert mx.array_equal(with_blocks, head(inner(ids, block_ids=blocks)))
+    same = partial(mx.allclose, atol=1e-5) if GEMMA4_ROUNDS_APART else mx.array_equal
+    assert same(with_blocks, head(inner(ids, block_ids=blocks)))
     assert not mx.allclose(with_blocks, model(ids), atol=1e-5)
 
 
