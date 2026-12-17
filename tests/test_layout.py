@@ -254,6 +254,7 @@ def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
     ids = mx.array([[3, 7, 11, 13, 17, 19, 5, 9]])
     blocks = mx.array([[-1, -1, 2, 2, 2, 2, -1, -1]], dtype=mx.int32)
     with_blocks = model(ids, block_ids=blocks)
+    # Gap 2.4e-7 on the Mac's CPU, 2.4 without the ids (2026-12-17, M5 Ultra).
     same = partial(mx.allclose, atol=1e-5) if GEMMA4_ROUNDS_APART else mx.array_equal
     assert same(with_blocks, head(inner(ids, block_ids=blocks)))
     assert not mx.allclose(with_blocks, model(ids), atol=1e-5)

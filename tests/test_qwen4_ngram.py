@@ -426,7 +426,8 @@ def test_a_table_layout_the_reader_does_not_know_is_refused(
 ):
     """The reader's own checks, on a model from the intact files. A start
     loads the altered files themselves: there the loader stops first on all
-    of these but the two layouts, the two prefixes and the scale shape."""
+    of these but the two layouts, the two prefixes, the scale shape and the
+    code dtype."""
     model, _ = utils.load_model(checkpoints[ngram.ROW_SHARDS], lazy=True)
     folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
     rewrite(folder, edit)
@@ -804,8 +805,11 @@ def test_the_format_weights_and_table_come_from_one_download(
     assert ended.type is Past
     # The check of the format reads its config alone; the weights come once.
     calls = [patterns for each in asked.values() for patterns in each]
-    assert ["config.json"] in calls
-    assert calls.count(utils.DEFAULT_ALLOW_PATTERNS) == 1, asked
+    assert calls == [
+        ["config.json"],
+        utils.DEFAULT_ALLOW_PATTERNS,
+        ["mtp/weights.safetensors"],
+    ], asked
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
