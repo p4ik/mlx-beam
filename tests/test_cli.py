@@ -1124,16 +1124,18 @@ def test_a_file_system_that_gives_new_folders_an_open_mode_says_so(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_new_cache_folder_gets_mode_0700_under_a_tight_umask(tmp_path):
-    """A umask that takes the owner's write bit does not leave the cache a
-    folder it cannot write into."""
-    before = os.umask(0o277)
+@pytest.mark.parametrize("umask", [0o277, 0o477], ids=["no-write", "no-read"])
+def test_a_new_cache_folder_gets_mode_0700_under_a_tight_umask(tmp_path, umask):
+    """A umask that takes an owner's bit does not leave the cache a folder
+    it cannot read or write, or the start a folder it cannot look into."""
+    before = os.umask(umask)
     try:
         made = started(tmp_path / "cache")
     finally:
         os.umask(before)
     assert made == tmp_path / "cache"
     assert stat.S_IMODE(made.stat().st_mode) == 0o700
+    assert [f.name for f in tmp_path.iterdir()] == ["cache"]
 
 
 def posix_acl(*entries):
@@ -1168,7 +1170,7 @@ def test_the_mask_of_a_default_acl_limits_its_entries(mask):
 
     acl = posix_acl(
         (USER_OBJ, 7, NO_ID),
-        (USER, 7, 1234),
+        (USER, 7, os.getuid() + 1),
         (GROUP_OBJ, 7, NO_ID),
         (GROUP, 7, 20),
         (MASK, mask, NO_ID),
@@ -1209,7 +1211,7 @@ def linux_xattrs(monkeypatch, xattrs: dict):
     "named, classes, refused",
     [
         (((GROUP, 5, 20),), {}, True),
-        (((USER, 7, 1),), {}, True),
+        (((USER, 7, os.getuid() + 1),), {}, True),
         (((GROUP, 7, os.getuid()),), {}, True),
         ((), {"group_class": 5}, True),
         ((), {"other": 4}, True),
@@ -1247,6 +1249,27 @@ def test_a_default_acl_for_the_owner_alone_starts_on_linux(tmp_path, monkeypatch
         monkeypatch, {(str(cache), "system.posix_acl_default"): default_acl(owner)}
     )
     assert started(cache) == cache
+
+
+@pytest.mark.parametrize(
+    "user, refused", [(0, False), (1, True)], ids=["the-owner", "another-user"]
+)
+def test_the_group_bits_of_an_acl_for_the_owner_alone_start_on_linux(
+    tmp_path, monkeypatch, user, refused
+):
+    """On Linux the group bits of a folder with an ACL are its mask: they
+    let no one in when the ACL names only the owner."""
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    os.chmod(cache, 0o770)
+    named = (USER, 7, os.getuid() + user)
+    linux_xattrs(
+        monkeypatch, {(str(cache), "system.posix_acl_access"): default_acl(named)}
+    )
+    got = started(cache)
+    assert (got != cache) is refused
+    if refused:
+        assert "mode 0770 lets others in" in str(got)
 
 
 @pytest.mark.skipif(
@@ -1489,6 +1512,35 @@ def test_an_empty_cache_folder_another_process_made_meanwhile_is_kept(
         assert ns_dir == str(cache / ("a" * 64))
     assert cache.stat().st_ino == made[0]
     assert [f.name for f in tmp_path.iterdir()] == ["cache"]
+
+
+@pytest.mark.parametrize("way", ["start", "operation"])
+def test_a_cache_folder_put_in_place_of_the_new_one_after_its_check_is_refused(
+    tmp_path, monkeypatch, way
+):
+    """Another account that can rename entries in the parent puts its own
+    folder in place of the new one between the check and the rename: the
+    folder that took the name is held to what the start requires."""
+    from mlx_beam.cli import StartupError
+    from mlx_beam.engine import persist, private_dir
+
+    cache, rename_exclusive = tmp_path / "cache", private_dir.rename_exclusive
+
+    def swapped(source, target):
+        source.rmdir()
+        source.mkdir(0o755)
+        os.chmod(source, 0o755)
+        rename_exclusive(source, target)
+
+    monkeypatch.setattr(private_dir, "rename_exclusive", swapped)
+    if way == "start":
+        got = started(cache)
+        assert isinstance(got, StartupError)
+        assert "mode 0755 lets others in" in str(got)
+    else:
+        with pytest.raises(private_dir.NotPrivate, match="mode 0755 lets others in"):
+            persist.namespace_dir(str(cache), "a" * 64)
+    assert list(cache.iterdir()) == []
 
 
 def test_a_new_cache_folder_whose_acl_cannot_go_is_removed(tmp_path, monkeypatch):
