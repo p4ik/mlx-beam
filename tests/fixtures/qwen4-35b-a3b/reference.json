@@ -1,5 +1,5 @@
 {
- "about": "Reference outputs of the Qwen4 chat encoder (encoding_qwen4.py of Qwen/Qwen4-35B-A3B, run on tiktoken with the checkpoint's rank table). See README.md beside this file.",
+ "about": "Reference outputs of the Qwen4 chat encoder (encoding_qwen4.py of Qwen/Qwen4-35B-A3B, run on tiktoken with the checkpoint's rank table). See ../README.md.",
  "source": {"files": {"encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7", "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315", "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"}, "tiktoken": "0.14.0", "n_vocab": 248320},
  "texts": [
   ["<|im_start|>system\n",true,[248045,8678,198]],
