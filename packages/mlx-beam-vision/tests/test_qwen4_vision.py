@@ -319,7 +319,7 @@ def test_an_image_s_pad_inside_its_triple_is_expanded(front):
 
 @pytest.mark.parametrize(
     "case",
-    ["a-pad-outside", "no-start", "no-end", "a-triple-too-many"],
+    ["a-pad-outside", "no-start", "no-end", "a-triple-too-many", "no-triple"],
 )
 def test_a_pad_that_is_not_an_image_s_is_refused(front, case):
     """Each part of the check refuses alone: the count of pads, the start
@@ -330,6 +330,7 @@ def test_a_pad_that_is_not_an_image_s_is_refused(front, case):
         "no-start": [5, pad, end, 6],
         "no-end": [5, start, pad, 6],
         "a-triple-too-many": [5, start, pad, end, start, pad, end, 6],
+        "no-triple": [5, 6],
     }[case]
     with pytest.raises(RuntimeError, match="image placeholders for 1 images"):
         front.native.expand(ids, [(1, 4, 4)])
