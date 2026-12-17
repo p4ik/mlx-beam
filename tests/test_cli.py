@@ -1614,6 +1614,40 @@ def test_a_new_cache_folder_of_another_account_is_never_used(tmp_path, monkeypat
     assert "ACL" not in message
 
 
+def test_a_cache_folder_of_another_account_stops_the_start(tmp_path, monkeypatch):
+    """A folder there with mode 0700 is not private when another account
+    owns it."""
+    from mlx_beam.engine import private_dir
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    me = os.getuid()
+    monkeypatch.setattr(private_dir.os, "getuid", lambda: me + 1)
+    assert f"owned by uid {me}, the server runs as uid {me + 1}" in str(started(cache))
+
+
+def test_a_cache_folder_of_another_account_in_operation_is_refused(
+    tmp_path, monkeypatch
+):
+    """The folder that took the name in operation is checked as one that
+    exists: another account's is refused."""
+    from mlx_beam.engine import persist, private_dir
+
+    cache, rename_exclusive, me = (
+        tmp_path / "cache",
+        private_dir.rename_exclusive,
+        os.getuid(),
+    )
+
+    def swapped(source, target):
+        rename_exclusive(source, target)
+        monkeypatch.setattr(private_dir.os, "getuid", lambda: me + 1)
+
+    monkeypatch.setattr(private_dir, "rename_exclusive", swapped)
+    with pytest.raises(private_dir.NotPrivate, match=f"owned by uid {me}"):
+        persist.namespace_dir(str(cache), "a" * 64)
+
+
 def test_the_namespace_names_the_vendored_mlx_lm_commit(tmp_path, monkeypatch):
     # A checkout that moves over a new pin keeps its engine version until it
     # is installed again; the model code that wrote the states is another.
