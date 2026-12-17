@@ -456,7 +456,7 @@ def test_the_text_check_without_a_list_fails_only_for_this_repository(
         ),
         (["AGENTS.md", ".github/PULL_REQUEST_TEMPLATE.md"], False, False, False),
         (["VENDORED.md"], True, False, True),
-        (["docs/site/src/pages/configuration.md"], True, False, False),
+        (["docs/site/src/pages/configuration.md"], True, True, False),
         (["README.md"], False, False, True),
         (["CHANGELOG.md"], False, False, True),
         (["docs/site/index.md", "mlx_beam/cli.py"], True, True, True),
@@ -499,12 +499,7 @@ def test_the_job_list_reads_paths_and_writes_outputs(tmp_path):
 
 @pytest.mark.parametrize(
     "job, output",
-    [
-        ("lint", "lint"),
-        ("test-apple-silicon", "tests"),
-        ("test-linux", "tests"),
-        ("build", "build"),
-    ],
+    [("lint", "lint"), ("test-linux", "tests"), ("build", "build")],
 )
 def test_a_job_skips_only_on_a_result_of_the_changes_job(job, output):
     # A skipped job passes a required check: a failed or missing result of
@@ -517,6 +512,24 @@ def test_a_job_skips_only_on_a_result_of_the_changes_job(job, output):
     assert jobs["changes"]["outputs"][output] == (
         "${{ steps.jobs.outputs." + output + " }}"
     )
+
+
+def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
+    # A job skipped as a whole reports one check without the matrix values,
+    # and the required checks name each value: the matrix must run.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    skip = "needs.changes.outputs.tests != 'false'"
+    for name, job in jobs.items():
+        if "matrix" not in job.get("strategy", {}):
+            continue
+        assert "needs.changes" not in job.get("if", ""), name
+        assert job["needs"] == "changes", name
+        assert all(step.get("if") == skip for step in job["steps"]), name
+        # The skipped steps need no Mac; a failed `changes` gives the Mac.
+        assert job["runs-on"] == (
+            "${{ needs.changes.outputs.tests == 'false' && 'ubuntu-latest'"
+            " || 'macos-15' }}"
+        ), name
 
 
 def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):

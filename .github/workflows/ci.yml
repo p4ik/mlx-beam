@@ -135,27 +135,35 @@ jobs:
 
   test-apple-silicon:
     needs: changes
+    # A job skipped as a whole reports one check without the matrix values,
+    # and the required checks name each value: the matrix runs, its steps skip.
     if: >-
       !cancelled()
       && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
-      && needs.changes.outputs.tests != 'false'
     # macos-15 runners are Apple silicon (M-series): real MLX, tiny models.
-    runs-on: macos-15
+    runs-on: ${{ needs.changes.outputs.tests == 'false' && 'ubuntu-latest' || 'macos-15' }}
     strategy:
       matrix:
         python: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.tests != 'false'
         with:
           fetch-depth: 0   # hatch-vcs needs the tags
       - uses: astral-sh/setup-uv@v10.2.0
+        if: needs.changes.outputs.tests != 'false'
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync
+        if: needs.changes.outputs.tests != 'false'
       - run: uv run python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
+        if: needs.changes.outputs.tests != 'false'
       - run: uv run beam --version
+        if: needs.changes.outputs.tests != 'false'
       - run: uv run beam doctor --json
+        if: needs.changes.outputs.tests != 'false'
       - run: uv run pytest -q
+        if: needs.changes.outputs.tests != 'false'
 
   test-linux:
     needs: changes

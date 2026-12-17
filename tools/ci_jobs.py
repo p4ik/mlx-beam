@@ -2,7 +2,8 @@
 
 Reads the changed paths, one per line, from stdin and writes `lint=`,
 `tests=` and `build=` with `true` or `false` for `$GITHUB_OUTPUT`. A change
-to the documentation alone skips them; `--all` (main) runs every job.
+to the documentation alone skips them, unless the job reads a changed file;
+`--all` (main) runs every job.
 """
 
 from __future__ import annotations
@@ -11,9 +12,12 @@ import sys
 
 SITE = "docs/site/"
 TEMPLATE = ".github/PULL_REQUEST_TEMPLATE.md"
+CONFIGURATION_PAGE = "docs/site/src/pages/configuration.md"
 # lint compares VENDORED.md with the vendored parts and the configuration
 # page with the serve parser.
-LINT_READS = {"VENDORED.md", "docs/site/src/pages/configuration.md"}
+LINT_READS = {"VENDORED.md", CONFIGURATION_PAGE}
+# A test of the CLI runs the check of the configuration page.
+TESTS_READ = {CONFIGURATION_PAGE}
 # The sdist holds them, VENDORED.md is a license file, and the README is the
 # package's description.
 BUILD_READS = {"README.md", "CHANGELOG.md", "VENDORED.md"}
@@ -30,7 +34,7 @@ def jobs(paths: list[str]) -> dict[str, bool]:
     code = not paths or not all(is_documentation(p) for p in paths)
     return {
         "lint": code or bool(LINT_READS & set(paths)),
-        "tests": code,
+        "tests": code or bool(TESTS_READ & set(paths)),
         "build": code or bool(BUILD_READS & set(paths)),
     }
 
