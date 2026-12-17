@@ -1040,6 +1040,42 @@ def test_kernels_mode_measures_nothing_and_cycles_every_batch(monkeypatch):
     assert outs == truth
 
 
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
+def test_kernels_take_a_block_of_three_rows_through_the_metal_kernel(monkeypatch):
+    """A quantized model the block kernel serves (bf16, 512 wide): under
+    `kernels`, a block of three rows goes through the Metal kernel, not only
+    the per-position fallback, and the engine stays alive."""
+    from mlx_beam.engine import exact
+
+    served = []
+    real = exact.optimized_affine_linear
+
+    def kernel(linear, x):
+        out = real(linear, x)
+        if out is not None and exact._ACTIVE.get():
+            served.append(tuple(x.shape[:2]))
+        return out
+
+    monkeypatch.setattr(exact, "optimized_affine_linear", kernel)
+    model = quantized_gpt_oss(
+        mx.bfloat16, bits=4, group_size=64, hidden_size=512, intermediate_size=512
+    )
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(
+        model, oracle, exact_verify="kernels", prompt_concurrency=3
+    )
+    with engine:
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        health = engine.health()
+    assert health["alive"] and health["error"] is None and all(outs)
+    assert cycles_at(health["speculative"], 3) > 0
+    assert any(rows == 3 and t > 1 for rows, t in served), served
+
+
 def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model(monkeypatch):
     """Under `kernels` a quantized model runs its batches on the exact
     classes: three rows cycle, a block of three rows takes the exact path and
@@ -3260,11 +3296,15 @@ def test_a_failed_start_takes_the_exact_classes_off_the_model(monkeypatch):
     assert "ExactQuantizedLinear" not in kinds and "QuantizedLinear" in kinds
 
 
-def quantized_gpt_oss():
-    from tests.test_model_classes import tiny
+def quantized_gpt_oss(dtype=None, bits=8, group_size=32, **cfg):
+    from tests.test_model_classes import CLASSES, gpt_oss
 
-    model = tiny("gpt_oss")
-    nn.quantize(model, group_size=32, bits=8)
+    mx.random.seed(0)
+    args = gpt_oss.ModelArgs.from_dict({**CLASSES["gpt_oss"]["cfg"], **cfg})
+    model = gpt_oss.Model(args)
+    if dtype is not None:
+        model.set_dtype(dtype)
+    nn.quantize(model, group_size=group_size, bits=bits)
     mx.eval(model.parameters())
     return model
 
