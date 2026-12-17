@@ -310,14 +310,29 @@ def test_a_preprocessor_config_that_is_not_the_tower_s_is_refused(model, tok, tm
         provider.load(model, folder, CONFIG, tok)
 
 
-def test_a_pad_that_is_not_an_image_s_is_refused(front):
+def test_an_image_s_pad_inside_its_triple_is_expanded(front):
     start, pad, end = TRIPLE
     assert front.native.expand([5, start, pad, end, 6], [(1, 4, 4)]) == (
         [5, start] + [pad] * 4 + [end, 6]
     )
-    for ids in ([5, start, pad, end, pad, 6], [5, pad, end, 6]):
-        with pytest.raises(RuntimeError, match="image placeholders for 1 images"):
-            front.native.expand(ids, [(1, 4, 4)])
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["a-pad-outside", "no-start", "no-end", "a-triple-too-many"],
+)
+def test_a_pad_that_is_not_an_image_s_is_refused(front, case):
+    """Each part of the check refuses alone: the count of pads, the start
+    before a pad and the end after it."""
+    start, pad, end = TRIPLE
+    ids = {
+        "a-pad-outside": [5, start, pad, end, pad, 6],
+        "no-start": [5, pad, end, 6],
+        "no-end": [5, start, pad, 6],
+        "a-triple-too-many": [5, start, pad, end, start, pad, end, 6],
+    }[case]
+    with pytest.raises(RuntimeError, match="image placeholders for 1 images"):
+        front.native.expand(ids, [(1, 4, 4)])
 
 
 def test_video_and_audio_parts_are_refused(front, tok):
