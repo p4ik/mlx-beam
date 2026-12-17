@@ -287,6 +287,11 @@ def test_the_vocabulary_files_are_those_the_reference_was_made_with():
         assert got == want[name], name
 
 
+def test_the_reference_names_a_readme_that_is_there():
+    named = FIXTURE["about"].rsplit("See ", 1)[1].split()[0].rstrip(".")
+    assert (VOCABULARY / named).is_file(), named
+
+
 @pytest.fixture(scope="module")
 def real():
     loaded = tokenizer.load(VOCABULARY)
