@@ -435,6 +435,98 @@ def test_a_stop_word_only_the_text_finds_books_every_token(
     assert asm.pending_events == list(zip(evs, shown, strict=True))
 
 
+@pytest.mark.parametrize(
+    "prompt, route, stops, words, finish, text, shown",
+    [
+        ([], False, ["abcdx", "cde"], ["ab", "cd", "ef"], None, "ab", [1, 0, 0]),
+        ([], False, ["abcdefx", "bcdef!"], ["a", "bc", "def!"], None, "a", [1, 0, 0]),
+        ([], False, ["\nUser:"], ["x", "\n\n", "User", ":"], None, "x\n", [1, 1, 0, 0]),
+        ([], False, ["STOP"], ["xS", "TO", "P"], None, "x", [1, 0, 0]),
+        ([], False, ["abx", "cd"], ["ab", "cd"], None, "ab", [1, 0]),
+        ([], False, ["bc"], ["abcd"], "stop", "a", [0]),
+        ([], False, ["bc"], ["abcd"], "length", "a", [1]),
+        (
+            [THINK_START],
+            False,
+            ["abcdx", "cde"],
+            ["ab", "cd", "ef"],
+            None,
+            "<think>ab",
+            [1, 0, 0],
+        ),
+        (
+            [THINK_START],
+            True,
+            ["abcdx", "cde"],
+            ["ab", "cd", "ef"],
+            None,
+            "|ab",
+            [0, 0, 0],
+        ),
+        ([THINK_START], True, ["STOP"], ["x</think>hiSTOP"], None, "hi|x", [1]),
+        ([THINK_START], True, ["STOP"], ["</think", ">aSTOP"], None, "a|", [0, 1]),
+        (
+            [THINK_START],
+            False,
+            ["STOP"],
+            ["</think", ">aSTOP"],
+            None,
+            "<think></think>a",
+            [1, 1],
+        ),
+        ([THINK_START], True, ["STOP"], ["</thi", "nk>hiSTOP"], None, "hi|", [0, 1]),
+        ([THINK_START], True, ["cd"], ["</thi", "nk>xy cd"], None, "xy |", [0, 1]),
+        (
+            [THINK_START],
+            True,
+            ["STOP"],
+            ["STO", "x</think>hiSTOP"],
+            None,
+            "hi|STOx",
+            [0, 1],
+        ),
+    ],
+    ids=[
+        "a-token-inside-a-stop",
+        "a-token-inside-a-longer-stop",
+        "a-word-of-the-stop",
+        "the-rest-of-a-booked-token",
+        "a-token-that-is-the-stop",
+        "the-stop-token",
+        "cut-by-the-length",
+        "behind-the-prompt-s-opener",
+        "routed-in-the-block",
+        "routed-block-end-in-the-token",
+        "routed-block-end-split",
+        "unrouted-block-end-split",
+        "routed-block-end-split-in-the-marker",
+        "routed-block-end-then-a-space",
+        "routed-held-before-the-block-end",
+    ],
+)
+def test_each_token_held_for_a_text_stop_has_its_own_verdict(
+    prompt, route, stops, words, finish, text, shown
+):
+    """A token is shown when its own text came out before the stop string:
+    not one whose text lies in the string, not one whose text went to the
+    reasoning, and not the token the engine stopped on."""
+    tok = StubTokenizer()
+    ids = list(range(30, 30 + len(words)))
+    for t, word in zip(ids, words, strict=True):
+        tok._words[t] = word
+    assert not any(tok.encode(s) for s in stops)
+    asm = TextAssembler(
+        tok, prompt_tokens=[6, 1, 7, *prompt], stop_words=stops, route_thinking=route
+    )
+    evs = [TokenEvent(t, -0.1, finish if t == ids[-1] else None) for t in ids]
+    deltas = [asm.feed(e) for e in evs]
+    content = "".join(d.content for d in deltas)
+    reasoning = "".join(d.reasoning for d in deltas)
+    assert (content if not route else f"{content}|{reasoning}") == text
+    assert deltas[-1].finish_reason == "stop" and asm.stopped
+    assert asm.pending_events == list(zip(evs, map(bool, shown), strict=True))
+
+
 def test_non_finite_numbers_are_rejected():
     with pytest.raises(ApiError) as exc:
         chat.parse_chat_request(
