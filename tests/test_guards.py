@@ -86,12 +86,13 @@ def test_files_are_reported_by_place_and_count_never_by_content(tmp_path, capsys
 
 
 @pytest.mark.parametrize("unread", ["missing", "unreadable"])
+@pytest.mark.parametrize("name", ["text", "forbidden-text"])
 def test_a_file_that_cannot_be_read_fails_the_check(
-    tmp_path, monkeypatch, capsys, unread
+    tmp_path, monkeypatch, capsys, unread, name
 ):
     # A file that was not read was not checked: the step must not pass.
     monkeypatch.setenv("LEAK_PATTERNS", "forbidden")
-    path = tmp_path / "text"
+    path = tmp_path / name
     if unread == "unreadable":
         path.write_text("forbidden\n")
         path.chmod(0)
@@ -100,7 +101,12 @@ def test_a_file_that_cannot_be_read_fails_the_check(
     finally:
         if path.exists():
             path.chmod(0o600)
-    assert f"cannot read {path}" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # A path with a hit is not shown, as for a file that was read.
+    if "forbidden" in name:
+        assert "cannot read a path" in err and "forbidden" not in err
+    else:
+        assert f"cannot read {path}" in err
 
 
 def test_no_denylist_fails_unless_told_otherwise(tmp_path, monkeypatch):
@@ -325,7 +331,18 @@ GITHUB_VALUES = {
 
 def _expressions(workflow_text):
     """Each expression of a workflow: what `${{ }}` holds and each `if`."""
-    found = re.findall(r"\$\{\{(.*?)\}\}", workflow_text, re.S)
+    found = []
+    start = workflow_text.find("${{")
+    while start != -1:
+        at, quoted = start + 3, False
+        # As the runner: `}}` ends an expression only outside a string.
+        while at < len(workflow_text) and (
+            quoted or not workflow_text.startswith("}}", at)
+        ):
+            quoted ^= workflow_text[at] == "'"
+            at += 1
+        found.append(workflow_text[start + 3 : at])
+        start = workflow_text.find("${{", at)
     stack = [yaml.safe_load(workflow_text)]
     while stack:
         node = stack.pop()
@@ -341,8 +358,12 @@ def _expressions(workflow_text):
 def _github_values(expression):
     """The github context values an expression reads, as dotted names in
     lower case: the runner reads names in any case and in index form."""
-    indexed = re.sub(r"\[\s*'((?:[^']|'')*)'\s*\]", r".\1", expression)
-    code = re.sub(r"'(?:[^']|'')*'", "''", indexed)
+    # Left to right, so that a bracket in a string opens no index.
+    code = re.sub(
+        r"\[\s*'((?:[^']|'')*)'\s*\]|'(?:[^']|'')*'",
+        lambda m: "''" if m[1] is None else "." + m[1],
+        expression,
+    )
     names = re.findall(r"(?<![\w.])github(?:\s*\.\s*[A-Za-z_][\w-]*)*", code, re.I)
     return {re.sub(r"\s", "", name).lower() for name in names}
 
@@ -363,10 +384,14 @@ def test_no_workflow_hands_the_pull_request_text_to_a_step():
         "toJSON(github)",
         "github.event.changes.title.from",
         "github . event . pull_request . body",
+        "format('{{t}} {0}', github.event.pull_request.title)",
+        "contains('[', github.event.pull_request.title) || contains(github.sha, ']')",
     ],
 )
 def test_the_github_values_are_read_in_every_form(expression):
-    assert not _github_values(expression) <= GITHUB_VALUES
+    workflow = f"jobs:\n  a:\n    steps:\n      - run: |\n          echo ${{{{ {expression} }}}}\n"
+    values = set().union(*map(_github_values, _expressions(workflow)))
+    assert not values <= GITHUB_VALUES
 
 
 def _run_the_pr_text_step(
@@ -523,6 +548,7 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
         if "matrix" not in job.get("strategy", {}):
             continue
         assert "needs.changes" not in job.get("if", ""), name
+        assert " ".join(job["if"].split()).startswith("!cancelled() && "), name
         assert job["needs"] == "changes", name
         assert all(step.get("if") == skip for step in job["steps"]), name
         # The skipped steps need no Mac; a failed `changes` gives the Mac.
@@ -532,10 +558,37 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
         ), name
 
 
-def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
-    # The step lists the path a moved file had, not only where it went.
+def _run_the_changes_step(tmp_path, cwd, event, base="", head=""):
+    """The outputs the changes step writes, run as the runner runs it."""
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
     [step] = [s for s in jobs["changes"]["steps"] if s.get("id") == "jobs"]
+    values = {
+        "github.event_name": event,
+        "github.event.pull_request.base.sha": base,
+        "github.event.pull_request.head.sha": head,
+    }
+    script = tmp_path / "step.sh"
+    script.write_text(
+        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
+        "utf-8",
+    )
+    output = tmp_path / "output"
+    env = {
+        "PATH": os.environ["PATH"],
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", "-e", str(script)], cwd=cwd, env=env, check=True)
+    return output.read_text().splitlines()
+
+
+def test_a_push_to_main_runs_every_job(tmp_path):
+    outputs = _run_the_changes_step(tmp_path, TOOLS.parent, "push")
+    assert outputs == ["lint=true", "tests=true", "build=true"]
+
+
+def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
+    # The step lists the path a moved file had, not only where it went.
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
     (tmp_path / "mlx_beam").mkdir()
@@ -550,27 +603,16 @@ def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
     (tmp_path / "docs" / "site").mkdir(parents=True)
     _git(tmp_path, "mv", "mlx_beam/part.py", "docs/site/part.py")
     _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "move")
-    values = {
-        "github.event_name": "pull_request",
-        "github.event.pull_request.base.sha": base,
-        "github.event.pull_request.head.sha": _git(tmp_path, "rev-parse", "HEAD"),
-    }
-    script = tmp_path / "step.sh"
-    script.write_text(
-        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
-        "utf-8",
-    )
-    output = tmp_path / "output"
-    env = {
-        "PATH": os.environ["PATH"],
-        "RUNNER_TEMP": str(tmp_path),
-        "GITHUB_OUTPUT": str(output),
-    }
-    subprocess.run(["bash", "-e", str(script)], cwd=tmp_path, env=env, check=True)
-    assert "tests=true" in output.read_text().splitlines()
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
+    assert "tests=true" in outputs
 
 
 def test_the_guard_jobs_and_the_site_run_on_every_change():
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
     for job in ("identity", "content", "site"):
         assert "needs" not in jobs[job], job
+    assert "if" not in jobs["identity"] and "if" not in jobs["content"]
+    assert jobs["site"]["if"] == (
+        "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
+    )

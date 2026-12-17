@@ -88,7 +88,6 @@ jobs:
           LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
       - run: uv run beam doctor --json
       - run: uv run pytest -q
-      - run: uv run pytest -q packages/mlx-beam-vision/tests
 
   build:
     # A push to main was tested in its pull request; a tag or a dispatch is
