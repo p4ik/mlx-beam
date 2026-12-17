@@ -693,9 +693,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `--exact-verify kernels`, the exact projection classes stayed on the
   model the engine was given. The engine now takes back the classes it
   put in when its worker ends and keeps the ones the model had before;
-  `/health.speculative.exact.installed` then counts what is left.
+  `/health.speculative.exact.installed` then counts what is left. A
+  second engine under `kernels` on a model that an engine serves is
+  refused at start.
 - A start that timed out raised `EngineDead`, but its worker went on and
-  served. The worker now ends at the end of its warm-up.
+  served. The worker now ends at the end of its warm-up, also when the
+  timeout runs out while it waits for the lock of the prompt cache on
+  disk, and never turns ready.
 
 ## [0.1.0a12] - 2026-11-05
 
