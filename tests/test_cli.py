@@ -1064,7 +1064,7 @@ def test_a_file_system_without_acls_starts_the_first_time(tmp_path, monkeypatch)
 def test_a_file_system_without_acls_or_an_exclusive_rename_starts_the_first_time(
     tmp_path, monkeypatch, code
 ):
-    """As FAT and exFAT: no ACLs, and no rename that keeps a target. The
+    """As FAT and exFAT on macOS: no ACLs, and no rename that keeps a target. The
     first start makes the folder under its name with mode 0700, the next
     takes it, and nothing else stays in the parent."""
     import errno
@@ -1371,8 +1371,9 @@ def test_a_new_cache_folder_that_cannot_take_its_name_says_what_to_do(
 
 
 def test_a_new_cache_folder_that_others_opened_is_never_used(tmp_path, monkeypatch):
-    """A folder whose mode others changed before its ACL went is not
-    private: it never takes the name."""
+    """On a file system with ACLs: a folder whose mode others changed
+    before its ACL went is not private. It never takes the name, and the
+    start names the ACL of the parent, not the file system."""
     from mlx_beam.engine import private_dir
 
     drop_acl = private_dir.drop_acl
@@ -1380,10 +1381,13 @@ def test_a_new_cache_folder_that_others_opened_is_never_used(tmp_path, monkeypat
     def opened(path):
         os.chmod(path, 0o777)
         drop_acl(path)
+        return True
 
     monkeypatch.setattr(private_dir, "drop_acl", opened)
     cache = tmp_path / "cache"
-    assert started(cache) != cache and not cache.exists()
+    got = started(cache)
+    assert got != cache and not cache.exists()
+    assert "an ACL of" in str(got) and "file system without ACLs" not in str(got)
 
 
 @pytest.mark.parametrize("way", ["lock", "save", "load"])
