@@ -321,6 +321,47 @@ def soft_period(context, logits):
     return logits + 6.0 * (mx.arange(logits.shape[-1]) == 1 + context.size % 5)
 
 
+def watched(lookup):
+    """Each draft the proposer makes, as [context with y, draft, verified,
+    held]: the cycle fills in how much of it ran and what it kept."""
+    cycles = []
+    propose, cut, commit = lookup.propose, lookup.cut, lookup.commit
+
+    def proposing(uid, *args, **kwargs):
+        draft = propose(uid, *args, **kwargs)
+        if draft.size:
+            ctx = list(lookup._rows[uid].ctx)
+            cycles.append([uid, ctx, draft.tolist(), draft.size, None])
+        return draft
+
+    def cutting(uid, n):
+        cycle = next(c for c in reversed(cycles) if c[0] == uid)
+        cycle[3] = min(cycle[3], n)
+        cut(uid, n)
+
+    def committing(uid, hidden, tokens):
+        cycle = next(c for c in reversed(cycles) if c[0] == uid)
+        cycle[4] = [int(t) for t in tokens]
+        commit(uid, hidden, tokens)
+
+    lookup.propose, lookup.cut, lookup.commit = proposing, cutting, committing
+    return cycles
+
+
+def refused_by_the_model(cycles, transcript):
+    """Drafts that held the period where the model's token left it: not the
+    break in the prompt, not the token limit."""
+    refused = []
+    for _, ctx, draft, verified, held in cycles:
+        if held is None or len(held) >= verified:
+            continue
+        at = len(ctx) + len(held)
+        copy = draft[len(held)]
+        if at < len(transcript) and copy == 1 + at % 5 != transcript[at]:
+            refused.append(at)
+    return refused
+
+
 UNFORCED = {
     "qwen4_exp": tiny_qwen4,
     "qwen4_moe": lambda: tiny_qwen4(MOE),
@@ -360,17 +401,21 @@ def test_the_lookup_unforced_equals_plain_decoding(forced, family, verify, seed)
         second = first + truth[0] + [7, 8, 9]
         truth_hit = turn(plain, second)
     lookup = LookupProposer(3, 16)
+    cycles = watched(lookup)
     with Engine(model, proposer=lookup, exact_verify=verify) as engine:
         drafted, accepted = lookup.drafted, lookup.accepted
-        out, out_hit = turn(engine, first), turn(engine, second)
+        cycles.clear()  # the warm-up's
+        out = turn(engine, first)
+        of_first = list(cycles)
+        cycles.clear()
+        out_hit = turn(engine, second)
     assert out_hit[2] == truth_hit[2] == len(second) - 3
     assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
     if seed is not None:
-        # The model itself refuses a copy: a sampled token leaves the period.
-        assert any(
-            token != 1 + (len(prompt) + i) % 5
-            for prompt, tokens in ((first, out[0]), (second, out_hit[0]))
-            for i, token in enumerate(tokens)
+        # The model itself refuses a copy: a sampled token leaves the period
+        # where the draft held it.
+        assert refused_by_the_model(of_first, first + out[0]) + refused_by_the_model(
+            cycles, second + out_hit[0]
         )
     assert (out[0], out_hit[0]) == (truth[0], truth_hit[0])
     got, want = out[1] + out_hit[1], truth[1] + truth_hit[1]
