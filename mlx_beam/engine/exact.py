@@ -102,7 +102,8 @@ _CLAIMED: dict[int, weakref.ref] = {}
 
 
 def claim(model) -> None:
-    """Mark the model as served under `kernels`; refuse a second engine."""
+    """Mark the model as served under `kernels`; refuse a second engine on
+    the same object (a wrapper and its text model are two)."""
     held = _CLAIMED.get(id(model))
     if held is not None and held() is model:
         raise RuntimeError(
