@@ -1696,6 +1696,45 @@ def test_logprobs_list_each_token_whose_text_shows_before_a_stop_string(
     assert (got["content"], got["listed"], got["end"]) == (content, listed, "stop")
 
 
+# Ids and stop strings of a call the parser gives back as text; the content
+# and the tokens logprobs.content lists.
+REJECTED = [
+    (
+        "then-a-stop",
+        ["plan", THINK_END, "Hi ", TOOL_CALL, "bad", TOOL_CALL_END, "okSTOP"],
+        ["STOP"],
+        "Hi <tool_call>bad</tool_call>ok",
+        ["H", "i", " ", "<tool_call>", "b", "a", "d", "</tool_call>", "o", "k"],
+    ),
+    (
+        "stop-inside-the-call",
+        ["plan", THINK_END, "Hi ", TOOL_CALL, "badSTOP"],
+        ["STOP"],
+        "Hi <tool_call>bad",
+        ["H", "i", " ", "<tool_call>", "b", "a", "d"],
+    ),
+    (
+        "eos",
+        ["plan", THINK_END, "Hi ", TOOL_CALL, "bad", TOOL_CALL_END],
+        None,
+        "Hi <tool_call>bad</tool_call>",
+        ["H", "i", " ", "<tool_call>", "b", "a", "d", "</tool_call>"],
+    ),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    "name, parts, stop, content, listed", REJECTED, ids=[c[0] for c in REJECTED]
+)
+def test_logprobs_list_the_tokens_of_a_call_that_goes_back_as_text(
+    tok, stream, name, parts, stop, content, listed
+):
+    events = engine_events(tok, chat_ids(tok, parts), stop)
+    got = client_answer(tok, "chat", stream, events, stop, True)
+    assert (got["content"], got["listed"], got["end"]) == (content, listed, "stop")
+
+
 # Ids, thinking, end; the content and the tokens logprobs.content lists.
 UNFORMED = [
     ("eos", ["plan", THINK_END, "Hi", CUT], True, "eos", "Hi�", ["H", "i", "�"]),
