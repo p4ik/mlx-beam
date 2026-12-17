@@ -637,7 +637,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   it wrote as plain text over several tokens: the call was parsed, the
   opener stayed; a stop string that ended the answer before any text of
   the block showed the opener alone. The opener now goes out with the
-  block's first text, and not at all without it.
+  block's first text or its end marker, and not at all when a stop string
+  ends the answer before either.
 - With `--reasoning-field none`, a gpt-oss (Harmony) or Muse label that
   named a tool and came in several tokens went to the content piece by
   piece, although the call was parsed: the content held the channel opener
