@@ -777,7 +777,8 @@ class TextAssembler:
                 # The tokens held for the stop word are booked with it; this
                 # one is shown if its own text came out before the word.
                 own = bool(spoken) and len(clean) > held_text
-                own = own and event.finish_reason != "stop"
+                # A block end it completed went to the content.
+                own = (own or ends_block) and event.finish_reason != "stop"
                 self._book(event, segment, bool(spoken), own=own)
             else:
                 self._settle(unit, bool(delta.content), bool(delta.content))
