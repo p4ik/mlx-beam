@@ -25,6 +25,7 @@ whose attention has a sparse path the switch does not reach is refused
 from __future__ import annotations
 
 import contextvars
+import weakref
 from contextlib import contextmanager
 
 import mlx.core as mx
@@ -95,11 +96,30 @@ class ExactQuantizedSwitchLinear(QuantizedSwitchLinear):
         return mx.concatenate(outs, axis=1)
 
 
+# The models an engine serves under `kernels`, by id: the engine that swapped
+# the classes takes them back at its end, so a second engine would lose them.
+_CLAIMED: dict[int, weakref.ref] = {}
+
+
+def claim(model) -> None:
+    """Mark the model as served under `kernels`; refuse a second engine."""
+    held = _CLAIMED.get(id(model))
+    if held is not None and held() is model:
+        raise RuntimeError(
+            "--exact-verify kernels: another engine serves this model under "
+            "kernels; stop it first"
+        )
+    _CLAIMED[id(model)] = weakref.ref(model)
+
+
+def release(model) -> None:
+    """End the claim of the engine that served the model."""
+    _CLAIMED.pop(id(model), None)
+
+
 def install(model) -> list:
     """Swap the model's quantized projections for the exact subclasses.
-    Returns the modules it swapped; one swapped before is not among them.
-    So a model carries one engine under `kernels` at a time: the engine
-    that swapped the classes takes them back when its worker ends."""
+    Returns the modules it swapped; one swapped before is not among them."""
     swapped = []
     for _, module in model.named_modules():
         if type(module) is nn.QuantizedLinear:

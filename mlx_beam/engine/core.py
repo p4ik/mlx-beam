@@ -399,8 +399,11 @@ class Engine:
             if not self._thread.is_alive():
                 raise EngineDead(self._death_message())
             if timeout is not None and time.monotonic() - self._started_at > timeout:
-                # The worker ends at the warm-up's end instead of serving.
-                self._stop.set()
+                with self._lock:
+                    if self._ready.is_set():
+                        return self
+                    # The worker ends at the warm-up's end instead of serving.
+                    self._stop.set()
                 raise EngineDead("engine warm-up did not finish in time")
         return self
 
@@ -631,7 +634,7 @@ class Engine:
         return bool(self._positions_before) and uid in self._positions
 
     def _speculative_health(self) -> dict:
-        out = dict(self.speculator.describe())
+        out = {**self.speculator.describe(), "active": self.alive}
         # Whether a row with image positions may draft; only a trunk that
         # can rotate by such positions has rows the rule decides on.
         if self._image_rows:
@@ -910,6 +913,7 @@ class Engine:
         if self._exact_swapped is None:
             return
         exact.uninstall(self._exact_swapped)
+        exact.release(self.model)
         report = self.speculator.exact
         if report is not None and report.get("path") == "kernels":
             self.speculator.exact = {
@@ -1424,6 +1428,7 @@ class Engine:
         gap = exact.kernels_gap(text_model(self.model).args)
         if gap is not None:
             raise RuntimeError(f"the exact kernels do not cover this model: {gap}")
+        exact.claim(self.model)
         self._exact_swapped = exact.install(self.model)
 
     def _exact_reason(self, reason: str) -> None:
@@ -1509,7 +1514,11 @@ class Engine:
                 return  # the caller stopped waiting for the start
             if self._persist is not None:
                 lock_fd = self._lock_namespace()
-            self._ready.set()
+            with self._lock:
+                # The caller may have stopped waiting during the lock wait.
+                if self._stop.is_set():
+                    return
+                self._ready.set()
             if self._persist is not None:
                 self._load_persistent()
                 self._persist_loaded = True
