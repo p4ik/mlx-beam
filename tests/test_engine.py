@@ -632,6 +632,8 @@ def wait_loaded(engine, timeout=60.0):
         assert engine.alive, engine.health()["error"]
         assert time.monotonic() < deadline, "the store did not finish loading"
         time.sleep(0.01)
+    # A worker that died in the load ends the load too.
+    assert engine.alive, engine.health()["error"]
 
 
 def turns(engine, upto):
@@ -1049,6 +1051,7 @@ def test_a_second_process_on_the_namespace_is_refused(tmp_path, monkeypatch):
     assert clock.sleeps == math.ceil(persist.LOCK_WAIT_S / 0.1)
     assert clock.now - 1000.0 >= persist.LOCK_WAIT_S
     assert not engine.health()["alive"]
+    assert persistent(engine)["loading"] is False
 
 
 def test_a_lock_released_in_time_lets_the_engine_start(tmp_path, monkeypatch):
