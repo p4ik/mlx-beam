@@ -919,6 +919,29 @@ def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
     assert not [c for d in deltas for c in d.tool_calls]
 
 
+@pytest.mark.parametrize(
+    "word, content",
+    [("</think>abX", "<think></think>ab"), ("</think>X", "<think></think>")],
+    ids=["text-then-stop", "stop-right-after"],
+)
+def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(word, content):
+    """Reasoning not routed apart: a token that ends the block the prompt
+    opened and runs into a stop string shows the opener and the block's
+    end, as when the stream ends there."""
+    tok = StubTokenizer()
+    tok._words[30] = word
+    stops = ["X"]
+    assert not any(tok.encode(s) for s in stops)
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=[6, 1, 7, THINK_START],
+        route_thinking=False,
+        stop_words=stops,
+    )
+    delta = asm.feed(TokenEvent(30, -0.1))
+    assert delta.content == content and delta.finish_reason == "stop"
+
+
 @pytest.mark.parametrize("tools", [None, [{"type": "function"}]], ids=["", "tools"])
 @pytest.mark.parametrize(
     "first", ["eos", "stop-word"], ids=["eos-first", "stop-word-first"]
