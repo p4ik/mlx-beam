@@ -3421,6 +3421,51 @@ def test_a_failed_start_leaves_the_classes_swapped_before_it(monkeypatch):
     assert exact_kinds(model) == before
 
 
+def test_health_counts_the_exact_classes_the_model_had_before_the_start():
+    """`/health.speculative.exact.installed` counts what is on the model,
+    also the classes the caller swapped before the start."""
+    from mlx_beam.engine import exact
+
+    model = quantized_gpt_oss()
+    exact.install(model)
+    want = exact.counts(model)
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with engine:
+        installed = engine.health()["speculative"]["exact"]["installed"]
+    assert installed == want and want["linear"] > 0
+
+
+def test_a_model_the_kernels_refuse_closes_the_streamed_parts(monkeypatch):
+    """A refusal where the worker puts the kernels in still closes what the
+    engine streams from disk."""
+    from mlx_beam.engine import exact
+
+    closed = []
+
+    class Part:
+        def describe(self):
+            return {}
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(exact, "kernels_gap", lambda args: "a gap this test makes")
+    engine = run_speculative(
+        quantized_gpt_oss(),
+        OracleProposer(lambda call: 0),
+        exact_verify="kernels",
+        streamed={"table": Part()},
+    )
+    try:
+        with pytest.raises(EngineDead, match="a gap this test makes"):
+            engine.start()
+    finally:
+        engine.stop()
+    assert closed == [True]
+
+
 def test_a_batch_bound_under_kernels_meets_the_exact_classes():
     """A batch bound outside the engine under `kernels` refuses a model whose
     quantized projections are not the exact classes, and takes one whose
