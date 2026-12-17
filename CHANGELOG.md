@@ -25,8 +25,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   its own and takes its name only when it is still private and empty, so
   one that others opened or wrote into is never used; it never takes the
   place of one another process made meanwhile. On a file system without
-  ACLs and without a rename that keeps the target (such as FAT and exFAT)
-  it is made under its name with mode 0700. Its caches are capped
+  ACLs and without a rename that keeps the target (such as FAT and exFAT on
+  macOS) it is made under its name with mode 0700; with ACLs and without
+  such a rename, the start asks to make it by hand. Its caches are capped
   by `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
   save, whole caches of other configurations go while they exceed the cap,
   the least recently saved first, never one another process holds. A model
