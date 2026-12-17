@@ -925,37 +925,84 @@ def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
     assert not [c for d in deltas for c in d.tool_calls]
 
 
+OPENED = dict(prompt_tokens=[6, 1, 7, THINK_START], route_thinking=False)
+# As /v1/completions configures the assembler.
+RAW = dict(OPENED, tools_enabled=False, lead=False, raw=True)
+LABELLED = dict(prompt_tokens=[6, 1, 7, CHANNEL_OPEN, LABEL], route_thinking=False)
+
+
 @pytest.mark.parametrize(
-    "words, content",
+    "tok, config, words, content",
     [
-        (["</think>abX"], "<think></think>ab"),
-        (["</think>X"], "<think></think>"),
-        (["</thi", "nk>X"], "<think></think>"),
+        (StubTokenizer, OPENED, ["</think>abX"], "<think></think>ab"),
+        (StubTokenizer, OPENED, ["</think>X"], "<think></think>"),
+        (StubTokenizer, OPENED, ["</thi", "nk>X"], "<think></think>"),
+        (StubTokenizer, OPENED, ["w10 ", "</think>X"], "<think>w10 </think>"),
+        (StubTokenizer, RAW, ["w10 ", "</think>X"], "w10 </think>"),
+        (
+            ChannelStubTokenizer,
+            LABELLED,
+            ["<channel|>X"],
+            "<|channel>thought<channel|>",
+        ),
     ],
-    ids=["text-then-stop", "stop-right-after", "stop-right-after-a-split-end"],
+    ids=[
+        "text-then-stop",
+        "stop-right-after",
+        "stop-right-after-a-split-end",
+        "after-the-block-s-text",
+        "completions",
+        "after-a-label",
+    ],
 )
-def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(words, content):
-    """Reasoning not routed apart: a token that ends the block the prompt
-    opened and runs into a stop string shows the opener and the block's
-    end, as when the stream ends there; the tokens that wrote the end are
-    content."""
-    tok = StubTokenizer()
+def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
+    tok, config, words, content
+):
+    """Reasoning not routed apart: a token that ends the block and runs
+    into a stop string shows the block's end, as when the stream ends
+    there; the tokens that wrote the end are content."""
+    tok = tok()
     ids = list(range(30, 30 + len(words)))
     for t, word in zip(ids, words, strict=True):
         tok._words[t] = word
     stops = ["X"]
     assert not any(tok.encode(s) for s in stops)
-    asm = TextAssembler(
-        tok,
-        prompt_tokens=[6, 1, 7, THINK_START],
-        route_thinking=False,
-        stop_words=stops,
-    )
+    asm = TextAssembler(tok, stop_words=stops, **config)
     evs = [TokenEvent(t, -0.1) for t in ids]
     deltas = [asm.feed(e) for e in evs]
     assert "".join(d.content for d in deltas) == content
     assert deltas[-1].finish_reason == "stop"
     assert asm.pending_events == [(e, True) for e in evs]
+
+
+@pytest.mark.parametrize(
+    "prompt, route, ids, word",
+    [
+        ([6, 1, 7, THINK_START], True, [30], "</think>X"),
+        ([6, 1, 7], False, [TOOL_START, 20, 30], "</tool_call>X"),
+        ([6, 1, 7], False, [10, 30], "</think>X"),
+    ],
+    ids=["routed-apart", "a-call-s-end", "a-stray-end"],
+)
+def test_an_end_marker_before_a_stop_that_is_not_content_is_not_listed(
+    prompt, route, ids, word
+):
+    """The token of an end marker that runs into a stop string counts as
+    shown only where the marker goes to the content: not when reasoning is
+    routed apart, not at a call's end, not at an end marker the text cuts."""
+    tok = StubTokenizer()
+    tok._words[30] = word
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        tools=[{"type": "function"}],
+        route_thinking=route,
+        stop_words=["X"],
+    )
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    deltas = [asm.feed(e) for e in evs]
+    assert "</" not in "".join(d.content for d in deltas)
+    assert asm.pending_events[-1] == (evs[-1], False)
 
 
 @pytest.mark.parametrize("tools", [None, [{"type": "function"}]], ids=["", "tools"])
