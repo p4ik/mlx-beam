@@ -3358,6 +3358,44 @@ def test_a_second_engine_under_kernels_on_one_model_is_refused():
         assert exact_kinds(model)
 
 
+def test_a_worker_that_dies_after_the_start_hands_the_exact_classes_back():
+    """A step that fails after the start ends the worker: the model gets its
+    own classes back, and /health says that no exact kernel is in place."""
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with engine:
+        assert exact_kinds(model)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("a step this test breaks")
+
+        engine._gen.next = broken
+        with pytest.raises(EngineDead, match="a step this test breaks"):
+            list(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
+        engine._thread.join(60)
+        assert not engine._thread.is_alive()
+        assert not exact_kinds(model)
+        assert engine.health()["speculative"]["exact"]["installed"] == {
+            "linear": 0,
+            "switch": 0,
+        }
+
+
+def test_uninstall_takes_only_the_list_that_install_returned():
+    """The model itself in place of the list would swap nothing back."""
+    from mlx_beam.engine import exact
+
+    model = quantized_gpt_oss()
+    swapped = exact.install(model)
+    with pytest.raises(TypeError, match="the list that exact.install returned"):
+        exact.uninstall(model)
+    assert exact_kinds(model)
+    exact.uninstall(swapped)
+    assert not exact_kinds(model)
+
+
 def test_an_ended_engine_reports_no_running_proposer():
     """After the stop /health says that no proposer runs, and /metrics
     renders no counters of the speculation."""

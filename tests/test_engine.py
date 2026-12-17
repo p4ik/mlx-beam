@@ -1097,6 +1097,8 @@ def test_a_start_that_timed_out_in_the_lock_wait_never_turns_ready(
     engine._thread.join(60)
     assert not engine._thread.is_alive()
     assert not engine._ready.is_set() and touched == []
+    # The ended worker loads nothing, and /health does not say it does.
+    assert persistent(engine)["loading"] is False
 
 
 def foreign_namespace(tmp_path, name, saved_at, files):

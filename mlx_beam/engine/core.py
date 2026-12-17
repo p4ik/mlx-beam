@@ -902,11 +902,17 @@ class Engine:
         except BaseException as e:  # noqa: BLE001 - the death itself is the finding
             self._error = e
             traceback.print_exc()
-            self._hand_back_kernels()
-            self._fail_everything(e)
+            self._wind_down(e)
         else:
-            self._hand_back_kernels()
-            self._fail_everything(RuntimeError("engine stopped"))
+            self._wind_down(RuntimeError("engine stopped"))
+
+    def _wind_down(self, error: BaseException) -> None:
+        """Every end of the worker: hand back the classes, fail what waits."""
+        self._hand_back_kernels()
+        if self._persist is not None:
+            # Also an end in the lock wait or during the load.
+            self._persist["loading"] = False
+        self._fail_everything(error)
 
     def _hand_back_kernels(self) -> None:
         """The caller's model gets back the classes this start swapped."""

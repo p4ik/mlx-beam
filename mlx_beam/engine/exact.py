@@ -168,6 +168,9 @@ def kernels_gap(args) -> str | None:
 
 def uninstall(swapped: list) -> None:
     """Swap back the modules one `install` swapped."""
+    # A model is a dict: iterated, it gives names and swaps nothing back.
+    if not isinstance(swapped, list):
+        raise TypeError("exact.uninstall takes the list that exact.install returned")
     for module in swapped:
         if type(module) is ExactQuantizedLinear:
             module.__class__ = nn.QuantizedLinear
