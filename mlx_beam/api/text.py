@@ -732,6 +732,17 @@ class TextAssembler:
             # text before it is the previous state's, the rest the state
             # the stop word was matched in (a block that closed, then text).
             head, tail = (before, after) if markers[:-1] else (clean, "")
+            # A block that ended before the stop word shows its end marker,
+            # as when the stream ends there.
+            led_to = None
+            if markers[:-1]:
+                kinds = [kind for _, kind, _ in self._pieces]
+                led_to = self._pieces[kinds.index("marker") + 1][2]
+            ends_block = (
+                led_to in ("normal", "frame")
+                and self._prev in ("reasoning", "label")
+                and not self._route
+            )
             # The tokens' own text in the content: not the prompt's opener
             # or a held label that goes out with it.
             spoken = ""
@@ -742,7 +753,8 @@ class TextAssembler:
                 # before the stop word; only the label is dropped.
                 delta.reasoning = self._after_label(head) or ""
             elif self._prev != "tool":
-                # The prompt's opener goes out only with text of the block.
+                # The prompt's opener goes out with text of the block or
+                # its end, not with a stop word alone.
                 lead = self._take_lead() if head else ""
                 delta.content = self._flush_label() + lead + head
                 spoken = head
@@ -750,7 +762,7 @@ class TextAssembler:
                 # The call's last text before the stop word: it belongs to
                 # the cut-off block, which goes back as text unrepaired.
                 self._tool_text += head
-            if tail:
+            if tail or ends_block:
                 if self._prev == "tool":
                     self._pending_tools.append(
                         (self._tool_text, True, self._tool_opener)
