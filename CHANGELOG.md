@@ -639,6 +639,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the block showed the opener alone. The opener now goes out with the
   block's first text or its end marker, and not at all when a stop string
   ends the answer before either.
+- With `--reasoning-field none` and on `/v1/completions`, a block's end
+  marker (`</think>`, Harmony's `<|end|>`, Muse's `<|eom|>`) that came in
+  one token with a stop string the text finds was missing from the text:
+  `<think>w10 </think>` came out as `<think>w10 `. The end marker now
+  stays, as when the stream ends behind it.
 - With `--reasoning-field none`, a gpt-oss (Harmony) or Muse label that
   named a tool and came in several tokens went to the content piece by
   piece, although the call was parsed: the content held the channel opener
