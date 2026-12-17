@@ -244,7 +244,7 @@ REFUSED = {"deepseek_v41": (deepseek_v41, DEEPSEEK_V41), "llama4": (llama4, LLAM
 # of a block picks other blocks than alone, in the model's own forward too.
 PADDED = [name for name in TEXT if name != "minimax_m3_vl"]
 # mlx-lm runs muse_spark's attention through Metal kernels, no other path.
-METAL = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal kernels only")
+METAL = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels only")
 
 
 def cases(names):

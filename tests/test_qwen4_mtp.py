@@ -1054,6 +1054,15 @@ def text_args(**changed):
     return TextArgs.from_dict({**TEXT, **changed})
 
 
+# The CPU's GatherMM takes float32 only.
+BF16 = pytest.param(
+    mx.bfloat16,
+    marks=pytest.mark.skipif(
+        mx.default_device() == mx.cpu, reason="the CPU's GatherMM takes float32 only"
+    ),
+)
+
+
 def same_kernels(keep: int, dtype) -> bool:
     """Whether a block and a shorter forward round alike: bf16 everywhere,
     float32 from two tokens on (one token takes the GEMV path)."""
@@ -1061,7 +1070,7 @@ def same_kernels(keep: int, dtype) -> bool:
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
@@ -1122,8 +1131,8 @@ def ple_run(layer, rows, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("dtype", [BF16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_n_gram_layer_rolls_back_all_four_slots_on_metal(dtype, keep):
     """The layer with the n-gram embedding keeps four slots: the deltanet's
@@ -1156,8 +1165,8 @@ def stash_rows(stash: dict, rows: list[int]) -> dict:
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("dtype", [BF16, mx.float32])
 def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
     """Four rows of one verify keep 1, 3, 4 and 2 tokens: every row holds,
     bit for bit, what the rollback of a batch of only the rows with its
@@ -1198,8 +1207,8 @@ def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
+@pytest.mark.parametrize("dtype", [BF16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_attention_pair_trims_past_the_indexer_budget_on_metal(dtype, keep):
     """An attention layer's two caches after a 16-token history (twice the

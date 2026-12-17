@@ -2417,15 +2417,15 @@ def gdn_layer(family: str, head_dim: int, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, keep):
     """A four-token verify rolled back to `keep` tokens against a forward of
-    just those tokens from the same state. Bit for bit where both run the
-    same kernels (bf16 everywhere; float32 from two tokens on, where the
+    just those tokens from the same state. Bit for bit on the GPU where both
+    run the same kernels (bf16 everywhere; float32 from two tokens on, where the
     projections take the GEMM path on both sides); at one token in float32
     the projections come from GEMV and differ by ~1e-8, which the rollback
     cannot undo - measured 2026-09-24, the contract in speculative.py."""
@@ -2443,7 +2443,7 @@ def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, ke
     for got, want in zip(spec.cache, plain.cache, strict=True):
         g, w = got.astype(mx.float32), want.astype(mx.float32)
         assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
-        if keep > 1 or dtype == mx.bfloat16:
+        if mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16):
             assert mx.array_equal(got, want)
 
 
@@ -2540,7 +2540,7 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])

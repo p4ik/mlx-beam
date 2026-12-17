@@ -138,7 +138,7 @@ WRAPPERS = {
 NESTED = ("granite4_vision",)
 DIRECT = ("qwen4_exp",)
 # mlx-lm runs muse_spark's attention through Metal kernels, no other path.
-METAL = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal kernels only")
+METAL = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels only")
 # gemma4's head and its forward round alike on the GPU and Linux's CPU only.
 GEMMA4_ROUNDS_APART = mx.default_device() == mx.cpu and sys.platform == "darwin"
 GEMMA4_ROUNDING = pytest.mark.skipif(
