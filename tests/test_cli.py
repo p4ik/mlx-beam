@@ -1272,6 +1272,43 @@ def test_the_group_bits_of_an_acl_for_the_owner_alone_start_on_linux(
         assert "mode 0770 lets others in" in str(got)
 
 
+@pytest.mark.parametrize("mode", [0o770, 0o750, 0o710])
+def test_group_bits_without_an_acl_stop_the_start_on_linux(tmp_path, monkeypatch, mode):
+    """Without an ACL the group bits are the group's own."""
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    os.chmod(cache, mode)
+    linux_xattrs(monkeypatch, {})
+    assert f"mode {mode:04o} lets others in" in str(started(cache))
+
+
+def test_group_bits_stop_the_start_on_the_host(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    os.chmod(cache, 0o750)
+    assert "mode 0750 lets others in" in str(started(cache))
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="a POSIX access ACL is Linux's"
+)
+@pytest.mark.parametrize(
+    "tag, refused", [(USER, False), (GROUP, True)], ids=["the-owner", "the-group"]
+)
+def test_an_access_acl_for_the_owner_alone_starts_on_linux(tmp_path, tag, refused):
+    """On the host's own file system: the kernel shows the ACL's mask as the
+    group bits, and an entry for the owner alone lets no one else in."""
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    named = (tag, 7, os.getuid() if tag == USER else os.getgid())
+    os.setxattr(cache, "system.posix_acl_access", default_acl(named))
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o770
+    got = started(cache)
+    assert (got != cache) is refused
+    if refused:
+        assert "mode 0770 lets others in" in str(got)
+
+
 @pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="a POSIX default ACL is Linux's"
 )
