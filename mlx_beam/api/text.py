@@ -736,19 +736,22 @@ class TextAssembler:
             # as when the stream ends there.
             led_to = None
             first = None
+            reach = 0
             if markers[:-1]:
                 kinds = [kind for _, kind, _ in self._pieces]
                 at = kinds.index("marker")
                 first, led_to = self._pieces[at][0], self._pieces[at + 1][2]
-                # A stop word that begins in that marker cuts it, and the
-                # text after it.
                 rest = "".join(text for text, _, _ in self._pieces[at + 1 :])
-                if any(
-                    len(rest) < len(w) and (first + rest).endswith(w)
-                    for w in self._stop_words
-                ):
-                    first = led_to = None
-                    tail = ""
+                written = first + rest
+                # The longest stop word that begins in that marker.
+                reach = max(
+                    (
+                        len(w)
+                        for w in self._stop_words
+                        if len(rest) < len(w) <= len(written) and written.endswith(w)
+                    ),
+                    default=0,
+                )
             # An end marker after a call closes the opener the content shows,
             # as on the path without a stop.
             stray_end = (
@@ -764,6 +767,16 @@ class TextAssembler:
             ) or stray_end
             # A call whose end marker came before the stop word ended.
             call_ended = self._prev == "tool" and led_to is not None
+            # A stop word that begins in the marker cuts it: what of it comes
+            # before the word is text where the marker would be, as for a
+            # marker with a stand-in.
+            cut_text = ""
+            if reach:
+                if ends_block:
+                    cut_text = first[: len(written) - reach]
+                head += cut_text
+                tail = ""
+                stray_end = ends_block = call_ended = False
             # The tokens' own text in the content: not the prompt's opener
             # or a held label that goes out with it.
             spoken = ""
@@ -799,7 +812,7 @@ class TextAssembler:
             if unit.parts is None:
                 # The tokens held for the stop word are booked with it; this
                 # one is shown if its own text came out before the word.
-                own = bool(spoken) and len(clean) > held_text
+                own = bool(spoken) and (len(clean) > held_text or bool(cut_text))
                 # A block end it completed went to the content.
                 own = (own or ends_block) and event.finish_reason != "stop"
                 self._book(event, segment, bool(spoken), own=own)
