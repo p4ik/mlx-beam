@@ -735,14 +735,35 @@ class TextAssembler:
             # A block that ended before the stop word shows its end marker,
             # as when the stream ends there.
             led_to = None
+            first = None
             if markers[:-1]:
                 kinds = [kind for _, kind, _ in self._pieces]
-                led_to = self._pieces[kinds.index("marker") + 1][2]
+                at = kinds.index("marker")
+                first, led_to = self._pieces[at][0], self._pieces[at + 1][2]
+                # A stop word that begins in that marker cuts it, and the
+                # text after it.
+                rest = "".join(text for text, _, _ in self._pieces[at + 1 :])
+                if any(
+                    len(rest) < len(w) and (first + rest).endswith(w)
+                    for w in self._stop_words
+                ):
+                    first = led_to = None
+                    tail = ""
+            # An end marker after a call closes the opener the content shows,
+            # as on the path without a stop.
+            stray_end = (
+                first == self._think_end
+                and self._prev == "normal"
+                and self._opener_shown
+                and self._stray_end
+            )
             ends_block = (
                 led_to in ("normal", "frame")
                 and self._prev in ("reasoning", "label")
                 and not self._route
-            )
+            ) or stray_end
+            # A call whose end marker came before the stop word ended.
+            call_ended = self._prev == "tool" and led_to is not None
             # The tokens' own text in the content: not the prompt's opener
             # or a held label that goes out with it.
             spoken = ""
@@ -762,12 +783,14 @@ class TextAssembler:
                 # The call's last text before the stop word: it belongs to
                 # the cut-off block, which goes back as text unrepaired.
                 self._tool_text += head
-            if tail or ends_block:
+            if tail or ends_block or call_ended:
                 if self._prev == "tool":
                     self._pending_tools.append(
                         (self._tool_text, True, self._tool_opener)
                     )
                     self._tool_text = ""
+                elif stray_end:
+                    tail = self._think_end + tail
                 elif self._prev in ("reasoning", "label") and not self._route:
                     tail = self._take_lead() + self._think_end + tail
                 delta.content += tail
