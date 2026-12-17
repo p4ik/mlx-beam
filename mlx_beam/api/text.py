@@ -743,12 +743,12 @@ class TextAssembler:
                 first, led_to = self._pieces[at][0], self._pieces[at + 1][2]
                 rest = "".join(text for text, _, _ in self._pieces[at + 1 :])
                 written = first + rest
-                # The longest stop word that begins in that marker.
+                # The longest stop word that begins in that marker or before it.
                 reach = max(
                     (
                         len(w)
                         for w in self._stop_words
-                        if len(rest) < len(w) <= len(written) and written.endswith(w)
+                        if len(rest) < len(w) and (before + written).endswith(w)
                     ),
                     default=0,
                 )
@@ -773,7 +773,7 @@ class TextAssembler:
             cut_text = ""
             if reach:
                 if ends_block:
-                    cut_text = first[: len(written) - reach]
+                    cut_text = first[: max(0, len(written) - reach)]
                 head += cut_text
                 tail = ""
                 stray_end = ends_block = call_ended = False
@@ -793,9 +793,10 @@ class TextAssembler:
                 delta.content = self._flush_label() + lead + head
                 spoken = head
             else:
-                # The call's last text before the stop word: it belongs to
-                # the cut-off block, which goes back as text unrepaired.
+                # The call's last text before the stop word: it goes back
+                # with the call, closed or cut off.
                 self._tool_text += head
+            released = len(head) + len(tail)
             if tail or ends_block or call_ended:
                 if self._prev == "tool":
                     self._pending_tools.append(
@@ -812,7 +813,7 @@ class TextAssembler:
             if unit.parts is None:
                 # The tokens held for the stop word are booked with it; this
                 # one is shown if its own text came out before the word.
-                own = bool(spoken) and (len(clean) > held_text or bool(cut_text))
+                own = bool(spoken) and released > held_text
                 # A block end it completed went to the content.
                 own = (own or ends_block) and event.finish_reason != "stop"
                 self._book(event, segment, bool(spoken), own=own)

@@ -643,6 +643,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   one token with a stop string the text finds was missing from the text:
   `<think>plan</think>` came out as `<think>plan`. The end marker now
   stays, as when the stream ends behind it.
+- A stop string that began in a block's end marker let its own text
+  behind the marker out: on `</think>abX`, the stop string `k>abX` left
+  `ab` in the answer. The text now ends where the stop string begins.
 - A tool call whose end marker came in one token with a stop string the
   text finds counted as cut off: it got no repair, and a call the parser
   refused went back as text without its end marker. It now counts as
