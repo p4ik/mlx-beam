@@ -148,7 +148,6 @@ GEMMA4_ROUNDING = pytest.mark.skipif(
 
 
 def cases(names, **marks):
-    marks = {"muse_spark": METAL, **marks}
     return [pytest.param(n, marks=marks[n]) if n in marks else n for n in names]
 
 
@@ -189,7 +188,9 @@ def test_a_wrapper_s_parts_are_found(name):
     assert image_capabilities(model)["input_embeddings"]
 
 
-@pytest.mark.parametrize("name", cases(WRAPPERS, gemma4=GEMMA4_ROUNDING))
+@pytest.mark.parametrize(
+    "name", cases(WRAPPERS, muse_spark=METAL, gemma4=GEMMA4_ROUNDING)
+)
 def test_a_wrapper_s_trunk_gives_its_logits(name):
     check_head(wrapped(name), [3, 7, 11, 13])
 
@@ -254,9 +255,10 @@ def test_the_gemma4_wrapper_hands_the_block_ids_to_its_text_model():
     ids = mx.array([[3, 7, 11, 13, 17, 19, 5, 9]])
     blocks = mx.array([[-1, -1, 2, 2, 2, 2, -1, -1]], dtype=mx.int32)
     with_blocks = model(ids, block_ids=blocks)
+    trunk_s = head(inner(ids, block_ids=blocks))
     # Gap 2.4e-7 on the Mac's CPU, 2.4 without the ids (2026-12-17, M5 Ultra).
     same = partial(mx.allclose, atol=1e-5) if GEMMA4_ROUNDS_APART else mx.array_equal
-    assert same(with_blocks, head(inner(ids, block_ids=blocks)))
+    assert with_blocks.shape == trunk_s.shape and same(with_blocks, trunk_s)
     assert not mx.allclose(with_blocks, model(ids), atol=1e-5)
 
 
@@ -268,7 +270,7 @@ def test_the_group_size_check_reads_a_wrapper_s_head_dim():
     assert "head_dim 96" in str(exc.value)
 
 
-@pytest.mark.parametrize("name", cases(["muse_spark", "gemma3"]))
+@pytest.mark.parametrize("name", cases(["muse_spark", "gemma3"], muse_spark=METAL))
 def test_a_wrapper_prefilled_through_its_trunk_decodes_as_its_own_forward(name):
     model = wrapped(name)
     prompt = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43]

@@ -2417,7 +2417,6 @@ def gdn_layer(family: str, head_dim: int, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2428,7 +2427,8 @@ def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, ke
     run the same kernels (bf16 everywhere; float32 from two tokens on, where the
     projections take the GEMM path on both sides); at one token in float32
     the projections come from GEMV and differ by ~1e-8, which the rollback
-    cannot undo - measured 2026-09-24, the contract in speculative.py."""
+    cannot undo - measured 2026-09-24, the contract in speculative.py. Off
+    the GPU the same layers run the ops path, close but not bit for bit."""
     layer = gdn_layer(family, head_dim, dtype)
     x = mx.random.normal((1, 9, 32)).astype(dtype)
     spec, plain = ArraysCache(2), ArraysCache(2)
@@ -2540,7 +2540,6 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2550,7 +2549,7 @@ def test_rollback_on_metal_rows_with_different_keeps(family, head_dim, dtype, ma
     of two and a row that kept the whole block, in both families. Bit for
     bit against a row's own forward where both sides run the same Metal
     kernels: bf16, and float32 from two tokens on (at one the single row's
-    projections take the GEMV path)."""
+    projections take the GEMV path). Off the GPU the ops path, close only."""
     layer = gdn_layer(family, head_dim, dtype)
     keep = [1, 3, 4, 3]
     x = mx.random.normal((len(keep), 9, 32)).astype(dtype)
