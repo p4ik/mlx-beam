@@ -97,7 +97,9 @@ class ExactQuantizedSwitchLinear(QuantizedSwitchLinear):
 
 def install(model) -> list:
     """Swap the model's quantized projections for the exact subclasses.
-    Returns the modules it swapped; one swapped before is not among them."""
+    Returns the modules it swapped; one swapped before is not among them.
+    So a model carries one engine under `kernels` at a time: the engine
+    that swapped the classes takes them back when its worker ends."""
     swapped = []
     for _, module in model.named_modules():
         if type(module) is nn.QuantizedLinear:

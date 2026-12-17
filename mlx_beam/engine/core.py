@@ -375,7 +375,9 @@ class Engine:
         """Start the worker and wait for its warm-up: a short prompt through
         the prefill and one decode step with the configured KV layout. A
         policy the model cannot carry fails here, not on the first client
-        request. A second call while the first warm-up runs waits for it."""
+        request. A second call while the first warm-up runs waits for it.
+        Past `timeout` it raises EngineDead, and the worker ends at the end
+        of its warm-up."""
         with self._lock:
             if self._thread is None:
                 # Lazy arrays carry the loading thread's stream, which the
