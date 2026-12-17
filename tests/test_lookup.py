@@ -322,8 +322,8 @@ def soft_period(context, logits):
 
 
 def watched(lookup):
-    """Each draft the proposer makes, as [context with y, draft, verified,
-    held]: the cycle fills in how much of it ran and what it kept."""
+    """Each draft the proposer makes, as [uid, context with y, draft,
+    verified, held]: the cycle fills in how much of it ran and what it kept."""
     cycles = []
     propose, cut, commit = lookup.propose, lookup.cut, lookup.commit
 
