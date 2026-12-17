@@ -1358,7 +1358,8 @@ def test_gemma4_family_pools_and_projects_per_image():
             "position_embedding_size": 64,
             "layer_types": ["full_attention"],
         },
-        "text_config": {"hidden_size": 32},
+        # A text width apart from the tower's tells which one a part reads.
+        "text_config": {"hidden_size": 48},
     }
     mx.random.seed(2)
     t = gemma4.Tower(config, None, dtype=mx.float32)
@@ -1367,7 +1368,7 @@ def test_gemma4_family_pools_and_projects_per_image():
     big = mx.array(np.random.RandomState(0).randn(3, 96, 96).astype(np.float32))
     small = mx.array(np.random.RandomState(1).randn(3, 48, 96).astype(np.float32))
     encoded = t.encode([big, small], None)
-    assert [e.features.shape for e in encoded] == [(4, 32), (2, 32)]
+    assert [e.features.shape for e in encoded] == [(4, 48), (2, 48)]
     # The E-series holds the same contract: divided by sqrt(hidden), the
     # factor taken from the config, not from the tower under test.
     assert mx.allclose(
@@ -1383,7 +1384,7 @@ def test_gemma4_family_pools_and_projects_per_image():
     assert [p.shape for p in images] == [(36, 768), (36, 768)]
     assert positions[1].shape == (36, 2) and positions[1][-1].tolist() == [-1, -1]
     from_processor = t.encode(images, positions)
-    assert [e.features.shape for e in from_processor] == [(4, 32), (2, 32)]
+    assert [e.features.shape for e in from_processor] == [(4, 48), (2, 48)]
     assert mx.allclose(from_processor[0].features, encoded[0].features, atol=1e-4)
     assert mx.allclose(from_processor[1].features, encoded[1].features, atol=1e-4)
 
