@@ -743,6 +743,28 @@ class MarkedScriptTokenizer(ScriptTokenizer):
         return {self._ids[p]: p for p in self._pieces if p in HARMONY_SPECIALS}
 
 
+@pytest.mark.parametrize("route", [False, True], ids=["inline", "routed"])
+@pytest.mark.parametrize(
+    "stop", [["<|end|>X", "X"], ["d|>X", "X"], ["X"]], ids=["whole", "inside", "after"]
+)
+def test_a_stop_string_in_an_end_marker_cuts_it_as_with_a_stand_in(stop, route):
+    """A stop string that begins in the block's end marker: the text before
+    it is the same whether the marker came as text in the token of the stop
+    or as a control token with a stand-in."""
+    head = ["<|start|>", "assistant", "<|channel|>", "analysis", "<|message|>"]
+    out = []
+    for cls, model in (
+        (ScriptTokenizer, ["plan ", "<|end|>X"]),
+        (MarkedScriptTokenizer, ["plan ", "<|end|>", "X"]),
+    ):
+        tok = cls(HARMONY, [*head, *model, "<|end|>"])
+        content, reasoning, _, asm = run(
+            tok, model, prompt=tok.ids(head), route_thinking=route, stop_words=stop
+        )
+        out.append((content, reasoning, asm.stopped_word))
+    assert out[0] == out[1]
+
+
 @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
 @pytest.mark.parametrize("cls", [ScriptTokenizer, MarkedScriptTokenizer])
 # "jsonq" holds the label's last part as the possible start of the stop.

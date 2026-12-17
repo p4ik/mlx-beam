@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 
+from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
 from mlx_beam.api import chat, completions, messages, responses
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, initial_state
@@ -976,31 +977,43 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
 
 
 @pytest.mark.parametrize(
-    "prompt, ids, stops, content",
+    "prompt, ids, stops, content, shown",
     [
-        ([6, 1, 7, THINK_START], [10, 30], ["</think>X", "X"], "<think>w10 "),
-        ([6, 1, 7, THINK_START], [30], ["</think>X", "X"], ""),
-        ([6, 1, 7, THINK_START], [10, 31], ["k>abX", "X"], "<think>w10 "),
+        ([6, 1, 7, THINK_START], [10, 30], ["</think>X", "X"], "<think>w10 ", False),
+        ([6, 1, 7, THINK_START], [30], ["</think>X", "X"], "", False),
+        ([6, 1, 7, THINK_START], [10, 31], ["k>abX", "X"], "<think>w10 </thin", True),
+        ([6, 1, 7, THINK_START], [10, 30], ["k>X", "X"], "<think>w10 </thin", True),
         (
             [6, 1, 7, THINK_START],
             [32, 33, 20, TOOL_END, 30],
             ["</think>X", "X"],
             "<think><toolx",
+            False,
         ),
-        ([6, 1, 7], [TOOL_START, 34, 35], ["</tool_call>X", "X"], "<tool_call>bad "),
+        (
+            [6, 1, 7],
+            [TOOL_START, 34, 35],
+            ["</tool_call>X", "X"],
+            "<tool_call>bad ",
+            False,
+        ),
     ],
     ids=[
         "after-text",
         "right-away",
         "inside-the-marker",
+        "inside-the-marker-right-before-it",
         "after-a-call",
         "a-call-s-end",
     ],
 )
-def test_a_stop_string_that_holds_an_end_marker_cuts_it(prompt, ids, stops, content):
+def test_a_stop_string_that_holds_an_end_marker_cuts_it(
+    prompt, ids, stops, content, shown
+):
     """Reasoning not routed apart: a stop string that begins in an end
-    marker ends the text before it - the marker, and what follows, is
-    part of the stop string. A call cut there is not closed."""
+    marker ends the text before it - the part of the marker before the
+    stop string is text, the rest belongs to it. A call cut there is not
+    closed."""
     tok = PickyTokenizer()
     words = ["</think>X", "</think>abX", "<tool", "x<tool_call>", "bad "]
     for t, word in enumerate([*words, "</tool_call>X"], start=30):
@@ -1016,7 +1029,7 @@ def test_a_stop_string_that_holds_an_end_marker_cuts_it(prompt, ids, stops, cont
     deltas = [asm.feed(e) for e in evs]
     assert "".join(d.content for d in deltas) == content
     assert asm.stopped_word == stops[0]
-    assert asm.pending_events[-1] == (evs[-1], False)
+    assert asm.pending_events[-1] == (evs[-1], shown)
 
 
 @pytest.mark.parametrize(
@@ -1090,6 +1103,18 @@ def test_a_call_that_ends_before_a_stop_in_one_token_is_closed():
     deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (TOOL_START, 10, 30)]
     assert "".join(d.content for d in deltas) == "<tool_call>bad </tool_call>"
     assert deltas[-1].finish_reason == "stop"
+    # Closed, it gets the repair: a trailing comma is mended.
+    tok = StubTokenizer()
+    tok.tool_parser = staticmethod(json_tools.parse_tool_call)
+    tok.tool_parser_type = "json_tools"
+    tok._words[10] = '{"name": "weather", "arguments": {"city": "Oslo",}}'
+    tok._words[30] = "</tool_call>X"
+    tools = [{"type": "function", "function": {"name": "weather"}}]
+    asm = TextAssembler(tok, prompt_tokens=[], stop_words=["X"], tools=tools)
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (TOOL_START, 10, 30)]
+    (call,) = [c for d in deltas for c in d.tool_calls]
+    assert json.loads(call["function"]["arguments"]) == {"city": "Oslo"}
+    assert call["repair_actions"] == ["json repaired"]
 
 
 @pytest.mark.parametrize("tools", [None, [{"type": "function"}]], ids=["", "tools"])
