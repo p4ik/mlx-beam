@@ -24,9 +24,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   and none of the ACL entries it would inherit; it is made under a name of
   its own and takes its name only when it is still private and empty, so
   one that others opened or wrote into is never used; it never takes the
-  place of one another process made meanwhile. On a file system that cannot
-  rename a folder without replacing the target (such as FAT and exFAT),
-  make the directory with mode 0700 by hand. Its caches are capped
+  place of one another process made meanwhile. On a file system without
+  ACLs and without a rename that keeps the target (such as FAT and exFAT)
+  it is made under its name with mode 0700. Its caches are capped
   by `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
   save, whole caches of other configurations go while they exceed the cap,
   the least recently saved first, never one another process holds. A model

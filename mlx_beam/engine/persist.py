@@ -36,7 +36,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
 from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
-from mlx_beam.engine.private_dir import make_private_dir
+from mlx_beam.engine.private_dir import NotPrivate, make_private_dir, why_open
 
 # Raised when a reader of the format before would misread a file (2: a
 # layer can be a CacheList).
@@ -515,11 +515,12 @@ def namespace_dir(dir: str, ns: str) -> str:
     if not os.path.isdir(dir):
         try:
             make_private_dir(Path(dir))
-        except OSError:
-            # Another process made it first; a folder that is there is not
-            # checked in operation.
-            if not os.path.isdir(dir):
-                raise
+        except FileExistsError:
+            # Another process made it meanwhile: held to what the start
+            # requires. A folder that was there is not checked in operation.
+            reason = why_open(Path(dir))
+            if reason:
+                raise NotPrivate(f"{dir}: {reason}") from None
     ns_dir = os.path.join(dir, ns)
     try:
         os.mkdir(ns_dir, 0o700)

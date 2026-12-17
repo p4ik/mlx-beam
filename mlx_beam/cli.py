@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 import platform
 import stat
 import sys
@@ -616,24 +615,9 @@ def prepare_prompt_cache_dir(path: str) -> Path:
             raise StartupError(f"--prompt-cache-dir {path}: {e}") from e
     if not directory.is_dir():
         raise StartupError(f"--prompt-cache-dir {path}: not a directory")
-    st = directory.stat()
-    if st.st_uid != os.getuid():
-        raise StartupError(
-            f"--prompt-cache-dir {path}: owned by uid {st.st_uid}, the server runs "
-            f"as uid {os.getuid()}"
-        )
-    mode = stat.S_IMODE(st.st_mode)
-    if mode & 0o077:
-        raise StartupError(
-            f"--prompt-cache-dir {path}: mode {mode:04o} lets others in; make it 0700"
-        )
-    grants = private_dir.acl_grants(directory)
-    if grants:
-        raise StartupError(
-            f"--prompt-cache-dir {path}: its ACL holds {grants} entries for others "
-            f"than its owner, which can let them in; remove the ACL with "
-            f"{private_dir.acl_removal(directory)}"
-        )
+    reason = private_dir.why_open(directory)
+    if reason:
+        raise StartupError(f"--prompt-cache-dir {path}: {reason}")
     foreign = persist.foreign_entries(path)
     if len(foreign) == 1:
         # lstat: a link is never followed to find out what it points to.

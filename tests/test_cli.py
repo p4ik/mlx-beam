@@ -1362,8 +1362,10 @@ def test_a_cache_folder_another_process_made_in_operation_is_used(
     cache, drop_acl = tmp_path / "cache", private_dir.drop_acl
 
     def raced(path):
-        drop_acl(path)
-        (cache / ("b" * 64)).mkdir(0o700, parents=True)
+        carries = drop_acl(path)
+        cache.mkdir(0o700)
+        (cache / ("b" * 64)).mkdir(0o700)
+        return carries
 
     monkeypatch.setattr(private_dir, "drop_acl", raced)
     assert persist.namespace_dir(str(cache), "a" * 64) == str(cache / ("a" * 64))

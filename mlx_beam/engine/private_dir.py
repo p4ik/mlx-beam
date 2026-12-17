@@ -21,9 +21,11 @@ ID_TYPE_UID = 0
 POSIX_ACL_ACCESS = "system.posix_acl_access"
 POSIX_ACL_DEFAULT = "system.posix_acl_default"
 POSIX_ACL_XATTR_VERSION = 2
-ACL_USER_OBJ, ACL_USER, ACL_MASK = 0x01, 0x02, 0x10
+ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK = 1, 2, 4, 8, 0x10
 # A file system without ACLs has none to read or remove.
 NO_ACL_SUPPORT = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
+# A file system without a rename that keeps a target, such as FAT and exFAT.
+NO_EXCLUSIVE_RENAME = frozenset({*NO_ACL_SUPPORT, errno.EINVAL, errno.ENOSYS})
 # <sys/stdio.h> on macOS, <linux/fs.h> and <fcntl.h> on Linux.
 RENAME_EXCL, RENAME_NOREPLACE, AT_FDCWD = 0x4, 0x1, -100
 
@@ -96,15 +98,20 @@ def _extended_acl_grants(path: Path, owner: int) -> int:
 
 def posix_acl_grants(raw: bytes, owner: int) -> int:
     """Entries of a POSIX ACL in its xattr form that give a permission to
-    someone other than `owner`; the mask and the owner's entries give none."""
+    someone other than `owner`; the mask and the owner's entries give none,
+    and the mask limits the named entries and the owning group."""
     if len(raw) < 4 or (len(raw) - 4) % 8:
         raise ValueError(f"a POSIX ACL of {len(raw)} bytes is not whole")
     (version,) = struct.unpack_from("<I", raw)
     if version != POSIX_ACL_XATTR_VERSION:
         raise ValueError(f"a POSIX ACL of version {version} is not one this reads")
+    entries = [struct.unpack_from("<HHI", raw, o) for o in range(4, len(raw), 8)]
+    # Without a mask entry the entries apply as they are.
+    mask = next((perm for tag, perm, _ in entries if tag == ACL_MASK), 0o7)
     grants = 0
-    for offset in range(4, len(raw), 8):
-        tag, perm, uid = struct.unpack_from("<HHI", raw, offset)
+    for tag, perm, uid in entries:
+        if tag in (ACL_USER, ACL_GROUP_OBJ, ACL_GROUP):
+            perm &= mask
         if not perm or tag in (ACL_USER_OBJ, ACL_MASK):
             continue
         grants += not (tag == ACL_USER and uid == owner)
@@ -141,8 +148,9 @@ def acl_removal(path: Path) -> str:
     return f"setfacl -k {path}"
 
 
-def drop_acl(path: Path) -> None:
-    """Remove the ACL entries the folder inherited from its parent."""
+def drop_acl(path: Path) -> bool:
+    """Remove the ACL entries the folder inherited from its parent. False
+    on a file system without ACLs."""
     if sys.platform == "darwin":
         libc = _libc()
         empty = libc.acl_init(0)
@@ -152,16 +160,39 @@ def drop_acl(path: Path) -> None:
             if libc.acl_set_file(os.fsencode(path), ACL_TYPE_EXTENDED, empty) != 0:
                 if ctypes.get_errno() not in NO_ACL_SUPPORT:
                     raise _acl_error(path)
+                return False
         finally:
             libc.acl_free(empty)
-        return
+        return True
     if sys.platform.startswith("linux"):
         for name in (POSIX_ACL_DEFAULT, POSIX_ACL_ACCESS):
             try:
                 os.removexattr(path, name)
             except OSError as e:
-                if e.errno not in {errno.ENODATA, *NO_ACL_SUPPORT}:
+                if e.errno in NO_ACL_SUPPORT:
+                    return False
+                if e.errno != errno.ENODATA:
                     raise
+        return True
+    return False
+
+
+def why_open(path: Path) -> str | None:
+    """Why others than the server's account can get into the folder, or
+    None."""
+    st = path.stat()
+    if st.st_uid != os.getuid():
+        return f"owned by uid {st.st_uid}, the server runs as uid {os.getuid()}"
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        return f"mode {mode:04o} lets others in; make it 0700"
+    grants = acl_grants(path)
+    if grants:
+        return (
+            f"its ACL holds {grants} entries for others than its owner, which "
+            f"can let them in; remove the ACL with {acl_removal(path)}"
+        )
+    return None
 
 
 class NotPrivate(ValueError):
@@ -188,12 +219,14 @@ def make_private_dir(path: Path) -> None:
     """Make `path` with mode 0700 and without the ACL entries it would
     inherit. The folder is made under a name of its own and takes `path`
     only when it is private and empty: a folder another account wrote into
-    never becomes `path`, at this start or the next. FileExistsError: another
-    process made `path` meanwhile; it stays as that process made it."""
+    never becomes `path`, at this start or the next. On a file system
+    without ACLs and without a rename that keeps a target (FAT, exFAT) the
+    folder is made under its name. FileExistsError: another process made
+    `path` meanwhile; it stays as that process made it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh = Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
     try:
-        drop_acl(fresh)
+        carries_acls = drop_acl(fresh)
     except OSError as e:
         raise OSError(
             e.errno,
@@ -219,18 +252,39 @@ def make_private_dir(path: Path) -> None:
             f"ACL of {path.parent} lets others add entries; remove {fresh} and "
             "that ACL entry"
         )
+    # A umask or an inherited ACL can leave the owner without write access.
+    os.chmod(fresh, 0o700)
     try:
         rename_exclusive(fresh, path)
+        return
     except FileExistsError as e:
         raise FileExistsError(
             e.errno, f"{path} was made meanwhile{_removed(fresh)}", str(path)
         ) from e
     except OSError as e:
-        raise OSError(
-            e.errno,
-            f"{fresh}, made in {path.parent}, cannot take the name {path.name} "
-            f"({e.strerror}); make {path} with mode 0700 by hand{_removed(fresh)}",
-        ) from e
+        if carries_acls or e.errno not in NO_EXCLUSIVE_RENAME:
+            raise OSError(
+                e.errno,
+                f"{fresh}, made in {path.parent}, cannot take the name {path.name} "
+                f"({e.strerror}); make {path} with mode 0700 by hand"
+                f"{_removed(fresh)}",
+            ) from e
+    fresh.rmdir()
+    _make_in_place(path)
+
+
+def _make_in_place(path: Path) -> None:
+    """Make `path` under its own name: without ACLs only the mode lets
+    others in, and the folder has mode 0700 from the start."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError as e:
+        raise FileExistsError(e.errno, f"{path} was made meanwhile", str(path)) from e
+    os.chmod(path, 0o700)
+    reason = why_open(path)
+    if reason:
+        path.rmdir()
+        raise NotPrivate(f"{path}, made for it: {reason}")
 
 
 def _removed(fresh: Path) -> str:
