@@ -57,13 +57,11 @@ def ident(var: str) -> str:
 
 
 def scan_files(paths: list[str], patterns) -> list[tuple[str, int]]:
+    """Matches per file. OSError: a file is missing or cannot be read."""
     found = []
     for p in paths:
         n = hits(p, patterns)
-        try:
-            n += hits(Path(p).read_text(encoding="utf-8", errors="ignore"), patterns)
-        except OSError:
-            pass
+        n += hits(Path(p).read_text(encoding="utf-8", errors="ignore"), patterns)
         if n:
             found.append((p if not hits(p, patterns) else "a path", n))
     return found
@@ -143,7 +141,14 @@ def main(argv: list[str]) -> int:
         )
         found = [("commit message or identity", n)] if n else []
     else:
-        found = scan_files(argv[1:], patterns)
+        try:
+            found = scan_files(argv[1:], patterns)
+        except OSError as e:
+            # A file that was not read was not checked.
+            path = str(e.filename)
+            where = "a path" if hits(path, patterns) else path
+            print(f"content check: cannot read {where} ({e.strerror})", file=sys.stderr)
+            return 2
     if found:
         # Where, and how often - never what: the match is what must not
         # appear anywhere, logs included.

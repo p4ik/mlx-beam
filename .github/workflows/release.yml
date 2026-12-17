@@ -76,7 +76,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.2.0
         with:
           python-version: "3.12"
-      - run: uv sync --extra dev --extra vision
+      - run: uv sync
       - run: |
           # A missing secret arrives as an empty string, which the check
           # would take for a configured, empty list - refuse instead.

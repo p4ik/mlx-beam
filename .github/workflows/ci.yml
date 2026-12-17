@@ -9,7 +9,8 @@ on:
     types: [opened, synchronize, reopened]
 
 # The guard jobs run on every push so a branch is checked before a pull
-# request exists; lint, tests and build run for pull requests and main.
+# request exists; lint, tests and build run for pull requests and main, and
+# a pull request that changes the documentation alone skips them.
 
 permissions:
   contents: read
@@ -67,8 +68,34 @@ jobs:
           [ -n "$LEAK_PATTERNS" ] || unset LEAK_PATTERNS
           LEAK_PATTERNS_REQUIRED=$required python3 tools/check_content.py --range "$range"
 
-  lint:
+  changes:
+    # A skipped job passes a required check. The jobs below skip only on a
+    # result of this job: when it fails, they run.
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      lint: ${{ steps.jobs.outputs.lint }}
+      tests: ${{ steps.jobs.outputs.tests }}
+      build: ${{ steps.jobs.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: jobs
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" > "$RUNNER_TEMP/changed"
+            python3 tools/ci_jobs.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
+          else
+            python3 tools/ci_jobs.py --all >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    needs: changes
+    if: >-
+      !cancelled()
+      && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      && needs.changes.outputs.lint != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -85,7 +112,7 @@ jobs:
       - name: The core never imports the vision package
         # The contract names both packages, so both must be importable.
         run: |
-          uv sync --extra dev --extra vision
+          uv sync
           uv run lint-imports
 
   site:
@@ -106,7 +133,11 @@ jobs:
         working-directory: docs/site
 
   test-apple-silicon:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: changes
+    if: >-
+      !cancelled()
+      && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      && needs.changes.outputs.tests != 'false'
     # macos-15 runners are Apple silicon (M-series): real MLX, tiny models.
     runs-on: macos-15
     strategy:
@@ -119,15 +150,18 @@ jobs:
       - uses: astral-sh/setup-uv@v10.2.0
         with:
           python-version: ${{ matrix.python }}
-      - run: uv sync --extra dev --extra vision
+      - run: uv sync
       - run: uv run python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
       - run: uv run beam --version
       - run: uv run beam doctor --json
       - run: uv run pytest -q
-      - run: uv run pytest -q packages/mlx-beam-vision/tests
 
   test-linux:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: changes
+    if: >-
+      !cancelled()
+      && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      && needs.changes.outputs.tests != 'false'
     # No MLX here: packaging, CLI and the tests that do not need the device.
     runs-on: ubuntu-latest
     steps:
@@ -137,13 +171,16 @@ jobs:
       - uses: astral-sh/setup-uv@v10.2.0
         with:
           python-version: "3.12"
-      - run: uv sync --extra dev --extra vision
+      - run: uv sync
       - run: uv run beam --version
       - run: uv run pytest -q
-      - run: uv run pytest -q packages/mlx-beam-vision/tests
 
   build:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: changes
+    if: >-
+      !cancelled()
+      && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      && needs.changes.outputs.build != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

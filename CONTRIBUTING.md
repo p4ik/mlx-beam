@@ -15,12 +15,15 @@ short. Replies to people are written by people.
 ```bash
 git clone git@github.com:p4ik/mlx-beam.git
 cd mlx-beam
-uv sync --extra dev
+uv sync
 uv run pre-commit install
 uv run pytest
 ```
 
-MLX only runs on Apple silicon. On Linux, `uv sync --extra dev` installs the
+`uv sync` installs the tools of the `dev` dependency group and the image
+package beside the core; `uv run pytest` runs the tests of both, as CI does.
+
+MLX only runs on Apple silicon. On Linux, `uv sync` installs the
 CPU build so the tests run there too; `beam doctor` reports the device.
 
 ## Pull requests
@@ -64,7 +67,7 @@ Set them once per clone and install the hook that refuses anything else:
 ```
 git config user.name <login>
 git config user.email <id>+<login>@users.noreply.github.com
-uv sync --extra dev
+uv sync
 uv run pre-commit install --hook-type pre-commit --hook-type commit-msg
 mkdir -p ~/.config/mlx-beam && touch ~/.config/mlx-beam/denylist
 ```
