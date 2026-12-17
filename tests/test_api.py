@@ -892,8 +892,14 @@ def test_the_prompt_s_opener_comes_before_held_text_a_marker_releases(
         ([30, 31], ["<tool_call"]),
         ([30], ["<tool"]),
         ([30], ["<to"]),
+        ([30, 32], ["X"]),
     ],
-    ids=["across-the-opener", "the-whole-first-part", "inside-the-first-part"],
+    ids=[
+        "across-the-opener",
+        "the-whole-first-part",
+        "inside-the-first-part",
+        "right-after-the-opener",
+    ],
 )
 def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
     tok, prompt, ids, stops
@@ -902,7 +908,7 @@ def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
     call's opener the automaton holds ends the answer before any text of
     the block, so the opener the prompt wrote does not go out."""
     tok = tok()
-    tok._words[30], tok._words[31] = "<tool", "_call>"
+    tok._words[30], tok._words[31], tok._words[32] = "<tool", "_call>", "_call>X"
     assert not any(tok.encode(s) for s in stops)
     prompt = [6, 1, 7] + prompt
     asm = TextAssembler(
@@ -920,16 +926,23 @@ def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
 
 
 @pytest.mark.parametrize(
-    "word, content",
-    [("</think>abX", "<think></think>ab"), ("</think>X", "<think></think>")],
-    ids=["text-then-stop", "stop-right-after"],
+    "words, content",
+    [
+        (["</think>abX"], "<think></think>ab"),
+        (["</think>X"], "<think></think>"),
+        (["</thi", "nk>X"], "<think></think>"),
+    ],
+    ids=["text-then-stop", "stop-right-after", "stop-right-after-a-split-end"],
 )
-def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(word, content):
+def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(words, content):
     """Reasoning not routed apart: a token that ends the block the prompt
     opened and runs into a stop string shows the opener and the block's
-    end, as when the stream ends there."""
+    end, as when the stream ends there; the tokens that wrote the end are
+    content."""
     tok = StubTokenizer()
-    tok._words[30] = word
+    ids = list(range(30, 30 + len(words)))
+    for t, word in zip(ids, words, strict=True):
+        tok._words[t] = word
     stops = ["X"]
     assert not any(tok.encode(s) for s in stops)
     asm = TextAssembler(
@@ -938,20 +951,34 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(word, conten
         route_thinking=False,
         stop_words=stops,
     )
-    delta = asm.feed(TokenEvent(30, -0.1))
-    assert delta.content == content and delta.finish_reason == "stop"
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == content
+    assert deltas[-1].finish_reason == "stop"
+    assert asm.pending_events == [(e, True) for e in evs]
 
 
 @pytest.mark.parametrize("tools", [None, [{"type": "function"}]], ids=["", "tools"])
 @pytest.mark.parametrize(
     "first", ["eos", "stop-word"], ids=["eos-first", "stop-word-first"]
 )
-def test_an_answer_that_ends_on_its_first_token_shows_no_opener(tools, first):
+@pytest.mark.parametrize(
+    "tok, opened",
+    [
+        (StubTokenizer, [THINK_START]),
+        (ChannelStubTokenizer, [CHANNEL_OPEN]),
+        (ChannelStubTokenizer, [CHANNEL_OPEN, LABEL]),
+    ],
+    ids=["think", "channel", "channel-label"],
+)
+def test_an_answer_that_ends_on_its_first_token_shows_no_opener(
+    tools, first, tok, opened
+):
     """Reasoning not routed apart: an answer that ends on its first token
     shows nothing of the block the prompt opened, whether the end is the
     EOS token or a stop string the text finds."""
-    tok = StubTokenizer()
-    prompt = [6, 1, 7, THINK_START]
+    tok = tok()
+    prompt = [6, 1, 7, *opened]
     stops = ["w11"] if first == "stop-word" else None
     asm = TextAssembler(
         tok, prompt_tokens=prompt, tools=tools, route_thinking=False, stop_words=stops
