@@ -577,11 +577,13 @@ def test_speculative_rows_commit_the_resident_tokens(checkpoints, verify):
             exact_verify=verify,
             streamed=parts,
         ) as engine:
+            # The warm-up runs a cycle of its own.
+            warm = engine.speculator.describe()["cycles"]
             out.append(
                 collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
             )
             spec = engine.speculator.describe()
-            assert spec["cycles"] > 0
+            assert spec["cycles"] > warm
             assert spec["mode"] == {"positions": "positions", "off": "block"}[verify]
     with Engine(resident) as engine:
         plain = collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
@@ -768,6 +770,10 @@ def test_the_format_weights_and_table_come_from_one_download(
         ["mtp/weights.safetensors"],
     ]
     assert ended.type is Past
+    # The check of the format reads its config alone; the weights come once.
+    calls = [patterns for each in asked.values() for patterns in each]
+    assert ["config.json"] in calls
+    assert calls.count(utils.DEFAULT_ALLOW_PATTERNS) == 1, asked
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
