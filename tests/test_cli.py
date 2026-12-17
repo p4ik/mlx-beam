@@ -1102,6 +1102,28 @@ def test_a_file_system_with_acls_and_no_exclusive_rename_says_to_make_it_by_hand
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_file_system_that_gives_new_folders_an_open_mode_says_so(
+    tmp_path, monkeypatch
+):
+    """As FAT or exFAT mounted with an open mask: no ACLs, and a new folder
+    gets a mode that lets others in. The start names the file system, not an
+    ACL, and leaves nothing in the parent."""
+    from mlx_beam.engine import private_dir
+
+    no_acl_support(monkeypatch)
+    drop_acl = private_dir.drop_acl
+
+    def open_mode(path):
+        os.chmod(path, 0o755)
+        return drop_acl(path)
+
+    monkeypatch.setattr(private_dir, "drop_acl", open_mode)
+    got = str(started(tmp_path / "cache"))
+    assert "file system without ACLs" in got and "mode 0755" in got
+    assert "ACL of" not in got
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_a_new_cache_folder_gets_mode_0700_under_a_tight_umask(tmp_path):
     """A umask that takes the owner's write bit does not leave the cache a
     folder it cannot write into."""
@@ -1153,6 +1175,15 @@ def test_the_mask_of_a_default_acl_limits_its_entries(mask):
         (OTHER, 0, NO_ID),
     )
     assert posix_acl_grants(acl, os.getuid()) == (3 if mask else 0)
+
+
+def test_a_default_acl_without_a_mask_gives_the_owning_group_its_entry():
+    """A minimal ACL has no mask: the owning group gets what its entry
+    holds."""
+    from mlx_beam.engine.private_dir import posix_acl_grants
+
+    acl = posix_acl((USER_OBJ, 7, NO_ID), (GROUP_OBJ, 5, NO_ID), (OTHER, 0, NO_ID))
+    assert posix_acl_grants(acl, os.getuid()) == 1
 
 
 def linux_xattrs(monkeypatch, xattrs: dict):
@@ -1284,6 +1315,34 @@ def test_an_acl_entry_for_a_group_with_the_owner_s_number_stops_the_start(
     assert isinstance(got, StartupError) and "ACL" in str(got)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the ACL is macOS's")
+def test_an_acl_entry_whose_guid_maps_to_no_account_stops_the_start(
+    tmp_path, monkeypatch
+):
+    """A GUID that maps to no account is someone else."""
+    import errno
+
+    from mlx_beam.cli import StartupError
+    from mlx_beam.engine import private_dir
+
+    libc = private_dir._libc()
+
+    class NoAccount:
+        def __getattr__(self, name):
+            return getattr(libc, name)
+
+        @staticmethod
+        def mbr_uuid_to_id(guid, found, kind):
+            return errno.ENOENT
+
+    monkeypatch.setattr(private_dir, "_libc", NoAccount)
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    subprocess.run(["chmod", "+a", "user:root allow list", str(cache)], check=True)
+    got = started(cache)
+    assert isinstance(got, StartupError) and "ACL" in str(got)
+
+
 @pytest.mark.parametrize("left", [False, True], ids=["removed", "left"])
 def test_a_new_cache_folder_that_cannot_take_its_name_says_what_to_do(
     tmp_path, monkeypatch, left
@@ -1373,11 +1432,13 @@ def test_a_cache_folder_another_process_made_in_operation_is_used(
     assert [f.name for f in tmp_path.iterdir()] == ["cache"]
 
 
-def test_a_cache_folder_another_process_made_open_in_operation_is_refused(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("way", ["start", "operation"])
+def test_a_cache_folder_another_process_made_open_meanwhile_is_refused(
+    tmp_path, monkeypatch, way
 ):
-    """The folder another process made while a save made it again is held
-    to what the start requires: one that lets others in is not used."""
+    """The folder another process made while this one made it is held to
+    what the start requires: one that lets others in is not used."""
+    from mlx_beam.cli import StartupError
     from mlx_beam.engine import persist, private_dir
 
     cache, drop_acl = tmp_path / "cache", private_dir.drop_acl
@@ -1389,8 +1450,13 @@ def test_a_cache_folder_another_process_made_open_in_operation_is_refused(
         return carries
 
     monkeypatch.setattr(private_dir, "drop_acl", raced)
-    with pytest.raises(private_dir.NotPrivate, match="mode 0755 lets others in"):
-        persist.namespace_dir(str(cache), "a" * 64)
+    if way == "start":
+        got = started(cache)
+        assert isinstance(got, StartupError)
+        assert "mode 0755 lets others in" in str(got)
+    else:
+        with pytest.raises(private_dir.NotPrivate, match="mode 0755 lets others in"):
+            persist.namespace_dir(str(cache), "a" * 64)
     assert list(cache.iterdir()) == []
 
 
