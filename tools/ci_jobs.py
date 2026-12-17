@@ -14,8 +14,9 @@ TEMPLATE = ".github/PULL_REQUEST_TEMPLATE.md"
 # lint compares VENDORED.md with the vendored parts and the configuration
 # page with the serve parser.
 LINT_READS = {"VENDORED.md", "docs/site/src/pages/configuration.md"}
-# The sdist holds both; the README is the package's description.
-BUILD_READS = {"README.md", "CHANGELOG.md"}
+# The sdist holds them, VENDORED.md is a license file, and the README is the
+# package's description.
+BUILD_READS = {"README.md", "CHANGELOG.md", "VENDORED.md"}
 
 
 def is_documentation(path: str) -> bool:

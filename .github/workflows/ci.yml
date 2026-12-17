@@ -84,7 +84,8 @@ jobs:
       - id: jobs
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" > "$RUNNER_TEMP/changed"
+            # A moved file counts where it was, too.
+            git diff --name-only --no-renames "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" > "$RUNNER_TEMP/changed"
             python3 tools/ci_jobs.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
           else
             python3 tools/ci_jobs.py --all >> "$GITHUB_OUTPUT"

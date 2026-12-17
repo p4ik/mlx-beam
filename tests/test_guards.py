@@ -455,7 +455,7 @@ def test_the_text_check_without_a_list_fails_only_for_this_repository(
             False,
         ),
         (["AGENTS.md", ".github/PULL_REQUEST_TEMPLATE.md"], False, False, False),
-        (["VENDORED.md"], True, False, False),
+        (["VENDORED.md"], True, False, True),
         (["docs/site/src/pages/configuration.md"], True, False, False),
         (["README.md"], False, False, True),
         (["CHANGELOG.md"], False, False, True),
@@ -517,6 +517,44 @@ def test_a_job_skips_only_on_a_result_of_the_changes_job(job, output):
     assert jobs["changes"]["outputs"][output] == (
         "${{ steps.jobs.outputs." + output + " }}"
     )
+
+
+def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
+    # The step lists the path a moved file had, not only where it went.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    [step] = [s for s in jobs["changes"]["steps"] if s.get("id") == "jobs"]
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "mlx_beam").mkdir()
+    (tmp_path / "mlx_beam" / "part.py").write_text("x = 1\n")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"],
+    ):
+        _git(tmp_path, *args)
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "docs" / "site").mkdir(parents=True)
+    _git(tmp_path, "mv", "mlx_beam/part.py", "docs/site/part.py")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "move")
+    values = {
+        "github.event_name": "pull_request",
+        "github.event.pull_request.base.sha": base,
+        "github.event.pull_request.head.sha": _git(tmp_path, "rev-parse", "HEAD"),
+    }
+    script = tmp_path / "step.sh"
+    script.write_text(
+        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
+        "utf-8",
+    )
+    output = tmp_path / "output"
+    env = {
+        "PATH": os.environ["PATH"],
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", "-e", str(script)], cwd=tmp_path, env=env, check=True)
+    assert "tests=true" in output.read_text().splitlines()
 
 
 def test_the_guard_jobs_and_the_site_run_on_every_change():
