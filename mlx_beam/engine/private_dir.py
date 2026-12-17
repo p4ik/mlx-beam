@@ -24,7 +24,8 @@ POSIX_ACL_XATTR_VERSION = 2
 ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK = 1, 2, 4, 8, 0x10
 # A file system without ACLs has none to read or remove.
 NO_ACL_SUPPORT = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
-# A file system without a rename that keeps a target, such as FAT and exFAT.
+# A file system without a rename that keeps a target, such as FAT and exFAT
+# on macOS.
 NO_EXCLUSIVE_RENAME = frozenset({*NO_ACL_SUPPORT, errno.EINVAL, errno.ENOSYS})
 # <sys/stdio.h> on macOS, <linux/fs.h> and <fcntl.h> on Linux.
 RENAME_EXCL, RENAME_NOREPLACE, AT_FDCWD = 0x4, 0x1, -100
