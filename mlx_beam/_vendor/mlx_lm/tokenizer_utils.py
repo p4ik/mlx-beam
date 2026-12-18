@@ -63,12 +63,24 @@ class StreamingDetokenizer(abc.ABC):
         """Flush any text held back waiting for more tokens."""
 
     @property
+    @abc.abstractmethod
+    def held(self) -> tuple[str, bool]:
+        """Text held back for the next token, and whether an unfinished
+        character follows it. (Local: the API books each token's own text.)"""
+
+    @property
     def last_segment(self):
         """Return the last segment of readable text since last time this property was accessed."""
         text = self.text
         segment = text[self.offset :]
         self.offset = len(text)
         return segment
+
+
+def _split_held(data: bytes) -> tuple[str, bool]:
+    """(Local) `data` as text, and whether an unfinished character ends it."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    return decoder.decode(data), bool(decoder.getstate()[0])
 
 
 class NaiveStreamingDetokenizer(StreamingDetokenizer):
@@ -93,6 +105,12 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         self._text = ""
         self._current_tokens = []
         self._current_text = ""
+        self._held = ("", False)
+
+    @property
+    def held(self):
+        # As of the last read of `text`, which decodes the whole line.
+        return self._held
 
     def add_token(self, token):
         self._current_tokens.append(token)
@@ -102,20 +120,24 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         self._text += self._tokenizer.decode(self._current_tokens)
         self._current_tokens = []
         self._current_text = ""
+        self._held = ("", False)
 
     @property
     def text(self):
         if self._current_tokens:
+            self._held = ("", False)
             self._current_text = self._tokenizer.decode(self._current_tokens)
             if self._current_text.endswith("\ufffd"):
                 # An incomplete character can decode to several replacements.
                 self._current_text = self._current_text.rstrip("\ufffd")
+                self._held = ("", True)
             elif (
                 self._clean_spaces
                 and len(self._current_text) > 0
                 and self._current_text[-1] == " "
             ):
                 self._current_text = self._current_text[:-1]
+                self._held = (" ", False)
         if self._current_text and self._current_text[-1] == "\n":
             self._text += self._current_text
             self._current_tokens.clear()
@@ -151,6 +173,15 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
         self._unflushed = b""
         self.text = ""
         self.tokens = []
+
+    @property
+    def held(self):
+        if not self._unflushed:
+            return "", False
+        text, unfinished = _split_held(self._unflushed.replace(self._sep, b" "))
+        if not self.text and self.trim_space:
+            text = text.removeprefix(" ")
+        return text, unfinished
 
     def _try_flush(self, force=False):
         text = self._unflushed.replace(self._sep, b" ").decode("utf-8", "replace")
@@ -217,7 +248,17 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
         self.text = ""
         self.tokens = []
 
+    @property
+    def held(self):
+        if not self._unflushed:
+            return "", False
+        text, unfinished = _split_held(self._encode_pieces(self._unflushed))
+        return self._maybe_trim_space(text), unfinished
+
     def _decode_bytes(self, seq):
+        return self._encode_pieces(seq).decode("utf-8", "replace")
+
+    def _encode_pieces(self, seq):
         byte_decoder = _byte_decoder()
         barr = bytearray()
         for c in seq:
@@ -226,7 +267,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
                 barr.append(res)
             else:
                 barr.extend(bytes(c, "utf-8"))
-        return barr.decode("utf-8", "replace")
+        return barr
 
     def _maybe_trim_space(self, current_text):
         if len(current_text) == 0:
@@ -281,6 +322,10 @@ class BytePieceStreamingDetokenizer(StreamingDetokenizer):
         self.text = ""
         self.tokens = []
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    @property
+    def held(self):
+        return "", bool(self._decoder.getstate()[0])
 
     def add_token(self, token):
         self.tokens.append(token)

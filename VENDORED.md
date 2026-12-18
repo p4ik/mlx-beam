@@ -705,6 +705,16 @@ Tests:
 `test_a_cut_sequence_is_held_and_an_invalid_byte_is_not`,
 `test_tool_calls_marker_reaches_the_parser`).
 
+`held text` - `tokenizer_utils.py`, `held` on `StreamingDetokenizer` and on
+each detokenizer, `_split_held`, `_encode_pieces` (out of `_decode_bytes`):
+the text a detokenizer holds back for the next token (a lone space, the
+bytes of a character) and whether an unfinished character follows it. The
+API reads it to tell which token wrote which part of the text, for
+`logprobs.content`. Upstream keeps it in private fields that differ by
+class. Tests: `tests/test_api.py`
+(`test_text_the_detokenizer_held_is_its_own_token_s_at_a_text_stop`,
+`test_each_of_two_unfinished_characters_is_its_own_token_s`).
+
 `call ids` - `tool_parsers/mistral.py`, `_tool_call_header_regex` and
 `_parse_header_calls`: the header may carry `[CALL_ID]<id>` between the name
 and `[ARGS]`, as mistral-common renders a call for the tokenizer versions
