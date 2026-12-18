@@ -1137,14 +1137,14 @@ class TextAssembler:
 
     def _shows(self, stand_in: str) -> bool:
         """Whether a marker reaches the client as text where the automaton
-        stands: no transition here, or one the raw endpoint or an unrouted
-        block gives back (`_markers_shown`)."""
+        stands: no transition here, or one whose marker goes back into the
+        content (`_marker_visible`)."""
         if self._raw:
             return True
         _, pieces, current = TextStateMachine.step_pieces(self._state, stand_in)
         if all(kind == "text" for _, kind, _ in pieces):
             return True
-        return self._markers_shown([self._marker_text[stand_in]], current)
+        return self._marker_visible(self._marker_text[stand_in], current)
 
     def _spelled(self, text: str) -> str:
         """`text` with each stand-in as the marker's own text."""

@@ -149,8 +149,10 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
             self._current_text = self._tokenizer.decode(self._current_tokens)
             if self._current_text.endswith("\ufffd"):
                 # An incomplete character can decode to several replacements.
-                self._current_text = self._current_text.rstrip("\ufffd")
-                self._held = ("", True)
+                whole = self._current_text.rstrip("\ufffd")
+                # (Local) The last one stands for the unfinished character.
+                self._held = (self._current_text[len(whole) + 1 :], True)
+                self._current_text = whole
             elif (
                 self._clean_spaces
                 and len(self._current_text) > 0
