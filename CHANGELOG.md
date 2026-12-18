@@ -104,8 +104,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     call. The reasoning budget and the answer end a block at the same
     token. A client's stop string is matched on the text as written: it
     may begin, end or lie inside a marker's control token or run across
-    one, and no part of it shows, but it does not match across the place
-    of a character a forced close cut. Of a marker it covers in part, the
+    one, and no part of it shows. Of a marker it covers in part, the
     part before it stays where the client sees that marker as text (for
     example on the completions endpoint, a call marker in a request
     without tools, the block's markers where the server does not split the
@@ -686,10 +685,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   were missing from the log probabilities: from `/v1/completions`, and
   from `logprobs.content` where part of a token's text came before the
   stop string. All of them are there now.
-- When the reasoning budget cut a character in the middle and the first
-  token of the forced close was a stop string, the cut character stayed
-  in the text as U+FFFD. It is dropped as when no stop string ends the
-  output; a U+FFFD the model wrote stays.
+- The reasoning budget could close the block in the middle of a
+  character the model wrote in several tokens: the character was lost
+  from the reasoning, and stayed as U+FFFD when the first token of the
+  forced close was a stop string. The close now waits until the character
+  is whole, so the reasoning may take up to 3 tokens over the budget; the
+  answer keeps its reserve. `beam serve` reads the vocabulary for this at
+  the start and stops when no token of one byte can continue a character.
+- After a forced close, or at a budget of 0, a think opener of several
+  tokens without a label (XTML's `<|open|>think<|sep|>`) was cut before
+  its last token, and the part the model wrote stayed in the answer. The
+  opener now goes through and the block is closed at once; it counts no
+  reasoning.
 - After a failed start, a timed-out start or a stop under
   `--exact-verify kernels`, the exact projection classes stayed on the
   model the engine was given. The engine now takes back the classes it
