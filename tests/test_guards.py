@@ -329,29 +329,36 @@ GITHUB_VALUES = {
 }
 
 
-def _expressions(workflow_text):
-    """Each expression of a workflow: what `${{ }}` holds and each `if`."""
+def _wrapped(text):
+    """What each `${{ }}` in a string holds."""
     found = []
-    start = workflow_text.find("${{")
+    start = text.find("${{")
     while start != -1:
         at, quoted = start + 3, False
         # As the runner: `}}` ends an expression only outside a string.
-        while at < len(workflow_text) and (
-            quoted or not workflow_text.startswith("}}", at)
-        ):
-            quoted ^= workflow_text[at] == "'"
+        while at < len(text) and (quoted or not text.startswith("}}", at)):
+            quoted ^= text[at] == "'"
             at += 1
-        found.append(workflow_text[start + 3 : at])
-        start = workflow_text.find("${{", at)
+        found.append(text[start + 3 : at])
+        start = text.find("${{", at)
+    return found
+
+
+def _expressions(workflow_text):
+    """Each expression of a workflow, read from the strings as YAML decodes
+    them (quotes and escapes resolved): what `${{ }}` holds and each `if`."""
+    found = []
     stack = [yaml.safe_load(workflow_text)]
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            stack += node.values()
+            stack += [*node.keys(), *node.values()]
             if isinstance(node.get("if"), str) and "${{" not in node["if"]:
                 found.append(node["if"])
         elif isinstance(node, list):
             stack += node
+        elif isinstance(node, str):
+            found += _wrapped(node)
     return found
 
 
@@ -390,6 +397,29 @@ def test_no_workflow_hands_the_pull_request_text_to_a_step():
 )
 def test_the_github_values_are_read_in_every_form(expression):
     workflow = f"jobs:\n  a:\n    steps:\n      - run: |\n          echo ${{{{ {expression} }}}}\n"
+    values = set().union(*map(_github_values, _expressions(workflow)))
+    assert not values <= GITHUB_VALUES
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "run: 'echo ${{ format(''{{t}} {0}'', github.event.pull_request.title) }}'",
+        'run: "echo \\x24{{ github.event.pull_request.title }}"',
+        'run: "echo ${{ g\\x69thub.event.pull_request.body }}"',
+        'run: "echo ${{ github.event.pull_\\\n          request.title }}"',
+        "if: \"\\x24{{ github.event.pull_request.title != '' }}\"\n        run: echo",
+    ],
+    ids=[
+        "single-quoted",
+        "escaped-dollar",
+        "escaped-name",
+        "folded-name",
+        "escaped-if",
+    ],
+)
+def test_the_github_values_are_read_from_every_form_of_a_string(step):
+    workflow = f"jobs:\n  a:\n    steps:\n      - {step}\n"
     values = set().union(*map(_github_values, _expressions(workflow)))
     assert not values <= GITHUB_VALUES
 
@@ -522,6 +552,10 @@ def test_the_job_list_reads_paths_and_writes_outputs(tmp_path):
     assert run("--other").returncode == 2
 
 
+# The events on which every job of ci.yml runs.
+ON_PR_OR_MAIN = "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
+
+
 @pytest.mark.parametrize(
     "job, output",
     [("lint", "lint"), ("test-linux", "tests"), ("build", "build")],
@@ -532,8 +566,10 @@ def test_a_job_skips_only_on_a_result_of_the_changes_job(job, output):
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
     condition = " ".join(jobs[job]["if"].split())
     assert jobs[job]["needs"] == "changes"
-    assert condition.startswith("!cancelled() && ")
-    assert condition.endswith(f"&& needs.changes.outputs.{output} != 'false'")
+    assert condition == (
+        f"!cancelled() && ({ON_PR_OR_MAIN})"
+        f" && needs.changes.outputs.{output} != 'false'"
+    )
     assert jobs["changes"]["outputs"][output] == (
         "${{ steps.jobs.outputs." + output + " }}"
     )
@@ -548,7 +584,8 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
         if "matrix" not in job.get("strategy", {}):
             continue
         assert "needs.changes" not in job.get("if", ""), name
-        assert " ".join(job["if"].split()).startswith("!cancelled() && "), name
+        condition = " ".join(job["if"].split())
+        assert condition == f"!cancelled() && ({ON_PR_OR_MAIN})", name
         assert job["needs"] == "changes", name
         assert all(step.get("if") == skip for step in job["steps"]), name
         # The skipped steps need no Mac; a failed `changes` gives the Mac.
@@ -613,6 +650,4 @@ def test_the_guard_jobs_and_the_site_run_on_every_change():
     for job in ("identity", "content", "site"):
         assert "needs" not in jobs[job], job
     assert "if" not in jobs["identity"] and "if" not in jobs["content"]
-    assert jobs["site"]["if"] == (
-        "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
-    )
+    assert jobs["site"]["if"] == ON_PR_OR_MAIN
