@@ -407,7 +407,7 @@ def test_the_github_values_are_read_in_every_form(expression):
         "run: 'echo ${{ format(''{{t}} {0}'', github.event.pull_request.title) }}'",
         'run: "echo \\x24{{ github.event.pull_request.title }}"',
         'run: "echo ${{ g\\x69thub.event.pull_request.body }}"',
-        'run: "echo ${{ github.event.pull_\\\n          request.title }}"',
+        'run: "echo ${{ git\\\n          hub.event.pull_request.title }}"',
         "if: \"\\x24{{ github.event.pull_request.title != '' }}\"\n        run: echo",
     ],
     ids=[
@@ -517,6 +517,12 @@ def test_the_text_check_without_a_list_fails_only_for_this_repository(
         (["docs/site/index.md", "mlx_beam/cli.py"], True, True, True),
         (["packages/mlx-beam-vision/README.md"], True, True, True),
         (["docs/notes.md"], True, True, True),
+        (["pyproject.toml"], True, True, True),
+        ([".github/workflows/ci.yml"], True, True, True),
+        ([".github/dependabot.yml"], True, True, True),
+        (["LICENSE"], True, True, True),
+        (["tools/ci_jobs.py"], True, True, True),
+        (["tests/test_guards.py"], True, True, True),
         ([], True, True, True),
     ],
     ids=[
@@ -529,6 +535,12 @@ def test_the_text_check_without_a_list_fails_only_for_this_repository(
         "with-code",
         "a-package-s-markdown",
         "docs-beside-the-site",
+        "project-file",
+        "workflow",
+        "github-config",
+        "root-file",
+        "tool",
+        "test",
         "no-path",
     ],
 )
@@ -622,6 +634,21 @@ def _run_the_changes_step(tmp_path, cwd, event, base="", head=""):
 def test_a_push_to_main_runs_every_job(tmp_path):
     outputs = _run_the_changes_step(tmp_path, TOOLS.parent, "push")
     assert outputs == ["lint=true", "tests=true", "build=true"]
+
+
+def test_a_documentation_diff_skips_the_jobs_in_the_step(tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "AGENTS.md").write_text("a\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "AGENTS.md").write_text("b\n")
+    _git(tmp_path, *commit[:-1], "-qam", "docs")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
+    assert outputs == ["lint=false", "tests=false", "build=false"]
 
 
 def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
