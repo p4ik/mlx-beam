@@ -291,8 +291,8 @@ class ScriptTokenizer:
 
 
 class EuroScriptTokenizer(ScriptTokenizer):
-    """A script whose pieces `<E2>`, `<82>` and `<AC>` are the bytes of a
-    euro sign, read by mlx-lm's BPE detokenizer."""
+    """A script read by mlx-lm's BPE detokenizer; its pieces `<E2>`, `<82>`
+    and `<AC>` are the bytes of a euro sign."""
 
     BYTES = {"<E2>": b"\xe2", "<82>": b"\x82", "<AC>": b"\xac"}
 
@@ -853,6 +853,11 @@ def fed(tok, pieces, prompt, finish=None, **kw):
     )
 
 
+def _cut(head):
+    """A call's head up to a name that makes it a call."""
+    return head[:2] if head[0] == " to=" else head[:3]
+
+
 CALL_HEADS = pytest.mark.parametrize(
     "family, head, good, bad, end",
     [
@@ -897,7 +902,7 @@ def test_a_call_that_does_not_go_out_is_the_text_the_model_wrote(
     pieces = {
         "refused": [*head, bad, end],
         "cut-in-the-text": [*head, bad],
-        "cut-in-the-head": head[:3] if head[0] != " to=" else head[:2],
+        "cut-in-the-head": _cut(head),
     }[fate]
     tok = ScriptTokenizer(family, pieces)
     finish = None if fate == "refused" else "length"
@@ -908,12 +913,14 @@ def test_a_call_that_does_not_go_out_is_the_text_the_model_wrote(
 
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("stop", ["eos", "word"])
+@pytest.mark.parametrize("place", ["head", "text"])
 @CALL_HEADS
 def test_a_call_a_stop_ends_is_the_text_the_model_wrote(
-    family, head, good, bad, end, stop, way
+    family, head, good, bad, end, place, stop, way
 ):
     """The stop token or the stop string itself is no text of the model."""
-    pieces = [*head, bad, "" if stop == "eos" else "HALT"]
+    written = [*head, bad] if place == "text" else _cut(head)
+    pieces = [*written, "" if stop == "eos" else "HALT"]
     tok = ScriptTokenizer(family, pieces)
     words = {"stop_words": ["HALT"]} if stop == "word" else {}
     finish = "stop" if stop == "eos" else None
@@ -1010,26 +1017,33 @@ def test_a_label_shown_as_it_comes_is_listed_as_it_comes():
 
 
 @pytest.mark.parametrize("way", WAYS)
-def test_an_opener_the_detokenizer_trims_is_written_whole(way):
-    """A space at the start of the stream is dropped: the recipient's opener
-    arrives as `to=`, the model wrote ` to=`."""
-    pieces = ["to=", *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
-    tok = ScriptTokenizer(HARMONY, pieces)
-    content, _, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
-    assert content == " " + "".join(pieces) and not calls and all(shown)
-
-
-@pytest.mark.parametrize("way", ["unrouted", "raw"])
 @pytest.mark.parametrize(
-    "before", [["au"], ["<|channel|>", "final", "<|message|>", "x", "<|end|>", *FRAME]]
+    "opener", [[" to="], [" to", "="], [" ", "to="], ["to="], ["au", "to="], ["auto="]]
 )
-def test_an_opener_without_its_space_stays_so_behind_other_text(before, way):
-    """Only the start of the stream drops a space."""
-    pieces = [*before, "to=", *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
-    tok = ScriptTokenizer(HARMONY, pieces)
+def test_an_opener_at_the_start_of_the_stream_is_as_the_model_wrote_it(opener, way):
+    """The detokenizer drops the space a stream starts with: ` to=` and `to=`
+    arrive as the same text."""
+    pieces = [*opener, *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
+    tok = EuroScriptTokenizer(HARMONY, pieces)
+    content, _, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    assert (content, calls) == ("".join(pieces), [])
+    assert all(shown[len(opener) - 1 :])
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("first", [["<|channel|>", "final"], [" to=", "user"]])
+def test_an_opener_without_its_space_stays_so_in_a_later_message(first, way):
+    """Only the start of the stream drops a space, whatever it began with."""
+    call = ["to=", *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
+    pieces = [*first, "<|message|>", "x", "<|end|>", *FRAME, *call]
+    tok = EuroScriptTokenizer(HARMONY, pieces)
     content, _, calls, _ = fed(tok, pieces, FRAME, **WAYS[way])
-    assert not calls and "assistant to=" not in content and "au to=" not in content
-    assert content.endswith("".join(pieces[len(before) :]))
+    written = {
+        "routed": ["x", *call],
+        "unrouted": [*first, "<|message|>", "x", *call],
+        "raw": pieces,
+    }[way]
+    assert (content, calls) == ("".join(written), [])
 
 
 @pytest.mark.parametrize(
