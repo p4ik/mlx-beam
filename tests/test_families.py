@@ -18,6 +18,7 @@ from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import effort_capability
 from mlx_beam.api.text import TextAssembler, ToolCallParser, initial_state
+from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ContextTooLong, ReasoningLimits, ThinkingBudget
 from tests.stub_tokenizer import (
     CHANNEL_OPEN,
@@ -783,6 +784,39 @@ CALL_LABEL = [
     "commentary", " to=", "functions.get_weather", " ", "<|constrain|>", "json",
     "<|message|>", '{"city": "Oslo"}', "<|call|>",
 ]  # fmt: skip
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+@pytest.mark.parametrize("finish", ["call", "length"])
+@pytest.mark.parametrize(
+    "family, frame, head, end",
+    [
+        (HARMONY, ["<|start|>", "assistant"], ["<|channel|>", *CALL_LABEL[:-2]], "<|call|>"),
+        (
+            MUSE,
+            ["<|start|>", "assistant"],
+            [" to=", "send", "<|message|>", "<atem:function_calls>"],
+            "</atem:function_calls>",
+        ),
+    ],
+    ids=["harmony", "muse"],
+)  # fmt: skip
+def test_logprobs_list_a_call_the_label_opened_that_goes_back_as_text(
+    family, frame, head, end, finish, route
+):
+    """The label names a tool, and the parser refuses the call: its opener,
+    label and text go back into the content, and their tokens with them."""
+    pieces = [*head, "no", " call"] + ([end] if finish == "call" else [])
+    tok = ScriptTokenizer(family, pieces)
+    prompt = tok.ids(frame)
+    asm = TextAssembler(tok, prompt_tokens=prompt, tools=TOOLS, route_thinking=route)
+    ids = tok.ids(pieces)
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    evs[-1] = TokenEvent(ids[-1], -0.1, "length" if finish == "length" else None)
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == "".join(pieces)
+    assert not [c for d in deltas for c in d.tool_calls]
+    assert asm.pending_events == [(e, True) for e in evs]
 
 
 class MarkedScriptTokenizer(ScriptTokenizer):

@@ -1927,6 +1927,10 @@ class _MarkerWrittenOtherwise:
         self._inner.finalize()
 
     @property
+    def held(self):
+        return self._inner.held
+
+    @property
     def last_segment(self):
         text = self._inner.last_segment
         return text + " " if self._token == THINK_END else text
