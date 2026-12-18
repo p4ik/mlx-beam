@@ -63,6 +63,7 @@ def route_label(tokenizer, label: str, opener: str = "") -> str:
             return "tool"
         if opener.strip() == "to=":
             recipient, _, channel = label.partition(tokenizer.think_start)
+            channel = channel.strip()
             if recipient.strip() not in _READERS and not channel.startswith("final"):
                 return "tool"
             label = channel
@@ -1200,6 +1201,8 @@ class TextAssembler:
     def _written_opener(self, marker: str) -> str:
         """The label's opener `marker` as the model wrote it: the detokenizer
         drops the space a stream starts with (` to=`)."""
+        if self._decided:
+            return marker
         openers = getattr(self._tokenizer, "think_openers", None) or ()
         return next((o for o in openers if o.lstrip() == marker.lstrip()), marker)
 
