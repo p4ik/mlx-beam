@@ -954,9 +954,11 @@ def test_a_call_to_a_tool_that_is_not_on_offer_is_the_text_the_model_wrote(
         " to=~browser.search~ to=~functions.get_weather",
         "<|channel|>~commentary~ to=~browser.search~ ~functions.get_weather",
         "<|channel|>~functions.get_weather~ to=",
+        "<|channel|>~functions.get_weather",
+        "<|channel|>~functions.get_weather~ ~<|constrain|>~json",
     ],
 )
-def test_a_tool_the_head_names_besides_its_recipient_is_not_called(head, way):
+def test_a_tool_the_head_names_in_another_place_is_not_called(head, way):
     """The recipient is what stands behind the first `to=`."""
     pieces = [*head.split("~"), *CALL_LABEL[-3:]]
     tok = ScriptTokenizer(HARMONY, pieces)
@@ -1503,10 +1505,9 @@ def test_the_head_rule_holds_on_a_space_split_vocabulary():
     [
         "commentary to=functions.x <|constrain|>json",
         "commentary to= functions.x",
-        "functions.x<|channel|>commentary json",
-        " functions.x <|channel|>commentary",
         " to=functions.x<|channel|>commentary json",
-        "functions.x",
+        " to= functions.x <|channel|>commentary",
+        " to=functions.x",
     ],
 )
 def test_the_harmony_parser_reads_the_recipient_in_each_place(header):
@@ -1517,6 +1518,8 @@ def test_the_harmony_parser_reads_the_recipient_in_each_place(header):
 def test_parsers_refuse_what_is_not_a_call():
     with pytest.raises(ValueError):
         harmony.parse_tool_call("commentary<|message|>just text")
+    with pytest.raises(ValueError):
+        harmony.parse_tool_call("<|channel|>functions.x<|message|>{}")
     with pytest.raises(ValueError):
         harmony.parse_tool_call("commentary to=functions.x<|message|>[1, 2]")
     with pytest.raises(ValueError):
