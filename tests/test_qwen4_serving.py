@@ -10,6 +10,7 @@ import json
 import socket
 import sys
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import mlx.core as mx
@@ -28,14 +29,16 @@ from mlx_beam.api.reasoning import (
 from mlx_beam.api.text import TextAssembler, ToolCallParser, stop_sequence_ids
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
+from mlx_beam.engine.thinking import ThinkingBudget
 from mlx_beam.qwen4 import chat as chat_format
 from mlx_beam.qwen4 import serving
 from mlx_beam.server import BeamServer, Served
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
+from tests.test_thinking import Steps
 from tests.test_tool_parsers import DEEP
-from tests.tracked import tracked_events
+from tests.tracked import limits_for, tracked_events
 
 # The checkpoint's own vocabulary files, for the id tests.
 VOCABULARY = Path(__file__).parent / "fixtures" / "qwen4-35b-a3b"
@@ -1826,6 +1829,47 @@ def test_a_stop_at_the_forced_close_keeps_the_invalid_byte(tok, field, stream):
         assert (got["content"], got["end"]) == ("<think>plan�", "stop")
     else:
         assert (got["reasoning"], got["content"], got["end"]) == ("plan�", "", "stop")
+
+
+# The client's stop, what it leaves of the reasoning, the answer and the end.
+WAITED = [
+    (None, "plan\u00e9", "Yes", "stop"),
+    (["\u00e9"], "plan", "", "stop"),
+    (["n\u00e9"], "pla", "", "stop"),
+    (["\u00e9</think>"], "plan", "", "stop"),
+    (["</think>"], "plan\u00e9", "", "stop"),
+    (["\u00e9</think>YQ"], "plan\u00e9", "Yes", "stop"),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("field", ["reasoning", "none"], ids=["split", "unsplit"])
+@pytest.mark.parametrize("stop, reasoning, answer, end", WAITED)
+def test_a_stop_string_matches_the_character_the_forced_close_waited_for(
+    tok, stop, reasoning, answer, end, field, stream
+):
+    """The budget runs out behind the character's first byte."""
+    prompt = [*plain(tok, "Question"), THINK]
+    block = plain(tok, "plan")
+    limits = limits_for(tok, prompt, len(block) + 1)
+    # At the close the model would write on; IM_END stands for any token.
+    wishes = [*block, CUT, INVALID, IM_END, *plain(tok, "Yes")]
+    tracker = ThinkingBudget(limits)
+    vocab = max(CONTROL.values()) + 1
+    ids = Steps(tracker, wishes, vocab, prompt[-1:]).run(len(wishes))
+    assert ids == [*block, CUT, INVALID, THINK_END, *plain(tok, "Yes")]
+    assert tracker.reasoning_tokens == len(block) + 2
+    events = engine_events(tok, ids, stop)
+    at = ids.index(THINK_END)
+    if at < len(events):
+        events[at] = replace(events[at], forced=True)
+    got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
+    assert got["end"] == end
+    if field == "none":
+        close = "</think>" if answer else ""
+        assert got["content"] == "<think>" + reasoning + close + answer
+    else:
+        assert (got["reasoning"], got["content"]) == (reasoning, answer)
 
 
 class _MarkerWrittenOtherwise:

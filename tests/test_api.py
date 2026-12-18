@@ -1344,6 +1344,23 @@ def test_text_held_before_a_suppressed_opener_stays():
     assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
 
 
+def test_text_held_before_a_suppressed_opener_without_a_label_stays():
+    tok = XtmlStubTokenizer()
+    tok._words[30] = "<"
+    limits = limits_for(tok, [6, 1, 7], 0)
+    opener = [XTML_OPEN, XTML_THINK, XTML_SEP]
+    # The token behind the opener is drawn before the close begins.
+    wishes = [30, *opener, 10, *limits.close, 11]
+    ids = Steps(ThinkingBudget(limits), wishes).run(len(wishes))
+    assert ids == wishes
+    evs = tracked_events(limits, ids)
+    assert [e.suppressed for e in evs[:5]] == [False] * 3 + [True] * 2
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    assert texts(asm, evs) == ("", "<w11 ")
+    listed = [e.token for e, shown in asm.pending_events if shown]
+    assert listed == [30, 11]
+
+
 def test_a_suppressed_channel_is_no_reasoning_on_chat():
     tok = ChannelStubTokenizer()
     limits = replace(CHANNEL, max_tokens=0)
