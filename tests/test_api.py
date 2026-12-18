@@ -1399,17 +1399,36 @@ def test_a_stop_string_at_a_suppressed_opener_ends_the_output_as_without_a_budge
 def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
     """The text between the opener and the stop string is the block's."""
     if family == "channel":
-        tok, block = ChannelStubTokenizer(), [CHANNEL_OPEN, 30]
+        tok, block = ChannelStubTokenizer(), [CHANNEL_OPEN, LABEL, 30]
         limits = replace(CHANNEL, max_tokens=0)
+        tok._words[30] = "\naSTOP"
     else:
         tok, block = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP, 30]
         limits = limits_for(tok, [6, 1, 7], 0)
-    tok._words[30] = "aSTOP"
+        tok._words[30] = "aSTOP"
     evs = tracked_events(limits, [12, *block], finish=None)
     assert evs[-1].suppressed
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
     assert texts(asm, evs) == ("", "w12 ") and asm.stopped
     assert asm.pending_events == [(e, e is evs[0]) for e in evs]
+
+
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+def test_text_held_between_two_suppressed_blocks_stays_at_a_stop_string(family):
+    """The output ends at the second opener: the first block stays hidden,
+    the text behind it does not."""
+    if family == "channel":
+        tok, opener = ChannelStubTokenizer(), [CHANNEL_OPEN]
+        limits, block = replace(CHANNEL, max_tokens=0), GHOST
+    else:
+        tok, opener = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP]
+        limits = limits_for(tok, [6, 1, 7], 0)
+        block = [*opener, 10, *limits.close]
+    stops = ["w12 Q", "w13 " + tok.decode(opener)]
+    evs = tracked_events(limits, [*block, 12, 13, *opener], finish=None)
+    assert evs[len(block) - 1].suppressed and evs[-1].suppressed
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
+    assert texts(asm, evs) == ("", "w12 ") and asm.stopped
 
 
 def test_a_suppressed_channel_is_no_reasoning_on_chat():
