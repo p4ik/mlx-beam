@@ -569,7 +569,9 @@ class TextAssembler:
         # The label's opener as the model wrote it (Harmony's channel or
         # recipient), empty when the prompt did: a call that does not go out
         # as one is handed back behind it.
-        self._label_opener = ""
+        self._label_opener = (
+            self._think_start if self._lead and start == "label" else ""
+        )
         self._tool_opener: str | None = None
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
@@ -721,7 +723,6 @@ class TextAssembler:
                     # it, label and opener included - unless the label turns
                     # out a tool call, which is parsed, not shown.
                     lead = self._take_lead() if text else ""
-                    self._label_opener = lead or self._label_opener
                     shown = (lead or opened) + text
                     self._opener_shown |= bool(lead or opened)
                 delta.content = held + shown
@@ -759,6 +760,11 @@ class TextAssembler:
                     elif target == "tool":
                         self._tool_text = label + self._label_end + rest
                         self._tool_opener = self._label_opener
+                        own = ("", self._think_start.strip())
+                        if self._tool_opener.strip() not in own:
+                            # Harmony's recipient in the channel's place: the
+                            # parser reads the tool behind it.
+                            self._tool_text = self._tool_opener + self._tool_text
                         if shown:
                             delta.content = delta.content[: -len(shown)]
                     elif not shown:  # the label opened the answer; with
@@ -1191,10 +1197,13 @@ class TextAssembler:
         out, self._label_out = self._label_out, ""
         if self._route and self._label_may_call:
             label = self._label.strip()
-            if not any(name.startswith(label) for name in ("self", *_READERS)):
-                target = route_label(self._tokenizer, label, self._label_opener)
-                if target == "tool":
-                    out = self._label_opener + self._label
+            names = [n for n in ("self", *_READERS) if n.startswith(label)]
+            targets = {
+                route_label(self._tokenizer, name, self._label_opener)
+                for name in (label, *names)
+            }
+            if targets == {"tool"}:
+                out = self._label_opener + self._label
         self._resolve(_LABEL, bool(out) or not self._route)
         return out
 

@@ -1,8 +1,8 @@
 """Harmony (gpt-oss): a tool call is a commentary message with a recipient.
 
-The text handed in is the message header from the recipient on plus the
-body: `commentary to=functions.NAME <|constrain|>json<|message|>{...}` when
-the recipient follows the channel, `functions.NAME<|channel|>commentary
+The text handed in is the message header plus the body: `commentary
+to=functions.NAME <|constrain|>json<|message|>{...}` when the recipient
+follows the channel, ` to=functions.NAME<|channel|>commentary
 json<|message|>{...}` when it precedes it (how the chat template renders
 history). The name is the recipient without its `functions.` namespace, the
 arguments are the JSON body.
@@ -19,9 +19,9 @@ def parse_tool_call(text: str, _: Optional[Any] = None):
     header, sep, body = text.partition("<|message|>")
     if not sep:
         raise ValueError("no <|message|> after the tool call's header")
-    # What follows the channel behind a recipient names none.
-    place = header.partition("<|channel|>")[0]
-    m = _RECIPIENT.match(place.partition("to=")[2] or place)
+    # The first recipient counts; a tool named in another place is not called.
+    _, to, recipient = header.partition("to=")
+    m = _RECIPIENT.match(recipient if to else header)
     if m is None:
         raise ValueError("the header names no functions.* recipient")
     body = body.strip()
