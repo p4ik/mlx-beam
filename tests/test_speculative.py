@@ -2416,6 +2416,16 @@ def gdn_layer(family: str, head_dim: int, dtype):
     return layer
 
 
+def close_after_rollback(got: mx.array, want: mx.array, dtype: mx.Dtype) -> bool:
+    """`got` is `want` within the rounding of a rollback off shared kernels;
+    `dtype` is the layer's, the state may be float32 in a bf16 layer."""
+    # bf16 off the GPU: gaps up to 7.8e-3, 500 inputs per case (2026-12-18,
+    # M5 Ultra CPU); the room for another CPU's rounding is a placeholder.
+    atol, rtol = (2e-2, 2e-2) if dtype == mx.bfloat16 else (1e-5, 1e-4)
+    g, w = got.astype(mx.float32), want.astype(mx.float32)
+    return mx.allclose(g, w, atol=atol, rtol=rtol).item()
+
+
 @pytest.mark.exactness
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
@@ -2441,8 +2451,7 @@ def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, ke
     mx.eval(layer(x[:, 5 : 5 + keep], cache=plain))
     mx.eval(*spec.cache, *plain.cache)
     for got, want in zip(spec.cache, plain.cache, strict=True):
-        g, w = got.astype(mx.float32), want.astype(mx.float32)
-        assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
+        assert close_after_rollback(got, want, dtype)
         if mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16):
             assert mx.array_equal(got, want)
 
@@ -2523,8 +2532,8 @@ def assert_rows_rolled_back(
             if same_kernels(e):
                 assert mx.array_equal(g, w), (i, e)
             else:
-                # Gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
-                assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), (i, e)
+                # float32: gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
+                assert close_after_rollback(got[i : i + 1], want, x.dtype), (i, e)
 
 
 @pytest.mark.parametrize("masked", [False, True])

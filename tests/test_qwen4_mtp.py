@@ -54,6 +54,7 @@ from tests.test_qwen4_moe import (
 )
 from tests.test_speculative import (
     OracleProposer,
+    close_after_rollback,
     collect,
     cycles_at,
     plain_rows,
@@ -1094,9 +1095,8 @@ def test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward(
     spec.stash = None
     mx.eval(layer(x[:, 5 : 5 + keep], cache=plain))
     for got, want in zip(spec.cache, plain.cache, strict=True):
-        g, w = got.astype(mx.float32), want.astype(mx.float32)
-        # Gaps up to 7.2e-7, in float32 at one token (2026-12-06, M4 Pro 64 GB).
-        assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
+        # float32: gaps up to 7.2e-7 at one token (2026-12-06, M4 Pro 64 GB).
+        assert close_after_rollback(got, want, dtype)
         if same_kernels(keep, dtype):
             assert mx.array_equal(got, want)
 
