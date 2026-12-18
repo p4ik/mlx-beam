@@ -906,6 +906,24 @@ def test_a_call_that_does_not_go_out_is_the_text_the_model_wrote(
     assert all(shown)
 
 
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("stop", ["eos", "word"])
+@CALL_HEADS
+def test_a_call_a_stop_ends_is_the_text_the_model_wrote(
+    family, head, good, bad, end, stop, way
+):
+    """The stop token or the stop string itself is no text of the model."""
+    pieces = [*head, bad, "" if stop == "eos" else "HALT"]
+    tok = ScriptTokenizer(family, pieces)
+    words = {"stop_words": ["HALT"]} if stop == "word" else {}
+    finish = "stop" if stop == "eos" else None
+    content, reasoning, calls, shown = fed(
+        tok, pieces, FRAME, finish, **WAYS[way], **words
+    )
+    assert (content, reasoning, calls) == ("".join(pieces[:-1]), "", [])
+    assert shown == [True] * (len(pieces) - 1) + [False]
+
+
 @pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
 @CALL_HEADS
 def test_a_call_without_tools_on_offer_is_the_text_the_model_wrote(
@@ -940,7 +958,9 @@ def test_a_refused_call_begins_where_the_prompt_ended(way):
         ("browser.search", "analysis", False),
         ("browser.search", "final", True),
         ("user", "final", True),
+        ("browser.search", " final", True),
         ("user", "commentary", True),
+        ("assistant", "commentary", True),
     ],
 )
 def test_a_recipient_first_names_a_call_as_behind_the_channel(
@@ -959,8 +979,19 @@ def test_a_recipient_first_names_a_call_as_behind_the_channel(
     assert reasoning == "" and not calls
 
 
-def test_a_message_to_the_user_on_the_analysis_channel_is_reasoning():
-    pieces = [" to=", "user", "<|channel|>", "analysis", "<|message|>", "hm", "<|end|>"]
+@pytest.mark.parametrize("way", WAYS)
+def test_a_recipient_cut_before_its_channel_names_a_call(way):
+    pieces = [" to=", "browser.search"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length", **WAYS[way])
+    assert (content, reasoning, calls) == (" to=browser.search", "", [])
+    assert all(shown)
+
+
+@pytest.mark.parametrize("reader", ["user", "assistant"])
+@pytest.mark.parametrize("channel", ["analysis", " analysis"])
+def test_a_message_to_a_reader_on_the_analysis_channel_is_reasoning(reader, channel):
+    pieces = [" to=", reader, "<|channel|>", channel, "<|message|>", "hm", "<|end|>"]
     tok = ScriptTokenizer(HARMONY, pieces)
     assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
 
@@ -988,12 +1019,26 @@ def test_an_opener_the_detokenizer_trims_is_written_whole(way):
     assert content == " " + "".join(pieces) and not calls and all(shown)
 
 
+@pytest.mark.parametrize("way", ["unrouted", "raw"])
+@pytest.mark.parametrize(
+    "before", [["au"], ["<|channel|>", "final", "<|message|>", "x", "<|end|>", *FRAME]]
+)
+def test_an_opener_without_its_space_stays_so_behind_other_text(before, way):
+    """Only the start of the stream drops a space."""
+    pieces = [*before, "to=", *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, _, calls, _ = fed(tok, pieces, FRAME, **WAYS[way])
+    assert not calls and "assistant to=" not in content and "au to=" not in content
+    assert content.endswith("".join(pieces[len(before) :]))
+
+
 @pytest.mark.parametrize(
     "family, label",
     [
         (HARMONY, ["<|channel|>", "comm"]),
         (HARMONY, [" to="]),
         (HARMONY, [" to=", "us"]),
+        (HARMONY, [" to=", "assistant"]),
         (MUSE, [" to=", "se"]),
         (MUSE, [" to=", "user"]),
     ],
