@@ -1066,9 +1066,9 @@ def test_a_recipient_is_read_without_the_marker_a_stop_string_cuts(
     what is left of the marker is no part of it."""
     pieces = [" to=", recipient, marker]
     tok = ScriptTokenizer(family, pieces)
-    stop = marker.strip("<|>")
+    left, stop = marker[:4], marker[4:-2]
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
-    written = " to=" + recipient + "<|" if is_call else ""
+    written = " to=" + recipient + left if is_call else ""
     assert (content, reasoning, calls) == (written, "", [])
     assert shown == [is_call] * 3
 
