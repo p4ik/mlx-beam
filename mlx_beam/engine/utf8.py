@@ -15,11 +15,11 @@ def missing_after(missing: int, data: bytes) -> int:
     for b in data:
         if missing and 0x80 <= b <= 0xBF:
             missing -= 1
-        elif 0xC0 <= b <= 0xDF:
+        elif 0xC2 <= b <= 0xDF:
             missing = 1
         elif 0xE0 <= b <= 0xEF:
             missing = 2
-        elif 0xF0 <= b <= 0xF7:
+        elif 0xF0 <= b <= 0xF4:
             missing = 3
         else:
             missing = 0
