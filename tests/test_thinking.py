@@ -45,6 +45,7 @@ from tests.stub_tokenizer import (
     MuseStubTokenizer,
     S,
     StubTokenizer,
+    XtmlStubTokenizer,
 )
 from tests.test_engine import collect, tiny_hybrid
 from tests.tracked import limits_for, tracked_events
@@ -1054,6 +1055,24 @@ def test_an_opener_of_several_tokens_is_closed_at_once_at_budget_zero():
     assert out == [S1, S2, S3, 10, NL, END, NL2, 14]
     assert tracker.reasoning_tokens == 0 and not tracker._block
     assert steps.suppressed == [False, False] + [True] * 5 + [False]
+
+
+@pytest.mark.parametrize("route", [True, False])
+def test_an_opener_of_several_tokens_leaves_no_fragment_in_the_answer(route):
+    from mlx_beam.api.text import TextAssembler
+
+    tok, prompt = XtmlStubTokenizer(), [2, 6, 10, 7]
+    limits = limits_for(tok, prompt, max_tokens=0)
+    wishes = [*tok.think_start_tokens, 20, 21, 22, 23]
+    ids = Steps(ThinkingBudget(limits), wishes, prompt=prompt).run(7)
+    asm = TextAssembler(tok, prompt_tokens=prompt, route_thinking=route)
+    deltas = [asm.feed(e) for e in tracked_events(limits, ids)]
+    content = "".join(d.content for d in deltas)
+    assert "".join(d.reasoning for d in deltas) == ""
+    # Routing off keeps the block as the model wrote it.
+    block = "<|open|>think<|sep|>w20 <|close|>" if not route else ""
+    assert content == block + "w22 w23 "
+    assert asm.reasoning_tokens == 0
 
 
 def test_a_labelled_opener_stays_masked_at_budget_zero():
