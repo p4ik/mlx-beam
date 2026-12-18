@@ -369,9 +369,24 @@ def rewrite(folder, edit):
         (
             lambda t: {
                 **t,
+                SHARDS
+                + "shards.0.weight": t[SHARDS + "shards.0.weight"].astype(mx.int32),
+            },
+            r"shards\.0\.weight is I32 \[\d+, 8\], not U32 \[\d+, 8\]",
+        ),
+        (
+            lambda t: {
+                **t,
                 SHARDS + "shards.0.scales": t[SHARDS + "shards.0.scales"][:, 1:],
             },
             r"shards\.0\.scales has shape \[\d+, 1\], not \[\d+, 2\]",
+        ),
+        (
+            lambda t: {
+                **t,
+                SHARDS + "shards.0.biases": t[SHARDS + "shards.0.biases"][:, 1:],
+            },
+            r"shards\.0\.biases has shape \[\d+, 1\], not \[\d+, 2\]",
         ),
         (
             lambda t: {
@@ -399,7 +414,9 @@ def rewrite(folder, edit):
         "no table",
         "rows short",
         "code tensor",
+        "code dtype",
         "scales shape",
+        "biases shape",
         "scale shape",
         "two prefixes",
     ],
@@ -409,7 +426,8 @@ def test_a_table_layout_the_reader_does_not_know_is_refused(
 ):
     """The reader's own checks, on a model from the intact files. A start
     loads the altered files themselves: there the loader stops first on all
-    of these but the two layouts, the two prefixes and the scale shape."""
+    of these but the two layouts, the two prefixes, the scale shape and the
+    code dtype."""
     model, _ = utils.load_model(checkpoints[ngram.ROW_SHARDS], lazy=True)
     folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
     rewrite(folder, edit)
@@ -457,8 +475,23 @@ def test_a_quantization_map_of_another_mode_is_refused(checkpoints, tmp_path):
             lambda heads: [setattr(h, "group_size", 64) for h in heads],
             "rows of 64 are not whole groups of 64",
         ),
+        (
+            lambda heads: [setattr(h, "group_size", 30) for h in heads],
+            "rows of 64 are not whole groups of 30",
+        ),
+        (
+            lambda heads: [setattr(h, "bits", 8) for h in heads],
+            "rows of 64 are not whole groups of 32",
+        ),
     ],
-    ids=["head rows", "head type", "mixed packing", "whole groups"],
+    ids=[
+        "head rows",
+        "head type",
+        "mixed packing",
+        "whole groups",
+        "partial group",
+        "packed width",
+    ],
 )
 def test_a_loaded_table_the_files_do_not_match_is_refused(checkpoints, edit, said):
     """The loader builds the heads from the files' own shapes; a model it
@@ -577,11 +610,13 @@ def test_speculative_rows_commit_the_resident_tokens(checkpoints, verify):
             exact_verify=verify,
             streamed=parts,
         ) as engine:
+            # The warm-up runs a cycle of its own.
+            warm = engine.speculator.describe()["cycles"]
             out.append(
                 collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
             )
             spec = engine.speculator.describe()
-            assert spec["cycles"] > 0
+            assert spec["cycles"] > warm
             assert spec["mode"] == {"positions": "positions", "off": "block"}[verify]
     with Engine(resident) as engine:
         plain = collect(engine.submit(GenerationRequest(SYSTEM + A, max_tokens=12)))
@@ -768,6 +803,13 @@ def test_the_format_weights_and_table_come_from_one_download(
         ["mtp/weights.safetensors"],
     ]
     assert ended.type is Past
+    # The check of the format reads its config alone; the weights come once.
+    calls = [patterns for each in asked.values() for patterns in each]
+    assert calls == [
+        ["config.json"],
+        utils.DEFAULT_ALLOW_PATTERNS,
+        ["mtp/weights.safetensors"],
+    ], asked
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):

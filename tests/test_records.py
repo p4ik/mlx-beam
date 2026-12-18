@@ -355,6 +355,30 @@ def test_a_file_replaced_with_the_same_size_and_time_is_refused(tmp_path):
         records.read(np.array([0]))
 
 
+def test_a_file_on_another_device_is_refused(tmp_path, monkeypatch):
+    """The same inode, size and time on another device is another file."""
+    from types import SimpleNamespace
+
+    from mlx_beam.engine import records as module
+
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 11))])
+    records, _ = table(TensorIndex(tmp_path), ["w"])
+    stat = module._stat
+
+    def moved(fd, path):
+        st = stat(fd, path)
+        return SimpleNamespace(
+            st_dev=st.st_dev + 1,
+            st_ino=st.st_ino,
+            st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns,
+        )
+
+    monkeypatch.setattr(module, "_stat", moved)
+    with pytest.raises(ReadError, match="not the file the index read"):
+        records.read(np.array([0]))
+
+
 def raw_file(path, header: bytes, data: bytes, length=None):
     """A file with `header` as written and a header length of `length`."""
     path.parent.mkdir()

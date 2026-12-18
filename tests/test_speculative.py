@@ -2416,19 +2416,29 @@ def gdn_layer(family: str, head_dim: int, dtype):
     return layer
 
 
+def close_after_rollback(got: mx.array, want: mx.array, dtype: mx.Dtype) -> bool:
+    """`got` is `want` within the rounding of a rollback off shared kernels;
+    `dtype` is the layer's, the state may be float32 in a bf16 layer."""
+    # bf16 off the GPU: gaps up to 7.8e-3, 500 inputs per case (2026-12-18,
+    # M5 Ultra CPU); the room for another CPU's rounding is a placeholder.
+    atol, rtol = (2e-2, 2e-2) if dtype == mx.bfloat16 else (1e-5, 1e-4)
+    g, w = got.astype(mx.float32), want.astype(mx.float32)
+    return mx.allclose(g, w, atol=atol, rtol=rtol).item()
+
+
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, keep):
     """A four-token verify rolled back to `keep` tokens against a forward of
-    just those tokens from the same state. Bit for bit where both run the
-    same kernels (bf16 everywhere; float32 from two tokens on, where the
+    just those tokens from the same state. Bit for bit on the GPU where both
+    run the same kernels (bf16 everywhere; float32 from two tokens on, where the
     projections take the GEMM path on both sides); at one token in float32
     the projections come from GEMV and differ by ~1e-8, which the rollback
-    cannot undo - measured 2026-09-24, the contract in speculative.py."""
+    cannot undo - measured 2026-09-24, the contract in speculative.py. Off
+    the GPU the same layers run the ops path, close but not bit for bit."""
     layer = gdn_layer(family, head_dim, dtype)
     x = mx.random.normal((1, 9, 32)).astype(dtype)
     spec, plain = ArraysCache(2), ArraysCache(2)
@@ -2441,9 +2451,8 @@ def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, ke
     mx.eval(layer(x[:, 5 : 5 + keep], cache=plain))
     mx.eval(*spec.cache, *plain.cache)
     for got, want in zip(spec.cache, plain.cache, strict=True):
-        g, w = got.astype(mx.float32), want.astype(mx.float32)
-        assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
-        if keep > 1 or dtype == mx.bfloat16:
+        assert close_after_rollback(got, want, dtype)
+        if mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16):
             assert mx.array_equal(got, want)
 
 
@@ -2523,8 +2532,8 @@ def assert_rows_rolled_back(
             if same_kernels(e):
                 assert mx.array_equal(g, w), (i, e)
             else:
-                # Gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
-                assert mx.allclose(g, w, atol=1e-5, rtol=1e-4), (i, e)
+                # float32: gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
+                assert close_after_rollback(got[i : i + 1], want, x.dtype), (i, e)
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -2540,7 +2549,6 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen3_next"])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
@@ -2550,7 +2558,7 @@ def test_rollback_on_metal_rows_with_different_keeps(family, head_dim, dtype, ma
     of two and a row that kept the whole block, in both families. Bit for
     bit against a row's own forward where both sides run the same Metal
     kernels: bf16, and float32 from two tokens on (at one the single row's
-    projections take the GEMV path)."""
+    projections take the GEMV path). Off the GPU the ops path, close only."""
     layer = gdn_layer(family, head_dim, dtype)
     keep = [1, 3, 4, 3]
     x = mx.random.normal((len(keep), 9, 32)).astype(dtype)

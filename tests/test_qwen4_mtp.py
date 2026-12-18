@@ -54,6 +54,7 @@ from tests.test_qwen4_moe import (
 )
 from tests.test_speculative import (
     OracleProposer,
+    close_after_rollback,
     collect,
     cycles_at,
     plain_rows,
@@ -1054,14 +1055,23 @@ def text_args(**changed):
     return TextArgs.from_dict({**TEXT, **changed})
 
 
+# The CPU's GatherMM takes float32 only.
+BF16 = pytest.param(
+    mx.bfloat16,
+    marks=pytest.mark.skipif(
+        mx.default_device() == mx.cpu, reason="the CPU's GatherMM takes float32 only"
+    ),
+)
+
+
 def same_kernels(keep: int, dtype) -> bool:
     """Whether a block and a shorter forward round alike: bf16 everywhere,
-    float32 from two tokens on (one token takes the GEMV path)."""
+    float32 from two tokens on (one token takes the GEMV path). Off the GPU
+    the ops path runs, close only."""
     return mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16)
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
@@ -1085,9 +1095,8 @@ def test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward(
     spec.stash = None
     mx.eval(layer(x[:, 5 : 5 + keep], cache=plain))
     for got, want in zip(spec.cache, plain.cache, strict=True):
-        g, w = got.astype(mx.float32), want.astype(mx.float32)
-        # Gaps up to 7.2e-7, in float32 at one token (2026-12-06, M4 Pro 64 GB).
-        assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
+        # float32: gaps up to 7.2e-7 at one token (2026-12-06, M4 Pro 64 GB).
+        assert close_after_rollback(got, want, dtype)
         if same_kernels(keep, dtype):
             assert mx.array_equal(got, want)
 
@@ -1122,8 +1131,7 @@ def ple_run(layer, rows, dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("dtype", [BF16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_n_gram_layer_rolls_back_all_four_slots_on_metal(dtype, keep):
     """The layer with the n-gram embedding keeps four slots: the deltanet's
@@ -1156,8 +1164,7 @@ def stash_rows(stash: dict, rows: list[int]) -> dict:
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("dtype", [BF16, mx.float32])
 def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
     """Four rows of one verify keep 1, 3, 4 and 2 tokens: every row holds,
     bit for bit, what the rollback of a batch of only the rows with its
@@ -1198,8 +1205,7 @@ def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
 
 
 @pytest.mark.exactness
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("dtype", [BF16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_attention_pair_trims_past_the_indexer_budget_on_metal(dtype, keep):
     """An attention layer's two caches after a 16-token history (twice the
