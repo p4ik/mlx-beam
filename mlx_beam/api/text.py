@@ -665,6 +665,7 @@ class TextAssembler:
         # The fates of the step's text: before its first marker, of the
         # markers, and behind them (all of it without one) by length.
         hidden = event.suppressed and self._route
+        returned = ""
         opens_label = bool(markers) and current == "label" and self._prev != "label"
         if markers:
             # What comes before a label's opener is the answer's, hidden or not.
@@ -806,6 +807,7 @@ class TextAssembler:
                 self._tool_text += head
                 head = ""
                 marker_fate = self._end_call(delta, closed=True)
+                returned = delta.content
             elif self._prev in ("reasoning", "label"):
                 # Text held back before the end marker (a `<` that could
                 # have begun it) is the block's, released with the marker.
@@ -835,10 +837,10 @@ class TextAssembler:
         self._prev = current
         if hidden:
             # A block the budget closed at once shows nothing with routing on:
-            # only the text held from before its opener stays.
-            delta.content = before if opens_label else ""
+            # only the text held from before its opener stays, and a refused
+            # call the block stood in.
+            delta.content = before if opens_label else returned
             delta.reasoning = ""
-            marker_fate = _dropped(marker_fate)
             rest_fates = [(length, _dropped(fate)) for length, fate in rest_fates]
         self._decide_pieces(marker_fate, rest_fates)
         return delta
@@ -892,7 +894,8 @@ class TextAssembler:
         held, unfinished = self._ahead
         self._ahead = self._detok.held
         ahead, still_unfinished = self._ahead
-        start = len(held)
+        # A tokenizer may drop the space it held once the next token is there.
+        start = len(held) if (written + ahead).startswith(held) else 0
         if unfinished and (written + ahead)[start : start + 1] == "\ufffd":
             start += 1  # this token does not finish the character
         end = len(written) + len(ahead) + still_unfinished
