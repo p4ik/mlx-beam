@@ -1513,6 +1513,28 @@ def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
     assert asm.pending_events == [(e, e is evs[0]) for e in evs]
 
 
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+@pytest.mark.parametrize("held", ["opener", "block", "end"])
+def test_text_a_stop_string_holds_before_a_suppressed_block_stays(family, held):
+    """The stop string fails behind the opener, in the block or at its end:
+    the answer's text before the block comes out, the block does not."""
+    if family == "channel":
+        tok, block = ChannelStubTokenizer(), GHOST
+        limits, opener = replace(CHANNEL, max_tokens=0), 1
+    else:
+        tok = XtmlStubTokenizer()
+        limits, opener = limits_for(tok, [6, 1, 7], 0), 3
+        block = [XTML_OPEN, XTML_THINK, XTML_SEP, 10, *limits.close]
+    ids = [12, *block, 11]
+    evs = tracked_events(limits, ids)
+    end = block.index(limits.end[0])
+    covers = {"opener": opener, "block": opener + 1, "end": end}[held]
+    stop = tok.decode([12, *block[:covers]]) + "Q"
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[stop])
+    assert texts(asm, evs) == ("", "w12 w11 ")
+    assert [e.token for e, shown in asm.pending_events if shown] == [12, 11]
+
+
 def test_the_tail_of_a_suppressed_block_is_no_content():
     """The budget closes the block at once and forces a line break behind
     the end marker: none of it is shown, so none of its tokens is listed."""
