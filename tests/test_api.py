@@ -924,6 +924,7 @@ def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
     assert "".join(d.content for d in deltas) == ""
     assert deltas[-1].finish_reason == "stop"
     assert not [c for d in deltas for c in d.tool_calls]
+    assert not [e for e, shown in asm.pending_events if shown]
 
 
 @pytest.mark.parametrize(
@@ -1016,6 +1017,14 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         ([6, 1, 7, THINK_START], [10, 31], ["k>abX", "X"], "<think>w10 </thin", True),
         ([6, 1, 7, THINK_START], [10, 30], ["k>X", "X"], "<think>w10 </thin", True),
         ([6, 1, 7, THINK_START], [10, 30], ["0 </think>X", "X"], "<think>w1", False),
+        (
+            [6, 1, 7, THINK_START],
+            [10, 30],
+            ["0 </think>X", "", "X"],
+            "<think>w1",
+            False,
+        ),
+        ([6, 1, 7, THINK_START], [10, 39], ["l>X", "X"], "<think>w10 ", False),
         ([6, 1, 7, THINK_START], [37], ["y</think>X", "X"], "", False),
         ([6, 1, 7, THINK_START], [10, 38], ["</think>X", "XY"], "<think>w10 ", False),
         ([6, 1, 7, THINK_START], [10, 30], ["k>", "X"], "<think>w10 </thin", True),
@@ -1070,6 +1079,8 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         "inside-the-marker",
         "inside-the-marker-right-before-it",
         "before-the-marker",
+        "an-empty-stop-string",
+        "inside-a-call-s-opener",
         "before-the-marker-on-the-first-token",
         "ends-before-the-match",
         "ends-with-the-marker",
@@ -1092,7 +1103,7 @@ def test_a_stop_string_that_holds_an_end_marker_cuts_it(
     marker the text is cut. A call cut there is not closed."""
     tok = PickyTokenizer()
     words = ["</think>X", "</think>abX", "<tool", "x<tool_call>", "bad "]
-    words += ["</tool_call>X", "<", "y</think>X", "</think>XY"]
+    words += ["</tool_call>X", "<", "y</think>X", "</think>XY", "<tool_call>X"]
     for t, word in enumerate(words, start=30):
         tok._words[t] = word
     asm = TextAssembler(
