@@ -1203,8 +1203,10 @@ class TextAssembler:
         drops the space a stream starts with (` to=`)."""
         if self._decided:
             return marker
+        written = self._tokenizer.decode(self._detok.tokens)
         openers = getattr(self._tokenizer, "think_openers", None) or ()
-        return next((o for o in openers if o.lstrip() == marker.lstrip()), marker)
+        whole = (o for o in openers if o.lstrip() == marker.lstrip())
+        return next((o for o in whole if written.startswith(o)), marker)
 
     def _take_lead(self) -> str:
         lead, self._lead = self._lead, ""

@@ -14,9 +14,11 @@ class StubDetokenizer:
     def __init__(self, words):
         self._words = words
         self.text = ""
+        self.tokens: list[int] = []
         self._offset = 0
 
     def add_token(self, token: int) -> None:
+        self.tokens.append(token)
         self.text += self._words[token]
 
     def finalize(self) -> None:
