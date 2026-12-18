@@ -703,7 +703,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   tokens without a label (XTML's `<|open|>think<|sep|>`) was cut before
   its last token, and the part the model wrote stayed in the answer. The
   opener now goes through and the block is closed at once; it counts no
-  reasoning.
+  reasoning. A row with such an opener decodes without drafts once the
+  budget holds no further block.
 - After a failed start, a timed-out start or a stop under
   `--exact-verify kernels`, the exact projection classes stayed on the
   model the engine was given. The engine now takes back the classes it
