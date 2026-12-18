@@ -91,10 +91,13 @@ def test_a_file_that_cannot_be_read_keeps_the_matches_of_the_others(
     monkeypatch.setenv("LEAK_PATTERNS", "forbidden")
     dirty = tmp_path / "dirty.txt"
     dirty.write_text("forbidden\n")
+    later = tmp_path / "later.txt"
+    later.write_text("forbidden\n")
     missing = tmp_path / "missing.txt"
-    assert content.main(["check_content.py", str(missing), str(dirty)]) == 2
+    assert content.main(["check_content.py", str(dirty), str(missing), str(later)]) == 2
     err = capsys.readouterr().err
     assert f"1 match(es) in {dirty}" in err and f"cannot read {missing}" in err
+    assert f"1 match(es) in {later}" in err
 
 
 @pytest.mark.parametrize("unread", ["missing", "unreadable"])
@@ -746,6 +749,11 @@ def test_a_failed_step_skips_no_job(tmp_path, checkout):
     (tmp_path / "AGENTS.md").write_text("b\n")
     _git(tmp_path, *commit[:-1], "-qam", "docs")
     head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "README.md").write_text("c\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, *commit, "main moves")
+    _git(tmp_path, "checkout", "-q", "branch")
     if checkout != "head":
         swapped = checkout == "parents-swapped"
         target, other = ("branch", "main") if swapped else ("main", "branch")
