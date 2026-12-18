@@ -302,12 +302,10 @@ class ThinkingBudget:
         self._free = 0
         # Lazy scalar: the model began the close itself on the free token.
         self._closed = None
-        # The opener's tokens on the device, -1 for a whole one; per state
-        # of its matcher, what each token makes of it; where a step may go
-        # on with it (not where its token is also the close's first).
+        # The opener's tokens on the device, -1 for a whole one, and where a
+        # step may go on with it (not where its token is also the close's first).
         tool = tuple(limits.tool_start)
         self._tool_ids = mx.array(list(tool) + [-1], dtype=mx.int32)
-        self._tool_rows: dict[tuple[int, int], mx.array] = {}
         self._shared: set[int] = set()
         self._step_mask = mx.array([False] * (len(tool) + 1))
         self._close_counted = close_counted(limits)
@@ -397,7 +395,7 @@ class ThinkingBudget:
             return mx.where(self._closed, other, forced)
         return mx.where(self._closed, unforced, forced)
 
-    def _decide(self, context: mx.array, unforced: mx.array, vocab: int):
+    def _decide(self, context: mx.array, unforced: mx.array, vocab: int) -> mx.array:
         """The call after the model's own token: it finishes a character it
         began, goes on with a tool opener while the opener's next token is
         its first choice, makes the call; else the close begins."""
@@ -405,7 +403,7 @@ class ThinkingBudget:
         logits = close
         tool = self.limits.tool_start
         if tool:
-            at = self._tool_row(vocab)[context[-1]]
+            at = self._matched_after(context[-1])
             step = self._step(unforced, self._tool_ids[at], close, vocab)
             step = mx.where(self._step_mask[at], step, close)
             logits = mx.where(at == len(tool), unforced, step)
@@ -413,7 +411,9 @@ class ThinkingBudget:
             logits = self._wait_for_character(context, unforced, logits, vocab)
         return logits
 
-    def _follow(self, context: mx.array, unforced: mx.array, at: int, vocab: int):
+    def _follow(
+        self, context: mx.array, unforced: mx.array, at: int, vocab: int
+    ) -> mx.array:
         """The call after an opener step: the model took the opener's token
         `at` and goes on with it, or the close began and goes on."""
         tool = self.limits.tool_start
@@ -427,7 +427,9 @@ class ThinkingBudget:
         took = context[-1] == tool[at]
         return mx.where(took, went_on, self._close_at(1, unforced, vocab))
 
-    def _step(self, unforced: mx.array, want, close: mx.array, vocab: int):
+    def _step(
+        self, unforced: mx.array, want: int | mx.array, close: mx.array, vocab: int
+    ) -> mx.array:
         """The opener's next token where it is the model's first choice: a
         token the model only ranks lower is not written for it."""
         first = mx.argmax(unforced, axis=-1, keepdims=True) == want
@@ -438,17 +440,13 @@ class ThinkingBudget:
         tool = self.limits.tool_start
         return 0 < at < len(tool) and tool[at] not in self._shared
 
-    def _tool_row(self, vocab: int) -> mx.array:
-        """Per token id: the opener's tokens matched after it, on the device."""
-        key = (self._tool.matched, vocab)
-        row = self._tool_rows.get(key)
-        if row is None:
-            tool, values = self.limits.tool_start, [0] * vocab
-            for token in set(tool):
-                if token < vocab:
-                    values[token] = _advance(tool, key[0], token)
-            row = self._tool_rows[key] = mx.array(values, dtype=mx.int32)
-        return row
+    def _matched_after(self, token: mx.array) -> mx.array:
+        """The opener's tokens matched after `token`, on the device."""
+        tool, matched = self.limits.tool_start, self._tool.matched
+        at = mx.array(0, dtype=mx.int32)
+        for t in set(tool):
+            at = mx.where(token == t, _advance(tool, matched, t), at)
+        return at
 
     def _wait_for_character(self, context, unforced, logits, vocab: int):
         """The close begins only after a whole character: while the last

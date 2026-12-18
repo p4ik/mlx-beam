@@ -1842,3 +1842,63 @@ def test_the_engine_waits_for_a_character_in_one_row_and_in_two():
                 assert counted <= limit + LEADS.reserve
     # The model began a character at the budget in runs of both kinds.
     assert all(waited.values()), waited
+
+
+def _rows(model, prompts, limits):
+    """Runs the prompts in one engine at once, each with its limits; the
+    events of each, with the top two log probabilities."""
+    with Engine(model) as engine:
+        streams = [
+            engine.submit(
+                GenerationRequest(p, max_tokens=14, reasoning=r, top_logprobs=2)
+            )
+            for p, r in zip(prompts, limits, strict=True)
+        ]
+        return [list(s) for s in streams]
+
+
+def test_the_engine_waits_for_a_tool_opener_in_one_row_and_in_two():
+    """The free token begins a tool opener of three tokens taken from what
+    the model writes: the model writes it to its end, nothing is forced. An
+    opener whose second token the model does not write: the close comes at
+    once. The other row of a pair has no budget."""
+    model = tiny_hybrid()
+    free = ReasoningLimits((60,), (61,), (62, 61, 63), seeded=True)
+    prompts = [[3, 7, 11, p] for p in range(20, 32)]
+    groups = [([p], 0) for p in prompts]
+    groups += [(prompts[i : i + 2], k) for i in range(0, 12, 2) for k in (0, 1)]
+    went_on = {1: 0, 2: 0}
+    for group, k in groups:
+        rows = [free] * len(group)
+        wish = _rows(model, group, rows)[k]
+        # A budget moves a row's logits in a pair by up to 0.0021 (18.12.2026,
+        # M5 Ultra): judge only where the model's choice leads by 0.05.
+        lead = [a[1] - b[1] for a, b in (e.top_logprobs for e in wish)]
+        wish = [e.token for e in wish]
+        for limit in (3, 4, 5):
+            rows[k] = replace(free, max_tokens=limit)
+            events = _rows(model, group, rows)[k]
+            f = next((i for i, e in enumerate(events) if e.forced), None)
+            if f is None or f + 2 >= len(wish) or min(lead[: f + 2]) < 0.05:
+                continue
+            j = f - 1
+            opener = tuple(wish[j : j + 3])
+            if len(set(opener)) < 3 or set(opener) & {60, 61, 62, 63}:
+                continue
+            left = (opener[0], (opener[1] + 1) % 60, opener[2])
+            for tool in (opener, left):
+                rows[k] = replace(free, max_tokens=limit, tool_start=tool)
+                events = _rows(model, group, rows)[k]
+                out = [e.token for e in events]
+                forced = [e.forced for e in events]
+                if tool == opener:
+                    assert out[: j + 3] == wish[: j + 3], (group, limit, out)
+                    assert not any(forced[: j + 3])
+                    went_on[len(group)] += 1
+                else:
+                    assert out[: j + 2] == wish[: j + 1] + [62], (group, limit, out)
+                    assert forced[j + 1] and not any(forced[: j + 1])
+                counted = sum(e.reasoning_counted for e in events)
+                assert counted <= limit + wait_reserve(rows[k])
+    # The model began an opener at the budget in runs of both kinds.
+    assert all(went_on.values()), went_on
