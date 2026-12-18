@@ -462,21 +462,17 @@ def test_no_reopening_once_the_allowance_is_spent():
     assert tracker.thinking_truncated
 
 
-def test_multi_token_opener_is_cut_at_its_last_token():
+def test_an_opener_of_several_tokens_after_a_forced_close_is_closed_at_once():
     S1, S2 = 56, 57
-    limits = ReasoningLimits((S1, S2), (END,), (NL, END, NL2), max_tokens=0)
-    tracker = ThinkingBudget(limits)
-    # Budget 0: the block cannot form; the fragment before stays text.
-    out = Steps(tracker, [S1, S2, 10, 11, 12, 13]).run(6)
-    assert out[0] == S1 and out[1] != S2 and tracker.reasoning_tokens == 0
-    # After a forced close the same gate holds for the reopening.
     limits = ReasoningLimits((S1, S2), (END,), (NL, END, NL2), max_tokens=4)
     tracker = ThinkingBudget(limits)
-    out = Steps(tracker, [S1, S2, 10, 11, 12, 13, 14, S1, S2, 20, 21, 22]).run(12)
-    assert out[:6] == [S1, S2, 10, 11, NL, END] and tracker.thinking_truncated
+    wishes = [S1, S2, 10, 11, 12, 13, 14, S1, S2, 20, 21, 22, 23, 24]
+    steps = Steps(tracker, wishes)
+    out = steps.run(14)
+    assert out[:7] == [S1, S2, 10, 11, NL, END, NL2] and tracker.thinking_truncated
+    assert out[7:] == [S1, S2, 20, NL, END, NL2, 24]
     assert tracker.reasoning_tokens == 4
-    later = out[6:]
-    assert all(later[i + 1] != S2 for i in range(len(later) - 1) if later[i] == S1)
+    assert steps.suppressed == [False] * 8 + [True] * 5 + [False]
 
 
 def test_a_tool_call_opener_ends_the_block_for_the_budget():

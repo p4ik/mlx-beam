@@ -44,7 +44,8 @@ class ReasoningLimits:
     label_means_reasoning: Callable[[tuple[int, ...]], bool] | None = None
     # Whether the opener is masked once no block fits; False for a family
     # whose block is closed at once instead and counts nothing (Gemma 4's
-    # channel, whose model writes the head without a masked opener).
+    # channel, whose model writes the head without a masked opener). An
+    # opener of several tokens without a label is never masked.
     mask_opener: bool = True
     # A family whose textual opener is the frame's (Muse's ` to=` right
     # after `<|start|>assistant`): the frame's tokens, and whether the
@@ -251,8 +252,8 @@ class ThinkingBudget:
         # the counted part of the close) whether the block counts or not:
         # the force queue runs on it, the budget on reasoning_tokens.
         self._seen = 0
-        # Set at the opener of a block the budget has no room for
-        # (mask_opener False): closed at once, counted nothing.
+        # Set at the opener of a block the budget has no room for and does
+        # not mask (_masks False): closed at once, counted nothing.
         self._suppressed = False
         # The free token began the end marker itself: the queue stood down.
         self._natural = False
@@ -302,6 +303,12 @@ class ThinkingBudget:
         # token next to `analysis`; masking one would hand the model the other).
         self._cut_last = tuple(
             sorted({label[0] for label in limits.labels if label} or {cut[-1]})
+        )
+        # A mask on an opener of several tokens without a label would leave
+        # the tokens before the cut as text: that opener comes through and
+        # its block is closed at once instead.
+        self._masks = limits.mask_opener and (
+            len(limits.start) == 1 or bool(limits.labels)
         )
         # While set, the opener cannot complete: no block fits any more.
         self._block = False
@@ -383,8 +390,8 @@ class ThinkingBudget:
         last = self._hot_any(self._cut_last, vocab)
         if len(cut) == 1:
             return mx.where(last, -mx.inf, logits)
-        # A longer opener is cut at its last token, once the ones before it
-        # are in place; the fragment before stays ordinary text.
+        # A labelled opener is cut at the label's first token, once the
+        # opener is in place: the other channels stay open.
         n = len(cut) - 1
         if context.shape[-1] < n:
             return logits
@@ -472,7 +479,7 @@ class ThinkingBudget:
             self._label = []
             return
         self._state = "reasoning"
-        if not self.limits.mask_opener and self._no_room():
+        if not self._masks and self._no_room():
             # The opener came through unmasked into a block the budget
             # has no room for: closed at once, counted nothing.
             self._suppressed = self.last_suppressed = True
@@ -489,7 +496,7 @@ class ThinkingBudget:
         if self._means_reasoning(label):
             self._state = "reasoning"
             cost = self._opener_cost + len(self._label) - self._head_paid
-            unmasked = not self.limits.mask_opener or self._seeded_head
+            unmasked = not self._masks or self._seeded_head
             if unmasked and self._overflows(cost):
                 # Only the head says whether it is reasoning (or the prompt
                 # began it), and it does not fit what is left: closed at
@@ -660,7 +667,7 @@ class ThinkingBudget:
         block (_no_room). Checked on every counted token, because the mask
         reaches the logits two tokens later - by the time a block closes it
         must already be in place."""
-        if not self.limits.mask_opener:
+        if not self._masks:
             # A masked opener keeps the model from the opener, not from the
             # channel: the block is let in and closed at once instead.
             return
