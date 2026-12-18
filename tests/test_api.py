@@ -1492,7 +1492,14 @@ def test_a_stop_string_at_a_suppressed_opener_ends_the_output_as_without_a_budge
         assert asm.stopped
         outputs.append((text, [(e.token, s) for e, s in asm.pending_events]))
     assert outputs[0] == outputs[1]
-    assert outputs[0][0] == ("", held + written[: written.index(stop)])
+    content = held + written[: written.index(stop)]
+    assert outputs[0][0] == ("", content)
+    # The tokens that wrote it, and none the stop string alone took.
+    ends = [len(tok.decode([30, *opener][:n])) for n in range(len(opener) + 1)]
+    assert [s for _, s in outputs[0][1]] == [
+        end < len(content) and not (finish and n == len(opener))
+        for n, end in enumerate(ends)
+    ]
 
 
 @pytest.mark.parametrize("family", ["channel", "xtml"])
