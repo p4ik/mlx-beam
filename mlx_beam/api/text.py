@@ -481,6 +481,12 @@ class _Unit:
 _LABEL, _CALL = "label", "call"
 
 
+def _dropped(fate: bool | str) -> bool | str:
+    """The fate of text a step keeps out of the content: not in it, unless a
+    call still holds it."""
+    return False if fate is True else fate
+
+
 class TextAssembler:
     def __init__(
         self,
@@ -625,7 +631,7 @@ class TextAssembler:
             if self._prev == "tool" and self._tool_text:
                 # A call still open when the stream ended was cut.
                 part = TextDelta()
-                self._end_call(part, closed=False, hidden=self._hides(event))
+                self._end_call(part, closed=False)
                 delta.add(part, ordered)
             delta.finish_reason = "stop" if self.stopped else event.finish_reason
             if delta.finish_reason == "stop" and self._made_tool_call:
@@ -658,13 +664,14 @@ class TextAssembler:
 
         # The fates of the step's text: before its first marker, of the
         # markers, and behind them (all of it without one) by length.
-        hidden = self._hides(event)
+        hidden = event.suppressed and self._route
         opens_label = bool(markers) and current == "label" and self._prev != "label"
         if markers:
             # What comes before a label's opener is the answer's, hidden or not.
-            fate = self._fate(self._prev)
-            hide = hidden and fate is True and not opens_label
-            self._decide(len(before), opens_label or (not hide and fate))
+            fate = opens_label or self._fate(self._prev)
+            self._decide(
+                len(before), _dropped(fate) if hidden and not opens_label else fate
+            )
         marker_fate = self._markers_shown(markers, current)
         rest_fates = [(len(after if markers else clean), self._fate(current))]
         if current == "label":
@@ -798,7 +805,7 @@ class TextAssembler:
                 # marker is the answer's, not the call's.
                 self._tool_text += head
                 head = ""
-                marker_fate = self._end_call(delta, closed=True, hidden=hidden)
+                marker_fate = self._end_call(delta, closed=True)
             elif self._prev in ("reasoning", "label"):
                 # Text held back before the end marker (a `<` that could
                 # have begun it) is the block's, released with the marker.
@@ -831,28 +838,24 @@ class TextAssembler:
             # only the text held from before its opener stays.
             delta.content = before if opens_label else ""
             delta.reasoning = ""
-            marker_fate = marker_fate is not True and marker_fate
-            rest_fates = [(n, fate is not True and fate) for n, fate in rest_fates]
+            marker_fate = _dropped(marker_fate)
+            rest_fates = [(length, _dropped(fate)) for length, fate in rest_fates]
         self._decide_pieces(marker_fate, rest_fates)
         return delta
 
-    def _hides(self, event: TokenEvent) -> bool:
-        return event.suppressed and self._route
-
-    def _end_call(self, delta: TextDelta, *, closed: bool, hidden: bool) -> bool:
+    def _end_call(self, delta: TextDelta, *, closed: bool) -> bool:
         """Parses the call whose text is all there (`closed` by its marker, or
         cut off): its calls into the delta, and the text of one that does not
         parse back into the content. Returns whether text came back."""
         block = (self._tool_text, closed, self._tool_opener)
         self._tool_text = ""
         calls, unparsed = self._parse_tools([block])
-        back = "" if hidden else "".join(unparsed)
+        back = "".join(unparsed)
         delta.tool_calls += calls
         delta.content += back
         self._made_tool_call |= bool(calls)
         # Behind calls that parsed only the text's last part comes back.
-        routed = self._fates[-1][0] if self._fates else self._fates_from
-        self._resolve(_CALL, bool(back), routed - len(back) if calls else 0)
+        self._resolve(_CALL, bool(back), self._decided - len(back) if calls else 0)
         return bool(back)
 
     def _fate(self, state: str | None) -> bool | str:
@@ -878,7 +881,7 @@ class TextAssembler:
             return False
         block = ("reasoning", "label")
         entering = current in block and self._prev not in block
-        leaving = current in ("normal", "frame") and self._prev in block
+        leaving = current == "normal" and self._prev in block
         return entering or leaving
 
     def _locate(self, event: TokenEvent, written: str) -> None:
@@ -896,11 +899,16 @@ class TextAssembler:
         self._spans.append((event, self._read + start, self._read + end))
         self._read += len(written)
 
+    @property
+    def _decided(self) -> int:
+        """Where the stream's text without a fate begins."""
+        return self._fates[-1][0] if self._fates else self._fates_from
+
     def _decide(self, length: int, fate: bool | str) -> None:
         """The fate of the stream's next `length` characters."""
         if not length:
             return
-        end = (self._fates[-1][0] if self._fates else self._fates_from) + length
+        end = self._decided + length
         if self._fates and self._fates[-1][1] == fate:
             self._fates[-1][0] = end
         else:

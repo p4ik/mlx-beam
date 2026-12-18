@@ -176,12 +176,8 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
 
     @property
     def held(self):
-        if not self._unflushed:
-            return "", False
-        text, unfinished = _split_held(self._unflushed.replace(self._sep, b" "))
-        if not self.text and self.trim_space:
-            text = text.removeprefix(" ")
-        return text, unfinished
+        # Only byte tokens wait here: no space of the start to drop.
+        return _split_held(self._unflushed) if self._unflushed else ("", False)
 
     def _try_flush(self, force=False):
         text = self._unflushed.replace(self._sep, b" ").decode("utf-8", "replace")
