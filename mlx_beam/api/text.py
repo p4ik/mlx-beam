@@ -524,6 +524,8 @@ class TextAssembler:
         start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._prev = self._state[0]
+        # Whether the last event was a suppressed block's.
+        self._suppressed = False
         self._route = route_thinking
         self._think_start = getattr(tokenizer, "think_start", None) or ""
         self._think_end = getattr(tokenizer, "think_end", None) or ""
@@ -639,6 +641,7 @@ class TextAssembler:
                 # cut-off one keeps the engine's reason and its text.
                 delta.finish_reason = "tool_calls"
         self._book(last=self.stopped or end)
+        self._suppressed = event.suppressed
         return delta
 
     def _assemble(self, event: TokenEvent, unit: _Unit, last: bool) -> TextDelta:
@@ -664,7 +667,10 @@ class TextAssembler:
 
         # The fates of the step's text: before its first marker, of the
         # markers, and behind them (all of it without one) by length.
-        hidden = event.suppressed and self._route
+        # A stop string that ends the output at the opener leaves no block to hide.
+        hidden = (
+            event.suppressed and self._route and (self._suppressed or not self.stopped)
+        )
         returned = ""
         opens_label = bool(markers) and current == "label" and self._prev != "label"
         # What comes before a block's opener is the answer's, hidden or not.
