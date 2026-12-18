@@ -535,6 +535,8 @@ def test_the_text_check_without_a_list_fails_only_for_this_repository(
         (["LICENSE"], True, True, True),
         (["tools/ci_jobs.py"], True, True, True),
         (["tests/test_guards.py"], True, True, True),
+        ([".pre-commit-config.yaml"], True, True, True),
+        (["docs/site/scripts/gen.py"], True, True, True),
         ([], True, True, True),
     ],
     ids=[
@@ -553,6 +555,8 @@ def test_the_text_check_without_a_list_fails_only_for_this_repository(
         "root-file",
         "tool",
         "test",
+        "hook-config",
+        "python-in-the-site",
         "no-path",
     ],
 )
@@ -675,23 +679,66 @@ def test_a_change_the_merge_carries_into_the_code_runs_the_tests(tmp_path):
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
     (tmp_path / "docs" / "site").mkdir(parents=True)
-    (tmp_path / "docs" / "site" / "part.py").write_text("x = 1\ny = 2\nz = 3\n")
+    (tmp_path / "docs" / "site" / "part.txt").write_text("x = 1\ny = 2\nz = 3\n")
     commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
     for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
         _git(tmp_path, *args)
     _git(tmp_path, "checkout", "-qb", "branch")
-    (tmp_path / "docs" / "site" / "part.py").write_text("x = 1\ny = 4\nz = 3\n")
+    (tmp_path / "docs" / "site" / "part.txt").write_text("x = 1\ny = 4\nz = 3\n")
     _git(tmp_path, *commit[:-1], "-qam", "change")
     head = _git(tmp_path, "rev-parse", "HEAD")
     _git(tmp_path, "checkout", "-q", "main")
     (tmp_path / "mlx_beam").mkdir()
-    _git(tmp_path, "mv", "docs/site/part.py", "mlx_beam/part.py")
+    _git(tmp_path, "mv", "docs/site/part.txt", "mlx_beam/part.txt")
     _git(tmp_path, *commit, "move")
     base = _git(tmp_path, "rev-parse", "HEAD")
     _git(tmp_path, *commit[:-2], "merge", "-q", "--no-edit", "branch")
-    assert "y = 4" in (tmp_path / "mlx_beam" / "part.py").read_text()
+    assert "y = 4" in (tmp_path / "mlx_beam" / "part.txt").read_text()
     outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
     assert "tests=true" in outputs
+
+
+def test_a_base_that_moved_on_after_the_event_counts_only_the_merge(tmp_path):
+    # The event names the base at its last push; the merge sits on a newer
+    # base whose own changes are not the pull request's.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "CONTRIBUTING.md").write_text("a\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    event_base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "CONTRIBUTING.md").write_text("b\n")
+    _git(tmp_path, *commit[:-1], "-qam", "docs")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "mlx_beam").mkdir()
+    (tmp_path / "mlx_beam" / "part.py").write_text("x = 1\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, *commit, "code")
+    _git(tmp_path, *commit[:-2], "merge", "-q", "--no-edit", "branch")
+    outputs = _run_the_changes_step(
+        tmp_path, tmp_path, "pull_request", event_base, head
+    )
+    assert outputs == ["lint=false", "tests=false", "build=false"]
+
+
+def test_a_failed_step_skips_no_job(tmp_path):
+    # No parent to compare with: the step fails and writes no result, so
+    # the jobs that need it run.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"],
+    ):
+        _git(tmp_path, *args)
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_the_changes_step(tmp_path, tmp_path, "pull_request")
+    output = tmp_path / "output"
+    assert not output.exists() or "false" not in output.read_text()
 
 
 def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
@@ -699,7 +746,7 @@ def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
     (tmp_path / "mlx_beam").mkdir()
-    (tmp_path / "mlx_beam" / "part.py").write_text("x = 1\n")
+    (tmp_path / "mlx_beam" / "part.txt").write_text("x = 1\n")
     for args in (
         ["init", "-q"],
         ["add", "."],
@@ -708,7 +755,7 @@ def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
         _git(tmp_path, *args)
     base = _git(tmp_path, "rev-parse", "HEAD")
     (tmp_path / "docs" / "site").mkdir(parents=True)
-    _git(tmp_path, "mv", "mlx_beam/part.py", "docs/site/part.py")
+    _git(tmp_path, "mv", "mlx_beam/part.txt", "docs/site/part.txt")
     _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "move")
     head = _git(tmp_path, "rev-parse", "HEAD")
     outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)

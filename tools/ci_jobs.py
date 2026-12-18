@@ -13,6 +13,8 @@ import sys
 SITE = "docs/site/"
 TEMPLATE = ".github/PULL_REQUEST_TEMPLATE.md"
 CONFIGURATION_PAGE = "docs/site/src/pages/configuration.md"
+# The hooks of lint read these wherever they are (.pre-commit-config.yaml).
+LINTED = (".py", ".pyi", ".ipynb")
 # lint compares VENDORED.md with the vendored parts and the configuration
 # page with the serve parser.
 LINT_READS = {"VENDORED.md", CONFIGURATION_PAGE}
@@ -24,7 +26,10 @@ BUILD_READS = {"README.md", "CHANGELOG.md", "VENDORED.md"}
 
 
 def is_documentation(path: str) -> bool:
-    """The site, Markdown at the root, the pull request template."""
+    """The site, Markdown at the root, the pull request template; never a
+    file lint reads by its type."""
+    if path.endswith(LINTED):
+        return False
     root_markdown = "/" not in path and path.endswith(".md")
     return path.startswith(SITE) or root_markdown or path == TEMPLATE
 

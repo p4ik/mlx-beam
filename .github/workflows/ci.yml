@@ -84,10 +84,10 @@ jobs:
       - id: jobs
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            # The checkout is the merge commit: what it changes on the base,
-            # a change the merge carries to a path the base moved included.
-            # A moved file counts where it was, too.
-            git diff --name-only --no-renames "${{ github.event.pull_request.base.sha }}" HEAD > "$RUNNER_TEMP/changed"
+            # The checkout is the merge commit, its first parent the base it
+            # merges into: what the merge changes, a change it carries to a
+            # path the base moved included. A moved file counts where it was.
+            git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed"
             python3 tools/ci_jobs.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
           else
             python3 tools/ci_jobs.py --all >> "$GITHUB_OUTPUT"
