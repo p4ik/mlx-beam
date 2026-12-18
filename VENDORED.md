@@ -706,14 +706,16 @@ Tests:
 `test_tool_calls_marker_reaches_the_parser`).
 
 `held text` - `tokenizer_utils.py`, `held` on `StreamingDetokenizer` and on
-each detokenizer, `_split_held`, `_encode_pieces` (out of `_decode_bytes`),
-`_maybe_trim_space` of the SPM detokenizer (out of `_try_flush`):
-the text a detokenizer holds back for the next token (a lone space, the
-bytes of a character) and whether an unfinished character follows it. The
-API reads it to tell which token wrote which part of the text, for
-`logprobs.content`. Upstream keeps it in private fields that differ by
-class. Tests: `tests/test_api.py`
+each detokenizer, `completed`, `_split_held`, `_completes`, `_encode_pieces`
+(out of `_decode_bytes`), `_maybe_trim_space` of the SPM detokenizer (out of
+`_try_flush`): the text a detokenizer holds back for the next token (a lone
+space, the bytes of a character) and whether an unfinished character follows
+it; `completed` says whether the last token finished that character. The API
+reads them to tell which token wrote which part of the text, for
+`logprobs.content`. Upstream keeps it in private fields that differ by class.
+Tests: `tests/test_api.py`
 (`test_text_the_detokenizer_held_is_its_own_token_s_at_a_text_stop`,
+`test_a_replacement_character_in_several_tokens_is_the_text_of_each`,
 `test_each_of_two_unfinished_characters_is_its_own_token_s`).
 
 `call ids` - `tool_parsers/mistral.py`, `_tool_call_header_regex` and

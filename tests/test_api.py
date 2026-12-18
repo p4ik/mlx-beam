@@ -3379,6 +3379,16 @@ def test_a_replacement_character_in_several_tokens_is_the_text_of_each(kind, cha
     assert asm.pending_events == [(e, e is not evs[-1]) for e in evs]
 
 
+@pytest.mark.parametrize("kind", ["bpe", "bytes"])
+def test_a_token_that_also_begins_the_next_character_finishes_its_own(kind):
+    tok = _AnyDetokenizer(kind)
+    tok.raw[50:54] = [b"x", b" \xef", b"\xbf\xbd\xe2", b"\x82\xac"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["\u20ac"])
+    evs = [TokenEvent(t, -0.1) for t in range(50, 54)]
+    assert "".join(asm.feed(e).content for e in evs) == "x \ufffd" and asm.stopped
+    assert [shown for _, shown in asm.pending_events] == [True, True, True, False]
+
+
 class _SpaceCleaner(_AnyDetokenizer):
     """A vocabulary whose `decode` drops the space before a comma, as
     `clean_up_tokenization_spaces` does."""

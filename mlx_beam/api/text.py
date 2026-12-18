@@ -901,8 +901,12 @@ class TextAssembler:
         ahead, still_unfinished = self._ahead
         # A tokenizer may drop the space it held once the next token is there.
         start = len(held) if (written + ahead).startswith(held) else 0
-        if unfinished and (written + ahead)[start : start + 1] == "\ufffd":
-            start += 1  # this token does not finish the character
+        if (
+            unfinished
+            and not self._detok.completed
+            and (written + ahead)[start : start + 1] == "\ufffd"
+        ):
+            start += 1  # U+FFFD stands for the character the tokens before cut
         end = len(written) + len(ahead) + still_unfinished
         self._spans.append((event, self._read + start, self._read + end))
         self._read += len(written)

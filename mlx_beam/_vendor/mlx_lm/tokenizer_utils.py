@@ -68,6 +68,9 @@ class StreamingDetokenizer(abc.ABC):
         """Text held back for the next token, and whether an unfinished
         character follows it. (Local: the API books each token's own text.)"""
 
+    # (Local) Whether the last token finished the character held before it.
+    completed = False
+
     @property
     def last_segment(self):
         """Return the last segment of readable text since last time this property was accessed."""
@@ -81,6 +84,20 @@ def _split_held(data: bytes) -> tuple[str, bool]:
     """(Local) `data` as text, and whether an unfinished character ends it."""
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     return decoder.decode(data), bool(decoder.getstate()[0])
+
+
+def _completes(data: bytes, more: bytes) -> bool:
+    """(Local) Whether `more` finishes the character `data` ends in."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    decoder.decode(data)
+    unfinished = decoder.getstate()[0]
+    for size in range(1, 4):
+        try:
+            (unfinished + more[:size]).decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        return bool(unfinished)
+    return False
 
 
 class NaiveStreamingDetokenizer(StreamingDetokenizer):
@@ -196,6 +213,7 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
     def add_token(self, token):
         self.tokens.append(token)
         v = self.tokenmap[token]
+        self.completed = bool(self._unflushed) and _completes(self._unflushed, v)
         self._unflushed += v
         self._try_flush()
 
@@ -284,6 +302,9 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
         # Undocumented fallback from #418, likely for a padded model vocab.
         # TODO(michalk8): check whether this is still needed.
         v = self.tokenmap[token] if token < len(self.tokenmap) else "!"
+        self.completed = bool(self._unflushed) and _completes(
+            self._encode_pieces(self._unflushed), self._encode_pieces(v)
+        )
         self._unflushed += v
         text = self._decode_bytes(self._unflushed)
 
@@ -331,7 +352,10 @@ class BytePieceStreamingDetokenizer(StreamingDetokenizer):
     def add_token(self, token):
         self.tokens.append(token)
         # An id outside the vocabulary raises, as the SPM detokenizer does.
-        self.text += self._decoder.decode(self.byte_piece(token))
+        piece = self.byte_piece(token)
+        unfinished = self._decoder.getstate()[0]
+        self.completed = bool(unfinished) and _completes(unfinished, piece)
+        self.text += self._decoder.decode(piece)
 
     def finalize(self):
         self.text += self._decoder.decode(b"", final=True)
