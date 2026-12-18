@@ -3280,7 +3280,7 @@ class _AnyDetokenizer(_ByteTokenizer):
             (
                 f"<0x{self.raw[t][0]:02X}>"
                 if self.raw[t] > b"\x7f"
-                else self.raw[t].decode()
+                else self.raw[t].decode().replace(" ", "\u2581")
             )
             for t in ids
         ]
@@ -3303,6 +3303,7 @@ DETOKENIZERS = ["bpe", "spm", "bytes", "naive"]
         ([b"x", b"\xe2", b"STOP"], ["STOP"], "x\ufffd", [1, 1, 0]),
         ([b"x", b" ", b" ", b"STOP"], [" STOP"], "x ", [1, 1, 0, 0]),
         ([b"x ", b"STOP"], ["STOP"], "x ", [1, 0]),
+        ([b"x", b" \xef\xbf\xbd", b"STOP"], ["STOP"], "x \ufffd", [1, 1, 0]),
     ],
     ids=[
         "a-character",
@@ -3310,6 +3311,7 @@ DETOKENIZERS = ["bpe", "spm", "bytes", "naive"]
         "an-unfinished-character",
         "one-of-two-spaces",
         "a-space-behind-a-word",
+        "a-replacement-character",
     ],
 )
 def test_text_the_detokenizer_held_is_its_own_token_s_at_a_text_stop(
@@ -3380,6 +3382,31 @@ def test_a_space_the_detokenizer_drops_at_the_start_is_no_content(kind):
     evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1, "length")]
     assert "".join(asm.feed(e).content for e in evs) == "x"
     assert asm.pending_events == [(evs[0], False), (evs[1], True)]
+
+
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
+def test_a_replacement_character_held_at_the_start_is_its_own_token_s(kind):
+    """The token waits as the start of a character might; its space is
+    dropped, as it is from any first token."""
+    tok = _AnyDetokenizer(kind)
+    tok.raw[50], tok.raw[51] = " \ufffd".encode(), b"STOP"
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1)]
+    assert "".join(asm.feed(e).content for e in evs) == "\ufffd"
+    assert asm.pending_events == [(evs[0], True), (evs[1], False)]
+
+
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+def test_a_hidden_marker_takes_no_text_from_the_token_held_before_it(kind):
+    tok = _AnyDetokenizer(kind)
+    tok.has_thinking = True
+    tok.raw[50], tok.raw[51] = " \ufffd".encode(), b"y"
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    ids = [10, 50, THINK_START, 11, THINK_END, 51]
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    assert texts(asm, evs) == ("w11 ", "w10  \ufffdy")
+    shown = [True, True, False, False, False, True]
+    assert asm.pending_events == list(zip(evs, shown, strict=True))
 
 
 def test_a_token_without_text_is_no_content():

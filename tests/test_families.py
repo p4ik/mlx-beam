@@ -1003,6 +1003,18 @@ def test_a_label_s_tokens_are_booked_in_the_step_that_ends_it(
     assert asm.pending_events == list(zip(evs, shown, strict=True))
 
 
+def test_a_suppressed_opener_behind_held_text_is_no_content():
+    """The block is hidden, the text before its opener is the answer's."""
+    frame, pieces = ["<|start|>", "assistant"], ["<", " to=self", "<|message|>", "X"]
+    tok = ScriptTokenizer(MUSE, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [
+        TokenEvent(t, -0.1, suppressed=i == 1) for i, t in enumerate(tok.ids(pieces))
+    ]
+    assert "".join(asm.feed(e).content for e in evs) == "<X"
+    assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
+
+
 def test_text_held_before_a_recipient_keeps_the_call():
     """Harmony's recipient before the channel, a `<` held before it: the
     recipient is read after the opener, the call is a call."""
