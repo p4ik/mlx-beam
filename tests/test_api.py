@@ -1521,10 +1521,9 @@ def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
 
 
 @pytest.mark.parametrize("family", ["channel", "xtml"])
-@pytest.mark.parametrize("held", ["opener", "block", "end"])
-def test_text_a_stop_string_holds_before_a_suppressed_block_stays(family, held):
-    """The stop string fails behind the opener, in the block or at its end:
-    the answer's text before the block comes out, the block does not."""
+def test_text_a_stop_string_holds_before_a_suppressed_block_stays(family):
+    """The answer's text before the block comes out with the opener, the
+    block does not."""
     if family == "channel":
         tok, block = ChannelStubTokenizer(), GHOST
         limits, opener = replace(CHANNEL, max_tokens=0), 1
@@ -1534,11 +1533,35 @@ def test_text_a_stop_string_holds_before_a_suppressed_block_stays(family, held):
         block = [XTML_OPEN, XTML_THINK, XTML_SEP, 10, *limits.close]
     ids = [12, *block, 11]
     evs = tracked_events(limits, ids)
-    end = block.index(limits.end[0])
-    covers = {"opener": opener, "block": opener + 1, "end": end}[held]
-    stop = tok.decode([12, *block[:covers]]) + "Q"
+    stop = tok.decode([12, *block[:opener]]) + "Q"
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[stop])
     assert texts(asm, evs) == ("", "w12 w11 ")
+    assert [e.token for e, shown in asm.pending_events if shown] == [12, 11]
+
+
+@pytest.mark.parametrize("covers", [1, 2, 3], ids=["opener", "block", "end"])
+def test_text_a_stop_string_holds_into_a_suppressed_block_stays(covers):
+    """Only with marker tokens does a stop string match across a marker: it
+    fails behind the opener, in the block or behind its end."""
+    tok = StubTokenizer()
+    tok.marker_tokens = {THINK_START: "<think>", THINK_END: "</think>"}
+    tok._words[33] = "\n"
+    close = (THINK_END, 33)
+    limits = ReasoningLimits(
+        start=(THINK_START,),
+        end=close[:1],
+        close=close,
+        mask_opener=False,
+        max_tokens=0,
+    )
+    block = [THINK_START, 10, *close]
+    evs = tracked_events(limits, [12, *block, 11])
+    assert [e.suppressed for e in evs[:6]] == [False, True, True, True, True, False]
+    stop = tok.decode([12, *block[:covers]]) + "Q"
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[stop])
+    deltas = [asm.feed(e).content for e in evs]
+    assert deltas[covers + 1].startswith("w12 ")
+    assert "".join(deltas) == "w12 w11 "
     assert [e.token for e, shown in asm.pending_events if shown] == [12, 11]
 
 

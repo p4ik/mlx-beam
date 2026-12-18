@@ -2194,3 +2194,19 @@ def test_a_block_the_prompt_opened_is_closed_as_before(monkeypatch):
     assert gen.reasoning.seeded and gen.reasoning.max_tokens == 0
     out = Steps(ThinkingBudget(gen.reasoning), [10, 11, 12, 13, 14]).run(5)
     assert out[:4] == list(gen.reasoning.close)
+
+
+@pytest.mark.parametrize("stops", [None, ["|>~"], [">~"]], ids=["none", "two", "one"])
+def test_a_marker_of_a_suppressed_block_is_no_text_before_it(stops):
+    """The model ends the head the prompt began: what a stop string holds of
+    the next marker is the block's, not the answer's before one."""
+    pieces = ["<|channel|>", "analysis", "<|message|>", "<|end|>", "final", "X", "Y"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    prompt = tok.ids(["<|start|>", "assistant", "<|channel|>", "analysis"])
+    limits = limits_for(tok, prompt, 0)
+    wishes = tok.ids(["<|end|>", "<|message|>", *["Y"] * 6, "X"])
+    ids = Steps(ThinkingBudget(limits), wishes, len(tok), prompt).run(len(wishes))
+    asm = TextAssembler(tok, prompt_tokens=prompt, stop_words=stops)
+    evs = tracked_events(limits, ids, finish="length")
+    assert "".join(asm.feed(e).content for e in evs) == "X"
+    assert [e.token for e, shown in asm.pending_events if shown] == tok.ids(["X"])
