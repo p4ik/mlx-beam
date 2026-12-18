@@ -326,6 +326,7 @@ def test_an_image_s_pad_inside_its_triple_is_expanded(front):
         "a-triple-too-many",
         "no-triple",
         "a-pad-first",
+        "a-pad-last",
     ],
 )
 def test_a_pad_that_is_not_an_image_s_is_refused(front, case):
@@ -340,6 +341,8 @@ def test_a_pad_that_is_not_an_image_s_is_refused(front, case):
         "no-triple": [5, 6],
         # The start before the first id is the last id: no triple.
         "a-pad-first": [pad, end, 6, start],
+        # No id after the last pad: no end.
+        "a-pad-last": [5, start, pad],
     }[case]
     with pytest.raises(RuntimeError, match="image placeholders for 1 images"):
         front.native.expand(ids, [(1, 4, 4)])
