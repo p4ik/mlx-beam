@@ -1049,6 +1049,30 @@ def test_a_recipient_of_muse_cut_where_it_could_be_a_reader_is_no_text(recipient
     assert (content, reasoning, calls) == ("", "", []) and not any(shown)
 
 
+@pytest.mark.parametrize(
+    "family, recipient, marker, is_call",
+    [
+        (MUSE, "self", "<|message|>", False),
+        (MUSE, "user", "<|message|>", False),
+        (MUSE, "get_weather", "<|message|>", True),
+        (HARMONY, "assistant", "<|channel|>", False),
+        (HARMONY, "functions.get_weather", "<|channel|>", True),
+    ],
+)
+def test_a_recipient_is_read_without_the_marker_a_stop_string_cuts(
+    family, recipient, marker, is_call
+):
+    """The stop string ends the output inside the marker behind the name:
+    what is left of the marker is no part of it."""
+    pieces = [" to=", recipient, marker]
+    tok = ScriptTokenizer(family, pieces)
+    stop = marker.strip("<|>")
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
+    written = " to=" + recipient + "<|" if is_call else ""
+    assert (content, reasoning, calls) == (written, "", [])
+    assert shown == [is_call] * 3
+
+
 @pytest.mark.parametrize("reader", ["user", "assistant"])
 @pytest.mark.parametrize("channel", ["analysis", " analysis"])
 def test_a_message_to_a_reader_on_the_analysis_channel_is_reasoning(reader, channel):
