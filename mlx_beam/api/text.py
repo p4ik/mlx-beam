@@ -1207,7 +1207,7 @@ class TextAssembler:
             name = self._label
             if self.stopped:
                 # A stop string can leave the start of the marker behind the name.
-                for marker in (self._label_end, self._think_start):
+                for marker in (self._label_end, self._think_start, self._think_end):
                     name = _without_start_of(marker, name)
             names = {name.strip()}
             if name == self._label:
