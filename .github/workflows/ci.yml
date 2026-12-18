@@ -87,6 +87,11 @@ jobs:
             # The checkout is the merge commit, its first parent the base it
             # merges into: what the merge changes, a change it carries to a
             # path the base moved included. A moved file counts where it was.
+            merged=$(git rev-parse --verify "HEAD^2")
+            if [ "$merged" != "${{ github.event.pull_request.head.sha }}" ]; then
+              echo "::error::The checkout is not the merge of the pull request's head."
+              exit 1
+            fi
             git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed"
             python3 tools/ci_jobs.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
           else
