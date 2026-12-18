@@ -567,8 +567,8 @@ class TextAssembler:
         self._hold_label = via_label and tools_enabled and not route_thinking
         self._label_out = ""
         # The label's opener as the model wrote it (Harmony's channel or
-        # recipient), empty when the prompt did: a call that does not go out
-        # as one is handed back behind it.
+        # recipient), or the prompt, when the client gets the prompt's part:
+        # a call that does not go out as one is handed back behind it.
         self._label_opener = (
             self._think_start if self._lead and start == "label" else ""
         )

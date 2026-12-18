@@ -20,8 +20,8 @@ def parse_tool_call(text: str, _: Optional[Any] = None):
     if not sep:
         raise ValueError("no <|message|> after the tool call's header")
     # The first recipient counts; a tool named in another place is not called.
-    _, to, recipient = header.partition("to=")
-    m = _RECIPIENT.match(recipient if to else header)
+    _, _, recipient = header.partition("to=")
+    m = _RECIPIENT.match(recipient)
     if m is None:
         raise ValueError("the header names no functions.* recipient")
     body = body.strip()
