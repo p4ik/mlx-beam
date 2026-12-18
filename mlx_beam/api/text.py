@@ -841,6 +841,8 @@ class TextAssembler:
             # call the block stood in.
             delta.content = before if opens_label else returned
             delta.reasoning = ""
+            if not returned:
+                marker_fate = _dropped(marker_fate)
             rest_fates = [(length, _dropped(fate)) for length, fate in rest_fates]
         self._decide_pieces(marker_fate, rest_fates)
         return delta
