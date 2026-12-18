@@ -674,9 +674,7 @@ class TextAssembler:
         returned = ""
         opens_label = bool(markers) and current == "label" and self._prev != "label"
         # What comes before a block's opener is the answer's, hidden or not.
-        answer_before = opens_label or (
-            bool(markers) and self._prev in ("normal", "frame")
-        )
+        answer_before = opens_label or (bool(markers) and current == "reasoning")
         if markers:
             fate = answer_before or self._fate(self._prev)
             self._decide(
