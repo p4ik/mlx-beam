@@ -948,13 +948,14 @@ def test_a_call_to_a_tool_that_is_not_on_offer_is_the_text_the_model_wrote(
 @pytest.mark.parametrize(
     "head",
     [
-        [" to=", "browser.search", "<|channel|>", "commentary"],
-        ["<|channel|>", "commentary", " to=", "browser.search"],
+        [" to=", "browser.search", "<|channel|>", "commentary", " "],
+        [" to=", "browser.search", "<|channel|>", "commentary", " to="],
+        ["<|channel|>", "commentary", " to=", "browser.search", " "],
     ],
-    ids=["recipient-first", "channel-first"],
+    ids=["recipient-first", "two-recipients", "channel-first"],
 )
 def test_a_tool_the_head_names_besides_its_recipient_is_not_called(head, way):
-    pieces = [*head, " functions.get_weather", *CALL_LABEL[-3:]]
+    pieces = [*head, "functions.get_weather", *CALL_LABEL[-3:]]
     tok = ScriptTokenizer(HARMONY, pieces)
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
     assert (content, reasoning, calls) == ("".join(pieces), "", [])
