@@ -12,19 +12,29 @@ from mlx_beam.api.text import TextAssembler, initial_state
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.stub_tokenizer import (
+    ASST,
     CHANNEL_CLOSE,
     CHANNEL_OPEN,
     EOS,
+    FS,
     LABEL,
     LABEL_SPACED,
+    MSG,
     NEWLINE,
+    SELF,
     THINK_END,
     THINK_START,
+    TO,
     TOOL_END,
     TOOL_START,
+    XTML_OPEN,
+    XTML_SEP,
+    XTML_THINK,
     ChannelStubTokenizer,
+    MuseStubTokenizer,
     StubDetokenizer,
     StubTokenizer,
+    XtmlStubTokenizer,
 )
 from tests.test_thinking import Steps
 from tests.tracked import limits_for, tracked_events
@@ -2441,6 +2451,109 @@ def test_the_budget_lets_the_model_finish_a_character_before_the_close(kind):
     assert "\ufffd" not in message["reasoning"] + message["content"]
     # The byte that finished the character counts as reasoning: one over.
     assert tracker.reasoning_tokens == 6
+
+
+def with_euro_bytes(family):
+    """A stub of `family` whose words are raw bytes, read by mlx-lm's BPE
+    detokenizer, with a euro sign in three tokens: 24, 25 and 26."""
+
+    class EuroBytes(family):
+        def __init__(self):
+            super().__init__()
+            self.raw = [w.encode() for w in self._words]
+            self.raw[24:27] = [b"\xe2", b"\x82", b"\xac"]
+
+        def __len__(self):
+            return len(self.raw)
+
+        def decode(self, ids) -> str:
+            return b"".join(self.raw[t] for t in ids).decode(errors="replace")
+
+        def convert_ids_to_tokens(self, ids):
+            from mlx_beam._vendor.mlx_lm.tokenizer_utils import _byte_decoder
+
+            to_char = {v: k for k, v in _byte_decoder().items()}
+            return ["".join(to_char[b] for b in self.raw[t]) for t in ids]
+
+        @property
+        def detokenizer(self):
+            from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
+
+            return tu.BPEStreamingDetokenizer(self)
+
+    return EuroBytes()
+
+
+# Per family: the stub, the prompt, the opener the model writes and the
+# budget that runs out right after the euro sign's first byte.
+EURO_FAMILIES = {
+    "think": (StubTokenizer, [6, 1, 7], [THINK_START], 4),
+    "xtml": (XtmlStubTokenizer, [6, 1, 7], [XTML_OPEN, XTML_THINK, XTML_SEP], 4),
+    "channel": (ChannelStubTokenizer, [6, 1, 7], [CHANNEL_OPEN, LABEL, NEWLINE], 7),
+    "muse": (MuseStubTokenizer, [6, 1, 7, FS, ASST], [TO, SELF, MSG], 5),
+}
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize("over", [False, True], ids=["character", "into-the-close"])
+@pytest.mark.parametrize("family", list(EURO_FAMILIES))
+def test_a_stop_string_matches_the_character_the_close_waited_for(family, over, route):
+    """The budget runs out inside a character; the close waits for it, so a
+    stop string on the character, or on it and the close, matches."""
+    stub, prompt, opener, budget = EURO_FAMILIES[family]
+    tok = with_euro_bytes(stub)
+    limits = replace(limits_for(tok, prompt), max_tokens=budget)
+    wishes = [*opener, 20, 21, 24, 25, 26, 22, 23, 10, 11, 12, 13]
+    tracker = ThinkingBudget(limits)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(12)
+    # The two bytes after the first went over the budget.
+    assert tracker.reasoning_tokens == budget + 2
+    at = len(opener) + 5
+    assert ids[:at] == wishes[:at] and ids[at] == limits.close[0], ids
+    stop = "\u20ac" + (tok.decode(list(limits.close))[0] if over else "")
+    asm = TextAssembler(
+        tok, prompt_tokens=prompt, stop_words=[stop], route_thinking=route
+    )
+    reasoning = content = ""
+    for event in tracked_events(limits, ids, eos=EOS):
+        delta = asm.feed(event)
+        reasoning, content = reasoning + delta.reasoning, content + delta.content
+        if delta.finish_reason:
+            break
+    assert delta.finish_reason == "stop" and asm.stopped
+    head = "" if route else tok.decode(opener)
+    assert (reasoning, content) == (
+        ("w20 w21 ", "") if route else ("", head + "w20 w21 ")
+    )
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize("family", list(EURO_FAMILIES))
+def test_a_stop_token_after_the_close_keeps_the_character_it_waited_for(family, route):
+    """The request ends on a stop token id, with no stop string in the text,
+    right after the close: the character the close waited for stays whole."""
+    stub, prompt, opener, budget = EURO_FAMILIES[family]
+    tok = with_euro_bytes(stub)
+    limits = replace(limits_for(tok, prompt), max_tokens=budget)
+    wishes = [*opener, 20, 21, 24, 25, 26, 22, 23, 10, 11, 12, 13]
+    tracker = ThinkingBudget(limits)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(12)
+    # The two bytes after the first went over the budget.
+    assert tracker.reasoning_tokens == budget + 2
+    end = len(opener) + 5 + len(limits.close)
+    assert ids[end - len(limits.close) : end] == list(limits.close), ids
+    asm = TextAssembler(tok, prompt_tokens=prompt, route_thinking=route)
+    deltas = [asm.feed(e) for e in tracked_events(limits, ids[:end], eos=EOS)]
+    assert deltas[-1].finish_reason == "stop" and not asm.stopped
+    reasoning = "".join(d.reasoning for d in deltas)
+    content = "".join(d.content for d in deltas)
+    if route:
+        # What the close writes before its end marker stays in the block.
+        lead = list(limits.close[: limits.close.index(limits.end[0])])
+        assert (reasoning, content) == ("w20 w21 \u20ac" + tok.decode(lead), "")
+    else:
+        assert content.startswith(tok.decode(opener) + "w20 w21 \u20ac"), content
+        assert "\ufffd" not in content
 
 
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
