@@ -951,7 +951,7 @@ def test_a_recipient_first_names_a_call_as_behind_the_channel(
     a message to the user are the answer's."""
     pieces = [" to=", recipient, "<|channel|>", channel, "<|message|>", "q"]
     tok = ScriptTokenizer(HARMONY, pieces)
-    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length", **WAYS[way])
     if is_text and way == "routed":
         assert content == "q" and shown == [False] * 5 + [True]
     else:
@@ -963,6 +963,16 @@ def test_a_message_to_the_user_on_the_analysis_channel_is_reasoning():
     pieces = [" to=", "user", "<|channel|>", "analysis", "<|message|>", "hm", "<|end|>"]
     tok = ScriptTokenizer(HARMONY, pieces)
     assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_an_opener_the_detokenizer_trims_is_written_whole(way):
+    """A space at the start of the stream is dropped: the recipient's opener
+    arrives as `to=`, the model wrote ` to=`."""
+    pieces = ["to=", *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, _, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    assert content == " " + "".join(pieces) and not calls and all(shown)
 
 
 @pytest.mark.parametrize(

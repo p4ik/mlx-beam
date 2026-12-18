@@ -46,22 +46,31 @@ class TextDelta:
             self.steps.append(part)
 
 
-def route_label(tokenizer, label: str) -> str:
+# Recipients of a message that are no tool.
+_READERS = ("", "user", "assistant")
+
+
+def route_label(tokenizer, label: str, opener: str = "") -> str:
     """Where the text after a label goes: reasoning, normal (the answer) or
     tool. Gemma's channels are all reasoning; Harmony's `analysis` is,
-    `final` is the answer, a `commentary` with a recipient (or a recipient
-    before the channel) a tool call; Muse's `self` is the reasoning, `user`
-    the answer, any other recipient a tool."""
+    `final` is the answer, a `commentary` with a recipient a tool call -
+    also when the recipient comes first, behind the opener ` to=`; Muse's
+    `self` is the reasoning, `user` the answer, any other recipient a tool."""
     family = getattr(tokenizer, "think_family", None)
     label = label.strip()
     if family == "harmony":
         if "to=" in label or label.startswith("functions."):
             return "tool"
+        if opener.strip() == "to=":
+            recipient, _, channel = label.partition(tokenizer.think_start)
+            if recipient.strip() not in _READERS and not channel.startswith("final"):
+                return "tool"
+            label = channel
         return "reasoning" if label.startswith("analysis") else "normal"
     if family == "muse":
         if label == "self":
             return "reasoning"
-        return "normal" if label in ("", "user", "assistant") else "tool"
+        return "normal" if label in _READERS else "tool"
     return "reasoning"
 
 
@@ -549,20 +558,17 @@ class TextAssembler:
             getattr(tokenizer, "structural_markers", None) or ()
         )
         self._tool_text = ""
-        # A family that calls through the label: what an unended label is
-        # shows at its end; with routing off its text is held until then.
-        self._label_may_call = tools_enabled and bool(
-            getattr(tokenizer, "tool_call_via_label", False)
-        )
-        self._hold_label = self._label_may_call and not route_thinking
+        # A family that calls through the label: whether an unended label is
+        # in the content shows at its end. With routing off it is, unless the
+        # call goes out as one: its text is held until then.
+        via_label = bool(getattr(tokenizer, "tool_call_via_label", False))
+        self._label_may_call = via_label and (tools_enabled or route_thinking)
+        self._hold_label = via_label and tools_enabled and not route_thinking
         self._label_out = ""
-        # The opener of a label that turned out a tool call (Harmony's
-        # channel or recipient): what an unparsable call is handed back with.
-        # The label's opener, or the prompt's where the client gets the prompt's
-        # part: a refused call is handed back behind it.
-        self._label_opener = (
-            self._think_start if self._lead and start == "label" else ""
-        )
+        # The label's opener as the model wrote it (Harmony's channel or
+        # recipient), empty when the prompt did: a call that does not go out
+        # as one is handed back behind it.
+        self._label_opener = ""
         self._tool_opener: str | None = None
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
@@ -704,26 +710,20 @@ class TextAssembler:
                 marker_fate = True
                 rest_fates = [(len(text), True)]
             else:
+                opened = ""
+                if self._prev != "label":
+                    self._label = ""
+                    opened = self._label_opener = self._written_opener(markers[-1])
                 shown = ""
                 if not self._route:
                     # With routing off the block goes out as the model wrote
                     # it, label and opener included - unless the label turns
                     # out a tool call, which is parsed, not shown.
-                    opened = self._think_start if self._prev != "label" else ""
-                    if text:
-                        opened = self._take_lead() or opened
-                    shown = opened + text
-                    self._opener_shown |= bool(opened)
+                    lead = self._take_lead() if text else ""
+                    self._label_opener = lead or self._label_opener
+                    shown = (lead or opened) + text
+                    self._opener_shown |= bool(lead or opened)
                 delta.content = held + shown
-                if self._prev != "label":
-                    self._label = ""
-                    # Which opener it was: a call that does not parse is handed
-                    # back behind the same one. The detokenizer drops the space
-                    # a stream starts with.
-                    openers = getattr(self._tokenizer, "think_openers", None) or ()
-                    self._label_opener = next(
-                        (o for o in openers if o.strip() == markers[-1].strip()), ""
-                    )
                 if opens_label:
                     marker_fate = self._fate("label")
                 label = self._label
@@ -735,12 +735,16 @@ class TextAssembler:
                     # a tool call (the header stays with the call's text
                     # for the parser).
                     label = (label + text).split(self._label_end, 1)[0]
-                    target = route_label(self._tokenizer, label)
+                    target = route_label(self._tokenizer, label, self._label_opener)
+                    named = _CALL if target == "tool" else not self._route
                     if target == "tool" and "tool" not in self._state[2]:
-                        target = "normal"  # tools off: the model's text as is
+                        # Tools off: the message as the model wrote it.
+                        target, named = "normal", True
+                        if not shown:
+                            delta.content += self._label_opener
+                            delta.content += label + self._label_end
                     self._state = self._enter(target)
                     current = target
-                    named = _CALL if target == "tool" else not self._route
                     self._resolve(_LABEL, named)
                     if opens_label:
                         marker_fate = named
@@ -831,6 +835,10 @@ class TextAssembler:
                         self._after_label(head) or "" if self._prev == "label" else head
                     )
                     head = self._flush_label()
+                    if head:
+                        # The message of a call ended in its head.
+                        head += self._think_end
+                        marker_fate = True
                 else:
                     # A block the prompt opened may close on the first token.
                     head = (
@@ -1175,11 +1183,25 @@ class TextAssembler:
         return max((len(w) for w in self._stop_words), default=0)
 
     def _flush_label(self) -> str:
-        """The held label as text, when its block or the stream ends before it
-        names a target."""
-        self._resolve(_LABEL, not self._route)
+        """The label as text, when its block or the stream ends before the
+        label does: held with routing off, else that of a call cut in its
+        head - a name that could yet become a reader's or Muse's `self` is
+        none."""
         out, self._label_out = self._label_out, ""
+        if self._route and self._label_may_call and self._prev == "label":
+            label = self._label.strip()
+            if not any(name.startswith(label) for name in ("self", *_READERS)):
+                target = route_label(self._tokenizer, label, self._label_opener)
+                if target == "tool":
+                    out = self._label_opener + self._label
+        self._resolve(_LABEL, bool(out) or not self._route)
         return out
+
+    def _written_opener(self, marker: str) -> str:
+        """The label's opener `marker` as the model wrote it: the detokenizer
+        drops the space a stream starts with (` to=`)."""
+        openers = getattr(self._tokenizer, "think_openers", None) or ()
+        return next((o for o in openers if o.lstrip() == marker.lstrip()), marker)
 
     def _take_lead(self) -> str:
         lead, self._lead = self._lead, ""
