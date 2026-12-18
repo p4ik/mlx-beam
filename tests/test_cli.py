@@ -578,6 +578,45 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     assert start("0") == "past" and start("3") == "past"
 
 
+def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
+    tmp_path, monkeypatch, caplog
+):
+    """A token that leaves a character open, and no token of one byte that
+    continues it: a forced close could cut the character, so serve stops
+    with exit 3 and the reason in the log."""
+    import socket
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+    from mlx_beam import modalities
+    from tests.test_api import EuroTokenizer
+
+    class Past(Exception):
+        """The start went on beyond the check of the vocabulary."""
+
+    def past(*a, **k):
+        raise Past
+
+    whole = EuroTokenizer("bpe")
+    cut = EuroTokenizer("bpe")
+    cut.raw[43] = cut.raw[44] = b"\x82\xac"
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    monkeypatch.setattr(modalities, "load_frontend", past)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+
+    def start(tok):
+        monkeypatch.setattr(utils, "load", lambda *a, **k: (None, tok))
+        try:
+            return main(["serve", "--model", str(tmp_path), "--port", port])
+        except Past:
+            return "past"
+
+    assert start(cut) == 3
+    assert "reasoning budget: no token of one continuation byte" in caplog.text
+    assert start(whole) == "past"
+
+
 def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
     """--lookup alone drafts copies, beside --draft-model bundled it goes
     first; a match under two tokens or over sixteen and a cap over 32 are

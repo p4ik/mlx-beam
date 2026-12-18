@@ -1560,10 +1560,10 @@ def test_budget_row_speculates_after_the_forced_close():
 
 
 def test_a_family_without_the_opener_mask_never_speculates_at_budget_zero():
-    """The price of a family whose opener is never masked: with no mask
-    there is no stable stretch outside a block at budget 0 (or after the
-    budget is spent), so such a row decodes plainly. Documents the price,
-    which is 0 while no such family has a proposer; no guard."""
+    """The price of a family whose opener is never masked, by its limits or
+    because the opener is several tokens without a label: with no mask there
+    is no stable stretch outside a block at budget 0 (or after the budget is
+    spent), so such a row decodes plainly. Documents the price; no guard."""
     from dataclasses import replace
 
     from tests.stub_tokenizer import CHANNEL_CLOSE, CHANNEL_OPEN, NEWLINE
@@ -1576,6 +1576,8 @@ def test_a_family_without_the_opener_mask_never_speculates_at_budget_zero():
     )
     assert ThinkingBudget(limits).stable_for(3)
     assert not ThinkingBudget(replace(limits, mask_opener=False)).stable_for(3)
+    several = replace(limits, start=(CHANNEL_OPEN, NEWLINE, CHANNEL_OPEN))
+    assert several.mask_opener and not ThinkingBudget(several).stable_for(3)
 
 
 def test_budget_that_arms_inside_a_block_is_left_to_plain_steps():

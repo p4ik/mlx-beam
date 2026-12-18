@@ -104,8 +104,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
     call. The reasoning budget and the answer end a block at the same
     token. A client's stop string is matched on the text as written: it
     may begin, end or lie inside a marker's control token or run across
-    one, and no part of it shows, but it does not match across the place
-    of a character a forced close cut. Of a marker it covers in part, the
+    one, and no part of it shows. Of a marker it covers in part, the
     part before it stays where the client sees that marker as text (for
     example on the completions endpoint, a call marker in a request
     without tools, the block's markers where the server does not split the
@@ -492,11 +491,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   could land inside the call (since 0.1.0a1; the count in
   `usage.reasoning_tokens` since 0.1.0a12). The opener now ends the block
   for the budget as it does for the text: nothing is forced inside a call,
-  the free token may open one, the count stops at the opener (its last
-  token and the call are not counted), and an end marker outside a block
-  (after such a call, or without an opener) is cut like a stray marker -
-  shown only when the reasoning is not routed apart and the block's opener
-  was shown; the raw completions endpoint keeps it. A tool opener written
+  a tool opener the model began when the budget ran out is written to its
+  end while each next token is the model's first choice (up to the
+  opener's length less 2 tokens over the budget), the count stops at the
+  opener (its last token and the call are not counted), and an end marker
+  outside a block (after such a call, or without an opener) is cut like a
+  stray marker - shown only when the reasoning is not routed apart and the
+  block's opener was shown; the raw completions endpoint keeps it. A tool
+  opener written
   in place of a channel's label (Gemma 4) is a call too; before, the call
   was not read, and without a budget the rest of the response was lost
   from the answer. With the reasoning not routed apart, the opener of a
@@ -524,6 +526,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   its recipient answer text, as the budget already reads it; before, the
   text after such a recipient was routed as reasoning or as a call that
   the budget did not count.
+- A stop string that ended the output at the opener of a channel the
+  reasoning budget closes at once (Gemma 4) dropped the text held back
+  before the opener (since 0.1.0a12). The output is now the same as
+  without a budget.
 - Muse Glimmer got the positions of an image that is not square wrong
   since 0.1.0a5: the tower resampled its position table with height and
   width in order, and the reference implementation - so the trained
@@ -686,10 +692,23 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   were missing from the log probabilities: from `/v1/completions`, and
   from `logprobs.content` where part of a token's text came before the
   stop string. All of them are there now.
-- When the reasoning budget cut a character in the middle and the first
-  token of the forced close was a stop string, the cut character stayed
-  in the text as U+FFFD. It is dropped as when no stop string ends the
-  output; a U+FFFD the model wrote stays.
+- The reasoning budget could close the block in the middle of a
+  character the model wrote in several tokens: the character was lost
+  from the reasoning, and stayed as U+FFFD when the first token of the
+  forced close was a stop string. The close now waits until the character
+  is whole, so the reasoning may take up to 3 tokens over the budget; the
+  answer keeps its reserve. `beam serve` reads the vocabulary for this at
+  the start and stops when no token of one byte can continue a character.
+- With a byte-level BPE or a SentencePiece vocabulary, a byte the model
+  wrote that starts no character (a lone continuation byte) was dropped
+  from the reasoning when the forced close came right after it, as if the
+  close had cut a character. It now stays as U+FFFD.
+- After a forced close, or at a budget of 0, a think opener of several
+  tokens without a label (XTML's `<|open|>think<|sep|>`) was cut before
+  its last token, and the part the model wrote stayed in the answer. The
+  opener now goes through and the block is closed at once; it counts no
+  reasoning. A row with such an opener decodes without drafts once the
+  budget holds no further block.
 - After a failed start, a timed-out start or a stop under
   `--exact-verify kernels`, the exact projection classes stayed on the
   model the engine was given. The engine now takes back the classes it

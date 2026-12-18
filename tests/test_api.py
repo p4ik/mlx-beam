@@ -12,20 +12,31 @@ from mlx_beam.api.text import TextAssembler, initial_state
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.stub_tokenizer import (
+    ASST,
     CHANNEL_CLOSE,
     CHANNEL_OPEN,
     EOS,
+    FS,
     LABEL,
     LABEL_SPACED,
+    MSG,
     NEWLINE,
+    SELF,
     THINK_END,
     THINK_START,
+    TO,
     TOOL_END,
     TOOL_START,
+    XTML_OPEN,
+    XTML_SEP,
+    XTML_THINK,
     ChannelStubTokenizer,
+    MuseStubTokenizer,
     StubDetokenizer,
     StubTokenizer,
+    XtmlStubTokenizer,
 )
+from tests.test_thinking import Steps
 from tests.tracked import limits_for, tracked_events
 
 # Gemma 4's channel with the close the budget forces (line break, marker,
@@ -1333,6 +1344,93 @@ def test_text_held_before_a_suppressed_opener_stays():
     assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
 
 
+def test_text_held_before_a_suppressed_opener_without_a_label_stays():
+    tok = XtmlStubTokenizer()
+    tok._words[30] = "<"
+    limits = limits_for(tok, [6, 1, 7], 0)
+    opener = [XTML_OPEN, XTML_THINK, XTML_SEP]
+    # The token behind the opener is drawn before the close begins.
+    wishes = [30, *opener, 10, *limits.close, 11]
+    ids = Steps(ThinkingBudget(limits), wishes).run(len(wishes))
+    assert ids == wishes
+    evs = tracked_events(limits, ids)
+    assert [e.suppressed for e in evs[:5]] == [False] * 3 + [True] * 2
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    assert texts(asm, evs) == ("", "<w11 ")
+    listed = [e.token for e, shown in asm.pending_events if shown]
+    assert listed == [30, 11]
+
+
+@pytest.mark.parametrize("finish", [None, "stop"], ids=["text", "engine"])
+@pytest.mark.parametrize("inside", [False, True], ids=["whole", "inside"])
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+@pytest.mark.parametrize(
+    "held, stops", [("<", []), ("w12 ", ["w12 Q"])], ids=["marker", "stop-string"]
+)
+def test_a_stop_string_at_a_suppressed_opener_ends_the_output_as_without_a_budget(
+    family, held, stops, inside, finish
+):
+    """The output ends at the opener, so there is no block to hide: the text
+    held before it is written, and the start of an opener the stop string
+    cuts is text, as for a stream that ends there."""
+    if family == "channel":
+        tok = ChannelStubTokenizer()
+        limits, opener = replace(CHANNEL, max_tokens=0), [CHANNEL_OPEN]
+    else:
+        tok, opener = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP]
+        limits = limits_for(tok, [6, 1, 7], 0)
+    tok._words[30] = held
+    written = tok.decode(opener)
+    # The part of the opener's last token, so the stop string ends there too.
+    stop = {"channel": "channel", "xtml": "sep"}[family] if inside else written
+    outputs = []
+    for budget in (limits, None):
+        evs = tracked_events(budget, [30, *opener], finish=finish, eos=None)
+        assert evs[-1].suppressed == (budget is not None)
+        asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[*stops, stop])
+        text = texts(asm, evs)
+        assert asm.stopped
+        outputs.append((text, [(e.token, s) for e, s in asm.pending_events]))
+    assert outputs[0] == outputs[1]
+    assert outputs[0][0] == ("", held + written[: written.index(stop)])
+
+
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
+    """The text between the opener and the stop string is the block's."""
+    if family == "channel":
+        tok, block = ChannelStubTokenizer(), [CHANNEL_OPEN, LABEL, 30]
+        limits = replace(CHANNEL, max_tokens=0)
+        tok._words[30] = "\naSTOP"
+    else:
+        tok, block = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP, 30]
+        limits = limits_for(tok, [6, 1, 7], 0)
+        tok._words[30] = "aSTOP"
+    evs = tracked_events(limits, [12, *block], finish=None)
+    assert evs[-1].suppressed
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    assert texts(asm, evs) == ("", "w12 ") and asm.stopped
+    assert asm.pending_events == [(e, e is evs[0]) for e in evs]
+
+
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+def test_text_held_between_two_suppressed_blocks_stays_at_a_stop_string(family):
+    """The output ends at the second opener: the first block stays hidden,
+    the text behind it does not."""
+    if family == "channel":
+        tok, opener = ChannelStubTokenizer(), [CHANNEL_OPEN]
+        limits, block = replace(CHANNEL, max_tokens=0), GHOST
+    else:
+        tok, opener = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP]
+        limits = limits_for(tok, [6, 1, 7], 0)
+        block = [*opener, 10, *limits.close]
+    stops = ["w12 Q", "w13 " + tok.decode(opener)]
+    evs = tracked_events(limits, [*block, 12, 13, *opener], finish=None)
+    assert evs[len(block) - 1].suppressed and evs[-1].suppressed
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
+    assert texts(asm, evs) == ("", "w12 ") and asm.stopped
+
+
 def test_a_suppressed_channel_is_no_reasoning_on_chat():
     tok = ChannelStubTokenizer()
     limits = replace(CHANNEL, max_tokens=0)
@@ -1411,6 +1509,9 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
 
         def get_vocab(self):
             return self._vocab
+
+        def __len__(self):
+            return max(self._vocab.values()) + 1
 
         def encode(self, text, add_special_tokens=False):
             if text.strip(" ") == "\n\n":
@@ -1932,11 +2033,8 @@ def test_server_template_args_are_overridden_by_the_request():
     assert chat.parse_chat_request({"messages": msgs}, "m").template_kwargs == {}
 
 
-def test_forced_close_keeps_a_replacement_char_without_byte_evidence():
-    # Only a detokenizer that shows its held bytes (BPE, SPM - see the
-    # ByteTokenizer test) can prove a U+FFFD was a cut character. The stub
-    # cannot, so its U+FFFD stays: a spare one is cosmetic, a deleted real
-    # character is not.
+def test_a_forced_close_keeps_a_replacement_char_of_the_vocabulary():
+    # The close cuts no character, so a U+FFFD in the block is text.
     tok = StubTokenizer()
     tok._words[40] = "�\n"
     req = chat.parse_chat_request(
@@ -2401,47 +2499,198 @@ class ByteTokenizer(StubTokenizer):
         return cls[self.kind](self)
 
 
+class EuroTokenizer(ByteTokenizer):
+    """A euro sign in three tokens: 40, 43 and 44, one byte each."""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.raw[43] = b"\x82"
+        self.raw[44] = b"\xac"
+
+    def decode(self, ids) -> str:
+        return b"".join(self.raw[t] for t in ids).decode(errors="replace")
+
+    def convert_ids_to_tokens(self, ids):
+        if self.kind == "bpe":
+            return super().convert_ids_to_tokens(ids)
+        return [
+            f"<0x{self.raw[t][0]:02X}>" if t in (40, 43, 44) else self.raw[t].decode()
+            for t in ids
+        ]
+
+
+@pytest.mark.parametrize("tools", [False, True], ids=["no-tools", "tools"])
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
-@pytest.mark.parametrize("held", ["fragment", "real"])
-def test_forced_close_drops_a_byte_fragment_but_keeps_a_real_replacement_char(
-    kind, held
-):
+def test_the_budget_lets_the_model_finish_a_character_before_the_close(kind, tools):
+    tok = EuroTokenizer(kind)
+    req, prompt = _chat(tok)
+    limits = limits_for(tok, prompt, max_tokens=5, tools=tools)
+    assert bool(limits.tool_start) is tools
+    wishes = [THINK_START, 20, 21, 40, 43, 44, 22, 23, 24, 25, 26]
+    tracker = ThinkingBudget(limits)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(10)
+    out = chat.ChatResponder(tok, req, prompt).complete(
+        iter(tracked_events(limits, ids)), 0
+    )
+    message = out["choices"][0]["message"]
+    assert message["reasoning"].startswith("w20 w21 \u20ac"), message
+    assert "\ufffd" not in message["reasoning"] + message["content"]
+    # The byte that finished the character counts as reasoning: one over.
+    assert tracker.reasoning_tokens == 6
+
+
+def with_euro_bytes(family):
+    """A stub of `family` whose words are raw bytes, read by mlx-lm's BPE
+    detokenizer, with a euro sign in three tokens: 24, 25 and 26."""
+
+    class EuroBytes(family):
+        def __init__(self):
+            super().__init__()
+            self.raw = [w.encode() for w in self._words]
+            self.raw[24:27] = [b"\xe2", b"\x82", b"\xac"]
+
+        def __len__(self):
+            return len(self.raw)
+
+        def decode(self, ids) -> str:
+            return b"".join(self.raw[t] for t in ids).decode(errors="replace")
+
+        def convert_ids_to_tokens(self, ids):
+            from mlx_beam._vendor.mlx_lm.tokenizer_utils import _byte_decoder
+
+            to_char = {v: k for k, v in _byte_decoder().items()}
+            return ["".join(to_char[b] for b in self.raw[t]) for t in ids]
+
+        @property
+        def detokenizer(self):
+            from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
+
+            return tu.BPEStreamingDetokenizer(self)
+
+    return EuroBytes()
+
+
+# Per family: the stub, the prompt, the opener the model writes and the
+# budget that runs out right after the euro sign's first byte.
+EURO_FAMILIES = {
+    "think": (StubTokenizer, [6, 1, 7], [THINK_START], 4),
+    "xtml": (XtmlStubTokenizer, [6, 1, 7], [XTML_OPEN, XTML_THINK, XTML_SEP], 4),
+    "channel": (ChannelStubTokenizer, [6, 1, 7], [CHANNEL_OPEN, LABEL, NEWLINE], 7),
+    "muse": (MuseStubTokenizer, [6, 1, 7, FS, ASST], [TO, SELF, MSG], 5),
+}
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize("over", [False, True], ids=["character", "into-the-close"])
+@pytest.mark.parametrize("family", list(EURO_FAMILIES))
+def test_a_stop_string_matches_the_character_the_close_waited_for(family, over, route):
+    """The budget runs out inside a character; the close waits for it, so a
+    stop string on the character, or on it and the close, matches."""
+    stub, prompt, opener, budget = EURO_FAMILIES[family]
+    tok = with_euro_bytes(stub)
+    limits = replace(limits_for(tok, prompt), max_tokens=budget)
+    wishes = [*opener, 20, 21, 24, 25, 26, 22, 23, 10, 11, 12, 13]
+    tracker = ThinkingBudget(limits)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(12)
+    # The two bytes after the first went over the budget.
+    assert tracker.reasoning_tokens == budget + 2
+    at = len(opener) + 5
+    assert ids[:at] == wishes[:at] and ids[at] == limits.close[0], ids
+    stop = "\u20ac" + (tok.decode(list(limits.close))[0] if over else "")
+    asm = TextAssembler(
+        tok, prompt_tokens=prompt, stop_words=[stop], route_thinking=route
+    )
+    reasoning = content = ""
+    for event in tracked_events(limits, ids, eos=EOS):
+        delta = asm.feed(event)
+        reasoning, content = reasoning + delta.reasoning, content + delta.content
+        if delta.finish_reason:
+            break
+    assert delta.finish_reason == "stop" and asm.stopped
+    head = "" if route else tok.decode(opener)
+    assert (reasoning, content) == (
+        ("w20 w21 ", "") if route else ("", head + "w20 w21 ")
+    )
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize("family", list(EURO_FAMILIES))
+def test_a_stop_token_after_the_close_keeps_the_character_it_waited_for(family, route):
+    """The request ends on a stop token id, with no stop string in the text,
+    right after the close: the character the close waited for stays whole."""
+    stub, prompt, opener, budget = EURO_FAMILIES[family]
+    tok = with_euro_bytes(stub)
+    limits = replace(limits_for(tok, prompt), max_tokens=budget)
+    wishes = [*opener, 20, 21, 24, 25, 26, 22, 23, 10, 11, 12, 13]
+    tracker = ThinkingBudget(limits)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(12)
+    # The two bytes after the first went over the budget.
+    assert tracker.reasoning_tokens == budget + 2
+    end = len(opener) + 5 + len(limits.close)
+    assert ids[end - len(limits.close) : end] == list(limits.close), ids
+    asm = TextAssembler(tok, prompt_tokens=prompt, route_thinking=route)
+    deltas = [asm.feed(e) for e in tracked_events(limits, ids[:end], eos=EOS)]
+    assert deltas[-1].finish_reason == "stop" and not asm.stopped
+    reasoning = "".join(d.reasoning for d in deltas)
+    content = "".join(d.content for d in deltas)
+    if route:
+        # What the close writes before its end marker stays in the block.
+        lead = list(limits.close[: limits.close.index(limits.end[0])])
+        assert (reasoning, content) == ("w20 w21 \u20ac" + tok.decode(lead), "")
+    else:
+        assert content.startswith(tok.decode(opener) + "w20 w21 \u20ac"), content
+        assert "\ufffd" not in content
+
+
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
+def test_an_invalid_byte_before_the_close_stays_as_the_model_wrote_it(kind):
+    """A lone continuation byte opens no character: the close does not wait,
+    and the U+FFFD it shows is the model's, not a cut character."""
+    tok = EuroTokenizer(kind)
+    req, prompt = _chat(tok)
+    limits = limits_for(tok, prompt, max_tokens=4)
+    wishes = [THINK_START, 20, 21, 43, 22, 23, 24, 25, 26]
+    ids = Steps(ThinkingBudget(limits), wishes, prompt=prompt[-1:]).run(8)
+    assert ids[:4] == wishes[:4] and ids[4] == limits.close[0], ids
+    out = chat.ChatResponder(tok, req, prompt).complete(
+        iter(tracked_events(limits, ids)), 0
+    )
+    assert out["choices"][0]["message"]["reasoning"] == "w20 w21 \ufffd", out
+
+
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
+def test_forced_close_keeps_a_real_replacement_char(kind):
     tok = ByteTokenizer(kind)
-    token = 40 if held == "fragment" else 10
     req, prompt = _chat(tok)
     evs = [
         TokenEvent(THINK_START, -0.1),
-        TokenEvent(token, -0.1),
+        TokenEvent(10, -0.1),
         TokenEvent(41, 0.0, forced=True),
         TokenEvent(THINK_END, 0.0, forced=True),
         TokenEvent(11, -0.1),
         TokenEvent(EOS, -0.1, "stop"),
     ]
     out = chat.ChatResponder(tok, req, prompt).complete(iter(evs), 0)
-    reasoning = out["choices"][0]["message"]["reasoning"]
-    assert reasoning == ("\n" if held == "fragment" else "�\n")
+    assert out["choices"][0]["message"]["reasoning"] == "�\n"
 
 
 @pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
-@pytest.mark.parametrize("held", ["fragment", "real"])
-def test_a_stop_at_the_forced_close_drops_a_byte_fragment_too(kind, held, route):
-    """The forced close's first token is the stop string: the fragment it
-    flushes is dropped as without the stop, a real U+FFFD stays."""
+def test_a_stop_at_the_forced_close_keeps_a_real_replacement_char(kind, route):
+    """The forced close's first token is the stop string: a U+FFFD the
+    model wrote stays."""
     tok = ByteTokenizer(kind)
-    token = 40 if held == "fragment" else 10
     asm = TextAssembler(
         tok, prompt_tokens=[6, 1, 7], stop_words=["</think>"], route_thinking=route
     )
     evs = [
         TokenEvent(THINK_START, -0.1),
-        TokenEvent(token, -0.1),
+        TokenEvent(10, -0.1),
         TokenEvent(THINK_END, 0.0, "stop", forced=True),
     ]
     deltas = [asm.feed(e) for e in evs]
     text = "".join(d.reasoning if route else d.content for d in deltas)
-    shown = "" if held == "fragment" else "\ufffd"
-    assert text == (shown if route else "<think>" + shown)
+    assert text == ("\ufffd" if route else "<think>\ufffd")
     assert deltas[-1].finish_reason == "stop"
 
 

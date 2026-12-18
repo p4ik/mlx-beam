@@ -282,12 +282,6 @@ class BytePieceStreamingDetokenizer(StreamingDetokenizer):
         self.tokens = []
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
-    @property
-    def _unflushed(self):
-        # The bytes of a character still forming; the API reads them to tell
-        # a cut sequence from a real U+FFFD.
-        return self._decoder.getstate()[0]
-
     def add_token(self, token):
         self.tokens.append(token)
         # An id outside the vocabulary raises, as the SPM detokenizer does.

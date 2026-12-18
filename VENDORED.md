@@ -696,10 +696,10 @@ the decoder in `tokenizer.json` alone; a tekken checkpoint that carries a
 `tokenizer.json` with a ByteLevel decoder got the BPE detokenizer, whose byte
 alphabet does not describe the backend's text pieces: U+FFFD and control
 bytes in the text, `KeyError` at the final flush. The bytes go through an
-incremental UTF-8 decoder: a character spread over tokens is held back
-(`_unflushed`, read by the API's fragment check), a byte no sequence can
-start comes out as U+FFFD at once, `finalize` never raises; an id outside
-the vocabulary raises, as the SPM detokenizer does. Tests:
+incremental UTF-8 decoder: a character spread over tokens is held back, a
+byte no sequence can start comes out as U+FFFD at once, `finalize` never
+raises; an id outside the vocabulary raises, as the SPM detokenizer does.
+Tests:
 `tests/test_renderer.py` (`test_the_loader_picks_the_byte_detokenizer_for_tekken`,
 `test_tekken_text_round_trips`, `test_finalize_never_raises`,
 `test_a_cut_sequence_is_held_and_an_invalid_byte_is_not`,

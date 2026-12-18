@@ -59,6 +59,9 @@ class StubTokenizer:
         self._ids = {w.strip(): t for t, w in enumerate(self._words)}
         self.eos_token_ids = {EOS}
 
+    def __len__(self):
+        return len(self._words)
+
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return [self._ids[w] for w in text.split() if w in self._ids]
 
@@ -90,6 +93,34 @@ class StubTokenizer:
 
     def rfind_think_end(self, tokens, start=None, end=None):
         return max((i for i, t in enumerate(tokens) if t == THINK_END), default=-1)
+
+
+XTML_OPEN, XTML_THINK, XTML_SEP, XTML_CLOSE = 44, 45, 46, 47
+
+
+class XtmlStubTokenizer(StubTokenizer):
+    """An opener of three tokens without a label, as XTML writes it."""
+
+    think_start = "<|open|>think<|sep|>"
+    think_end = "<|close|>"
+    think_start_tokens = (XTML_OPEN, XTML_THINK, XTML_SEP)
+    think_end_tokens = (XTML_CLOSE,)
+
+    def __init__(self):
+        super().__init__()
+        self._words[XTML_OPEN] = "<|open|>"
+        self._words[XTML_THINK] = "think"
+        self._words[XTML_SEP] = "<|sep|>"
+        self._words[XTML_CLOSE] = "<|close|>"
+        self._ids = {w.strip(): t for t, w in enumerate(self._words)}
+
+    def rfind_think_start(self, tokens, start=None, end=None):
+        ids, opener = list(tokens), list(self.think_start_tokens)
+        found = (i for i in range(len(ids)) if ids[i : i + 3] == opener)
+        return max(found, default=-1)
+
+    def rfind_think_end(self, tokens, start=None, end=None):
+        return max((i for i, t in enumerate(tokens) if t == XTML_CLOSE), default=-1)
 
 
 CHANNEL_OPEN, CHANNEL_CLOSE = 56, 57

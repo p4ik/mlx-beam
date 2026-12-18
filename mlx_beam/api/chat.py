@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import json
 import logging
 import math
@@ -46,6 +47,7 @@ from mlx_beam.api.text import (
     logprob_entry,
     route_label,
     stop_sequence_ids,
+    token_bytes,
     xtc_special_ids,
 )
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
@@ -58,6 +60,7 @@ from mlx_beam.engine.thinking import (
     opens_block,
     outside_budget,
 )
+from mlx_beam.engine.utf8 import UTF8Table
 from mlx_beam.modalities import Image
 from mlx_beam.renderer import is_mistral_common, is_qwen4, mistral_tool_call_ids
 
@@ -1050,6 +1053,19 @@ def to_generation_request(
     )
 
 
+@functools.cache
+def utf8_table(tokenizer) -> UTF8Table | None:
+    """Where each token of the vocabulary leaves a character open, read
+    once per tokenizer; None when no token does. ValueError: the vocabulary
+    cannot finish a character a forced close would cut."""
+    vocab = [
+        bytes(token_bytes(tokenizer, t, tokenizer.decode([t])))
+        for t in range(len(tokenizer))
+    ]
+    table = UTF8Table(vocab)
+    return table if table.reserve else None
+
+
 def reasoning_limits(
     tokenizer, prompt: list[int], max_tokens: int | None, tools: bool = False
 ) -> ReasoningLimits | None:
@@ -1163,6 +1179,7 @@ def reasoning_limits(
         head_may_open=head_may_open,
         tool_start=tool_start,
         head=prompt_head,
+        utf8=utf8_table(tokenizer),
     )
 
 
