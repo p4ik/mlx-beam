@@ -37,7 +37,9 @@ class UTF8Table:
     per tokenizer; `vocab` holds each id's bytes."""
 
     def __init__(self, vocab: list[bytes]):
-        need = [[missing_after(s, data) for data in vocab] for s in range(4)]
+        need = [
+            [missing_after(s, data) for data in vocab] for s in range(MAX_MISSING + 1)
+        ]
         self._need = need
         # Each token the wait admits ends at least one byte.
         self.reserve = max(need[0], default=0)
