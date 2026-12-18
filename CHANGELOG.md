@@ -430,6 +430,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A key in `chat_template_kwargs` sent as `null` counts as not sent: it
   replaces neither a default from `--chat-template-args` nor the switch
   or effort word the request sends at the top.
+- The package has no `dev` extra: the development tools are the `dev`
+  dependency group, which `uv sync` installs together with the image
+  package, and `uv run pytest` runs the tests of both packages.
 
 ### Fixed
 - An image sent to a server that refused its vision provider for the

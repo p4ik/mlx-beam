@@ -56,17 +56,21 @@ def ident(var: str) -> str:
     return git("var", var).strip()
 
 
-def scan_files(paths: list[str], patterns) -> list[tuple[str, int]]:
-    found = []
+def scan_files(
+    paths: list[str], patterns
+) -> tuple[list[tuple[str, int]], list[tuple[str, str]]]:
+    """Matches per file, and each file that cannot be read with the reason."""
+    found, unread = [], []
     for p in paths:
         n = hits(p, patterns)
+        where = "a path" if n else p
         try:
             n += hits(Path(p).read_text(encoding="utf-8", errors="ignore"), patterns)
-        except OSError:
-            pass
+        except OSError as e:
+            unread.append((where, e.strerror))
         if n:
-            found.append((p if not hits(p, patterns) else "a path", n))
-    return found
+            found.append((where, n))
+    return found, unread
 
 
 def scan_tree(rev: str, patterns) -> list[tuple[str, int]]:
@@ -129,6 +133,7 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 1 if required else 0
+    unread: list[tuple[str, str]] = []
     if len(argv) >= 2 and argv[1] == "--range":
         if len(argv) != 3:
             print(
@@ -143,7 +148,7 @@ def main(argv: list[str]) -> int:
         )
         found = [("commit message or identity", n)] if n else []
     else:
-        found = scan_files(argv[1:], patterns)
+        found, unread = scan_files(argv[1:], patterns)
     if found:
         # Where, and how often - never what: the match is what must not
         # appear anywhere, logs included.
@@ -153,8 +158,10 @@ def main(argv: list[str]) -> int:
             f"content check: {sum(n for _, n in found)} match(es) of the denylist",
             file=sys.stderr,
         )
-        return 1
-    return 0
+    # A file that was not read was not checked.
+    for place, reason in unread:
+        print(f"content check: cannot read {place} ({reason})", file=sys.stderr)
+    return 2 if unread else 1 if found else 0
 
 
 if __name__ == "__main__":

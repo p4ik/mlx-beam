@@ -28,6 +28,7 @@ def _load(name):
 
 identity = _load("check_identity")
 content = _load("check_content")
+ci_jobs = _load("ci_jobs")
 
 
 def test_only_noreply_identities_pass():
@@ -80,8 +81,47 @@ def test_files_are_reported_by_place_and_count_never_by_content(tmp_path, capsys
     dirty.write_text("Forbidden once, forbidden twice\n")
     named = tmp_path / "forbidden.txt"
     named.write_text("")
-    found = content.scan_files([str(clean), str(dirty), str(named)], patterns)
-    assert found == [(str(dirty), 2), ("a path", 1)]
+    found, unread = content.scan_files([str(clean), str(dirty), str(named)], patterns)
+    assert found == [(str(dirty), 2), ("a path", 1)] and unread == []
+
+
+def test_a_file_that_cannot_be_read_keeps_the_matches_of_the_others(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("LEAK_PATTERNS", "forbidden")
+    dirty = tmp_path / "dirty.txt"
+    dirty.write_text("forbidden\n")
+    later = tmp_path / "later.txt"
+    later.write_text("forbidden\n")
+    missing = tmp_path / "missing.txt"
+    assert content.main(["check_content.py", str(dirty), str(missing), str(later)]) == 2
+    err = capsys.readouterr().err
+    assert f"1 match(es) in {dirty}" in err and f"cannot read {missing}" in err
+    assert f"1 match(es) in {later}" in err
+
+
+@pytest.mark.parametrize("unread", ["missing", "unreadable"])
+@pytest.mark.parametrize("name", ["text", "forbidden-text"])
+def test_a_file_that_cannot_be_read_fails_the_check(
+    tmp_path, monkeypatch, capsys, unread, name
+):
+    # A file that was not read was not checked: the step must not pass.
+    monkeypatch.setenv("LEAK_PATTERNS", "forbidden")
+    path = tmp_path / name
+    if unread == "unreadable":
+        path.write_text("forbidden\n")
+        path.chmod(0)
+    try:
+        assert content.main(["check_content.py", str(path)]) == 2
+    finally:
+        if path.exists():
+            path.chmod(0o600)
+    err = capsys.readouterr().err
+    # A path with a hit is not shown, as for a file that was read.
+    if "forbidden" in name:
+        assert "cannot read a path" in err and "forbidden" not in err
+    else:
+        assert f"cannot read {path}" in err
 
 
 def test_no_denylist_fails_unless_told_otherwise(tmp_path, monkeypatch):
@@ -193,7 +233,7 @@ def _annotations(node):
     return [node.annotation] if isinstance(node, ast.AnnAssign) else []
 
 
-@pytest.mark.parametrize("name", ["check_identity", "check_content"])
+@pytest.mark.parametrize("name", ["check_identity", "check_content", "ci_jobs"])
 def test_the_tools_load_under_python_3_9(name):
     # The hooks call a system python3, which is 3.9 on some machines; there
     # a `X | Y` annotation is evaluated at definition time and fails.
@@ -286,25 +326,136 @@ def test_an_edited_pull_request_text_runs_the_text_check_alone():
         assert not {"if", "continue-on-error"} & set(part)
 
 
+# Every value of the github context a workflow reads. The pull request's
+# text must reach no step: the runner writes the env of a step to the log,
+# and an expression in a command runs the text as shell code.
+GITHUB_VALUES = {
+    "github.actor",
+    "github.event.before",
+    "github.event.pull_request.base.sha",
+    "github.event.pull_request.head.repo.full_name",
+    "github.event.pull_request.head.sha",
+    "github.event_name",
+    "github.ref",
+    "github.ref_type",
+    "github.repository",
+    "github.sha",
+    "github.token",
+}
+
+
+def _wrapped(text):
+    """What each `${{ }}` in a string holds."""
+    found = []
+    start = text.find("${{")
+    while start != -1:
+        at, quoted = start + 3, False
+        # As the runner: `}}` ends an expression only outside a string.
+        while at < len(text) and (quoted or not text.startswith("}}", at)):
+            quoted ^= text[at] == "'"
+            at += 1
+        found.append(text[start + 3 : at])
+        start = text.find("${{", at)
+    return found
+
+
+def _expressions(workflow_text):
+    """Each expression of a workflow, read from the strings as YAML decodes
+    them (quotes and escapes resolved): what `${{ }}` holds and each `if`."""
+    found = []
+    stack = [yaml.safe_load(workflow_text)]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack += [*node.keys(), *node.values()]
+            if isinstance(node.get("if"), str) and "${{" not in node["if"]:
+                found.append(node["if"])
+        elif isinstance(node, list):
+            stack += node
+        elif isinstance(node, str):
+            found += _wrapped(node)
+    return found
+
+
+def _github_values(expression):
+    """The github context values an expression reads, as dotted names in
+    lower case: the runner reads names in any case and in index form."""
+    # Left to right, so that a bracket in a string opens no index.
+    code = re.sub(
+        r"\[\s*'((?:[^']|'')*)'\s*\]|'(?:[^']|'')*'",
+        lambda m: "''" if m[1] is None else "." + m[1],
+        expression,
+    )
+    names = re.findall(r"(?<![\w.])github(?:\s*\.\s*[A-Za-z_][\w-]*)*", code, re.I)
+    return {re.sub(r"\s", "", name).lower() for name in names}
+
+
 def test_no_workflow_hands_the_pull_request_text_to_a_step():
-    # The runner writes the env of a step to the log, and an expression in a
-    # command runs the text as shell code.
-    text = re.compile(r"github\.event\W+pull_request\W+(title|body)\b")
     for path in _workflow_paths():
-        assert not text.search(path.read_text("utf-8")), path.name
+        text = path.read_text("utf-8")
+        values = set().union(*map(_github_values, _expressions(text)))
+        assert values <= GITHUB_VALUES, (path.name, values - GITHUB_VALUES)
 
 
-def _run_the_pr_text_step(tmp_path, pull_request):
-    """The pr-text step on a fake event, as for a pull request of this repository."""
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "github.event.pull_request.title",
+        "github['event']['pull_request']['body']",
+        "GitHub.Event.Pull_Request.Title",
+        "toJSON(github)",
+        "github.event.changes.title.from",
+        "github . event . pull_request . body",
+        "format('{{t}} {0}', github.event.pull_request.title)",
+        "contains('[', github.event.pull_request.title) || contains(github.sha, ']')",
+    ],
+)
+def test_the_github_values_are_read_in_every_form(expression):
+    workflow = f"jobs:\n  a:\n    steps:\n      - run: |\n          echo ${{{{ {expression} }}}}\n"
+    values = set().union(*map(_github_values, _expressions(workflow)))
+    assert not values <= GITHUB_VALUES
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "run: 'echo ${{ format(''{{t}} {0}'', github.event.pull_request.title) }}'",
+        'run: "echo \\x24{{ github.event.pull_request.title }}"',
+        'run: "echo ${{ g\\x69thub.event.pull_request.body }}"',
+        'run: "echo ${{ git\\\n          hub.event.pull_request.title }}"',
+        "if: \"\\x24{{ github.event.pull_request.title != '' }}\"\n        run: echo",
+    ],
+    ids=[
+        "single-quoted",
+        "escaped-dollar",
+        "escaped-name",
+        "folded-name",
+        "escaped-if",
+    ],
+)
+def test_the_github_values_are_read_from_every_form_of_a_string(step):
+    workflow = f"jobs:\n  a:\n    steps:\n      - {step}\n"
+    values = set().union(*map(_github_values, _expressions(workflow)))
+    assert not values <= GITHUB_VALUES
+
+
+def _run_the_pr_text_step(
+    tmp_path, pull_request, head="owner/repo", actor="someone", patterns="forbidden"
+):
+    """The pr-text step on a fake event, run as the runner runs it."""
     workflow = yaml.safe_load((WORKFLOWS / "pr-text.yml").read_text("utf-8"))
     [step] = [s for s in workflow["jobs"]["pr-text"]["steps"] if "run" in s]
     # The runner fills in the expressions before the shell starts.
     values = {
-        "github.event.pull_request.head.repo.full_name": "owner/repo",
+        "github.event.pull_request.head.repo.full_name": head,
         "github.repository": "owner/repo",
-        "github.actor": "someone",
+        "github.actor": actor,
     }
-    script = re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"])
+    script = tmp_path / "step.sh"
+    script.write_text(
+        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
+        "utf-8",
+    )
     event = tmp_path / "event.json"
     event.write_text(json.dumps({"pull_request": pull_request}), "utf-8")
     env = {
@@ -312,10 +463,12 @@ def _run_the_pr_text_step(tmp_path, pull_request):
         "HOME": str(tmp_path),
         "GITHUB_EVENT_PATH": str(event),
         "RUNNER_TEMP": str(tmp_path),
-        "LEAK_PATTERNS": "forbidden",
+        # A secret the run does not get comes as an empty string.
+        "LEAK_PATTERNS": patterns,
     }
+    # The shell of a step without `shell:` (bash -e {0}).
     return subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        ["bash", "-e", str(script)],
         cwd=TOOLS.parent,
         env=env,
         capture_output=True,
@@ -329,7 +482,9 @@ def _run_the_pr_text_step(tmp_path, pull_request):
         ({"title": "a forbidden title", "body": None}, 1),
         ({"title": "fix", "body": "line\r\nForbidden\r\n"}, 1),
         ({"title": "fix", "body": None}, 0),
+        ({"title": "fix", "body": "what changed\r\n"}, 0),
     ],
+    ids=["title", "body", "no-body", "clean-body"],
 )
 def test_the_text_check_reads_title_and_body_from_the_event(
     tmp_path, pull_request, code
@@ -337,3 +492,319 @@ def test_the_text_check_reads_title_and_body_from_the_event(
     r = _run_the_pr_text_step(tmp_path, pull_request)
     assert r.returncode == code, r.stderr
     assert "forbidden" not in (r.stdout + r.stderr).lower()
+    if code:
+        assert "1 match(es) in " in r.stderr and "pull-request-text" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "head, actor, code",
+    [
+        ("owner/repo", "someone", 1),
+        ("fork/repo", "someone", 0),
+        ("owner/repo", "dependabot[bot]", 0),
+    ],
+    ids=["own", "fork", "dependabot"],
+)
+def test_the_text_check_without_a_list_fails_only_for_this_repository(
+    tmp_path, head, actor, code
+):
+    # Fork and Dependabot runs get no secret and pass with a notice.
+    pull_request = {"title": "a forbidden title", "body": None}
+    r = _run_the_pr_text_step(tmp_path, pull_request, head, actor, patterns="")
+    assert r.returncode == code, r.stderr
+    assert "no denylist configured" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "paths, lint, tests, build",
+    [
+        (
+            ["docs/site/package.json", "docs/site/package-lock.json"],
+            False,
+            False,
+            False,
+        ),
+        (["AGENTS.md", ".github/PULL_REQUEST_TEMPLATE.md"], False, False, False),
+        (["VENDORED.md"], True, False, True),
+        (["docs/site/src/pages/configuration.md"], True, True, False),
+        (["README.md"], False, False, True),
+        (["CHANGELOG.md"], False, False, True),
+        (["docs/site/index.md", "mlx_beam/cli.py"], True, True, True),
+        (["packages/mlx-beam-vision/README.md"], True, True, True),
+        (["docs/notes.md"], True, True, True),
+        (["pyproject.toml"], True, True, True),
+        ([".github/workflows/ci.yml"], True, True, True),
+        ([".github/dependabot.yml"], True, True, True),
+        (["LICENSE"], True, True, True),
+        (["tools/ci_jobs.py"], True, True, True),
+        (["tests/test_guards.py"], True, True, True),
+        ([".pre-commit-config.yaml"], True, True, True),
+        (["docs/site/scripts/gen.py"], True, True, True),
+        ([], True, True, True),
+    ],
+    ids=[
+        "site",
+        "root-markdown",
+        "vendored",
+        "configuration-page",
+        "readme",
+        "changelog",
+        "with-code",
+        "a-package-s-markdown",
+        "docs-beside-the-site",
+        "project-file",
+        "workflow",
+        "github-config",
+        "root-file",
+        "tool",
+        "test",
+        "hook-config",
+        "python-in-the-site",
+        "no-path",
+    ],
+)
+def test_documentation_alone_skips_lint_tests_and_build(paths, lint, tests, build):
+    assert ci_jobs.jobs(paths) == {"lint": lint, "tests": tests, "build": build}
+
+
+def test_the_job_list_reads_paths_and_writes_outputs(tmp_path):
+    def run(*args, paths=""):
+        return subprocess.run(
+            [sys.executable, str(TOOLS / "ci_jobs.py"), *args],
+            input=paths,
+            capture_output=True,
+            text=True,
+        )
+
+    docs = run(paths="README.md\nAGENTS.md\n")
+    assert docs.returncode == 0
+    assert docs.stdout.splitlines() == ["lint=false", "tests=false", "build=true"]
+    assert run("--all").stdout.splitlines() == ["lint=true", "tests=true", "build=true"]
+    assert run("--other").returncode == 2
+
+
+# The events on which every job of ci.yml runs.
+ON_PR_OR_MAIN = "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
+
+
+@pytest.mark.parametrize(
+    "job, output",
+    [("lint", "lint"), ("test-linux", "tests"), ("build", "build")],
+)
+def test_a_job_skips_only_on_a_result_of_the_changes_job(job, output):
+    # A skipped job passes a required check: a failed or missing result of
+    # `changes` must run the job, not skip it.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    condition = " ".join(jobs[job]["if"].split())
+    assert jobs[job]["needs"] == "changes"
+    assert condition == (
+        f"!cancelled() && ({ON_PR_OR_MAIN})"
+        f" && needs.changes.outputs.{output} != 'false'"
+    )
+    assert jobs["changes"]["outputs"][output] == (
+        "${{ steps.jobs.outputs." + output + " }}"
+    )
+
+
+def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
+    # A job skipped as a whole reports one check without the matrix values,
+    # and the required checks name each value: the matrix must run.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    skip = "needs.changes.outputs.tests != 'false'"
+    matrices = {
+        name: job["strategy"]["matrix"]
+        for name, job in jobs.items()
+        if "matrix" in job.get("strategy", {})
+    }
+    # The required checks on main name these values.
+    assert matrices == {"test-apple-silicon": {"python": ["3.12", "3.14"]}}
+    for name in matrices:
+        job = jobs[name]
+        assert "needs.changes" not in job.get("if", ""), name
+        condition = " ".join(job["if"].split())
+        assert condition == f"!cancelled() && ({ON_PR_OR_MAIN})", name
+        assert job["needs"] == "changes", name
+        assert all(step.get("if") == skip for step in job["steps"]), name
+        # The skipped steps need no Mac; a failed `changes` gives the Mac.
+        assert job["runs-on"] == (
+            "${{ needs.changes.outputs.tests == 'false' && 'ubuntu-latest'"
+            " || 'macos-15' }}"
+        ), name
+
+
+def _run_the_changes_step(tmp_path, cwd, event, base="", head=""):
+    """The outputs the changes step writes, run as the runner runs it."""
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    [step] = [s for s in jobs["changes"]["steps"] if s.get("id") == "jobs"]
+    values = {
+        "github.event_name": event,
+        "github.event.pull_request.base.sha": base,
+        "github.event.pull_request.head.sha": head,
+    }
+    script = tmp_path / "step.sh"
+    script.write_text(
+        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
+        "utf-8",
+    )
+    output = tmp_path / "output"
+    env = {
+        "PATH": os.environ["PATH"],
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", "-e", str(script)], cwd=cwd, env=env, check=True)
+    return output.read_text().splitlines()
+
+
+def test_a_push_to_main_runs_every_job(tmp_path):
+    outputs = _run_the_changes_step(tmp_path, TOOLS.parent, "push")
+    assert outputs == ["lint=true", "tests=true", "build=true"]
+
+
+def test_a_documentation_diff_skips_the_jobs_in_the_step(tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "AGENTS.md").write_text("a\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "AGENTS.md").write_text("b\n")
+    _git(tmp_path, *commit[:-1], "-qam", "docs")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    _git(tmp_path, *commit[:-2], "merge", "-q", "--no-ff", "--no-edit", "branch")
+    outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
+    assert outputs == ["lint=false", "tests=false", "build=false"]
+
+
+def test_a_change_the_merge_carries_into_the_code_runs_the_tests(tmp_path):
+    # The base moved a file out of the site after the branch began; the
+    # merge carries the branch's change to where the file is now.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "docs" / "site").mkdir(parents=True)
+    (tmp_path / "docs" / "site" / "part.txt").write_text("x = 1\ny = 2\nz = 3\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "docs" / "site" / "part.txt").write_text("x = 1\ny = 4\nz = 3\n")
+    _git(tmp_path, *commit[:-1], "-qam", "change")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "mlx_beam").mkdir()
+    _git(tmp_path, "mv", "docs/site/part.txt", "mlx_beam/part.txt")
+    _git(tmp_path, *commit, "move")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, *commit[:-2], "merge", "-q", "--no-edit", "branch")
+    assert "y = 4" in (tmp_path / "mlx_beam" / "part.txt").read_text()
+    outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
+    assert "tests=true" in outputs
+
+
+def test_a_base_that_moved_on_after_the_event_counts_only_the_merge(tmp_path):
+    # The event names the base at its last push; the merge sits on a newer
+    # base whose own changes are not the pull request's.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "CONTRIBUTING.md").write_text("a\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    event_base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "CONTRIBUTING.md").write_text("b\n")
+    _git(tmp_path, *commit[:-1], "-qam", "docs")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "mlx_beam").mkdir()
+    (tmp_path / "mlx_beam" / "part.py").write_text("x = 1\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, *commit, "code")
+    _git(tmp_path, *commit[:-2], "merge", "-q", "--no-edit", "branch")
+    outputs = _run_the_changes_step(
+        tmp_path, tmp_path, "pull_request", event_base, head
+    )
+    assert outputs == ["lint=false", "tests=false", "build=false"]
+
+
+@pytest.mark.parametrize(
+    "checkout", ["merge", "head", "parents-swapped", "no-head-in-the-event"]
+)
+def test_a_failed_step_skips_no_job(tmp_path, checkout):
+    # A checkout that is not the merge of the head, or a helper that fails:
+    # the step writes no result, so the jobs that need it run.
+    (tmp_path / "tools").mkdir()
+    helper = (TOOLS / "ci_jobs.py").read_text()
+    if checkout == "merge":
+        helper = "raise SystemExit(1)\n"
+    (tmp_path / "tools" / "ci_jobs.py").write_text(helper)
+    (tmp_path / "AGENTS.md").write_text("a\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "AGENTS.md").write_text("b\n")
+    _git(tmp_path, *commit[:-1], "-qam", "docs")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "README.md").write_text("c\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, *commit, "main moves")
+    _git(tmp_path, "checkout", "-q", "branch")
+    if checkout != "head":
+        swapped = checkout == "parents-swapped"
+        target, other = ("branch", "main") if swapped else ("main", "branch")
+        _git(tmp_path, "checkout", "-q", target)
+        _git(tmp_path, *commit[:-2], "merge", "-q", "--no-ff", "--no-edit", other)
+    if checkout == "no-head-in-the-event":
+        head = ""
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_the_changes_step(tmp_path, tmp_path, "pull_request", "", head)
+    output = tmp_path / "output"
+    assert not output.exists() or "false" not in output.read_text()
+
+
+def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
+    # The step lists the path a moved file had, not only where it went.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "mlx_beam").mkdir()
+    (tmp_path / "mlx_beam" / "part.txt").write_text("x = 1\n")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"],
+    ):
+        _git(tmp_path, *args)
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "docs" / "site").mkdir(parents=True)
+    _git(tmp_path, "mv", "mlx_beam/part.txt", "docs/site/part.txt")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "move")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "-")
+    _git(
+        tmp_path,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "merge",
+        "-q",
+        "--no-ff",
+        "--no-edit",
+        "branch",
+    )
+    outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
+    assert "tests=true" in outputs
+
+
+def test_the_guard_jobs_and_the_site_run_on_every_change():
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    for job in ("identity", "content", "site"):
+        assert "needs" not in jobs[job], job
+    assert "if" not in jobs["identity"] and "if" not in jobs["content"]
+    assert jobs["site"]["if"] == ON_PR_OR_MAIN

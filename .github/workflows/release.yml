@@ -76,7 +76,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.2.0
         with:
           python-version: "3.12"
-      - run: uv sync --extra dev --extra vision
+      - run: uv sync
       - run: |
           # A missing secret arrives as an empty string, which the check
           # would take for a configured, empty list - refuse instead.
@@ -88,7 +88,6 @@ jobs:
           LEAK_PATTERNS: ${{ secrets.LEAK_PATTERNS }}
       - run: uv run beam doctor --json
       - run: uv run pytest -q
-      - run: uv run pytest -q packages/mlx-beam-vision/tests
 
   build:
     # A push to main was tested in its pull request; a tag or a dispatch is
