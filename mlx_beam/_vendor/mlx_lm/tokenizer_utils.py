@@ -68,8 +68,8 @@ class StreamingDetokenizer(abc.ABC):
         """Text held back for the next token, and whether an unfinished
         character follows it. (Local: the API books each token's own text.)"""
 
-    # (Local) Whether the last token finished the character held before it.
-    completed = False
+    # (Local) Whether the last token went on with the character held before it.
+    continued = False
 
     @property
     def last_segment(self):
@@ -86,18 +86,16 @@ def _split_held(data: bytes) -> tuple[str, bool]:
     return decoder.decode(data), bool(decoder.getstate()[0])
 
 
-def _completes(data: bytes, more: bytes) -> bool:
-    """(Local) Whether `more` finishes the character `data` ends in."""
+def _continues(data: bytes, more: bytes) -> bool:
+    """(Local) Whether `more` goes on with the character `data` ends in."""
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     decoder.decode(data)
     unfinished = decoder.getstate()[0]
-    for size in range(1, 4):
-        try:
-            (unfinished + more[:size]).decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        return bool(unfinished)
-    return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(unfinished + more[:1])
+    except UnicodeDecodeError:
+        return False
+    return bool(unfinished)
 
 
 class NaiveStreamingDetokenizer(StreamingDetokenizer):
@@ -130,6 +128,11 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         return self._held
 
     def add_token(self, token):
+        # (Local) One character of two tokens makes their text shorter together.
+        line, size = self._current_tokens, lambda ids: len(self._tokenizer.decode(ids))
+        self.continued = self._held[1] and (
+            size([*line, token]) < size(line) + size([token])
+        )
         self._current_tokens.append(token)
         self.tokens.append(token)
 
@@ -213,7 +216,7 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
     def add_token(self, token):
         self.tokens.append(token)
         v = self.tokenmap[token]
-        self.completed = bool(self._unflushed) and _completes(self._unflushed, v)
+        self.continued = bool(self._unflushed) and _continues(self._unflushed, v)
         self._unflushed += v
         self._try_flush()
 
@@ -302,7 +305,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
         # Undocumented fallback from #418, likely for a padded model vocab.
         # TODO(michalk8): check whether this is still needed.
         v = self.tokenmap[token] if token < len(self.tokenmap) else "!"
-        self.completed = bool(self._unflushed) and _completes(
+        self.continued = bool(self._unflushed) and _continues(
             self._encode_pieces(self._unflushed), self._encode_pieces(v)
         )
         self._unflushed += v
@@ -354,7 +357,7 @@ class BytePieceStreamingDetokenizer(StreamingDetokenizer):
         # An id outside the vocabulary raises, as the SPM detokenizer does.
         piece = self.byte_piece(token)
         unfinished = self._decoder.getstate()[0]
-        self.completed = bool(unfinished) and _completes(unfinished, piece)
+        self.continued = bool(unfinished) and _continues(unfinished, piece)
         self.text += self._decoder.decode(piece)
 
     def finalize(self):
