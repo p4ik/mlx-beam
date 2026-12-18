@@ -1132,6 +1132,35 @@ def test_a_worker_that_turns_ready_at_the_timeout_serves():
         engine.stop()
 
 
+def test_a_timeout_and_the_ready_flag_are_decided_together(monkeypatch):
+    """The caller reads "not ready" and decides on the timeout under the
+    lock: a worker that ends its warm-up in between does not turn ready."""
+    warmed = threading.Event()
+
+    class StaleRead(threading.Event):
+        caller = threading.current_thread()
+
+        def is_set(self):
+            state = super().is_set()
+            if threading.current_thread() is self.caller and not state:
+                warmed.set()
+                super().wait(1.0)  # room for a worker that takes no lock
+            return state
+
+    monkeypatch.setattr(Engine, "_warmup", lambda self, gen: warmed.wait(60))
+    engine = Engine(tiny_hybrid())
+    engine._ready = StaleRead()
+    try:
+        with pytest.raises(EngineDead, match="did not finish in time"):
+            engine.start(timeout=0.0)
+        engine._thread.join(60)
+        assert not engine._thread.is_alive()
+        assert not threading.Event.is_set(engine._ready)
+    finally:
+        warmed.set()
+        engine.stop()
+
+
 def foreign_namespace(tmp_path, name, saved_at, files):
     # Named as the cache names a namespace: the sweep takes no other folder.
     ns = tmp_path / hashlib.sha256(name.encode()).hexdigest()
