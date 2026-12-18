@@ -877,6 +877,7 @@ class TextAssembler:
             head = before if entered and markers else ""
             body = after if entered and markers else clean
             if self._route:
+                kept = head
                 delta.content = head
                 delta.reasoning = body
             else:
@@ -1033,7 +1034,14 @@ class TextAssembler:
         if event.suppressed and self._route:
             # The steps hold text dropped here; what stays is one text.
             delta.content, delta.reasoning, delta.steps = kept, "", []
-            first = max(booked, len(self.pending_events) - 1) if kept else booked
+            first = booked
+            if kept:
+                # A label is read behind its opener's token; without one the
+                # event is the last of the opener's tokens.
+                opener = (
+                    1 if self._label_end else len(self._tokenizer.think_start_tokens)
+                )
+                first = max(booked, len(self.pending_events) - opener)
             self.pending_events[first:] = [
                 (e, False) for e, _ in self.pending_events[first:]
             ]
