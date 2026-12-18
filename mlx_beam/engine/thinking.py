@@ -14,6 +14,8 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
+from mlx_beam.engine.utf8 import UTF8Table
+
 
 class ContextTooLong(ValueError):
     """Prompt plus the room the answer needs do not fit the model's context."""
@@ -66,6 +68,9 @@ class ReasoningLimits:
     # The label the prompt holds after the opener, when it ends inside one
     # the budget reads; the budget starts in that head and pays nothing for it.
     head: tuple[int, ...] | None = None
+    # Where each token leaves a UTF-8 character open: a forced close waits
+    # until the character is whole. None: no token leaves one open.
+    utf8: UTF8Table | None = None
 
 
 def budget(
@@ -257,6 +262,13 @@ class ThinkingBudget:
         self._suppressed = False
         # The free token began the end marker itself: the queue stood down.
         self._natural = False
+        # Bytes of a character left open after the last token observed.
+        self._missing = 0
+        # The call in flight and the next call decide on the device whether
+        # the close waits for a character or begins (observe is a step
+        # behind the logits).
+        self._waits_now = False
+        self._waits_next = False
         # Forced tokens, consumed by the processor one per step, and the
         # alternative when the free token already began the end marker: the
         # rest of that marker, then the model goes on by itself.
@@ -340,7 +352,9 @@ class ThinkingBudget:
                 logits = mx.broadcast_to(mx.where(ends, forced, logits), shape)
         if self._pos < len(self._queue):
             k = self._pos
-            self._pos += 1
+            waits = self._waits_next
+            if not waits:
+                self._pos += 1
             unforced = logits
             forced = self._forced(self._queue[k], vocab, logits.dtype)
             if self._closed is None:
@@ -357,8 +371,23 @@ class ThinkingBudget:
                 if self._called is None:
                     self._called = context[-1] == self._tool_guard
                 logits = mx.where(self._called, unforced, logits)
+            if waits and self.limits.utf8 is not None:
+                logits = self._wait_for_character(context, unforced, logits, vocab)
             logits = mx.broadcast_to(logits, shape)
         return logits
+
+    def _wait_for_character(self, context, unforced, logits, vocab: int):
+        """The close begins only after a whole character: while the last
+        token leaves one open, the model may only continue it."""
+        table = self.limits.utf8
+        need = table.need_row(self._missing, vocab)[context[-1]]
+        allowed = mx.where(
+            need == 1,
+            table.wait(1, vocab),
+            mx.where(need == 2, table.wait(2, vocab), table.wait(3, vocab)),
+        )
+        waiting = mx.where(allowed, unforced, -mx.inf)
+        return mx.where(need > 0, waiting, logits)
 
     def _forced(self, token: int, vocab: int, dtype) -> mx.array:
         return mx.where(self._hot(token, vocab), 0.0, -mx.inf).astype(dtype)
@@ -402,6 +431,7 @@ class ThinkingBudget:
 
     def observe(self, token: int, finish_reason: str | None) -> None:
         """One generated token, in order; called after the generator returned it."""
+        self._follow_character(token)
         self.last_forced = self._is_forced(token)
         # This token's flag: the block state on entry, or a block suppressed
         # in this very call. _disarm clears the state later in the call, so
@@ -625,6 +655,24 @@ class ThinkingBudget:
             return False
         return not self._natural
 
+    def _follow_character(self, token: int) -> None:
+        """What the calls before the close decided: a token that came while
+        a character was open is the model's (one more free token), and the
+        call after it waits again or begins the close."""
+        table = self.limits.utf8
+        if table is None:
+            return
+        before, self._missing = self._missing, table.need(self._missing, token)
+        if self._waits_now and before:
+            self._free += 1
+        self._waits_now, self._waits_next = self._waits_next, False
+        if self._waits_now:
+            if self._missing:
+                self._waits_next = True
+            else:
+                # The call in flight began the close: the next one goes on.
+                self._pos = 1
+
     def _maybe_arm(self) -> None:
         limit = self.limits.max_tokens
         if limit is None or self._armed_at is not None:
@@ -652,10 +700,14 @@ class ThinkingBudget:
         last = bool(free and tool) and self._tool.matched == len(tool) - 1
         self._tool_guard = tool[-1] if last else -1
         self._called = None
+        # The call after the free token checks the character it leaves.
+        self._waits_now = False
+        self._waits_next = bool(free) and self.limits.utf8 is not None
 
     def _disarm(self) -> None:
         self._queue = ()
         self._pos = 0
+        self._waits_now = self._waits_next = False
         self._armed_at = None
         self._closed = None
         self._closing = 0
