@@ -2460,46 +2460,38 @@ def test_an_invalid_byte_before_the_close_stays_as_the_model_wrote_it(kind):
 
 
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
-@pytest.mark.parametrize("held", ["fragment", "real"])
-def test_forced_close_drops_a_byte_fragment_but_keeps_a_real_replacement_char(
-    kind, held
-):
+def test_forced_close_keeps_a_real_replacement_char(kind):
     tok = ByteTokenizer(kind)
-    token = 40 if held == "fragment" else 10
     req, prompt = _chat(tok)
     evs = [
         TokenEvent(THINK_START, -0.1),
-        TokenEvent(token, -0.1),
+        TokenEvent(10, -0.1),
         TokenEvent(41, 0.0, forced=True),
         TokenEvent(THINK_END, 0.0, forced=True),
         TokenEvent(11, -0.1),
         TokenEvent(EOS, -0.1, "stop"),
     ]
     out = chat.ChatResponder(tok, req, prompt).complete(iter(evs), 0)
-    reasoning = out["choices"][0]["message"]["reasoning"]
-    assert reasoning == ("\n" if held == "fragment" else "�\n")
+    assert out["choices"][0]["message"]["reasoning"] == "�\n"
 
 
 @pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
-@pytest.mark.parametrize("held", ["fragment", "real"])
-def test_a_stop_at_the_forced_close_drops_a_byte_fragment_too(kind, held, route):
-    """The forced close's first token is the stop string: the fragment it
-    flushes is dropped as without the stop, a real U+FFFD stays."""
+def test_a_stop_at_the_forced_close_keeps_a_real_replacement_char(kind, route):
+    """The forced close's first token is the stop string: a U+FFFD the
+    model wrote stays."""
     tok = ByteTokenizer(kind)
-    token = 40 if held == "fragment" else 10
     asm = TextAssembler(
         tok, prompt_tokens=[6, 1, 7], stop_words=["</think>"], route_thinking=route
     )
     evs = [
         TokenEvent(THINK_START, -0.1),
-        TokenEvent(token, -0.1),
+        TokenEvent(10, -0.1),
         TokenEvent(THINK_END, 0.0, "stop", forced=True),
     ]
     deltas = [asm.feed(e) for e in evs]
     text = "".join(d.reasoning if route else d.content for d in deltas)
-    shown = "" if held == "fragment" else "\ufffd"
-    assert text == (shown if route else "<think>" + shown)
+    assert text == ("\ufffd" if route else "<think>\ufffd")
     assert deltas[-1].finish_reason == "stop"
 
 

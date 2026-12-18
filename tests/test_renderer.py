@@ -26,7 +26,7 @@ from mlx_beam._vendor.mlx_lm.tool_parsers import mistral
 from mlx_beam.api import chat, messages, responses, roles
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
-from mlx_beam.api.text import TextAssembler, holds_incomplete_bytes, logprob_entry
+from mlx_beam.api.text import TextAssembler, logprob_entry
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
@@ -320,22 +320,20 @@ def test_finalize_never_raises(tekken):
 
 
 def test_a_cut_sequence_is_held_and_an_invalid_byte_is_not(tekken):
-    """A character still forming is held back (the fragment check reads
-    the bytes); a byte no sequence can start comes out as U+FFFD at once,
-    not after the next token."""
+    """A character still forming is held back; a byte no sequence can start
+    comes out as U+FFFD at once, not after the next token."""
     ids = encode(tekken, "🌊")
     assert len(ids) >= 2
     detok = tekken.detokenizer
     detok.add_token(ids[0])
-    assert holds_incomplete_bytes(detok)
     assert "�" not in detok.text
     for t in ids[1:]:
         detok.add_token(t)
-    assert detok.last_segment == "🌊" and not holds_incomplete_bytes(detok)
+    assert detok.last_segment == "🌊"
     byte_piece = tekken._detokenizer.byte_piece
     invalid = next(i for i in range(len(tekken)) if byte_piece(i) == b"\xff")
     detok.add_token(invalid)
-    assert detok.last_segment == "�" and not holds_incomplete_bytes(detok)
+    assert detok.last_segment == "�"
     (a,) = encode(tekken, "a")
     detok.add_token(a)
     assert detok.text == "🌊�a"

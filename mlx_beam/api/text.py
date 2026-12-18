@@ -124,30 +124,6 @@ def xtc_special_ids(tokenizer) -> tuple[int, ...]:
     return tuple(dict.fromkeys(ids))
 
 
-def holds_incomplete_bytes(detokenizer) -> bool:
-    """Whether the text the detokenizer holds back ends in a cut UTF-8
-    sequence. mlx-lm's BPE and SPM detokenizers, and the byte-piece one a
-    tekken checkpoint gets, keep bytes until they form a character; only
-    those bytes tell a fragment from a real U+FFFD. With no bytes to look
-    at (the naive detokenizer) nothing is dropped: a spare U+FFFD is
-    cosmetic, a deleted character is not."""
-    held = getattr(detokenizer, "_unflushed", None)
-    if isinstance(held, str):  # BPE: byte-level characters
-        try:
-            from mlx_beam._vendor.mlx_lm.tokenizer_utils import _byte_decoder
-
-            held = bytes(_byte_decoder()[c] for c in held)
-        except KeyError:
-            return False
-    if not isinstance(held, bytes):
-        return False
-    try:
-        held.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    return False
-
-
 # A SentencePiece byte token names its byte in hex (`<0xE2>`); the
 # vendored SPM detokenizer reads it the same way.
 _SPM_BYTE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
@@ -484,14 +460,13 @@ class ToolCallParser:
 class _Part:
     """Text a stop string may begin: a token's, or a marker's (`stand_in`).
     `owners` are booked once all of it is out, `out` counts what is, `shown`
-    whether it went to the content; `fragment`: it opens with a cut U+FFFD."""
+    whether it went to the content."""
 
     text: str
     stand_in: str | None
     owners: list[TokenEvent] = field(default_factory=list)
     out: int = 0
     shown: bool = False
-    fragment: bool = False
 
 
 @dataclass
@@ -584,9 +559,6 @@ class TextAssembler:
         self._label_opener: str | None = None
         self._tool_opener: str | None = None
         self._made_tool_call = False
-        # A fragment the detokenizer held when the forced close began.
-        self._fragment = False
-        self._fragment_checked = False
         # The engine's stop matcher holds the eos ids and the stop words
         # alike; only an eos token is dropped unseen (feed).
         self._eos = set(getattr(tokenizer, "eos_token_ids", None) or ())
@@ -634,12 +606,6 @@ class TextAssembler:
         # start comes out as text; what stays held at the end is what the model said.
         stop = event.finish_reason == "stop"
         unread = stop and event.token in self._eos
-        if event.forced and not self._fragment_checked:
-            # The budget may cut a byte-level tokenizer mid-character:
-            # the detokenizer then flushes the fragment as U+FFFD with
-            # the first forced token. Only a real fragment is dropped.
-            self._fragment = holds_incomplete_bytes(self._detok)
-        self._fragment_checked = event.forced
         if not unread:
             self._detok.add_token(event.token)
         if stop or event.finish_reason == "length":
@@ -693,10 +659,6 @@ class TextAssembler:
         # releases past it is this token's own.
         held_text = len(self._state[3]) if self._state is not None else 0
         clean, before, after, markers, current = self._step(segment)
-        if event.forced and self._fragment and unit.parts is None:
-            clean = clean.replace("\ufffd", "", 1)
-            before = before.replace("\ufffd", "", 1)
-            self._fragment = False
         if event.finish_reason == "stop":
             if last and current is not None:
                 clean, before, after = self._flush(clean, before, after, markers)
@@ -1192,7 +1154,7 @@ class TextAssembler:
         stand_in = None if unread else self._stand_in.get(event.token)
         if stand_in is not None:
             marker = self._marker_text[stand_in]
-            # Bytes of a cut character the detokenizer held come out before it.
+            # Bytes the detokenizer held come out before it.
             if not written.endswith(marker):
                 raise RuntimeError(
                     f"the control token {event.token} decoded as {written!r}, "
@@ -1204,12 +1166,8 @@ class TextAssembler:
         held = [_Part(text, char) for text, char in parts if text]
         owners, self._waiting = [*self._waiting, event], []
         if held:
-            held[0].fragment = (
-                event.forced and self._fragment and held[0].text.startswith("\ufffd")
-            )
-            # Bytes the detokenizer held for earlier tokens come first; those
-            # of a cut character go with the forced token, as `_book` has it.
-            (held[-1] if held[0].fragment else held[0]).owners += owners[:-1]
+            # Bytes the detokenizer held for earlier tokens come first.
+            held[0].owners += owners[:-1]
             held[-1].owners.append(event)
             self._unreleased += held
         else:
@@ -1241,11 +1199,7 @@ class TextAssembler:
             taken = min(n, len(part.text) - part.out)
             n -= taken
             if part.stand_in is None:
-                text = part.text[part.out : part.out + taken]
-                if part.fragment and not part.out:
-                    # A cut character the forced close flushed is no text.
-                    text, self._fragment = text[1:], False
-                units[-1].segment += text
+                units[-1].segment += part.text[part.out : part.out + taken]
                 units[-1].parts.append(part)
             part.out += taken
             if part.out == len(part.text):
