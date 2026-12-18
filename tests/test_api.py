@@ -3283,6 +3283,7 @@ def _detokenizer_of(kind, tok):
     return {
         "bpe": lambda: tu.BPEStreamingDetokenizer(tok),
         "spm": lambda: tu.SPMStreamingDetokenizer(tok),
+        "spm-no-trim": lambda: tu.SPMStreamingDetokenizer(tok, trim_space=False),
         "bytes": lambda: tu.BytePieceStreamingDetokenizer(tok, tok.raw.__getitem__),
         "naive": lambda: tu.NaiveStreamingDetokenizer(tok),
     }[kind]()
@@ -3296,7 +3297,7 @@ class _AnyDetokenizer(_ByteTokenizer):
         self.kind = kind
 
     def convert_ids_to_tokens(self, ids):
-        if self.kind != "spm":
+        if not self.kind.startswith("spm"):
             return super().convert_ids_to_tokens(ids)
         return [
             (
@@ -3355,6 +3356,29 @@ def test_text_the_detokenizer_held_is_its_own_token_s_at_a_text_stop(
     assert asm.pending_events == list(zip(evs, map(bool, shown), strict=True))
 
 
+@pytest.mark.parametrize(
+    "kind, character",
+    [
+        ("bpe", [b" \xef", b"\xbf\xbd"]),
+        ("bytes", [b" \xef", b"\xbf\xbd"]),
+        ("spm", [b"\xef", b"\xbf", b"\xbd"]),
+    ],
+)
+def test_a_replacement_character_in_several_tokens_is_the_text_of_each(kind, character):
+    """U+FFFD the model wrote, not one that stands for a cut character: the
+    token that finishes it has text of its own."""
+    tok = _AnyDetokenizer(kind)
+    words = [b"x", *character, b"y", b"STOP"]
+    ids = list(range(50, 50 + len(words)))
+    for t, raw in zip(ids, words, strict=True):
+        tok.raw[t] = raw
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    written = b"".join(words[:-1]).decode()
+    assert "".join(asm.feed(e).content for e in evs) == written
+    assert asm.pending_events == [(e, e is not evs[-1]) for e in evs]
+
+
 class _SpaceCleaner(_AnyDetokenizer):
     """A vocabulary whose `decode` drops the space before a comma, as
     `clean_up_tokenization_spaces` does."""
@@ -3396,25 +3420,30 @@ def test_a_detokenizer_names_what_it_holds_back(kind):
     assert [*held, detok.held] == [("", False), ("", True), ("", False)]
 
 
-@pytest.mark.parametrize("kind", ["bpe", "spm"])
-def test_a_space_the_detokenizer_drops_at_the_start_is_no_content(kind):
+@pytest.mark.parametrize(
+    "kind, content", [("bpe", "x"), ("spm", "x"), ("spm-no-trim", " x")]
+)
+def test_a_space_the_detokenizer_drops_at_the_start_is_no_content(kind, content):
     tok = _AnyDetokenizer(kind)
     tok.raw[50], tok.raw[51] = b" ", b"x"
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
     evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1, "length")]
-    assert "".join(asm.feed(e).content for e in evs) == "x"
-    assert asm.pending_events == [(evs[0], False), (evs[1], True)]
+    assert "".join(asm.feed(e).content for e in evs) == content
+    assert asm.pending_events == [(evs[0], content != "x"), (evs[1], True)]
 
 
-@pytest.mark.parametrize("kind", ["bpe", "spm"])
-def test_a_replacement_character_held_at_the_start_is_its_own_token_s(kind):
+@pytest.mark.parametrize(
+    "kind, content",
+    [("bpe", "\ufffd"), ("spm", "\ufffd"), ("spm-no-trim", " \ufffd")],
+)
+def test_a_replacement_character_held_at_the_start_is_its_own_token_s(kind, content):
     """The token waits as the start of a character might; its space is
-    dropped, as it is from any first token."""
+    dropped where the tokenizer drops it from any first token."""
     tok = _AnyDetokenizer(kind)
     tok.raw[50], tok.raw[51] = " \ufffd".encode(), b"STOP"
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
     evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1)]
-    assert "".join(asm.feed(e).content for e in evs) == "\ufffd"
+    assert "".join(asm.feed(e).content for e in evs) == content
     assert asm.pending_events == [(evs[0], True), (evs[1], False)]
 
 
