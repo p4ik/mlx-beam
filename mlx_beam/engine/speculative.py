@@ -54,7 +54,7 @@ from mlx_beam._vendor.mlx_lm.generate import (
 )
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
-from mlx_beam.engine.exact import exact_forward, kernels_gap
+from mlx_beam.engine.exact import exact_forward, kernels_gap, stock_projections
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
 from mlx_beam.engine.regulator import Regulator
@@ -585,6 +585,11 @@ class SpeculativeGenerationBatch(GenerationBatch):
             gap = kernels_gap(text_model(model).args)
             if gap is not None:
                 raise RuntimeError(f"--exact-verify kernels: {gap}")
+            if stock_projections(model):
+                raise RuntimeError(
+                    "--exact-verify kernels: the model's quantized projections "
+                    "are not the exact classes; exact.install puts them in"
+                )
         # The post-norm hidden state of every row at the position that
         # produced `_next_tokens`; what the proposer drafts from.
         self._hidden_slot: mx.array | None = None

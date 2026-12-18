@@ -1040,6 +1040,117 @@ def test_kernels_mode_measures_nothing_and_cycles_every_batch(monkeypatch):
     assert outs == truth
 
 
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
+def test_kernels_take_a_block_of_three_rows_through_the_metal_kernel(monkeypatch):
+    """A quantized model the block kernel serves (bf16, 512 wide): under
+    `kernels`, a block of three rows goes through the Metal kernel, not only
+    the per-position fallback, and the engine stays alive."""
+    from mlx_beam.engine import exact
+
+    served = []
+    real = exact.optimized_affine_linear
+
+    def kernel(linear, x):
+        out = real(linear, x)
+        if out is not None and exact._ACTIVE.get():
+            served.append(tuple(x.shape[:2]))
+        return out
+
+    monkeypatch.setattr(exact, "optimized_affine_linear", kernel)
+    model = quantized_gpt_oss(
+        mx.bfloat16, bits=4, group_size=64, hidden_size=512, intermediate_size=512
+    )
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(
+        model, oracle, exact_verify="kernels", prompt_concurrency=3
+    )
+    with engine:
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        health = engine.health()
+    assert health["alive"] and health["error"] is None and all(outs)
+    assert cycles_at(health["speculative"], 3) > 0
+    assert any(rows == 3 and t > 1 for rows, t in served), served
+
+
+def test_kernels_cycle_batches_of_three_rows_on_a_quantized_model(monkeypatch):
+    """Under `kernels` a quantized model runs its batches on the exact
+    classes: three rows cycle, a block of three rows takes the exact path and
+    the engine stays alive. The tokens are not held to plain decoding here:
+    on Metal the exact and the stock matmul differ in the last bits."""
+    from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
+    from mlx_beam.engine import exact
+
+    entered = []
+
+    def noting(kind, real):
+        def call(layer, x, *a, **k):
+            out = real(layer, x, *a, **k)
+            # The kernel gives None where it does not serve the block.
+            if out is not None and exact._ACTIVE.get():
+                entered.append((kind, x.shape[0], x.shape[1]))
+            return out
+
+        return call
+
+    monkeypatch.setattr(
+        exact,
+        "optimized_affine_linear",
+        noting("linear", exact.optimized_affine_linear),
+    )
+    monkeypatch.setattr(
+        exact, "_exact_time_batch", noting("linear", exact._exact_time_batch)
+    )
+    monkeypatch.setattr(
+        QuantizedSwitchLinear,
+        "__call__",
+        noting("switch", QuantizedSwitchLinear.__call__),
+    )
+    model = quantized_gpt_oss()
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(
+        model, oracle, exact_verify="kernels", prompt_concurrency=3
+    )
+    with engine:
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        outs = [collect(s) for s in submit_together(engine, requests)]
+        health = engine.health()
+    spec = health["speculative"]
+    assert health["alive"] and health["error"] is None
+    assert spec["exact"]["installed"]["linear"] > 0
+    assert spec["exact"]["installed"]["switch"] > 0
+    assert cycles_at(spec, 3) > 0
+    assert all(outs)
+    # Three rows of a block go through the kernel; the experts one position
+    # at a time.
+    assert any(rows == 3 and t > 1 for kind, rows, t in entered if kind == "linear")
+    switch = [(rows, t) for kind, rows, t in entered if kind == "switch"]
+    assert (3, 1) in switch and all(t == 1 for _, t in switch)
+
+
+def test_an_exact_forward_projects_expert_rows_like_one_position_each():
+    """Inside `exact_forward()` the expert projection gives a block of three
+    rows the numbers the stock call gives each position alone."""
+    from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
+    from mlx_beam.engine import exact
+
+    mx.random.seed(0)
+    layer = QuantizedSwitchLinear(256, 64, 8, bias=False)
+    layer.__class__ = exact.ExactQuantizedSwitchLinear
+    x = mx.random.normal((3, 5, 1, 1, 256))
+    indices = mx.random.randint(0, 8, (3, 5, 2))
+    with exact.exact_forward():
+        block = layer(x, indices)
+    singles = [layer(x[:, t : t + 1], indices[:, t : t + 1]) for t in range(5)]
+    assert mx.array_equal(block, mx.concatenate(singles, axis=1)).item()
+
+
 def budget_that_arms(model, prompt, n):
     """A request whose seeded reasoning block is cut at its budget: for a
     stretch before the forced close the row may not draft."""
@@ -2922,17 +3033,49 @@ def test_exact_install_swaps_the_quantized_projections_and_back():
     model = tiny("gpt_oss")
     nn.quantize(model, group_size=32, bits=8)
     mx.eval(model.parameters())
-    counts = exact.install(model)
+    swapped = exact.install(model)
+    counts = exact.counts(model)
     assert counts["linear"] > 0 and counts["switch"] > 0
     kinds = {type(m).__name__ for _, m in model.named_modules()}
     assert "ExactQuantizedLinear" in kinds and "QuantizedLinear" not in kinds
     x = mx.array([[3, 7, 11, 13]])
     # Outside the context the swapped classes run the stock path: same bytes.
     before = model(x)
-    exact.uninstall(model)
+    exact.uninstall(swapped)
     kinds = {type(m).__name__ for _, m in model.named_modules()}
     assert "ExactQuantizedLinear" not in kinds and "QuantizedLinear" in kinds
     assert mx.array_equal(before, model(x))
+
+
+@pytest.mark.parametrize("bits", [None, 8], ids=["model precision", "kv bits"])
+def test_width_check_at_one_row_with_and_without_kv_bits(bits, monkeypatch):
+    """At one row the check runs on the caches a row decodes with: under
+    --kv-bits the full-attention layers hold quantized caches on both ways
+    a batch comes to them."""
+    from mlx_beam.engine import KVPolicy, speculative
+    from mlx_beam.engine.kv import BatchQuantizedKVCache
+    from tests.test_model_classes import tiny
+
+    model = tiny("mistral3")
+    policy = KVPolicy(bits=bits, group_size=32)
+    prompt = [3, 7, 11, 13, 17, 19, 23, 29]
+    probed, real = [], speculative.probe_caches
+
+    def probe(model, policy, prompt, rows, way):
+        caches = real(model, policy, prompt, rows, way)
+        attention = [c for c in caches if not isinstance(c, ArraysCache)]
+        quantized = [isinstance(c, BatchQuantizedKVCache) for c in attention]
+        probed.append((rows, way, quantized))
+        return caches
+
+    monkeypatch.setattr(speculative, "probe_caches", probe)
+    checked = speculative.width_check(model, policy, prompt, 4, rows=1)
+    assert checked["rows"] == 1 and checked["width"] == 4
+    assert checked["path"] == "block" and {"packed", "masked"} <= set(checked)
+    assert sorted(way for _, way, _ in probed) == ["masked", "packed"]
+    for rows, _, quantized in probed:
+        assert rows == 1 and quantized == [bits is not None] * len(quantized)
+        assert quantized
 
 
 def test_width_check_reports_the_probe_and_the_kernel_path():
@@ -3151,6 +3294,265 @@ def test_a_failed_start_takes_the_exact_classes_off_the_model(monkeypatch):
         engine.stop()
     kinds = {type(m).__name__ for _, m in model.named_modules()}
     assert "ExactQuantizedLinear" not in kinds and "QuantizedLinear" in kinds
+
+
+def quantized_gpt_oss(dtype=None, bits=8, group_size=32, **cfg):
+    from tests.test_model_classes import CLASSES, gpt_oss
+
+    mx.random.seed(0)
+    args = gpt_oss.ModelArgs.from_dict({**CLASSES["gpt_oss"]["cfg"], **cfg})
+    model = gpt_oss.Model(args)
+    if dtype is not None:
+        model.set_dtype(dtype)
+    nn.quantize(model, group_size=group_size, bits=bits)
+    mx.eval(model.parameters())
+    return model
+
+
+def exact_kinds(model) -> set:
+    return {
+        type(m).__name__
+        for _, m in model.named_modules()
+        if type(m).__name__.startswith("Exact")
+    }
+
+
+def test_a_stopped_engine_hands_the_exact_classes_back():
+    """After a stop the model has its own classes again, and /health says
+    that no exact kernel is in place."""
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with engine:
+        assert exact_kinds(model)
+        installed = engine.health()["speculative"]["exact"]["installed"]
+        assert installed["linear"] > 0 and installed["switch"] > 0
+    assert not exact_kinds(model)
+    assert engine.health()["speculative"]["exact"]["installed"] == {
+        "linear": 0,
+        "switch": 0,
+    }
+
+
+def test_a_second_engine_under_kernels_on_one_model_is_refused():
+    """One engine at a time serves a model under `kernels`: a second one is
+    refused at start with the reason, and the first keeps its classes; once
+    the first ended, another engine starts."""
+    model = quantized_gpt_oss()
+    first = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with first:
+        second = run_speculative(
+            model, OracleProposer(lambda call: 0), exact_verify="kernels"
+        )
+        with pytest.raises(EngineDead, match="another engine serves this model"):
+            second.start()
+        second.stop()
+        assert exact_kinds(model) and first.alive
+        # The refused engine's end leaves the first one's claim in place.
+        again = run_speculative(
+            model, OracleProposer(lambda call: 0), exact_verify="kernels"
+        )
+        with pytest.raises(EngineDead, match="another engine serves this model"):
+            again.start()
+        again.stop()
+        assert exact_kinds(model) and first.alive
+    third = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with third:
+        assert exact_kinds(model)
+
+
+def test_a_worker_that_dies_after_the_start_hands_the_exact_classes_back():
+    """A step that fails after the start ends the worker: the model gets its
+    own classes back, and /health says that no exact kernel is in place."""
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with engine:
+        assert exact_kinds(model)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("a step this test breaks")
+
+        engine._gen.next = broken
+        with pytest.raises(EngineDead, match="a step this test breaks"):
+            list(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
+        engine._thread.join(60)
+        assert not engine._thread.is_alive()
+        assert not exact_kinds(model)
+        assert engine.health()["speculative"]["exact"]["installed"] == {
+            "linear": 0,
+            "switch": 0,
+        }
+
+
+def test_uninstall_takes_only_the_list_that_install_returned():
+    """The model itself in place of the list would swap nothing back."""
+    from mlx_beam.engine import exact
+
+    model = quantized_gpt_oss()
+    swapped = exact.install(model)
+    with pytest.raises(TypeError, match="the list that exact.install returned"):
+        exact.uninstall(model)
+    assert exact_kinds(model)
+    exact.uninstall(swapped)
+    assert not exact_kinds(model)
+
+
+def test_an_ended_engine_reports_no_running_proposer():
+    """After the stop /health says that no proposer runs, and /metrics
+    renders no counters of the speculation."""
+    from mlx_beam.api.metrics import render
+
+    model = tiny_qwen35()
+    engine = run_speculative(model, OracleProposer(lambda call: 0))
+    with engine:
+        assert engine.health()["speculative"]["active"] is True
+    health = engine.health()
+    assert health["speculative"]["active"] is False
+    assert "mlx_beam_speculative_" not in render(health, "m")
+
+
+def test_a_start_that_timed_out_never_turns_ready(monkeypatch):
+    """A warm-up the caller stopped waiting for ends the worker: it never
+    turns ready, and the model gets its own classes back."""
+    import time
+
+    from mlx_beam.engine import core
+
+    warmup = core.Engine._warmup
+
+    def slow(self, gen):
+        time.sleep(0.5)
+        warmup(self, gen)
+
+    monkeypatch.setattr(core.Engine, "_warmup", slow)
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with pytest.raises(EngineDead, match="did not finish in time"):
+        engine.start(timeout=0.0)
+    engine._thread.join(60)
+    assert not engine._thread.is_alive() and not engine._ready.is_set()
+    assert not exact_kinds(model)
+
+
+def test_a_failed_start_leaves_the_classes_swapped_before_it(monkeypatch):
+    """Classes the caller swapped before the start are not the start's to
+    take back."""
+    from mlx_beam.engine import core, exact
+
+    model = quantized_gpt_oss()
+    exact.install(model)
+    before = exact_kinds(model)
+
+    def refused(*args, **kwargs):
+        raise ValueError("a head this test refuses")
+
+    monkeypatch.setattr(core, "check_head", refused)
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    try:
+        with pytest.raises(EngineDead, match="a head this test refuses"):
+            engine.start()
+    finally:
+        engine.stop()
+    assert exact_kinds(model) == before
+
+
+def test_health_counts_the_exact_classes_the_model_had_before_the_start():
+    """`/health.speculative.exact.installed` counts what is on the model,
+    also the classes the caller swapped before the start."""
+    from mlx_beam.engine import exact
+
+    model = quantized_gpt_oss()
+    exact.install(model)
+    want = exact.counts(model)
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    with engine:
+        installed = engine.health()["speculative"]["exact"]["installed"]
+    assert installed == want and want["linear"] > 0
+
+
+def test_a_model_the_kernels_refuse_closes_the_streamed_parts(monkeypatch):
+    """A refusal where the worker puts the kernels in still closes what the
+    engine streams from disk."""
+    from mlx_beam.engine import exact
+
+    closed = []
+
+    class Part:
+        def describe(self):
+            return {}
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(exact, "kernels_gap", lambda args: "a gap this test makes")
+    engine = run_speculative(
+        quantized_gpt_oss(),
+        OracleProposer(lambda call: 0),
+        exact_verify="kernels",
+        streamed={"table": Part()},
+    )
+    try:
+        with pytest.raises(EngineDead, match="a gap this test makes"):
+            engine.start()
+    finally:
+        engine.stop()
+    assert closed == [True]
+
+
+def test_a_batch_bound_under_kernels_meets_the_exact_classes():
+    """A batch bound outside the engine under `kernels` refuses a model whose
+    quantized projections are not the exact classes, and takes one whose
+    are."""
+    from mlx_beam.engine import exact
+    from mlx_beam.engine.speculative import SpeculativeGenerationBatch
+
+    model = quantized_gpt_oss()
+    engine = run_speculative(
+        model, OracleProposer(lambda call: 0), exact_verify="kernels"
+    )
+    bound = SpeculativeGenerationBatch.bound(engine.speculator)
+
+    def sampler(logprobs):
+        return mx.argmax(logprobs, axis=-1)
+
+    with pytest.raises(RuntimeError, match="not the exact classes"):
+        bound.empty(model, sampler)
+    exact.install(model)
+    bound.empty(model, sampler)
+
+
+@pytest.mark.parametrize("name", ["dsa", "qsa"])
+def test_a_sparse_flag_of_one_is_a_gap_of_the_kernels(tmp_path, name):
+    """The attention takes its sparse path on any true value of the flag;
+    the coverage reads the flag the same way."""
+    import copy
+    from types import SimpleNamespace
+
+    from mlx_beam.cli import StartupError, check_kernels_coverage
+    from tests.test_layout import QWEN4_EXP
+
+    if name == "dsa":
+        config, flag = {**TINY_DSA, "sparse_prefill": 1}, "sparse_prefill"
+    else:
+        config, flag = copy.deepcopy(QWEN4_EXP), "sparse_attention"
+        config["text_config"]["sparse_attention"] = 1
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    with pytest.raises(StartupError, match=flag):
+        check_kernels_coverage(tmp_path, args)
 
 
 def test_positions_verify_stops_feeding_at_the_length_limit():

@@ -233,9 +233,9 @@ class Engine:
         takes = self.image_capabilities["position_ids"]
         self._image_rows = takes and rotates_by_positions(model)
         self.speculator: Speculator | None = None
-        # What the exact kernels swapped (/health); set when the worker puts
-        # them in under `kernels`.
-        self._exact_installed: dict | None = None
+        # The projections this start swapped for the exact kernels, the ones
+        # it gives back at the end; set by the worker under `kernels`.
+        self._exact_swapped: list | None = None
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
@@ -375,7 +375,9 @@ class Engine:
         """Start the worker and wait for its warm-up: a short prompt through
         the prefill and one decode step with the configured KV layout. A
         policy the model cannot carry fails here, not on the first client
-        request. A second call while the first warm-up runs waits for it."""
+        request. A second call while the first warm-up runs waits for it.
+        Past `timeout`, counted from the first call, it raises EngineDead,
+        and the worker ends at the end of its warm-up for every caller."""
         with self._lock:
             if self._thread is None:
                 # Lazy arrays carry the loading thread's stream, which the
@@ -397,6 +399,11 @@ class Engine:
             if not self._thread.is_alive():
                 raise EngineDead(self._death_message())
             if timeout is not None and time.monotonic() - self._started_at > timeout:
+                with self._lock:
+                    if self._ready.is_set():
+                        return self
+                    # The worker ends at the warm-up's end instead of serving.
+                    self._stop.set()
                 raise EngineDead("engine warm-up did not finish in time")
         return self
 
@@ -627,7 +634,7 @@ class Engine:
         return bool(self._positions_before) and uid in self._positions
 
     def _speculative_health(self) -> dict:
-        out = dict(self.speculator.describe())
+        out = {**self.speculator.describe(), "active": self.alive}
         # Whether a row with image positions may draft; only a trunk that
         # can rotate by such positions has rows the rule decides on.
         if self._image_rows:
@@ -895,12 +902,31 @@ class Engine:
         except BaseException as e:  # noqa: BLE001 - the death itself is the finding
             self._error = e
             traceback.print_exc()
-            if self._exact_installed is not None and not self._ready.is_set():
-                # A failed start hands the caller's model back as it came.
-                exact.uninstall(self.model)
-            self._fail_everything(e)
+            self._wind_down(e)
         else:
-            self._fail_everything(RuntimeError("engine stopped"))
+            self._wind_down(RuntimeError("engine stopped"))
+
+    def _wind_down(self, error: BaseException) -> None:
+        """Every end of the worker: hand back the classes, fail what waits."""
+        self._hand_back_kernels()
+        if self._persist is not None:
+            # Also an end in the lock wait or during the load.
+            self._persist["loading"] = False
+        self._fail_everything(error)
+
+    def _hand_back_kernels(self) -> None:
+        """The caller's model gets back the classes this start swapped."""
+        if self._exact_swapped is None:
+            return
+        exact.uninstall(self._exact_swapped)
+        exact.release(self.model)
+        report = self.speculator.exact
+        if report is not None and report.get("path") == "kernels":
+            self.speculator.exact = {
+                **report,
+                "installed": exact.counts(self.model),
+            }
+        self._exact_swapped = None
 
     def _fail_everything(self, error: BaseException) -> None:
         with self._lock:
@@ -1335,7 +1361,10 @@ class Engine:
             if spec.mode == "kernels":
                 # Nothing of the kernels is measured here; the tests hold
                 # them to plain decoding.
-                spec.exact = {"path": "kernels", "installed": self._exact_installed}
+                spec.exact = {
+                    "path": "kernels",
+                    "installed": exact.counts(self.model),
+                }
             else:
                 spec.exact = width_check(self.model, self.kv_policy, *probe)
                 spec.exact["rows"] = {1: dict(spec.exact)}
@@ -1405,7 +1434,8 @@ class Engine:
         gap = exact.kernels_gap(text_model(self.model).args)
         if gap is not None:
             raise RuntimeError(f"the exact kernels do not cover this model: {gap}")
-        self._exact_installed = exact.install(self.model)
+        exact.claim(self.model)
+        self._exact_swapped = exact.install(self.model)
 
     def _exact_reason(self, reason: str) -> None:
         report = self.speculator.exact
@@ -1468,25 +1498,33 @@ class Engine:
             if self.speculator is not None or self.image_capabilities["position_ids"]
             else None
         )
-        if self.speculator is not None and self.speculator.mode == "kernels":
-            self._install_kernels()
-        gen = BatchGenerator(
-            self.model,
-            stop_tokens=[],
-            generation_batch=batch_class,
-            on_step=self._on_step,
-            prompt_batch=self._prompt_batch_class(),
-            prefill_valve=self.prefill_valve,
-            **self._gen_args,
-        )
-        self._gen = gen
+        gen = None
         lock_fd = None
         clean = False
         try:
+            if self.speculator is not None and self.speculator.mode == "kernels":
+                # Before the generator: it builds its first batch at once.
+                self._install_kernels()
+            gen = BatchGenerator(
+                self.model,
+                stop_tokens=[],
+                generation_batch=batch_class,
+                on_step=self._on_step,
+                prompt_batch=self._prompt_batch_class(),
+                prefill_valve=self.prefill_valve,
+                **self._gen_args,
+            )
+            self._gen = gen
             self._warmup(gen)
+            if self._stop.is_set():
+                return  # the caller stopped waiting for the start
             if self._persist is not None:
                 lock_fd = self._lock_namespace()
-            self._ready.set()
+            with self._lock:
+                # The caller may have stopped waiting during the lock wait.
+                if self._stop.is_set():
+                    return
+                self._ready.set()
             if self._persist is not None:
                 self._load_persistent()
                 self._persist_loaded = True
@@ -1593,7 +1631,8 @@ class Engine:
                 if clean and self._persist_loaded:
                     self._save_persistent()
             finally:
-                gen.close()
+                if gen is not None:
+                    gen.close()
                 self._gen = None
                 for part in self.streamed.values():
                     part.close()

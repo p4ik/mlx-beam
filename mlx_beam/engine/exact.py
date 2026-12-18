@@ -25,6 +25,7 @@ whose attention has a sparse path the switch does not reach is refused
 from __future__ import annotations
 
 import contextvars
+import weakref
 from contextlib import contextmanager
 
 import mlx.core as mx
@@ -95,22 +96,60 @@ class ExactQuantizedSwitchLinear(QuantizedSwitchLinear):
         return mx.concatenate(outs, axis=1)
 
 
-def install(model) -> dict:
+# The models an engine serves under `kernels`, by id: the engine that swapped
+# the classes takes them back at its end, so a second engine would lose them.
+_CLAIMED: dict[int, weakref.ref] = {}
+
+
+def claim(model) -> None:
+    """Mark the model as served under `kernels`; refuse a second engine on
+    the same object (a wrapper and its text model are two)."""
+    held = _CLAIMED.get(id(model))
+    if held is not None and held() is model:
+        raise RuntimeError(
+            "--exact-verify kernels: another engine serves this model under "
+            "kernels; stop it first"
+        )
+    _CLAIMED[id(model)] = weakref.ref(model)
+
+
+def release(model) -> None:
+    """End the claim of the engine that served the model."""
+    _CLAIMED.pop(id(model), None)
+
+
+def install(model) -> list:
     """Swap the model's quantized projections for the exact subclasses.
-    Returns what was swapped, for /health."""
-    counts = {"linear": 0, "switch": 0}
+    Returns the modules it swapped; one swapped before is not among them."""
+    swapped = []
     for _, module in model.named_modules():
         if type(module) is nn.QuantizedLinear:
             module.__class__ = ExactQuantizedLinear
-            counts["linear"] += 1
+            swapped.append(module)
         elif type(module) is QuantizedSwitchLinear:
             module.__class__ = ExactQuantizedSwitchLinear
-            counts["switch"] += 1
-    return counts
+            swapped.append(module)
+    return swapped
+
+
+def stock_projections(model) -> int:
+    """How many of the model's quantized projections are not exact classes."""
+    stock = (nn.QuantizedLinear, QuantizedSwitchLinear)
+    return sum(type(m) in stock for _, m in model.named_modules())
+
+
+def counts(model) -> dict:
+    """How many of the model's projections are exact classes now, for /health."""
+    kinds = [type(m) for _, m in model.named_modules()]
+    return {
+        "linear": kinds.count(ExactQuantizedLinear),
+        "switch": kinds.count(ExactQuantizedSwitchLinear),
+    }
 
 
 # The flags by which mlx-lm's attention classes turn on a sparse path that
-# does not call `scaled_dot_product_attention` (DSA, QSA).
+# does not call `scaled_dot_product_attention` (DSA, QSA); the attention
+# reads them by truth value, so 1 in config.json turns the path on too.
 SPARSE_FLAGS = ("sparse_prefill", "sparse_attention")
 
 
@@ -119,7 +158,7 @@ def kernels_gap(args) -> str | None:
     configuration args (a wrapper's text args under `.text`), or None."""
     args = getattr(args, "text", args)
     for flag in SPARSE_FLAGS:
-        if getattr(args, flag, None) is True:
+        if getattr(args, flag, None):
             return (
                 f"its attention takes a sparse path ({flag}) from a context "
                 "length on, which the exact kernels do not reach"
@@ -127,8 +166,12 @@ def kernels_gap(args) -> str | None:
     return None
 
 
-def uninstall(model) -> None:
-    for _, module in model.named_modules():
+def uninstall(swapped: list) -> None:
+    """Swap back the modules one `install` swapped."""
+    # A model is a dict: iterated, it gives names and swaps nothing back.
+    if not isinstance(swapped, list):
+        raise TypeError("exact.uninstall takes the list that exact.install returned")
+    for module in swapped:
         if type(module) is ExactQuantizedLinear:
             module.__class__ = nn.QuantizedLinear
         elif type(module) is ExactQuantizedSwitchLinear:

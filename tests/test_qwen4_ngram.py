@@ -744,7 +744,7 @@ def test_the_format_weights_and_table_come_from_one_download(
     """A remote that moves gives each resolution of a branch another commit,
     with the files that call asked for: the renderer, the weights, the
     streamed table if asked for and the draft head the checkpoint names come
-    from the commit of the weights."""
+    from the commit of the `config.json` the start checked."""
     from mlx_beam import renderer
 
     folder = served_checkpoint(tmp_path / "ck")
@@ -799,6 +799,7 @@ def test_the_format_weights_and_table_come_from_one_download(
     # `--draft-model bundled` reads the head from the folder of the weights.
     assert (loaded / "mtp" / "weights.safetensors").is_file(), asked
     assert asked[loaded.name] == [
+        ["config.json"],
         utils.DEFAULT_ALLOW_PATTERNS,
         ["mtp/weights.safetensors"],
     ]

@@ -426,7 +426,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   nothing of them, and `/health.speculative.exact` is
   `{"path": "kernels", "installed": ...}`. A model whose attention takes
   a sparse path the kernels do not reach is refused at start, before the
-  download.
+  download; a flag of `1` in `config.json` switches the path on as `true`
+  does. A `config.json` that the model's class cannot read stops the start
+  with the reason. A second engine under `kernels` on a model that an
+  engine serves is refused at start.
 - A key in `chat_template_kwargs` sent as `null` counts as not sent: it
   replaces neither a default from `--chat-template-args` nor the switch
   or effort word the request sends at the top.
@@ -621,7 +624,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   were loaded from another, so a repository updated during the start
   could be served with a format chosen for another revision. The prompt
   format, the weights, the tokenizer and every file the start reads after
-  the flag checks now come from one resolution.
+  the flag checks now come from the commit whose `config.json` the flag
+  checks read.
 - A draft head or another file that a checkpoint names beside its weights
   was downloaded from the newest revision of the repository, not from the
   revision of the weights: when the repository changed during the
@@ -686,9 +690,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   token of the forced close was a stop string, the cut character stayed
   in the text as U+FFFD. It is dropped as when no stop string ends the
   output; a U+FFFD the model wrote stays.
-- After a failed start under `--exact-verify kernels`, the exact
-  projection classes stayed on the model the engine was given. The engine
-  now takes them off again.
+- After a failed start, a timed-out start or a stop under
+  `--exact-verify kernels`, the exact projection classes stayed on the
+  model the engine was given. The engine now takes back the classes it
+  put in when its worker ends and keeps the ones the model had before;
+  `/health.speculative.exact.installed` then counts what is left.
+- A start that timed out raised `EngineDead`, but its worker went on and
+  served. The worker now ends at the end of its warm-up, also when the
+  timeout runs out while it waits for the lock of the prompt cache on
+  disk, and never turns ready.
 
 ## [0.1.0a12] - 2026-11-05
 

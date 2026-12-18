@@ -632,6 +632,8 @@ def wait_loaded(engine, timeout=60.0):
         assert engine.alive, engine.health()["error"]
         assert time.monotonic() < deadline, "the store did not finish loading"
         time.sleep(0.01)
+    # A worker that died in the load ends the load too.
+    assert engine.alive, engine.health()["error"]
 
 
 def turns(engine, upto):
@@ -1049,6 +1051,7 @@ def test_a_second_process_on_the_namespace_is_refused(tmp_path, monkeypatch):
     assert clock.sleeps == math.ceil(persist.LOCK_WAIT_S / 0.1)
     assert clock.now - 1000.0 >= persist.LOCK_WAIT_S
     assert not engine.health()["alive"]
+    assert persistent(engine)["loading"] is False
 
 
 def test_a_lock_released_in_time_lets_the_engine_start(tmp_path, monkeypatch):
@@ -1071,6 +1074,138 @@ def test_a_lock_released_in_time_lets_the_engine_start(tmp_path, monkeypatch):
     finally:
         os.close(fd)
     assert clock.sleeps == 5
+
+
+def test_a_start_that_timed_out_in_the_lock_wait_never_turns_ready(
+    tmp_path, monkeypatch
+):
+    """The caller's timeout can run out while the worker waits for the
+    namespace lock: the worker then ends without turning ready, reading or
+    writing the store."""
+    model = tiny_hybrid_q()
+    lock = Engine._lock_namespace
+    touched = []
+
+    def late(self):
+        self._stop.wait(30)  # until the caller gave up
+        return lock(self)
+
+    monkeypatch.setattr(Engine, "_warmup", lambda self, gen: None)
+    monkeypatch.setattr(Engine, "_lock_namespace", late)
+    monkeypatch.setattr(Engine, "_load_persistent", lambda self: touched.append("load"))
+    monkeypatch.setattr(Engine, "_save_persistent", lambda self: touched.append("save"))
+    engine = persistent_engine(model, tmp_path)
+    with pytest.raises(EngineDead, match="did not finish in time"):
+        engine.start(timeout=0.2)
+    engine._thread.join(60)
+    assert not engine._thread.is_alive()
+    assert not engine._ready.is_set() and touched == []
+    # The ended worker loads nothing, and /health does not say it does.
+    assert persistent(engine)["loading"] is False
+
+
+def test_a_worker_that_turns_ready_at_the_timeout_serves():
+    """The worker can turn ready after the caller's last poll and before the
+    caller decides on the timeout: start() then gives the ready engine."""
+
+    class LatePoll(threading.Event):
+        polled = False
+
+        def wait(self, timeout=None):
+            if self.polled:
+                return super().wait(timeout)
+            self.polled = True
+            super().wait(60)  # until the worker turned ready
+            return False
+
+    engine = Engine(tiny_hybrid())
+    engine._ready = LatePoll()
+    try:
+        try:
+            started = engine.start(timeout=0.0)
+        except EngineDead as e:
+            started = e
+        assert started is engine, started
+        assert engine.alive
+        assert collect(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
+    finally:
+        engine.stop()
+
+
+def test_a_worker_that_is_about_to_turn_ready_at_the_timeout_serves():
+    """The worker found no stop and turns ready under one lock: a caller that
+    decides on the timeout in between gets the engine, not an error."""
+    entered = threading.Event()
+
+    class LateReady(threading.Event):
+        polled = False
+
+        def wait(self, timeout=None):
+            if self.polled:
+                return super().wait(timeout)
+            self.polled = True
+            entered.wait(60)  # until the worker is about to turn ready
+            return False
+
+        def set(self):
+            entered.set()
+            engine._stop.wait(1.0)  # room for a caller the lock does not hold
+            super().set()
+
+    engine = Engine(tiny_hybrid())
+    engine._ready = LateReady()
+    try:
+        try:
+            started = engine.start(timeout=0.0)
+        except EngineDead as e:
+            started = e
+        assert started is engine, started
+        assert entered.is_set()
+        assert engine.alive
+        assert collect(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
+    finally:
+        engine.stop()
+
+
+def test_a_timeout_and_the_ready_flag_are_decided_together(monkeypatch):
+    """The caller reads "not ready" and stops the worker under one lock: a
+    worker that ends its warm-up in between does not turn ready."""
+    warmed = threading.Event()
+    caller = threading.current_thread()
+    rooms = []
+
+    def room(place):
+        # For a worker the lock does not hold, one time at each place.
+        if threading.current_thread() is caller and place not in rooms:
+            rooms.append(place)
+            warmed.set()
+            threading.Event.wait(engine._ready, 1.0)
+
+    class StaleRead(threading.Event):
+        def is_set(self):
+            state = super().is_set()
+            if not state:
+                room("read")
+            return state
+
+    class LateStop(threading.Event):
+        def set(self):
+            room("stop")
+            super().set()
+
+    monkeypatch.setattr(Engine, "_warmup", lambda self, gen: warmed.wait(60))
+    engine = Engine(tiny_hybrid())
+    engine._ready, engine._stop = StaleRead(), LateStop()
+    try:
+        with pytest.raises(EngineDead, match="did not finish in time"):
+            engine.start(timeout=0.0)
+        assert rooms == ["read", "stop"]
+        engine._thread.join(60)
+        assert not engine._thread.is_alive()
+        assert not threading.Event.is_set(engine._ready)
+    finally:
+        warmed.set()
+        engine.stop()
 
 
 def foreign_namespace(tmp_path, name, saved_at, files):
