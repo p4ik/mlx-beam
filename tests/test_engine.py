@@ -1132,29 +1132,76 @@ def test_a_worker_that_turns_ready_at_the_timeout_serves():
         engine.stop()
 
 
+def test_a_worker_that_is_about_to_turn_ready_at_the_timeout_serves():
+    """The worker found no stop and turns ready under one lock: a caller that
+    decides on the timeout in between gets the engine, not an error."""
+    entered = threading.Event()
+
+    class LateReady(threading.Event):
+        polled = False
+
+        def wait(self, timeout=None):
+            if self.polled:
+                return super().wait(timeout)
+            self.polled = True
+            entered.wait(60)  # until the worker is about to turn ready
+            return False
+
+        def set(self):
+            entered.set()
+            engine._stop.wait(1.0)  # room for a caller the lock does not hold
+            super().set()
+
+    engine = Engine(tiny_hybrid())
+    engine._ready = LateReady()
+    try:
+        try:
+            started = engine.start(timeout=0.0)
+        except EngineDead as e:
+            started = e
+        assert started is engine, started
+        assert engine.alive
+        assert collect(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
+    finally:
+        engine.stop()
+
+
 def test_a_timeout_and_the_ready_flag_are_decided_together(monkeypatch):
     """The caller reads "not ready" and stops the worker under one lock: a
     worker that ends its warm-up in between does not turn ready."""
     warmed = threading.Event()
     caller = threading.current_thread()
+    rooms = []
+
+    def room(place):
+        # For a worker the lock does not hold, one time at each place.
+        if threading.current_thread() is caller and place not in rooms:
+            rooms.append(place)
+            warmed.set()
+            threading.Event.wait(engine._ready, 1.0)
+
+    class StaleRead(threading.Event):
+        def is_set(self):
+            state = super().is_set()
+            if not state:
+                room("read")
+            return state
 
     class LateStop(threading.Event):
         def set(self):
-            if threading.current_thread() is caller and not warmed.is_set():
-                warmed.set()
-                engine._ready.wait(1.0)  # room for a worker the lock does not hold
+            room("stop")
             super().set()
 
     monkeypatch.setattr(Engine, "_warmup", lambda self, gen: warmed.wait(60))
     engine = Engine(tiny_hybrid())
-    engine._stop = LateStop()
+    engine._ready, engine._stop = StaleRead(), LateStop()
     try:
         with pytest.raises(EngineDead, match="did not finish in time"):
             engine.start(timeout=0.0)
-        assert warmed.is_set()
+        assert rooms == ["read", "stop"]
         engine._thread.join(60)
         assert not engine._thread.is_alive()
-        assert not engine._ready.is_set()
+        assert not threading.Event.is_set(engine._ready)
     finally:
         warmed.set()
         engine.stop()
