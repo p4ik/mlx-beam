@@ -518,6 +518,8 @@ class TextAssembler:
         start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._prev = self._state[0]
+        # Whether the last event was a suppressed block's.
+        self._suppressed = False
         self._route = route_thinking
         self._think_start = getattr(tokenizer, "think_start", None) or ""
         self._think_end = getattr(tokenizer, "think_end", None) or ""
@@ -1030,8 +1032,10 @@ class TextAssembler:
         is no content (logprobs.content follows the message content).
         `kept` is the answer's text released before the opener: it stays,
         with the verdicts of the tokens that wrote it (booked before the
-        event's own). Routing off keeps the block, as the model wrote it."""
-        if event.suppressed and self._route:
+        event's own). Routing off keeps the block, as the model wrote it; a
+        stop string that ends the output at the opener leaves no block."""
+        in_block, self._suppressed = self._suppressed, event.suppressed
+        if event.suppressed and self._route and (in_block or not self.stopped):
             # The steps hold text dropped here; what stays is one text.
             delta.content, delta.reasoning, delta.steps = kept, "", []
             first = booked
