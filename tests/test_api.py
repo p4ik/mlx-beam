@@ -1231,6 +1231,26 @@ def test_a_stop_string_that_holds_an_end_marker_cuts_it(
     assert asm.pending_events[-1] == (evs[-1], shown)
 
 
+def test_a_stop_string_in_a_shown_stray_end_marker_token_cuts_it():
+    """A block with a call in it: its end marker is in the content, so what the
+    stop string leaves of it is too."""
+    tok = PickyTokenizer()
+    tok._words[10], tok._words[30] = "good x", "abX"
+    tok.marker_tokens = {THINK_END: "</think>", TOOL_END: "</tool_call>"}
+    ids = [10, TOOL_START, 10, TOOL_END, THINK_END, 30]
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=[6, 1, 7, THINK_START],
+        tools=[{"type": "function"}],
+        route_thinking=False,
+        stop_words=["k>abX"],
+    )
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    assert "".join(asm.feed(e).content for e in evs) == "<think>good x</thin"
+    shown = [True, False, False, False, True, False]
+    assert asm.pending_events == list(zip(evs, shown, strict=True))
+
+
 @pytest.mark.parametrize(
     "config, ids, stops, content",
     [
@@ -3392,6 +3412,7 @@ def test_text_the_detokenizer_held_is_its_own_token_s_at_a_text_stop(
         ("bpe", [b" \xef", b"\xbf\xbd"]),
         ("bytes", [b" \xef", b"\xbf\xbd"]),
         ("spm", [b"\xef", b"\xbf", b"\xbd"]),
+        ("naive", [b" \xef", b"\xbf\xbd"]),
     ],
 )
 def test_a_replacement_character_in_several_tokens_is_the_text_of_each(kind, character):
@@ -3443,9 +3464,12 @@ def test_a_held_space_the_tokenizer_drops_takes_no_text_from_the_next_token():
     assert asm.pending_events == [(e, True) for e in evs]
 
 
-def test_a_token_whose_space_the_tokenizer_drops_is_in_no_text():
+@pytest.mark.parametrize("words", [[b"a", b" "], [b"a ", b""]], ids=["space", "empty"])
+def test_a_token_whose_space_the_tokenizer_drops_is_in_no_text(words):
+    """Nor is a token without text behind the space; the next token keeps its
+    own."""
     tok = _SpaceCleaner()
-    tok.raw[50:54] = [b"a", b" ", b",", b"b"]
+    tok.raw[50:54] = [*words, b",", b"b"]
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
     evs = [TokenEvent(t, -0.1, "length" if t == 53 else None) for t in range(50, 54)]
     assert "".join(asm.feed(e).content for e in evs) == "a,b"
@@ -3566,7 +3590,7 @@ def test_a_token_is_booked_with_the_chunk_its_first_text_goes_out_in():
     assert asm.pending_events == [(evs[0], True), (evs[1], True)]
 
 
-@pytest.mark.parametrize("kind", ["bpe", "spm", "bytes"])
+@pytest.mark.parametrize("kind", DETOKENIZERS)
 def test_each_of_two_unfinished_characters_is_its_own_token_s(kind):
     """Two lead bytes are two U+FFFD: a stop string that begins at the second
     leaves the first one's token alone in the content."""

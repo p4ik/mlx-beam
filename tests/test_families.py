@@ -1003,6 +1003,30 @@ def test_a_label_s_tokens_are_booked_in_the_step_that_ends_it(
     assert asm.pending_events == list(zip(evs, shown, strict=True))
 
 
+@pytest.mark.parametrize(
+    "family, pieces",
+    [
+        (HARMONY, ["<|channel|>final<|message|>hiSTOP"]),
+        (HARMONY, ["<|channel|>", "final<|message|>hiSTOP"]),
+        (MUSE, [" to=user<|message|>hiSTOP"]),
+        (MUSE, [" to=", "user<|message|>hiSTOP"]),
+    ],
+    ids=["harmony-whole", "harmony", "muse-whole", "muse"],
+)
+def test_text_between_an_answer_s_label_and_a_stop_string_is_the_answer_s(
+    family, pieces
+):
+    """Label, text and stop string in one token: the text is no reasoning."""
+    frame = ["<|start|>", "assistant"]
+    tok = ScriptTokenizer(family, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), stop_words=["STOP"])
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == "hi"
+    assert "".join(d.reasoning for d in deltas) == ""
+    assert [shown for _, shown in asm.pending_events][-1] is True
+
+
 def test_a_suppressed_opener_behind_held_text_is_no_content():
     """The block is hidden, the text before its opener is the answer's."""
     frame, pieces = ["<|start|>", "assistant"], ["<", " to=self", "<|message|>", "X"]
