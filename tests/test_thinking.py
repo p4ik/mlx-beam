@@ -1,6 +1,6 @@
 """The reasoning budget: admission arithmetic, the forced close, the flags."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import mlx.core as mx
 import pytest
@@ -1711,6 +1711,8 @@ def test_the_head_counts_like_the_assembler():
 BYTES = {24: b"\xe2", 25: b"\x82", 26: b"\xac", 27: b"\xc3", 28: b"\xa9", 29: b"\xf0"}
 UTF8 = UTF8Table([BYTES.get(t, f"w{t} ".encode()) for t in range(64)])
 E1, E2 = 34, 35
+# An opener of several tokens, which single tokens drawn at random rarely form.
+OPENED = {"muse": [FS, ASST, TO, SELF, MSG], "xtml": [44, 45, 46]}
 FAMILIES = {
     "think": (LIMITS, [START, END, NL, 10, 11, 12]),
     "end-of-two": (
@@ -1791,8 +1793,10 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
     for run in range(80):
         budget = rng.randrange(13)
         cut = run % 2 == 1
-        # Pieces: one token each, and the tool opener's beginnings whole.
+        # Pieces: one token each, the block's opener and the tool opener's
+        # beginnings whole.
         pool = [[t] for t in alphabet + (list(BYTES) if cut else [])]
+        pool += [OPENED[family]] * 3 if family in OPENED else []
         pool += [list(tool[:k]) for k in range(2, len(tool) + 1)]
         wishes = []
         while len(wishes) < 24:
@@ -1840,7 +1844,7 @@ def _rows(model, prompts, limits):
 class BudgetEnd:
     """One row of a group at a budget, and what the model writes there."""
 
-    model: object
+    model: object = field(repr=False)
     group: list[list[int]]
     row: int
     limits: ReasoningLimits
@@ -1880,6 +1884,8 @@ def budget_ends():
             if True not in forced:
                 continue
             free = forced.index(True) - 1
+            if free + 4 > len(wish):
+                continue  # the request ends before the close after a wait
             unit = set(wish[free : free + 3])
             if min(lead[: free + 3]) < 0.05 or len(unit) < 3:
                 continue
