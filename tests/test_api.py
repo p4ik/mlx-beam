@@ -26,6 +26,7 @@ from tests.stub_tokenizer import (
     StubDetokenizer,
     StubTokenizer,
 )
+from tests.test_thinking import Steps
 from tests.tracked import limits_for, tracked_events
 
 # Gemma 4's channel with the close the budget forces (line break, marker,
@@ -1412,6 +1413,9 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
         def get_vocab(self):
             return self._vocab
 
+        def __len__(self):
+            return max(self._vocab.values()) + 1
+
         def encode(self, text, add_special_tokens=False):
             if text.strip(" ") == "\n\n":
                 return [8, 8]
@@ -2399,6 +2403,44 @@ class ByteTokenizer(StubTokenizer):
 
         cls = {"bpe": tu.BPEStreamingDetokenizer, "spm": tu.SPMStreamingDetokenizer}
         return cls[self.kind](self)
+
+
+class EuroTokenizer(ByteTokenizer):
+    """A euro sign in three tokens: 40, 43 and 44, one byte each."""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.raw[43] = b"\x82"
+        self.raw[44] = b"\xac"
+
+    def decode(self, ids) -> str:
+        return b"".join(self.raw[t] for t in ids).decode(errors="replace")
+
+    def convert_ids_to_tokens(self, ids):
+        if self.kind == "bpe":
+            return super().convert_ids_to_tokens(ids)
+        return [
+            f"<0x{self.raw[t][0]:02X}>" if t in (40, 43, 44) else self.raw[t].decode()
+            for t in ids
+        ]
+
+
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
+def test_the_budget_lets_the_model_finish_a_character_before_the_close(kind):
+    tok = EuroTokenizer(kind)
+    req, prompt = _chat(tok)
+    limits = limits_for(tok, prompt, max_tokens=5)
+    wishes = [THINK_START, 20, 21, 40, 43, 44, 22, 23, 24, 25, 26]
+    tracker = ThinkingBudget(limits)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(10)
+    out = chat.ChatResponder(tok, req, prompt).complete(
+        iter(tracked_events(limits, ids)), 0
+    )
+    message = out["choices"][0]["message"]
+    assert message["reasoning"].startswith("w20 w21 \u20ac"), message
+    assert "\ufffd" not in message["reasoning"] + message["content"]
+    # The byte that finished the character counts as reasoning: one over.
+    assert tracker.reasoning_tokens == 6
 
 
 @pytest.mark.parametrize("kind", ["bpe", "spm"])

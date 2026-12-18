@@ -62,6 +62,9 @@ class FakeHF:
     def get_vocab(self):
         return dict(self._vocab)
 
+    def __len__(self):
+        return len(self._vocab) + 1
+
     def decode(self, ids, **kw):
         back = {i: t for t, i in self._vocab.items()}
         return " ".join(back.get(i, "?") for i in ids)
@@ -257,6 +260,9 @@ class ScriptTokenizer:
 
     def ids(self, pieces):
         return [self._ids[p] for p in pieces]
+
+    def __len__(self):
+        return len(self._pieces)
 
     def encode(self, text, add_special_tokens=False):
         """`text` tiled with the pieces, longest first; () when it cannot be."""

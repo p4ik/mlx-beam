@@ -59,6 +59,9 @@ class StubTokenizer:
         self._ids = {w.strip(): t for t, w in enumerate(self._words)}
         self.eos_token_ids = {EOS}
 
+    def __len__(self):
+        return len(self._words)
+
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return [self._ids[w] for w in text.split() if w in self._ids]
 
