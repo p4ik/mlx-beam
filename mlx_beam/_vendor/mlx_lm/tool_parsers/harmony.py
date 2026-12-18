@@ -12,14 +12,16 @@ import json
 import re
 from typing import Any, Optional
 
-_RECIPIENT = re.compile(r"(?:^|\s|to=)functions\.([\w.\-]+)")
+_RECIPIENT = re.compile(r"\s*functions\.([\w.\-]+)")
 
 
 def parse_tool_call(text: str, _: Optional[Any] = None):
     header, sep, body = text.partition("<|message|>")
     if not sep:
         raise ValueError("no <|message|> after the tool call's header")
-    m = _RECIPIENT.search(header)
+    # What follows the channel behind a recipient names none.
+    place = header.partition("<|channel|>")[0]
+    m = _RECIPIENT.match(place.partition("to=")[2] or place)
     if m is None:
         raise ValueError("the header names no functions.* recipient")
     body = body.strip()
