@@ -102,8 +102,8 @@ ignore = ["E501"]
 testpaths = ["tests", "packages/mlx-beam-vision/tests"]
 markers = ["exactness: bit-exact comparisons on tiny models (Apple silicon only)"]
 
-# The tools of development, which `uv sync` and `uv run` install; not part of
-# the package on PyPI. The tests of the image package run with the core's.
+# The tools of development, which `uv sync` and `uv run` install; not in the
+# package's metadata on PyPI. The tests of the image package run with the core's.
 [dependency-groups]
 dev = [
   "pytest>=8",

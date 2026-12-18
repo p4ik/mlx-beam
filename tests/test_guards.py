@@ -81,8 +81,20 @@ def test_files_are_reported_by_place_and_count_never_by_content(tmp_path, capsys
     dirty.write_text("Forbidden once, forbidden twice\n")
     named = tmp_path / "forbidden.txt"
     named.write_text("")
-    found = content.scan_files([str(clean), str(dirty), str(named)], patterns)
-    assert found == [(str(dirty), 2), ("a path", 1)]
+    found, unread = content.scan_files([str(clean), str(dirty), str(named)], patterns)
+    assert found == [(str(dirty), 2), ("a path", 1)] and unread == []
+
+
+def test_a_file_that_cannot_be_read_keeps_the_matches_of_the_others(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("LEAK_PATTERNS", "forbidden")
+    dirty = tmp_path / "dirty.txt"
+    dirty.write_text("forbidden\n")
+    missing = tmp_path / "missing.txt"
+    assert content.main(["check_content.py", str(dirty), str(missing)]) == 2
+    err = capsys.readouterr().err
+    assert f"1 match(es) in {dirty}" in err and f"cannot read {missing}" in err
 
 
 @pytest.mark.parametrize("unread", ["missing", "unreadable"])
@@ -592,9 +604,15 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
     # and the required checks name each value: the matrix must run.
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
     skip = "needs.changes.outputs.tests != 'false'"
-    for name, job in jobs.items():
-        if "matrix" not in job.get("strategy", {}):
-            continue
+    matrices = {
+        name: job["strategy"]["matrix"]
+        for name, job in jobs.items()
+        if "matrix" in job.get("strategy", {})
+    }
+    # The required checks on main name these values.
+    assert matrices == {"test-apple-silicon": {"python": ["3.12", "3.14"]}}
+    for name in matrices:
+        job = jobs[name]
         assert "needs.changes" not in job.get("if", ""), name
         condition = " ".join(job["if"].split())
         assert condition == f"!cancelled() && ({ON_PR_OR_MAIN})", name
@@ -649,6 +667,31 @@ def test_a_documentation_diff_skips_the_jobs_in_the_step(tmp_path):
     head = _git(tmp_path, "rev-parse", "HEAD")
     outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
     assert outputs == ["lint=false", "tests=false", "build=false"]
+
+
+def test_a_change_the_merge_carries_into_the_code_runs_the_tests(tmp_path):
+    # The base moved a file out of the site after the branch began; the
+    # merge carries the branch's change to where the file is now.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "ci_jobs.py").write_text((TOOLS / "ci_jobs.py").read_text())
+    (tmp_path / "docs" / "site").mkdir(parents=True)
+    (tmp_path / "docs" / "site" / "part.py").write_text("x = 1\ny = 2\nz = 3\n")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], [*commit, "base"]):
+        _git(tmp_path, *args)
+    _git(tmp_path, "checkout", "-qb", "branch")
+    (tmp_path / "docs" / "site" / "part.py").write_text("x = 1\ny = 4\nz = 3\n")
+    _git(tmp_path, *commit[:-1], "-qam", "change")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "checkout", "-q", "main")
+    (tmp_path / "mlx_beam").mkdir()
+    _git(tmp_path, "mv", "docs/site/part.py", "mlx_beam/part.py")
+    _git(tmp_path, *commit, "move")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, *commit[:-2], "merge", "-q", "--no-edit", "branch")
+    assert "y = 4" in (tmp_path / "mlx_beam" / "part.py").read_text()
+    outputs = _run_the_changes_step(tmp_path, tmp_path, "pull_request", base, head)
+    assert "tests=true" in outputs
 
 
 def test_a_file_moved_out_of_the_code_runs_the_tests(tmp_path):
