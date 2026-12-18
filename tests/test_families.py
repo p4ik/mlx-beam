@@ -1076,6 +1076,45 @@ def test_a_recipient_is_read_without_the_marker_a_stop_string_cuts(
     assert shown == [is_call] * 3
 
 
+@pytest.mark.parametrize(
+    "family, recipient, marker, is_call",
+    [
+        (MUSE, "user", "<|eom|>", False),
+        (MUSE, "use", "<|eom|>", True),
+        (HARMONY, "assistant", "<|end|>", False),
+        (HARMONY, "assist", "<|end|>", True),
+    ],
+)
+@pytest.mark.parametrize("size", [1, 3], ids=["one", "three"])
+def test_a_recipient_is_read_without_the_end_marker_a_stop_string_cuts(
+    family, recipient, marker, is_call, size
+):
+    """The message ends in its head, the output in the end marker."""
+    pieces = [" to=", recipient, marker]
+    tok = ScriptTokenizer(family, pieces)
+    left, stop = marker[:size], marker[size:-1]
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
+    written = " to=" + recipient + left if is_call else ""
+    assert (content, reasoning, calls) == (written, "", [])
+    assert shown == [is_call] * 3
+
+
+@pytest.mark.parametrize(
+    "family, reader, marker, stop",
+    [
+        (MUSE, "user", "<|message|>", "r<|me"),
+        (HARMONY, "assistant", "<|channel|>", "t<|ch"),
+    ],
+)
+def test_a_stop_string_that_begins_in_a_reader_s_name_shows_none_of_it(
+    family, reader, marker, stop
+):
+    pieces = [" to=", reader, marker]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
+    assert (content, reasoning, calls) == ("", "", []) and not any(shown)
+
+
 def test_an_opener_begun_again_in_the_name_is_text_at_the_length_limit():
     """No stop string cut a marker here: the name is what the model wrote."""
     pieces = [" to=", " to"]
