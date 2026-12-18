@@ -667,11 +667,14 @@ class TextAssembler:
         hidden = event.suppressed and self._route
         returned = ""
         opens_label = bool(markers) and current == "label" and self._prev != "label"
+        # What comes before a block's opener is the answer's, hidden or not.
+        answer_before = opens_label or (
+            bool(markers) and self._prev in ("normal", "frame")
+        )
         if markers:
-            # What comes before a label's opener is the answer's, hidden or not.
-            fate = opens_label or self._fate(self._prev)
+            fate = answer_before or self._fate(self._prev)
             self._decide(
-                len(before), _dropped(fate) if hidden and not opens_label else fate
+                len(before), _dropped(fate) if hidden and not answer_before else fate
             )
         marker_fate = self._markers_shown(markers, current)
         rest_fates = [(len(after if markers else clean), self._fate(current))]
@@ -839,7 +842,7 @@ class TextAssembler:
             # A block the budget closed at once shows nothing with routing on:
             # only the text held from before its opener stays, and a refused
             # call the block stood in.
-            delta.content = before if opens_label else returned
+            delta.content = before if answer_before else returned
             delta.reasoning = ""
             if not returned:
                 marker_fate = _dropped(marker_fate)
