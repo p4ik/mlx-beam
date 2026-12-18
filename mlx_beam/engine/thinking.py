@@ -126,10 +126,12 @@ def close_tail(limits: ReasoningLimits) -> int:
 
 def outside_budget(limits: ReasoningLimits) -> int:
     """Tokens a block spends that are neither reasoning nor answer: an
-    opener the budget does not count, unless the prompt holds it, and the
-    close's tail. The answer's reserve begins after them."""
+    opener the budget does not count, unless the prompt holds it, the
+    close's tail, and the tokens that may finish a character before the
+    close. The answer's reserve begins after them."""
     opener = 0 if limits.opener_counted or limits.seeded else len(limits.start)
-    return opener + close_tail(limits)
+    reserve = limits.utf8.reserve if limits.utf8 is not None else 0
+    return opener + close_tail(limits) + reserve
 
 
 def close_cost(limits: ReasoningLimits) -> int:

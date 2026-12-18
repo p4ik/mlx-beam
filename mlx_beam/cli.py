@@ -932,7 +932,7 @@ def serve(args) -> int:
     from mlx_beam import modalities, renderer
     from mlx_beam._vendor.mlx_lm.utils import _download, load
     from mlx_beam.api.access import Access, check_allowed_origins
-    from mlx_beam.api.chat import check_default_budget
+    from mlx_beam.api.chat import check_default_budget, utf8_table
     from mlx_beam.api.defaults import RequestDefaults
     from mlx_beam.engine import Engine, EngineDead
     from mlx_beam.server import Served
@@ -1072,6 +1072,13 @@ def serve(args) -> int:
         # reasoning budget this model refuses on every request.
         log.error("request defaults: %s", e)
         return 3
+    if getattr(tokenizer, "has_thinking", False):
+        try:
+            # Read once here, not at the first request with a budget.
+            utf8_table(tokenizer)
+        except ValueError as e:
+            log.error("reasoning budget: %s", e)
+            return 3
     # A separate package may serve this checkpoint's images (entry point
     # group mlx_beam.modalities); without one the core is text only. Loaded
     # before the engine: the store's identity names the frontend.
