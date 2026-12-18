@@ -1642,3 +1642,69 @@ def test_the_head_counts_like_the_assembler():
         assert "".join(d.content for d in deltas) == "".join(
             f"w{t} " for t in range(14 + free, 18)
         )
+
+
+# Bytes of cut characters on ids no family here uses: a lead of three bytes,
+# its two continuations, a lead of two and its continuation, a lead of four.
+BYTES = {24: b"\xe2", 25: b"\x82", 26: b"\xac", 27: b"\xc3", 28: b"\xa9", 29: b"\xf0"}
+UTF8 = UTF8Table([BYTES.get(t, f"w{t} ".encode()) for t in range(64)])
+E1, E2 = 34, 35
+FAMILIES = {
+    "think": (LIMITS, [START, END, NL, 10, 11, 12]),
+    "end-of-two": (
+        ReasoningLimits((START,), (E1, E2), (NL, E1, E2, NL2)),
+        [START, E1, E2, NL, 10, 11],
+    ),
+    "tool-of-one": (replace(LIMITS, tool_start=(32,)), [START, END, 32, 10, 11]),
+    "tool-of-two": (replace(LIMITS, tool_start=(32, 33)), [START, END, 32, 33, 10]),
+    "channel": (CHANNEL, [CHANNEL_OPEN, CHANNEL_CLOSE, LABEL, NEWLINE, 10, 11]),
+    "muse": (MUSE, [FS, ASST, TO, EQ, SELF, MSG, EOM, 10]),
+    "xtml": (
+        ReasoningLimits((44, 45, 46), (47,), (NL, 47, NL2), mask_opener=False),
+        [44, 45, 46, 47, 10, 11],
+    ),
+}
+
+
+def _drive(limits, wishes, n):
+    tracker = ThinkingBudget(limits)
+    steps = Steps(tracker, wishes)
+    out = steps.run(n)
+    flags = (tracker.reasoning_tokens, tracker.thinking_truncated)
+    return out, steps.forced, steps.suppressed, flags
+
+
+@pytest.mark.parametrize("family", list(FAMILIES))
+def test_the_wait_for_a_character_changes_nothing_else(family):
+    """Random scripts at budgets 0 to 12. Without a cut character the table
+    changes no token and no flag; with one, no forced close begins while a
+    character is open, and the reasoning goes at most the reserve over."""
+    import random
+
+    limits, alphabet = FAMILIES[family]
+    rng = random.Random(family)
+    for run in range(40):
+        budget = rng.randrange(13)
+        cut = run % 2 == 1
+        pool = alphabet + (list(BYTES) if cut else [])
+        wishes = [rng.choice(pool) for _ in range(24)]
+        out, forced, suppressed, flags = _drive(
+            replace(limits, max_tokens=budget, utf8=UTF8), wishes, 24
+        )
+        if not cut:
+            plain = _drive(replace(limits, max_tokens=budget), wishes, 24)
+            assert (out, forced, suppressed, flags) == plain, (budget, wishes)
+            continue
+        missing, run_ = 0, []
+        for i, token in enumerate(out):
+            began = forced[i] and (i == 0 or not forced[i - 1])
+            assert not (began and missing), (budget, wishes, out)
+            missing = UTF8.need(missing, token)
+            if forced[i]:
+                run_.append(token)
+            if run_ and not forced[i]:
+                # Each forced stretch is the close or the rest of it, once.
+                close = tuple(limits.close)
+                assert tuple(run_) == close[len(close) - len(run_) :], out
+                run_ = []
+        assert flags[0] <= budget + UTF8.reserve, (budget, wishes, out)
