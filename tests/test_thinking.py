@@ -18,6 +18,7 @@ from mlx_beam.engine.thinking import (
     min_block,
     outside_budget,
 )
+from mlx_beam.engine.utf8 import UTF8Table
 from tests.stub_tokenizer import (
     ASST,
     CHANNEL_CLOSE,
@@ -669,6 +670,9 @@ def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
     assert outside_budget(replace(MUSE, seeded=True)) == close_tail(MUSE)
     for limits in (LIMITS, CHANNEL):
         assert outside_budget(limits) == close_tail(limits)
+    # A close may wait for the bytes a character still needs.
+    utf8 = UTF8Table([b"a", b"\xe2", b"\x82", b"\xac"])
+    assert outside_budget(replace(LIMITS, utf8=utf8)) == close_tail(LIMITS) + 2
     with Engine(tiny_hybrid()) as engine:
 
         def cap(limits):
