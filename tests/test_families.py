@@ -430,11 +430,11 @@ def test_muse_stream_routes_self_user_and_a_tool_recipient():
     assert calls[0]["function"]["name"] == "get_weather"
     assert calls[0]["function"]["arguments"] == '{"city": "Berlin", "days": 3}'
 
-    # Tools off: the recipient's text is the model's, shown as it is.
+    # Tools off: the message is the model's text, shown as it is.
     content, _, calls, _ = run(
         ScriptTokenizer(MUSE, pieces), pieces, TOOLS, tools_enabled=False
     )
-    assert not calls and content.startswith("<atem:function_calls>")
+    assert not calls and content == "".join(pieces)
 
 
 def steps_over(tok, limits, pieces, prompt):
@@ -817,6 +817,181 @@ def test_logprobs_list_a_call_the_label_opened_that_goes_back_as_text(
     assert "".join(d.content for d in deltas) == "".join(pieces)
     assert not [c for d in deltas for c in d.tool_calls]
     assert asm.pending_events == [(e, True) for e in evs]
+
+
+FRAME = ["<|start|>", "assistant"]
+CHANNEL_FIRST = ["<|channel|>", *CALL_LABEL[:-2]]
+RECIPIENT_FIRST = [
+    " to=", "functions.get_weather", "<|channel|>", "commentary", " json",
+    "<|message|>",
+]  # fmt: skip
+MUSE_HEAD = [" to=", "get_weather", "<|message|>"]
+ATEM_CALL = (
+    '<atem:invoke name="get_weather">\n<atem:parameter name="city">Oslo'
+    "</atem:parameter>\n</atem:invoke>\n"
+)
+WAYS = {
+    "routed": {},
+    "unrouted": {"route_thinking": False},
+    "raw": {"route_thinking": False, "tools_enabled": False, "lead": False, "raw": True},
+}  # fmt: skip
+
+
+def fed(tok, pieces, prompt, finish=None, **kw):
+    """Content, reasoning, calls and the verdicts of a scripted stream."""
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(prompt), tools=TOOLS, **kw)
+    ids = tok.ids(pieces)
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    evs[-1] = TokenEvent(ids[-1], -0.1, finish)
+    deltas = [asm.feed(e) for e in evs]
+    assert [e for e, _ in asm.pending_events] == evs
+    return (
+        "".join(d.content for d in deltas),
+        "".join(d.reasoning for d in deltas),
+        [c["function"]["name"] for d in deltas for c in d.tool_calls],
+        [shown for _, shown in asm.pending_events],
+    )
+
+
+CALL_HEADS = pytest.mark.parametrize(
+    "family, head, good, bad, end",
+    [
+        (HARMONY, CHANNEL_FIRST, '{"city": "Oslo"}', '{"city": no', "<|call|>"),
+        (HARMONY, RECIPIENT_FIRST, '{"city": "Oslo"}', '{"city": no', "<|call|>"),
+        (
+            MUSE,
+            [*MUSE_HEAD, "<atem:function_calls>\n"],
+            ATEM_CALL,
+            "no call",
+            "</atem:function_calls>",
+        ),
+    ],
+    ids=["channel-first", "recipient-first", "muse"],
+)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@CALL_HEADS
+def test_a_call_that_goes_out_as_one_is_not_in_the_content(
+    family, head, good, bad, end, way
+):
+    """On the raw endpoint no call goes out: the text is what was written."""
+    pieces = [*head, good, end]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    assert reasoning == ""
+    if way == "raw":
+        assert (content, calls) == ("".join(pieces), []) and all(shown)
+    else:
+        assert (content, calls) == ("", ["get_weather"]) and not any(shown)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("fate", ["refused", "cut-in-the-text", "cut-in-the-head"])
+@CALL_HEADS
+def test_a_call_that_does_not_go_out_is_the_text_the_model_wrote(
+    family, head, good, bad, end, fate, way
+):
+    """Refused by the parser or cut off by the length: its opener, head and
+    text are the content, each token with its log probability."""
+    pieces = {
+        "refused": [*head, bad, end],
+        "cut-in-the-text": [*head, bad],
+        "cut-in-the-head": head[:3] if head[0] != " to=" else head[:2],
+    }[fate]
+    tok = ScriptTokenizer(family, pieces)
+    finish = None if fate == "refused" else "length"
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, finish, **WAYS[way])
+    assert (content, reasoning, calls) == ("".join(pieces), "", [])
+    assert all(shown)
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+@CALL_HEADS
+def test_a_call_without_tools_on_offer_is_the_text_the_model_wrote(
+    family, head, good, bad, end, route
+):
+    pieces = [*head, good, end]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(
+        tok, pieces, FRAME, route_thinking=route, tools_enabled=False
+    )
+    assert (content, reasoning, calls) == ("".join(pieces), "", [])
+    assert all(shown)
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_refused_call_begins_where_the_prompt_ended(way):
+    """The prompt wrote the channel opener: the model's text begins behind
+    it. A chat client that gets the block as written sees the opener."""
+    pieces = [*CALL_LABEL[:-2], '{"city": no', "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, ["<|channel|>", *pieces])
+    content, _, calls, shown = fed(tok, pieces, [*FRAME, "<|channel|>"], **WAYS[way])
+    opener = "<|channel|>" if way == "unrouted" else ""
+    assert (content, calls) == (opener + "".join(pieces), [])
+    assert all(shown)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize(
+    "recipient, channel, is_text",
+    [
+        ("browser.search", "commentary", False),
+        ("browser.search", "analysis", False),
+        ("browser.search", "final", True),
+        ("user", "final", True),
+        ("user", "commentary", True),
+    ],
+)
+def test_a_recipient_first_names_a_call_as_behind_the_channel(
+    recipient, channel, is_text, way
+):
+    """A recipient that is no declared function: its message is a call the
+    parser refuses, in either place of the recipient. The final channel and
+    a message to the user are the answer's."""
+    pieces = [" to=", recipient, "<|channel|>", channel, "<|message|>", "q"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    if is_text and way == "routed":
+        assert content == "q" and shown == [False] * 5 + [True]
+    else:
+        assert content == "".join(pieces) and all(shown)
+    assert reasoning == "" and not calls
+
+
+def test_a_message_to_the_user_on_the_analysis_channel_is_reasoning():
+    pieces = [" to=", "user", "<|channel|>", "analysis", "<|message|>", "hm", "<|end|>"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
+
+
+@pytest.mark.parametrize(
+    "family, label",
+    [
+        (HARMONY, ["<|channel|>", "comm"]),
+        (HARMONY, [" to="]),
+        (HARMONY, [" to=", "us"]),
+        (MUSE, [" to=", "se"]),
+        (MUSE, [" to=", "user"]),
+    ],
+)
+def test_a_cut_head_that_names_no_call_stays_out_of_the_content(family, label):
+    """It may have become the reasoning's or the answer's head."""
+    tok = ScriptTokenizer(family, label)
+    content, reasoning, calls, shown = fed(tok, label, FRAME, "length")
+    assert (content, reasoning, calls) == ("", "", []) and not any(shown)
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+def test_a_call_the_message_ends_in_its_head_is_the_text_the_model_wrote(route):
+    pieces = [*CHANNEL_FIRST[:4], "<|end|>", *FRAME, "<|channel|>", "final"]
+    pieces += ["<|message|>", "Bye"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, route_thinking=route)
+    answer = "Bye" if route else "<|channel|>final<|message|>Bye"
+    assert content == "".join(pieces[:5]) + answer
+    assert reasoning == "" and not calls
+    assert shown == [True] * 5 + [False] * 2 + [not route] * 3 + [True]
 
 
 class MarkedScriptTokenizer(ScriptTokenizer):
