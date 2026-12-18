@@ -1204,15 +1204,18 @@ class TextAssembler:
         none."""
         out, self._label_out = self._label_out, ""
         if self._route and self._label_may_call:
-            # A stop string can leave the start of the marker behind the name.
-            label = self._label
-            for marker in (self._label_end, self._think_start):
-                label = _without_start_of(marker, label)
-            label = label.strip()
-            names = [n for n in ("self", *_READERS) if n.startswith(label)]
+            name = self._label
+            if self.stopped:
+                # A stop string can leave the start of the marker behind the name.
+                for marker in (self._label_end, self._think_start):
+                    name = _without_start_of(marker, name)
+            names = {name.strip()}
+            if name == self._label:
+                # No marker ends the name: it may go on.
+                readers = ("self", *_READERS)
+                names |= {r for r in readers if r.startswith(name.strip())}
             targets = {
-                route_label(self._tokenizer, name, self._label_opener)
-                for name in (label, *names)
+                route_label(self._tokenizer, name, self._label_opener) for name in names
             }
             if targets == {"tool"}:
                 out = self._label_opener + self._label
