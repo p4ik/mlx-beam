@@ -1,3 +1,5 @@
+import codecs
+
 import pytest
 
 from mlx_beam.engine.utf8 import UTF8Table, missing_after
@@ -36,6 +38,16 @@ from mlx_beam.engine.utf8 import UTF8Table, missing_after
 )
 def test_missing_after_reads_the_bytes_a_character_still_needs(missing, data, left):
     assert missing_after(missing, data) == left
+
+
+def test_only_a_byte_that_can_start_a_character_leaves_one_open():
+    """As the decoder that writes the text reads it: 0xC0, 0xC1 and 0xF5 up
+    start none."""
+    for b in range(256):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        decoder.decode(bytes([b]))
+        is_open = bool(decoder.getstate()[0])
+        assert (missing_after(0, bytes([b])) > 0) == is_open, hex(b)
 
 
 VOCAB = [b"a", b"\xe2", b"\x82", b"\x82\xac", b"\xe2\x82", b"\xf0"]

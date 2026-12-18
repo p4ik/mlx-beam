@@ -1827,13 +1827,19 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
         assert flags[0] <= budget + reserve, (budget, wishes, out)
 
 
-def _rows(model, prompts, limits):
+def _rows(model, prompts, limits, stops=()):
     """Runs the prompts in one engine at once, each with its limits; the
     events of each, with the top two log probabilities."""
     with Engine(model) as engine:
         streams = [
             engine.submit(
-                GenerationRequest(p, max_tokens=14, reasoning=r, top_logprobs=2)
+                GenerationRequest(
+                    p,
+                    max_tokens=14,
+                    reasoning=r,
+                    top_logprobs=2,
+                    stop_sequences=stops,
+                )
             )
             for p, r in zip(prompts, limits, strict=True)
         ]
@@ -1852,12 +1858,12 @@ class BudgetEnd:
     wish: tuple[int, ...]
     free: int
 
-    def run(self, **changes):
+    def run(self, stops=(), **changes):
         """The row's events with `changes` to its limits; a second row of
         the group has no budget."""
         rows = [replace(self.limits, max_tokens=None)] * len(self.group)
         rows[self.row] = replace(self.limits, **changes)
-        return _rows(self.model, self.group, rows)[self.row]
+        return _rows(self.model, self.group, rows, stops)[self.row]
 
 
 @pytest.fixture(scope="module")
@@ -1916,6 +1922,21 @@ def test_the_engine_waits_for_a_character_in_one_row_and_in_two(budget_ends):
             assert [e.forced for e in events[: j + 4]] == [False] * (j + 3) + [True]
             counted = sum(e.reasoning_counted for e in events)
             assert counted == at.limits.max_tokens + 2, (at, tail, out)
+
+
+def test_a_stop_token_in_the_close_ends_behind_the_character(budget_ends):
+    """The engine finds the stop by its id, in the close that waited: the
+    character before it is whole."""
+    for size in (1, 2):
+        ends = (e for e in budget_ends if len(e.group) == size)
+        at = next(e for e in ends if 61 not in e.wish[: e.free])
+        head = at.wish[: at.free + 3]
+        words = [f"w{t} ".encode() for t in range(64)]
+        for t, raw in zip(head[-3:], (b"\xe2", b"\x82", b"\xac"), strict=True):
+            words[t] = raw
+        events = at.run(stops=((61,),), utf8=UTF8Table(words))
+        assert [e.token for e in events] == [*head, 62, 61]
+        assert [e.finish_reason for e in events] == [None] * (len(head) + 1) + ["stop"]
 
 
 def test_the_engine_waits_for_a_tool_opener_in_one_row_and_in_two(budget_ends):
