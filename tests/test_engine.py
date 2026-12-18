@@ -1104,6 +1104,34 @@ def test_a_start_that_timed_out_in_the_lock_wait_never_turns_ready(
     assert persistent(engine)["loading"] is False
 
 
+def test_a_worker_that_turns_ready_at_the_timeout_serves():
+    """The worker can turn ready after the caller's last poll and before the
+    caller decides on the timeout: start() then gives the ready engine."""
+
+    class LatePoll(threading.Event):
+        polled = False
+
+        def wait(self, timeout=None):
+            if self.polled:
+                return super().wait(timeout)
+            self.polled = True
+            super().wait(60)  # until the worker turned ready
+            return False
+
+    engine = Engine(tiny_hybrid())
+    engine._ready = LatePoll()
+    try:
+        try:
+            started = engine.start(timeout=0.0)
+        except EngineDead as e:
+            started = e
+        assert started is engine, started
+        assert engine.alive
+        assert collect(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
+    finally:
+        engine.stop()
+
+
 def foreign_namespace(tmp_path, name, saved_at, files):
     # Named as the cache names a namespace: the sweep takes no other folder.
     ns = tmp_path / hashlib.sha256(name.encode()).hexdigest()
