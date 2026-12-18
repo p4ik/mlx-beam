@@ -1623,6 +1623,8 @@ def test_a_marker_a_stop_string_covers_in_part_is_cut_as_the_client_sees_it(
 
 # The first byte of a two-byte character: a token alone forms no character.
 CUT = TOKENS.index("é".encode()[:1])
+# A byte that starts no character: the budget does not wait after it.
+INVALID = TOKENS.index("é".encode()[1:])
 HELLO = ["plan", THINK_END, "Hello world"]
 
 
@@ -1755,9 +1757,9 @@ def test_the_completions_endpoint_lists_every_token_a_stop_string_held(
 
 
 def forced_close_events(tok, stop) -> list[TokenEvent]:
-    """The reasoning budget closes the block after the first byte of a
+    """The reasoning budget closes the block after a byte that forms no
     character; a call marker is text inside the block."""
-    ids = chat_ids(tok, ["plan", TOOL_CALL, "ab", CUT, THINK_END, "Yes"])
+    ids = chat_ids(tok, ["plan", TOOL_CALL, "ab", INVALID, THINK_END, "Yes"])
     events = engine_events(tok, ids, stop)
     events[ids.index(THINK_END)] = TokenEvent(THINK_END, -0.1, forced=True)
     return events
@@ -1768,7 +1770,7 @@ def forced_close_events(tok, stop) -> list[TokenEvent]:
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("field", ["reasoning", "none"], ids=["split", "unsplit"])
-def test_a_forced_close_that_cuts_a_character_is_the_same_under_a_held_stop_string(
+def test_a_forced_close_after_an_invalid_byte_is_the_same_under_a_held_stop_string(
     tok, field, stream, stop
 ):
     events = forced_close_events(tok, stop)
@@ -1777,9 +1779,9 @@ def test_a_forced_close_that_cuts_a_character_is_the_same_under_a_held_stop_stri
         tok, "chat", stream, events, None, True, reasoning_field=field
     )
     if field == "none":
-        assert got["content"] == "<think>plan<tool_call>ab</think>Yes"
+        assert got["content"] == "<think>plan<tool_call>ab�</think>Yes"
     else:
-        assert (got["reasoning"], got["content"]) == ("plan<tool_call>ab", "Yes")
+        assert (got["reasoning"], got["content"]) == ("plan<tool_call>ab�", "Yes")
 
 
 @pytest.mark.parametrize(
@@ -1792,15 +1794,15 @@ def test_a_forced_close_on_the_completions_endpoint_is_the_same_under_a_held_sto
     events = forced_close_events(tok, stop)
     got = completion(tok, events, stop, stream)
     assert got == completion(tok, events, None, stream)
-    assert got[0] == "plan<tool_call>ab</think>Yes"
+    assert got[0] == "plan<tool_call>ab�</think>Yes"
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("field", ["reasoning", "none"], ids=["split", "unsplit"])
-def test_a_written_replacement_character_stays_beside_a_cut_one(tok, field, stream):
-    # A byte no character continues is a U+FFFD the client sees: the forced
-    # token releases it while the character the close cut stays held.
-    ids = chat_ids(tok, ["plan", CUT, "b", CUT, THINK_END, "Yes"])
+def test_a_stop_string_matches_an_invalid_byte_and_the_forced_close(tok, field, stream):
+    # Each byte that forms no character is a U+FFFD the client sees and a
+    # stop string matches, also right before the forced close.
+    ids = chat_ids(tok, ["plan", INVALID, "b", INVALID, THINK_END, "Yes"])
     stop = ["�bQ", "b�</think>"]
     events = engine_events(tok, ids, stop)
     events[ids.index(THINK_END)] = TokenEvent(THINK_END, -0.1, forced=True)
@@ -1813,17 +1815,17 @@ def test_a_written_replacement_character_stays_beside_a_cut_one(tok, field, stre
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("field", ["reasoning", "none"], ids=["split", "unsplit"])
-def test_a_stop_at_the_forced_close_drops_the_character_it_cut(tok, field, stream):
-    ids = chat_ids(tok, ["plan", CUT, THINK_END, "Yes"])
+def test_a_stop_at_the_forced_close_keeps_the_invalid_byte(tok, field, stream):
+    ids = chat_ids(tok, ["plan", INVALID, THINK_END, "Yes"])
     stop = ["</think>", "zzQ"]
     events = engine_events(tok, ids, stop)
     assert events[-1].token == THINK_END and events[-1].finish_reason == "stop"
     events[-1] = TokenEvent(THINK_END, -0.1, "stop", forced=True)
     got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
     if field == "none":
-        assert (got["content"], got["end"]) == ("<think>plan", "stop")
+        assert (got["content"], got["end"]) == ("<think>plan�", "stop")
     else:
-        assert (got["reasoning"], got["content"], got["end"]) == ("plan", "", "stop")
+        assert (got["reasoning"], got["content"], got["end"]) == ("plan�", "", "stop")
 
 
 class _MarkerWrittenOtherwise:

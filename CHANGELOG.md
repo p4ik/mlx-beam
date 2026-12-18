@@ -695,9 +695,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   is whole, so the reasoning may take up to 3 tokens over the budget; the
   answer keeps its reserve. `beam serve` reads the vocabulary for this at
   the start and stops when no token of one byte can continue a character.
-- A byte the model wrote that starts no character (a lone continuation
-  byte) was dropped from the reasoning when the forced close came right
-  after it, as if the close had cut a character. It now stays as U+FFFD.
+- With a byte-level BPE or a SentencePiece vocabulary, a byte the model
+  wrote that starts no character (a lone continuation byte) was dropped
+  from the reasoning when the forced close came right after it, as if the
+  close had cut a character. It now stays as U+FFFD.
 - After a forced close, or at a budget of 0, a think opener of several
   tokens without a label (XTML's `<|open|>think<|sep|>`) was cut before
   its last token, and the part the model wrote stayed in the answer. The
