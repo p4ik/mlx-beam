@@ -1708,3 +1708,47 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
                 assert tuple(run_) == close[len(close) - len(run_) :], out
                 run_ = []
         assert flags[0] <= budget + UTF8.reserve, (budget, wishes, out)
+
+
+# Every fourth id a lead of three bytes, of two, one continuation byte.
+LEADS = UTF8Table(
+    [[b"\xe2", b"\x82", b"\xc3", f"w{t} ".encode()][t % 4] for t in range(64)]
+)
+
+
+def _reasoning(model, budget, prompts):
+    """Runs the prompts in one engine at once; the events of each."""
+    limits = ReasoningLimits(
+        (60,), (61,), (62, 61, 63), seeded=True, max_tokens=budget, utf8=LEADS
+    )
+    with Engine(model) as engine:
+        streams = [
+            engine.submit(GenerationRequest(p, max_tokens=14, reasoning=limits))
+            for p in prompts
+        ]
+        return [list(s) for s in streams]
+
+
+def test_the_engine_waits_for_a_character_in_one_row_and_in_two():
+    """The rows of a batch keep the wait as one row does. The tiny model has
+    near ties, so the runs are judged each, not compared with each other."""
+    model = tiny_hybrid()
+    prompts = [[3, 7, 11, p] for p in range(20, 32)]
+    waited = {1: 0, 2: 0}
+    for limit in (1, 2, 3):
+        runs = [(1, _reasoning(model, limit, [p])) for p in prompts]
+        runs += [
+            (2, _reasoning(model, limit, prompts[i : i + 2])) for i in range(0, 12, 2)
+        ]
+        for rows, streams in runs:
+            for events in streams:
+                missing = 0
+                for i, e in enumerate(events):
+                    began = e.forced and (i == 0 or not events[i - 1].forced)
+                    assert not (began and missing), [x.token for x in events]
+                    waited[rows] += began and i > limit
+                    missing = LEADS.need(missing, e.token)
+                counted = sum(e.reasoning_counted for e in events)
+                assert counted <= limit + LEADS.reserve
+    # The model began a character at the budget in runs of both kinds.
+    assert all(waited.values()), waited
