@@ -234,6 +234,7 @@ class ScriptTokenizer:
             "tool_call_end",
             "tool_call_via_label",
             "tool_parser",
+            "tool_parser_type",
             "structural_markers",
             "frame_start",
         ):
@@ -931,6 +932,35 @@ def test_a_call_a_stop_ends_is_the_text_the_model_wrote(
     assert shown == [True] * (len(pieces) - 1) + [False]
 
 
+@pytest.mark.parametrize("way", WAYS)
+@CALL_HEADS
+def test_a_call_to_a_tool_that_is_not_on_offer_is_the_text_the_model_wrote(
+    family, head, good, bad, end, way
+):
+    pieces = [p.replace("get_weather", "get_time") for p in (*head, good, end)]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    assert (content, reasoning, calls) == ("".join(pieces), "", [])
+    assert all(shown)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize(
+    "head",
+    [
+        [" to=", "browser.search", "<|channel|>", "commentary"],
+        ["<|channel|>", "commentary", " to=", "browser.search"],
+    ],
+    ids=["recipient-first", "channel-first"],
+)
+def test_a_tool_the_head_names_besides_its_recipient_is_not_called(head, way):
+    pieces = [*head, " functions.get_weather", *CALL_LABEL[-3:]]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    assert (content, reasoning, calls) == ("".join(pieces), "", [])
+    assert all(shown)
+
+
 @pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
 @CALL_HEADS
 def test_a_call_without_tools_on_offer_is_the_text_the_model_wrote(
@@ -1444,6 +1474,22 @@ def test_the_head_rule_holds_on_a_space_split_vocabulary():
     for t in hf.encode(" hello"):
         tracker.observe(t, None)
     assert tracker.reasoning_tokens == 0 and tracker._state == "normal"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "commentary to=functions.x <|constrain|>json",
+        "commentary to= functions.x",
+        "functions.x<|channel|>commentary json",
+        " functions.x <|channel|>commentary",
+        " to=functions.x<|channel|>commentary json",
+        "functions.x",
+    ],
+)
+def test_the_harmony_parser_reads_the_recipient_in_each_place(header):
+    call = harmony.parse_tool_call(header + '<|message|>{"a": 1}')
+    assert call == {"name": "x", "arguments": {"a": 1}}
 
 
 def test_parsers_refuse_what_is_not_a_call():
