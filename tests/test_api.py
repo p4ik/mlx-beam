@@ -3443,6 +3443,50 @@ def test_a_held_space_the_tokenizer_drops_takes_no_text_from_the_next_token():
     assert asm.pending_events == [(e, True) for e in evs]
 
 
+def test_a_token_whose_space_the_tokenizer_drops_is_in_no_text():
+    tok = _SpaceCleaner()
+    tok.raw[50:54] = [b"a", b" ", b",", b"b"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = [TokenEvent(t, -0.1, "length" if t == 53 else None) for t in range(50, 54)]
+    assert "".join(asm.feed(e).content for e in evs) == "a,b"
+    assert [shown for _, shown in asm.pending_events] == [True, False, True, True]
+
+
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+@pytest.mark.parametrize(
+    "words, finish, content, shown",
+    [
+        ([b"x", b"\xe2", b"\x82"], "length", "x\ufffd", [1, 1, 1]),
+        ([b"x", b"\xe2", b"\xe2"], "length", "x\ufffd\ufffd", [1, 1, 1]),
+        ([b"x", b"\xf0", b"\x9f", b"\x98", b"STOP"], None, "x\ufffd", [1, 1, 1, 1, 0]),
+    ],
+    ids=["cut", "begun-again", "stopped"],
+)
+def test_each_token_of_an_unfinished_character_is_in_its_text(
+    kind, words, finish, content, shown
+):
+    """U+FFFD stands for all the bytes of the character, whichever token
+    wrote them."""
+    tok = _AnyDetokenizer(kind)
+    ids = list(range(50, 50 + len(words)))
+    for t, raw in zip(ids, words, strict=True):
+        tok.raw[t] = raw
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    evs = [TokenEvent(t, -0.1) for t in ids[:-1]] + [TokenEvent(ids[-1], -0.1, finish)]
+    assert "".join(asm.feed(e).content for e in evs) == content
+    assert asm.pending_events == list(zip(evs, map(bool, shown), strict=True))
+
+
+@pytest.mark.parametrize("kind", ["bpe", "bytes"])
+def test_a_token_that_ends_a_cut_character_before_a_stop_string_is_in_its_text(kind):
+    tok = _AnyDetokenizer(kind)
+    tok.raw[50:53] = [b"x", b"\xe2", b"\x82STOP"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    evs = [TokenEvent(t, -0.1) for t in (50, 51, 52)]
+    assert "".join(asm.feed(e).content for e in evs) == "x\ufffd"
+    assert asm.pending_events == [(e, True) for e in evs]
+
+
 @pytest.mark.parametrize("kind", DETOKENIZERS)
 def test_a_detokenizer_names_what_it_holds_back(kind):
     """The text it waits with and whether an unfinished character follows;
