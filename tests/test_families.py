@@ -1055,22 +1055,33 @@ def test_a_recipient_of_muse_cut_where_it_could_be_a_reader_is_no_text(recipient
         (MUSE, "self", "<|message|>", False),
         (MUSE, "user", "<|message|>", False),
         (MUSE, "get_weather", "<|message|>", True),
+        (MUSE, "use", "<|message|>", True),
         (HARMONY, "assistant", "<|channel|>", False),
+        (HARMONY, "assist", "<|channel|>", True),
         (HARMONY, "functions.get_weather", "<|channel|>", True),
     ],
 )
+@pytest.mark.parametrize("size", [1, 4, -2], ids=["one", "four", "all-but-two"])
 def test_a_recipient_is_read_without_the_marker_a_stop_string_cuts(
-    family, recipient, marker, is_call
+    family, recipient, marker, is_call, size
 ):
     """The stop string ends the output inside the marker behind the name:
-    what is left of the marker is no part of it."""
+    what is left of the marker is no part of it, and the name is whole."""
     pieces = [" to=", recipient, marker]
     tok = ScriptTokenizer(family, pieces)
-    left, stop = marker[:4], marker[4:-2]
+    left, stop = marker[:size], marker[size:]
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
     written = " to=" + recipient + left if is_call else ""
     assert (content, reasoning, calls) == (written, "", [])
     assert shown == [is_call] * 3
+
+
+def test_an_opener_begun_again_in_the_name_is_text_at_the_length_limit():
+    """No stop string cut a marker here: the name is what the model wrote."""
+    pieces = [" to=", " to"]
+    tok = ScriptTokenizer(MUSE, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length")
+    assert (content, reasoning, calls) == (" to= to", "", []) and all(shown)
 
 
 @pytest.mark.parametrize("reader", ["user", "assistant"])
@@ -1543,7 +1554,7 @@ def test_parsers_refuse_what_is_not_a_call():
     with pytest.raises(ValueError):
         harmony.parse_tool_call("commentary<|message|>just text")
     with pytest.raises(ValueError):
-        harmony.parse_tool_call("<|channel|>functions.x<|message|>{}")
+        harmony.parse_tool_call("functions.x<|message|>{}")
     with pytest.raises(ValueError):
         harmony.parse_tool_call("commentary to=functions.x<|message|>[1, 2]")
     with pytest.raises(ValueError):
