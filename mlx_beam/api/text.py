@@ -75,6 +75,14 @@ def route_label(tokenizer, label: str, opener: str = "") -> str:
     return "reasoning"
 
 
+def _without_start_of(marker: str, text: str) -> str:
+    """`text` without the part of `marker` it ends in."""
+    for size in range(len(marker) - 1, 0, -1):
+        if text.endswith(marker[:size]):
+            return text[:-size]
+    return text
+
+
 def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
     """A prompt that ends inside an open think block continues as reasoning -
     or inside the opener's label, when the label's end is still to come;
@@ -1196,7 +1204,11 @@ class TextAssembler:
         none."""
         out, self._label_out = self._label_out, ""
         if self._route and self._label_may_call:
-            label = self._label.strip()
+            # A stop string can leave the start of the marker behind the name.
+            label = self._label
+            for marker in (self._label_end, self._think_start):
+                label = _without_start_of(marker, label)
+            label = label.strip()
             names = [n for n in ("self", *_READERS) if n.startswith(label)]
             targets = {
                 route_label(self._tokenizer, name, self._label_opener)
