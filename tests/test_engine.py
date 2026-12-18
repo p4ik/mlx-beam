@@ -1133,29 +1133,28 @@ def test_a_worker_that_turns_ready_at_the_timeout_serves():
 
 
 def test_a_timeout_and_the_ready_flag_are_decided_together(monkeypatch):
-    """The caller reads "not ready" and decides on the timeout under the
-    lock: a worker that ends its warm-up in between does not turn ready."""
+    """The caller reads "not ready" and stops the worker under one lock: a
+    worker that ends its warm-up in between does not turn ready."""
     warmed = threading.Event()
+    caller = threading.current_thread()
 
-    class StaleRead(threading.Event):
-        caller = threading.current_thread()
-
-        def is_set(self):
-            state = super().is_set()
-            if threading.current_thread() is self.caller and not state:
+    class LateStop(threading.Event):
+        def set(self):
+            if threading.current_thread() is caller and not warmed.is_set():
                 warmed.set()
-                super().wait(1.0)  # room for a worker that takes no lock
-            return state
+                engine._ready.wait(1.0)  # room for a worker the lock does not hold
+            super().set()
 
     monkeypatch.setattr(Engine, "_warmup", lambda self, gen: warmed.wait(60))
     engine = Engine(tiny_hybrid())
-    engine._ready = StaleRead()
+    engine._stop = LateStop()
     try:
         with pytest.raises(EngineDead, match="did not finish in time"):
             engine.start(timeout=0.0)
+        assert warmed.is_set()
         engine._thread.join(60)
         assert not engine._thread.is_alive()
-        assert not threading.Event.is_set(engine._ready)
+        assert not engine._ready.is_set()
     finally:
         warmed.set()
         engine.stop()
