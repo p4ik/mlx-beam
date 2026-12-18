@@ -948,14 +948,17 @@ def test_a_call_to_a_tool_that_is_not_on_offer_is_the_text_the_model_wrote(
 @pytest.mark.parametrize(
     "head",
     [
-        [" to=", "browser.search", "<|channel|>", "commentary", " "],
-        [" to=", "browser.search", "<|channel|>", "commentary", " to="],
-        ["<|channel|>", "commentary", " to=", "browser.search", " "],
+        " to=~browser.search~<|channel|>~commentary~ ~functions.get_weather",
+        " to=~browser.search~<|channel|>~commentary~ to=~functions.get_weather",
+        " to=~browser.search~ to=~functions.get_weather~<|channel|>~commentary",
+        " to=~browser.search~ to=~functions.get_weather",
+        "<|channel|>~commentary~ to=~browser.search~ ~functions.get_weather",
+        "<|channel|>~functions.get_weather~ to=",
     ],
-    ids=["recipient-first", "two-recipients", "channel-first"],
 )
 def test_a_tool_the_head_names_besides_its_recipient_is_not_called(head, way):
-    pieces = [*head, "functions.get_weather", *CALL_LABEL[-3:]]
+    """The recipient is what stands behind the first `to=`."""
+    pieces = [*head.split("~"), *CALL_LABEL[-3:]]
     tok = ScriptTokenizer(HARMONY, pieces)
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
     assert (content, reasoning, calls) == ("".join(pieces), "", [])
@@ -985,6 +988,14 @@ def test_a_refused_call_begins_where_the_prompt_ended(way):
     content, _, calls, shown = fed(tok, pieces, [*FRAME, "<|channel|>"], **WAYS[way])
     opener = "<|channel|>" if way == "unrouted" else ""
     assert (content, calls) == (opener + "".join(pieces), [])
+    assert all(shown)
+
+
+def test_a_refused_call_shows_the_label_the_prompt_began_once():
+    head, pieces = CHANNEL_FIRST[:2], [*CHANNEL_FIRST[2:], '{"city": no', "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, [*head, *pieces])
+    content, _, calls, shown = fed(tok, pieces, FRAME + head, **WAYS["unrouted"])
+    assert (content, calls) == ("".join([*head, *pieces]), [])
     assert all(shown)
 
 
@@ -1018,12 +1029,22 @@ def test_a_recipient_first_names_a_call_as_behind_the_channel(
 
 
 @pytest.mark.parametrize("way", WAYS)
-def test_a_recipient_cut_before_its_channel_names_a_call(way):
-    pieces = [" to=", "browser.search"]
+@pytest.mark.parametrize("recipient", ["browser.search", "se", "self"])
+def test_a_recipient_cut_before_its_channel_names_a_call(recipient, way):
+    """Only Muse has the reasoning behind `self`."""
+    pieces = [" to=", recipient]
     tok = ScriptTokenizer(HARMONY, pieces)
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length", **WAYS[way])
-    assert (content, reasoning, calls) == (" to=browser.search", "", [])
+    assert (content, reasoning, calls) == (" to=" + recipient, "", [])
     assert all(shown)
+
+
+@pytest.mark.parametrize("recipient", ["se", "self", "use"])
+def test_a_recipient_of_muse_cut_where_it_could_be_a_reader_is_no_text(recipient):
+    pieces = [" to=", recipient]
+    tok = ScriptTokenizer(MUSE, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length")
+    assert (content, reasoning, calls) == ("", "", []) and not any(shown)
 
 
 @pytest.mark.parametrize("reader", ["user", "assistant"])
