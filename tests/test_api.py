@@ -1525,25 +1525,28 @@ def test_the_tail_of_a_suppressed_block_is_no_content():
     assert [shown for _, shown in asm.pending_events] == [False, False, False, True]
 
 
-@pytest.mark.parametrize("end", [TOOL_END, None], ids=["closed", "cut"])
-def test_a_suppressed_opener_inside_a_refused_call_goes_back_with_it(end):
+@pytest.mark.parametrize(
+    "inside, hidden",
+    [
+        ([THINK_START, THINK_END, TOOL_END], [THINK_START, THINK_END]),
+        ([THINK_START, THINK_END], [THINK_START, THINK_END]),
+        ([THINK_START, TOOL_END], [THINK_START, TOOL_END]),
+    ],
+    ids=["closed", "cut", "closed-in-the-block"],
+)
+def test_a_suppressed_opener_inside_a_refused_call_goes_back_with_it(inside, hidden):
     """Written inside a call the opener is the call's text, also when the
     budget closes the block it sees there: the call goes back whole."""
     tok = PickyTokenizer()
     tok._words[10] = "bad "
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
-    ids = [TOOL_START, 10, THINK_START, THINK_END] + ([end] if end else [])
-    evs = [
-        TokenEvent(
-            t,
-            -0.1,
-            "length" if i == len(ids) - 1 else None,
-            suppressed=t in (THINK_START, THINK_END),
-        )
-        for i, t in enumerate(ids)
-    ]
-    text = "<tool_call>bad <think></think>" + ("</tool_call>" if end else "")
-    assert texts(asm, evs) == ("", text)
+    ids = [TOOL_START, 10, *inside]
+    evs = [TokenEvent(t, -0.1, suppressed=t in hidden) for t in ids[:-1]]
+    evs.append(TokenEvent(ids[-1], -0.1, "length", suppressed=ids[-1] in hidden))
+    assert texts(asm, evs) == (
+        "",
+        "<tool_call>bad " + "".join(tok._words[t] for t in inside),
+    )
     assert asm.pending_events == [(e, True) for e in evs]
 
 
@@ -3326,6 +3329,30 @@ def test_text_the_detokenizer_held_is_its_own_token_s_at_a_text_stop(
     assert "".join(asm.feed(e).content for e in evs) == content
     assert asm.stopped
     assert asm.pending_events == list(zip(evs, map(bool, shown), strict=True))
+
+
+class _SpaceCleaner(_AnyDetokenizer):
+    """A vocabulary whose `decode` drops the space before a comma, as
+    `clean_up_tokenization_spaces` does."""
+
+    def __init__(self):
+        super().__init__("naive")
+        self.raw[60] = b"a ,b"
+
+    def encode(self, text, add_special_tokens=False):
+        return [60] if text == "a ,b" else super().encode(text, add_special_tokens)
+
+    def decode(self, ids):
+        return super().decode(ids).replace(" ,", ",")
+
+
+def test_a_held_space_the_tokenizer_drops_takes_no_text_from_the_next_token():
+    tok = _SpaceCleaner()
+    tok.raw[50:53] = [b"a ", b",", b" b"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1), TokenEvent(52, -0.1, "length")]
+    assert "".join(asm.feed(e).content for e in evs) == "a, b"
+    assert asm.pending_events == [(e, True) for e in evs]
 
 
 @pytest.mark.parametrize("kind", DETOKENIZERS)

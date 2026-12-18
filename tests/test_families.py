@@ -982,6 +982,27 @@ def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
     )
 
 
+@pytest.mark.parametrize(
+    "family, prompt, pieces, shown",
+    [
+        (MUSE, [" to="], ["se", "<|eom|>X"], [False, True]),
+        (HARMONY, ["<|channel|>"], ["<|message|>X"], [True]),
+        (MUSE, [], [" to", "=user<|message|>X"], [False, True]),
+    ],
+    ids=["ended-by-the-message", "ended-at-once", "opened-and-ended"],
+)
+def test_a_label_s_tokens_are_booked_in_the_step_that_ends_it(
+    family, prompt, pieces, shown
+):
+    """With the first text of the answer in the same token."""
+    frame = ["<|start|>", "assistant", *prompt]
+    tok = ScriptTokenizer(family, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    assert "".join(asm.feed(e).content for e in evs) == "X"
+    assert asm.pending_events == list(zip(evs, shown, strict=True))
+
+
 def test_text_held_before_a_recipient_keeps_the_call():
     """Harmony's recipient before the channel, a `<` held before it: the
     recipient is read after the opener, the call is a call."""
