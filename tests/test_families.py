@@ -1022,12 +1022,12 @@ def test_a_label_shown_as_it_comes_is_listed_as_it_comes():
 )
 def test_an_opener_at_the_start_of_the_stream_is_as_the_model_wrote_it(opener, way):
     """The detokenizer drops the space a stream starts with: ` to=` and `to=`
-    arrive as the same text."""
+    arrive as the same text. A token that is that space alone is not listed."""
     pieces = [*opener, *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
     tok = EuroScriptTokenizer(HARMONY, pieces)
     content, _, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
     assert (content, calls) == ("".join(pieces), [])
-    assert all(shown[len(opener) - 1 :])
+    assert shown == [opener != [" ", "to="]] + [True] * (len(pieces) - 1)
 
 
 @pytest.mark.parametrize("way", WAYS)
@@ -1037,13 +1037,14 @@ def test_an_opener_without_its_space_stays_so_in_a_later_message(first, way):
     call = ["to=", *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
     pieces = [*first, "<|message|>", "x", "<|end|>", *FRAME, *call]
     tok = EuroScriptTokenizer(HARMONY, pieces)
-    content, _, calls, _ = fed(tok, pieces, FRAME, **WAYS[way])
+    content, _, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
     written = {
         "routed": ["x", *call],
         "unrouted": [*first, "<|message|>", "x", *call],
         "raw": pieces,
     }[way]
     assert (content, calls) == ("".join(written), [])
+    assert [p for p, listed in zip(pieces, shown, strict=True) if listed] == written
 
 
 @pytest.mark.parametrize(
