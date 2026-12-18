@@ -124,14 +124,21 @@ def close_tail(limits: ReasoningLimits) -> int:
     return len(limits.close) - close_counted(limits)
 
 
+def wait_reserve(limits: ReasoningLimits) -> int:
+    """Tokens the reasoning may go over its budget before a forced close:
+    the model finishes a character it began, or a tool opener it began up
+    to the last token, which leaves the block and counts nothing."""
+    character = limits.utf8.reserve if limits.utf8 is not None else 0
+    return max(character, len(limits.tool_start) - 2)
+
+
 def outside_budget(limits: ReasoningLimits) -> int:
     """Tokens a block spends that are neither reasoning nor answer: an
     opener the budget does not count, unless the prompt holds it, the
-    close's tail, and the tokens that may finish a character before the
-    close. The answer's reserve begins after them."""
+    close's tail, and the tokens the model may write before the close
+    (`wait_reserve`). The answer's reserve begins after them."""
     opener = 0 if limits.opener_counted or limits.seeded else len(limits.start)
-    reserve = limits.utf8.reserve if limits.utf8 is not None else 0
-    return opener + close_tail(limits) + reserve
+    return opener + close_tail(limits) + wait_reserve(limits)
 
 
 def close_cost(limits: ReasoningLimits) -> int:
@@ -178,6 +185,26 @@ def opens_block(limits: ReasoningLimits) -> bool:
     return _means_reasoning(limits, limits.head)
 
 
+def _advance(seq: tuple[int, ...], pos: int, token: int) -> int:
+    """Tokens of `seq` matched after `token`, `pos` before; `len(seq)` when
+    the token completed it."""
+    if token == seq[pos]:
+        return pos + 1
+    # Fall back to the longest prefix the recent tokens still match, so a
+    # marker whose prefix repeats (7 7 9 fed 7 7 7 9) is not missed.
+    window = seq[:pos] + (token,)
+    return next(
+        (k for k in range(min(pos, len(seq) - 1), 0, -1) if window[-k:] == seq[:k]),
+        0,
+    )
+
+
+# Modes of the call before the close (ThinkingBudget._mode) and the model's
+# token where any is its own (ThinkingBudget._mine).
+_DECIDE = 0
+_ANY = -1
+
+
 class _Matcher:
     """Advances through a token sequence; True when the last token completed it."""
 
@@ -188,23 +215,10 @@ class _Matcher:
     def feed(self, token: int) -> bool:
         if not self._seq:
             return False
-        if token == self._seq[self._pos]:
-            self._pos += 1
-            if self._pos == len(self._seq):
-                self._pos = 0
-                return True
-            return False
-        # Fall back to the longest prefix the recent tokens still match, so
-        # a marker whose prefix repeats (7 7 9 fed 7 7 7 9) is not missed.
-        window = self._seq[: self._pos] + (token,)
-        self._pos = next(
-            (
-                k
-                for k in range(min(self._pos, len(self._seq) - 1), 0, -1)
-                if window[-k:] == self._seq[:k]
-            ),
-            0,
-        )
+        self._pos = _advance(self._seq, self._pos, token)
+        if self._pos == len(self._seq):
+            self._pos = 0
+            return True
         return False
 
     @property
@@ -266,11 +280,13 @@ class ThinkingBudget:
         self._natural = False
         # Bytes of a character left open after the last token observed.
         self._missing = 0
-        # The call in flight and the next call decide on the device whether
-        # the close waits for a character or begins (observe is a step
-        # behind the logits).
-        self._waits_now = False
-        self._waits_next = False
+        # Before the close (observe is a step behind the logits): how the
+        # next call decides - None: the queue goes on; _DECIDE: wait for a
+        # character, follow an opener or begin the close; m: the model took
+        # the opener's token m or the close began - and the token of the
+        # call in flight that is the model's own (_ANY: whichever it is).
+        self._mode: int | None = None
+        self._mine: int | None = None
         # Forced tokens, consumed by the processor one per step, and the
         # alternative when the free token already began the end marker: the
         # rest of that marker, then the model goes on by itself.
@@ -286,10 +302,14 @@ class ThinkingBudget:
         self._free = 0
         # Lazy scalar: the model began the close itself on the free token.
         self._closed = None
-        # The tool opener's last token when the free token may complete it
-        # (-1: it cannot), and the lazy scalar that it did, set at arming.
-        self._tool_guard = -1
-        self._called = None
+        # The opener's tokens on the device, -1 for a whole one; per state
+        # of its matcher, what each token makes of it; where a step may go
+        # on with it (not where its token is also the close's first).
+        tool = tuple(limits.tool_start)
+        self._tool_ids = mx.array(list(tool) + [-1], dtype=mx.int32)
+        self._tool_rows: dict[tuple[int, int], mx.array] = {}
+        self._shared: set[int] = set()
+        self._step_mask = mx.array([False] * (len(tool) + 1))
         self._close_counted = close_counted(limits)
         self._min_block = min_block(limits)
         # The opener's share of a head; observe books opener and head together.
@@ -353,30 +373,82 @@ class ThinkingBudget:
                 forced = self._forced(self.limits.close[0], vocab, logits.dtype)
                 logits = mx.broadcast_to(mx.where(ends, forced, logits), shape)
         if self._pos < len(self._queue):
-            k = self._pos
-            waits = self._waits_next
-            if not waits:
-                self._pos += 1
             unforced = logits
-            forced = self._forced(self._queue[k], vocab, logits.dtype)
             if self._closed is None:
                 self._closed = context[-1] == self._guard
-            if k < len(self._cont):
-                # The model started the marker: finish it, do not double it.
-                other = self._forced(self._cont[k], vocab, logits.dtype)
-                logits = mx.where(self._closed, other, forced)
+            if self._mode is None:
+                logits = self._close_at(self._pos, unforced, vocab)
+                self._pos += 1
+            elif self._mode == _DECIDE:
+                logits = self._decide(context, unforced, vocab)
             else:
-                logits = mx.where(self._closed, logits, forced)
-            if self._tool_guard >= 0:
-                # The free token opened a tool call: observe leaves the
-                # block one step later, until then nothing is forced.
-                if self._called is None:
-                    self._called = context[-1] == self._tool_guard
-                logits = mx.where(self._called, unforced, logits)
-            if waits and self.limits.utf8 is not None:
-                logits = self._wait_for_character(context, unforced, logits, vocab)
+                logits = self._follow(context, unforced, self._mode, vocab)
             logits = mx.broadcast_to(logits, shape)
         return logits
+
+    def _close_at(self, k: int, unforced: mx.array, vocab: int) -> mx.array:
+        """The close's token `k`, or the rest of the marker the model began."""
+        if k >= len(self._queue):
+            return unforced
+        forced = self._forced(self._queue[k], vocab, unforced.dtype)
+        if k < len(self._cont):
+            # The model started the marker: finish it, do not double it.
+            other = self._forced(self._cont[k], vocab, unforced.dtype)
+            return mx.where(self._closed, other, forced)
+        return mx.where(self._closed, unforced, forced)
+
+    def _decide(self, context: mx.array, unforced: mx.array, vocab: int):
+        """The call after the model's own token: it finishes a character it
+        began, goes on with a tool opener while the opener's next token is
+        its first choice, makes the call; else the close begins."""
+        close = self._close_at(0, unforced, vocab)
+        logits = close
+        tool = self.limits.tool_start
+        if tool:
+            at = self._tool_row(vocab)[context[-1]]
+            step = self._step(unforced, self._tool_ids[at], close, vocab)
+            step = mx.where(self._step_mask[at], step, close)
+            logits = mx.where(at == len(tool), unforced, step)
+        if self.limits.utf8 is not None:
+            logits = self._wait_for_character(context, unforced, logits, vocab)
+        return logits
+
+    def _follow(self, context: mx.array, unforced: mx.array, at: int, vocab: int):
+        """The call after an opener step: the model took the opener's token
+        `at` and goes on with it, or the close began and goes on."""
+        tool = self.limits.tool_start
+        close = self._close_at(0, unforced, vocab)
+        if at + 1 == len(tool):
+            went_on = unforced
+        elif self._step_ok(at + 1):
+            went_on = self._step(unforced, tool[at + 1], close, vocab)
+        else:
+            went_on = close
+        took = context[-1] == tool[at]
+        return mx.where(took, went_on, self._close_at(1, unforced, vocab))
+
+    def _step(self, unforced: mx.array, want, close: mx.array, vocab: int):
+        """The opener's next token where it is the model's first choice: a
+        token the model only ranks lower is not written for it."""
+        first = mx.argmax(unforced, axis=-1, keepdims=True) == want
+        token = mx.where(mx.arange(vocab) == want, 0.0, -mx.inf)
+        return mx.where(first, token.astype(unforced.dtype), close)
+
+    def _step_ok(self, at: int) -> bool:
+        tool = self.limits.tool_start
+        return 0 < at < len(tool) and tool[at] not in self._shared
+
+    def _tool_row(self, vocab: int) -> mx.array:
+        """Per token id: the opener's tokens matched after it, on the device."""
+        key = (self._tool.matched, vocab)
+        row = self._tool_rows.get(key)
+        if row is None:
+            tool, values = self.limits.tool_start, [0] * vocab
+            for token in set(tool):
+                if token < vocab:
+                    values[token] = _advance(tool, key[0], token)
+            row = self._tool_rows[key] = mx.array(values, dtype=mx.int32)
+        return row
 
     def _wait_for_character(self, context, unforced, logits, vocab: int):
         """The close begins only after a whole character: while the last
@@ -433,7 +505,7 @@ class ThinkingBudget:
 
     def observe(self, token: int, finish_reason: str | None) -> None:
         """One generated token, in order; called after the generator returned it."""
-        self._follow_character(token)
+        self._follow_pre_phase(token)
         self.last_forced = self._is_forced(token)
         # This token's flag: the block state on entry, or a block suppressed
         # in this very call. _disarm clears the state later in the call, so
@@ -657,23 +729,39 @@ class ThinkingBudget:
             return False
         return not self._natural
 
-    def _follow_character(self, token: int) -> None:
-        """What the calls before the close decided: a token that came while
-        a character was open is the model's (one more free token), and the
-        call after it waits again or begins the close."""
-        table = self.limits.utf8
-        if table is None:
-            return
-        before, self._missing = self._missing, table.need(self._missing, token)
-        if self._waits_now and before:
+    def _follow_pre_phase(self, token: int) -> None:
+        """Before the close: the token is the model's where its call let the
+        model go on (one more free token). Then what the call in flight
+        decided on it, as the device did, and how the next call decides."""
+        mine, self._mine = self._mine, None
+        ran, self._mode = self._mode, None
+        if mine == _ANY or mine == token:
             self._free += 1
-        self._waits_now, self._waits_next = self._waits_next, False
-        if self._waits_now:
-            if self._missing:
-                self._waits_next = True
-            else:
-                # The call in flight began the close: the next one goes on.
-                self._pos = 1
+        need = 0
+        table = self.limits.utf8
+        if table is not None:
+            need = self._missing = table.need(self._missing, token)
+        if ran is None:
+            return
+        tool = self.limits.tool_start
+        if ran == _DECIDE:
+            if need:
+                self._mine, self._mode = _ANY, _DECIDE
+                return
+            at = _advance(tool, self._tool.matched, token) if tool else 0
+        elif token == tool[ran]:
+            at = ran + 1
+        else:
+            # The close began a call before: the one in flight forced its second.
+            self._pos = 2
+            return
+        if tool and at == len(tool):
+            return  # the call: observe leaves the block with this token
+        if self._step_ok(at):
+            self._mine, self._mode = tool[at], at
+        else:
+            # The call in flight began the close: the next one goes on.
+            self._pos = 1
 
     def _maybe_arm(self) -> None:
         limit = self.limits.max_tokens
@@ -697,19 +785,19 @@ class ThinkingBudget:
         done = self._end.matched if free else 0
         self._guard = end[done] if done < len(end) else -1
         self._cont = tuple(end[done + 1 :])
-        # The same for the tool opener, whose last token the free one may be.
+        # The call after the free token may let the model go on: with a
+        # character or a tool opener it began.
         tool = self.limits.tool_start
-        last = bool(free and tool) and self._tool.matched == len(tool) - 1
-        self._tool_guard = tool[-1] if last else -1
-        self._called = None
-        # The call after the free token checks the character it leaves.
-        self._waits_now = False
-        self._waits_next = bool(free) and self.limits.utf8 is not None
+        self._shared = {self._queue[0], *self._cont[:1]}
+        self._step_mask = mx.array([self._step_ok(i) for i in range(len(tool) + 1)])
+        waits = bool(tool) or self.limits.utf8 is not None
+        self._mode = _DECIDE if free and waits else None
+        self._mine = None
 
     def _disarm(self) -> None:
         self._queue = ()
         self._pos = 0
-        self._waits_now = self._waits_next = False
+        self._mode = self._mine = None
         self._armed_at = None
         self._closed = None
         self._closing = 0

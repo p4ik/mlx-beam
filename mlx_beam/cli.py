@@ -170,11 +170,13 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         type=_count,
         help="reasoning tokens (what usage.reasoning_tokens counts) when the "
         "client sends no max_reasoning_tokens; the think block is closed by "
-        "force at the budget, once a character the model began is whole (up "
-        "to 3 tokens over it) (default: unbounded); 0 switches reasoning off "
-        "for requests that do not ask for it - a request that switches "
-        "thinking on (enable_thinking, an effort word, thinking.type enabled) "
-        "is bound by its room alone; a model that opens its reasoning as a "
+        "force at the budget, once a character or a tool call opener the "
+        "model began is whole (up to 3 tokens over it for a character, the "
+        "opener's length less 2 for an opener) (default: unbounded); 0 "
+        "switches reasoning off for requests that do not ask for it - a "
+        "request that switches thinking on (enable_thinking, an effort word, "
+        "thinking.type enabled) is bound by its room alone; a model that "
+        "opens its reasoning as a "
         "message of its own, with neither a switch in its template nor an "
         "answer the prompt can open (Muse), refuses a budget below its "
         "smallest block (a default below it other than 0 already at start)",

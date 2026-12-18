@@ -491,11 +491,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   could land inside the call (since 0.1.0a1; the count in
   `usage.reasoning_tokens` since 0.1.0a12). The opener now ends the block
   for the budget as it does for the text: nothing is forced inside a call,
-  the free token may open one, the count stops at the opener (its last
-  token and the call are not counted), and an end marker outside a block
-  (after such a call, or without an opener) is cut like a stray marker -
-  shown only when the reasoning is not routed apart and the block's opener
-  was shown; the raw completions endpoint keeps it. A tool opener written
+  a tool opener the model began when the budget ran out is written to its
+  end while each next token is the model's first choice (up to the
+  opener's length less 2 tokens over the budget), the count stops at the
+  opener (its last token and the call are not counted), and an end marker
+  outside a block (after such a call, or without an opener) is cut like a
+  stray marker - shown only when the reasoning is not routed apart and the
+  block's opener was shown; the raw completions endpoint keeps it. A tool
+  opener written
   in place of a channel's label (Gemma 4) is a call too; before, the call
   was not read, and without a budget the rest of the response was lost
   from the answer. With the reasoning not routed apart, the opener of a

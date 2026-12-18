@@ -17,6 +17,7 @@ from mlx_beam.engine.thinking import (
     entry_cost,
     min_block,
     outside_budget,
+    wait_reserve,
 )
 from mlx_beam.engine.utf8 import UTF8Table
 from tests.stub_tokenizer import (
@@ -516,22 +517,77 @@ def test_the_opener_as_the_last_prompt_token_does_not_stand_the_close_down():
     assert tracker.thinking_truncated and steps.forced[:3] == [True] * 3
 
 
-def test_a_partial_tool_opener_is_cut_by_the_close():
-    """A tool opener of two tokens. The free token is its first: the close
-    follows, the fragment stays the block's text. The free token is its
-    last: the opener is complete, the block ends there."""
-    O1, O2 = 56, 57
+def test_the_close_waits_for_a_tool_opener_the_model_began():
+    """The free token begins a tool opener of several tokens: the model
+    writes it to its end, the call ends the block, nothing is forced. The
+    tokens before its last count, at most its length less two over."""
+    O1, O2, O3 = 56, 57, 54
     limits = replace(LIMITS, max_tokens=3, tool_start=(O1, O2))
-    tracker = ThinkingBudget(limits)
-    out = Steps(tracker, [START, O1, O2, 20, 21, 22]).run(6)
-    assert out[:5] == [START, O1, NL, END, NL2]
-    # The opener, the fragment and the close's counted line break.
-    assert tracker.reasoning_tokens == 3 and tracker.thinking_truncated
     wishes = [START, O1, O2, 20, 21, TOOL_END, 12]
-    tracker = ThinkingBudget(replace(limits, max_tokens=4))
+    tracker = ThinkingBudget(limits)
     steps = Steps(tracker, wishes)
     assert steps.run(7) == wishes
     assert tracker.reasoning_tokens == 2 and not any(steps.forced)
+    assert not tracker.thinking_truncated and not tracker.in_reasoning
+    # Three tokens: the second is one more counted token, as the close's
+    # line break would have been.
+    limits = replace(limits, tool_start=(O1, O2, O3))
+    wishes = [START, O1, O2, O3, 20, TOOL_END, 12]
+    tracker = ThinkingBudget(limits)
+    steps = Steps(tracker, wishes)
+    assert steps.run(7) == wishes
+    assert tracker.reasoning_tokens == 3 and not any(steps.forced)
+    # Begun before the close was armed: the free token is its second.
+    wishes = [START, 10, 11, O1, O2, O3, 20, 12]
+    tracker = ThinkingBudget(replace(limits, max_tokens=5))
+    steps = Steps(tracker, wishes)
+    assert steps.run(8) == wishes
+    assert tracker.reasoning_tokens == 5 and not any(steps.forced)
+
+
+def test_the_close_follows_when_the_model_leaves_a_tool_opener():
+    """The model does not go on with the opener it began: the close comes
+    at once, and what it wrote of the opener is the block's text."""
+    O1, O2, O3 = 56, 57, 54
+    limits = replace(LIMITS, max_tokens=3, tool_start=(O1, O2, O3))
+    tracker = ThinkingBudget(limits)
+    steps = Steps(tracker, [START, O1, O2, 20, 21, 22, 23])
+    assert steps.run(7)[:6] == [START, O1, O2, NL, END, NL2]
+    assert steps.forced[:6] == [False] * 3 + [True] * 3
+    # One over: the opener's second token and the close's line break.
+    assert tracker.reasoning_tokens == 4 and tracker.thinking_truncated
+
+
+def test_the_close_follows_an_opener_only_where_the_model_ranks_it_first():
+    """The opener's next token is the model's second choice, after text:
+    beam does not write it for the model, the close comes."""
+    O1, O2 = 56, 57
+    tracker = ThinkingBudget(replace(LIMITS, max_tokens=3, tool_start=(O1, O2)))
+    context, out = [0], []
+    for wanted in [START, O1, 20, 21, 22, 23]:
+        logits = mx.where(mx.arange(64) == wanted, 5.0, 0.0)
+        logits = mx.where(mx.arange(64) == O2, 4.0, logits)
+        token = int(mx.argmax(tracker(mx.array(context), logits)).item())
+        out.append(token)
+        context.append(token)
+        if len(out) >= 2:
+            tracker.observe(out[-2], None)
+    assert out[:5] == [START, O1, NL, END, NL2]
+
+
+def test_an_opener_token_that_also_begins_the_close_is_the_close():
+    """The opener's next token is the close's first (a close that begins
+    with the end marker): the token is forced as the close, not taken as
+    the model's step into the opener, and the close's tail follows."""
+    O1 = 56
+    limits = ReasoningLimits(
+        (START,), (END,), (END, NL2), tool_start=(O1, END), max_tokens=2
+    )
+    tracker = ThinkingBudget(limits)
+    steps = Steps(tracker, [START, O1, 20, 21, 22])
+    assert steps.run(5)[:4] == [START, O1, END, NL2]
+    assert steps.forced[:4] == [False, False, True, True]
+    assert tracker.thinking_truncated
 
 
 def test_a_tool_opener_begun_in_one_block_is_not_finished_in_the_next():
@@ -670,9 +726,13 @@ def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
     assert outside_budget(replace(MUSE, seeded=True)) == close_tail(MUSE)
     for limits in (LIMITS, CHANNEL):
         assert outside_budget(limits) == close_tail(limits)
-    # A close may wait for the bytes a character still needs.
+    # A close may wait for the bytes a character still needs, or for a tool
+    # opener up to its last token, whichever is longer.
     utf8 = UTF8Table([b"a", b"\xe2", b"\x82", b"\xac"])
     assert outside_budget(replace(LIMITS, utf8=utf8)) == close_tail(LIMITS) + 2
+    four = replace(LIMITS, tool_start=(20, 21, 22, 23))
+    assert outside_budget(four) == close_tail(LIMITS) + 2
+    assert outside_budget(replace(four, tool_start=(20, 21))) == close_tail(LIMITS)
     with Engine(tiny_hybrid()) as engine:
 
         def cap(limits):
@@ -1657,6 +1717,10 @@ FAMILIES = {
     ),
     "tool-of-one": (replace(LIMITS, tool_start=(32,)), [START, END, 32, 10, 11]),
     "tool-of-two": (replace(LIMITS, tool_start=(32, 33)), [START, END, 32, 33, 10]),
+    "tool-of-three": (
+        replace(LIMITS, tool_start=(32, 33, 34)),
+        [START, END, 32, 33, 34, 10],
+    ),
     "channel": (CHANNEL, [CHANNEL_OPEN, CHANNEL_CLOSE, LABEL, NEWLINE, 10, 11]),
     "muse": (MUSE, [FS, ASST, TO, EQ, SELF, MSG, EOM, 10]),
     "xtml": (
@@ -1674,23 +1738,48 @@ def _drive(limits, wishes, n):
     return out, steps.forced, steps.suppressed, flags
 
 
+def _cuts_an_opener(limits, wishes, out, forced):
+    """A forced close began where the model would have gone on with a tool
+    opener it began in the block."""
+    from mlx_beam.engine.thinking import _Matcher
+
+    tool = limits.tool_start
+    for i in range(1, len(out)):
+        if not tool or not forced[i] or forced[i - 1]:
+            continue
+        begun = max((j for j in range(i) if out[j] in limits.start), default=-1)
+        matcher = _Matcher(tool)
+        for token in out[begun + 1 : i]:
+            matcher.feed(token)
+        if matcher.matched and wishes[i] == tool[matcher.matched]:
+            return True
+    return False
+
+
 @pytest.mark.parametrize("family", list(FAMILIES))
 def test_the_wait_for_a_character_changes_nothing_else(family):
     """Random scripts at budgets 0 to 12. Without a cut character the table
     changes no token and no flag; with one, no forced close begins while a
-    character is open, and the reasoning goes at most the reserve over."""
+    character is open. No forced close begins where the model would go on
+    with a tool opener, and the reasoning goes at most the reserve over."""
     import random
 
     limits, alphabet = FAMILIES[family]
     rng = random.Random(family)
-    for run in range(40):
+    tool = limits.tool_start
+    for run in range(80):
         budget = rng.randrange(13)
         cut = run % 2 == 1
-        pool = alphabet + (list(BYTES) if cut else [])
-        wishes = [rng.choice(pool) for _ in range(24)]
+        # Pieces: one token each, and the tool opener's beginnings whole.
+        pool = [[t] for t in alphabet + (list(BYTES) if cut else [])]
+        pool += [list(tool[:k]) for k in range(2, len(tool) + 1)]
+        wishes = []
+        while len(wishes) < 24:
+            wishes += rng.choice(pool)
         out, forced, suppressed, flags = _drive(
             replace(limits, max_tokens=budget, utf8=UTF8), wishes, 24
         )
+        assert not _cuts_an_opener(limits, wishes, out, forced), (wishes, out)
         if not cut:
             plain = _drive(replace(limits, max_tokens=budget), wishes, 24)
             assert (out, forced, suppressed, flags) == plain, (budget, wishes)
@@ -1707,7 +1796,8 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
                 close = tuple(limits.close)
                 assert tuple(run_) == close[len(close) - len(run_) :], out
                 run_ = []
-        assert flags[0] <= budget + UTF8.reserve, (budget, wishes, out)
+        reserve = wait_reserve(replace(limits, utf8=UTF8))
+        assert flags[0] <= budget + reserve, (budget, wishes, out)
 
 
 # Every fourth id a lead of three bytes, of two, one continuation byte.
