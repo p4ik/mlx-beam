@@ -1188,7 +1188,7 @@ class TextAssembler:
         head - a name that could yet become a reader's or Muse's `self` is
         none."""
         out, self._label_out = self._label_out, ""
-        if self._route and self._label_may_call and self._prev == "label":
+        if self._route and self._label_may_call:
             label = self._label.strip()
             if not any(name.startswith(label) for name in ("self", *_READERS)):
                 target = route_label(self._tokenizer, label, self._label_opener)

@@ -965,6 +965,19 @@ def test_a_message_to_the_user_on_the_analysis_channel_is_reasoning():
     assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
 
 
+def test_a_label_shown_as_it_comes_is_listed_as_it_comes():
+    """Routing off and no tools on offer: nothing waits for the label's end,
+    each token's log probability goes out with its text."""
+    tok = ScriptTokenizer(HARMONY, CHANNEL_FIRST)
+    asm = TextAssembler(
+        tok, prompt_tokens=tok.ids(FRAME), route_thinking=False, tools_enabled=False
+    )
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(CHANNEL_FIRST)]
+    for i, (event, piece) in enumerate(zip(evs, CHANNEL_FIRST, strict=True)):
+        assert asm.feed(event).content == piece
+        assert asm.pending_events == [(e, True) for e in evs[: i + 1]]
+
+
 @pytest.mark.parametrize("way", WAYS)
 def test_an_opener_the_detokenizer_trims_is_written_whole(way):
     """A space at the start of the stream is dropped: the recipient's opener
