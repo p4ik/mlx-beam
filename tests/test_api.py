@@ -1022,6 +1022,13 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         (
             [6, 1, 7, THINK_START],
             [10, 30],
+            ["k>", "</think>X", "X"],
+            "<think>w10 </thin",
+            True,
+        ),
+        (
+            [6, 1, 7, THINK_START],
+            [10, 30],
             ["0 </think>X", "k>X", "X"],
             "<think>w1",
             False,
@@ -1066,6 +1073,7 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         "before-the-marker-on-the-first-token",
         "ends-before-the-match",
         "ends-with-the-marker",
+        "the-first-to-end",
         "the-longest-that-ends-first",
         "inside-after-a-held-text",
         "inside-a-stray-end",
