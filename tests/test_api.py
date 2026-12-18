@@ -926,6 +926,37 @@ def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
     assert not [c for d in deltas for c in d.tool_calls]
 
 
+@pytest.mark.parametrize(
+    "tok, prompt",
+    [
+        (StubTokenizer, [THINK_START]),
+        (ChannelStubTokenizer, [CHANNEL_OPEN, LABEL]),
+    ],
+)
+@pytest.mark.parametrize(
+    "words", [["<tool", "_call>fX"], ["<tool", "x<tool_call>fX"]], ids=["empty", "text"]
+)
+def test_a_call_begun_before_a_stop_ends_no_block_the_prompt_opened(tok, prompt, words):
+    """Reasoning not routed apart: a call that begins in the token of a stop
+    string ends the block the prompt opened, as without the stop - no end
+    marker the model did not write, and no opener without the block's
+    text."""
+    tok = tok()
+    tok._words[30], tok._words[31] = words
+    prompt = [6, 1, 7] + prompt
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        tools=[{"type": "function"}],
+        route_thinking=False,
+        stop_words=["X"],
+    )
+    evs = tracked_events(limits_for(tok, prompt, tools=True), [30, 31], finish=None)
+    content = "".join(asm.feed(e).content for e in evs)
+    assert tok.think_end not in content
+    assert content.startswith(tok.think_start) == (words[1] != "_call>fX")
+
+
 OPENED = dict(prompt_tokens=[6, 1, 7, THINK_START], route_thinking=False)
 # As /v1/completions configures the assembler.
 RAW = dict(OPENED, tools_enabled=False, lead=False, raw=True)
@@ -984,7 +1015,17 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         ([6, 1, 7, THINK_START], [30], ["</think>X", "X"], "", False),
         ([6, 1, 7, THINK_START], [10, 31], ["k>abX", "X"], "<think>w10 </thin", True),
         ([6, 1, 7, THINK_START], [10, 30], ["k>X", "X"], "<think>w10 </thin", True),
-        ([6, 1, 7, THINK_START], [10, 30], ["0 </think>X", "X"], "<think>w10 ", False),
+        ([6, 1, 7, THINK_START], [10, 30], ["0 </think>X", "X"], "<think>w1", False),
+        ([6, 1, 7, THINK_START], [37], ["y</think>X", "X"], "", False),
+        ([6, 1, 7, THINK_START], [10, 38], ["</think>X", "XY"], "<think>w10 ", False),
+        ([6, 1, 7, THINK_START], [10, 30], ["k>", "X"], "<think>w10 </thin", True),
+        (
+            [6, 1, 7, THINK_START],
+            [10, 30],
+            ["0 </think>X", "k>X", "X"],
+            "<think>w1",
+            False,
+        ),
         ([6, 1, 7, THINK_START], [36, 31], ["k>abX", "X"], "<think><</thin", True),
         ([6, 1, 7], [36, 31], ["k>abX", "X"], "<", False),
         (
@@ -998,8 +1039,8 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
             [6, 1, 7, THINK_START],
             [32, 33, 20, TOOL_END, 37],
             ["y</think>X", "X"],
-            "<think><toolxy",
-            True,
+            "<think><toolx",
+            False,
         ),
         (
             [6, 1, 7],
@@ -1011,8 +1052,8 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         (
             [6, 1, 7],
             [TOOL_START, 34, 35],
-            ["d </tool_call>X", "X"],
-            "<tool_call>bad ",
+            [" </tool_call>X", "X"],
+            "<tool_call>bad",
             False,
         ),
     ],
@@ -1022,6 +1063,10 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         "inside-the-marker",
         "inside-the-marker-right-before-it",
         "before-the-marker",
+        "before-the-marker-on-the-first-token",
+        "ends-before-the-match",
+        "ends-with-the-marker",
+        "the-longest-that-ends-first",
         "inside-after-a-held-text",
         "inside-a-stray-end",
         "after-a-call",
@@ -1033,13 +1078,13 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
 def test_a_stop_string_that_holds_an_end_marker_cuts_it(
     prompt, ids, stops, content, shown
 ):
-    """Reasoning not routed apart: a stop string that begins in an end
-    marker ends the text before it - the part of the marker before the
-    stop string is text, the rest belongs to it. A call cut there is not
-    closed."""
+    """Reasoning not routed apart: the stop string that ends first at an
+    end marker's end or behind it, the longest there, ends the text where
+    it begins - in the marker, the part before it is text, before the
+    marker the text is cut. A call cut there is not closed."""
     tok = PickyTokenizer()
     words = ["</think>X", "</think>abX", "<tool", "x<tool_call>", "bad "]
-    words += ["</tool_call>X", "<", "y</think>X"]
+    words += ["</tool_call>X", "<", "y</think>X", "</think>XY"]
     for t, word in enumerate(words, start=30):
         tok._words[t] = word
     asm = TextAssembler(

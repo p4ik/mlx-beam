@@ -745,12 +745,14 @@ class MarkedScriptTokenizer(ScriptTokenizer):
 
 @pytest.mark.parametrize("route", [False, True], ids=["inline", "routed"])
 @pytest.mark.parametrize(
-    "stop", [["<|end|>X", "X"], ["d|>X", "X"], ["X"]], ids=["whole", "inside", "after"]
+    "stop",
+    [["n <|end|>X", "X"], ["<|end|>X", "X"], ["d|>X", "X"], ["X"]],
+    ids=["before", "whole", "inside", "after"],
 )
 def test_a_stop_string_in_an_end_marker_cuts_it_as_with_a_stand_in(stop, route):
-    """A stop string that begins in the block's end marker: the text before
-    it is the same whether the marker came as text in the token of the stop
-    or as a control token with a stand-in."""
+    """A stop string that begins in the block's end marker or before it: the
+    text before it is the same whether the marker came as text in the token
+    of the stop or as a control token with a stand-in."""
     head = ["<|start|>", "assistant", "<|channel|>", "analysis", "<|message|>"]
     out = []
     for cls, model in (
