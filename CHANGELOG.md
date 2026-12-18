@@ -18,13 +18,21 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   A second process on the same configuration is refused at start. The
   directory holds only what the cache writes: anything else in it but
   Finder's `.DS_Store` file stops the start, and so does a mode or an ACL
-  entry that lets others in; a new
-  directory is made with mode 0700 and without the ACL entries it would
-  inherit. Its caches are capped by `--prompt-cache-disk-bytes`
-  (default 100 GB): at the start and at each save, whole caches of other
-  configurations go while they exceed the cap, the least recently saved
-  first, never one another process holds. A model with a cache class the
-  store does not carry is refused at start, with the classes named.
+  entry that lets others than its owner in (on Linux an entry of its
+  default ACL, which what the cache writes would inherit). A new directory,
+  made at the start or by a save when it went in operation, gets mode 0700
+  and none of the ACL entries it would inherit; it is made under a name of
+  its own and takes its name only when it is still private and empty, so
+  one that others opened or wrote into is never used; it never takes the
+  place of one another process made meanwhile. On a file system without
+  ACLs and without a rename that keeps the target (such as FAT and exFAT on
+  macOS) it is made under its name with mode 0700; with ACLs and without
+  such a rename, the start asks to make it by hand. Its caches are capped
+  by `--prompt-cache-disk-bytes` (default 100 GB): at the start and at each
+  save, whole caches of other configurations go while they exceed the cap,
+  the least recently saved first, never one another process holds. A model
+  with a cache class the store does not carry is refused at start, with the
+  classes named.
   `/health.prompt_cache.persistent` reports what was loaded, saved,
   skipped and evicted. The key of a token rotated at other positions
   (after an image) is now a fixed hash, the same in every process.
