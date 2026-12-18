@@ -541,6 +541,29 @@ def test_a_prompt_in_a_reasoning_head_at_budget_zero_is_closed_at_once():
     assert not any(steps.suppressed)
 
 
+@pytest.mark.parametrize("stop", ["start", "|>assist"])
+@pytest.mark.parametrize("family", ["harmony", "muse"])
+def test_a_stop_string_in_the_close_of_a_suppressed_block_shows_none_of_it(
+    family, stop
+):
+    """The stop string ends the output in the frame the close writes: what of
+    it comes before the stop string is the budget's, not the answer's."""
+    if family == "harmony":
+        prompt, wrapped = ["<|channel|>", "analysis"], HARMONY
+        pieces = ["<|message|>", *HARMONY_CLOSE]
+    else:
+        prompt, wrapped = ["<|start|>", "assistant"], MUSE
+        pieces = [" to=", "self", "<|message|>", "<|eom|>", "<|start|>", "assistant"]
+    tok = ScriptTokenizer(wrapped, [*prompt, *pieces, "<|message|>"])
+    limits = replace(limits_for(tok, tok.ids(prompt)), max_tokens=0)
+    evs = tracked_events(limits, tok.ids(pieces), finish=None)
+    assert evs[pieces.index("assistant")].suppressed
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(prompt), stop_words=[stop])
+    deltas = [asm.feed(e) for e in evs]
+    assert asm.stopped and not any(d.content or d.reasoning for d in deltas)
+    assert not any(shown for _, shown in asm.pending_events)
+
+
 def test_a_prompt_in_a_reasoning_head_counts_as_before():
     tok = ScriptTokenizer(HARMONY, REASONING_HEAD)
     prompt = tok.ids(["<|channel|>", "analysis"])

@@ -1361,6 +1361,57 @@ def test_text_held_before_a_suppressed_opener_without_a_label_stays():
     assert listed == [30, 11]
 
 
+@pytest.mark.parametrize("finish", [None, "stop"], ids=["text", "engine"])
+@pytest.mark.parametrize("inside", [False, True], ids=["whole", "inside"])
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+@pytest.mark.parametrize(
+    "held, stops", [("<", []), ("w12 ", ["w12 Q"])], ids=["marker", "stop-string"]
+)
+def test_a_stop_string_at_a_suppressed_opener_ends_the_output_as_without_a_budget(
+    family, held, stops, inside, finish
+):
+    """The output ends at the opener, so there is no block to hide: the text
+    held before it is written, and the start of an opener the stop string
+    cuts is text, as for a stream that ends there."""
+    if family == "channel":
+        tok = ChannelStubTokenizer()
+        limits, opener = replace(CHANNEL, max_tokens=0), [CHANNEL_OPEN]
+    else:
+        tok, opener = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP]
+        limits = limits_for(tok, [6, 1, 7], 0)
+    tok._words[30] = held
+    written = tok.decode(opener)
+    # The part of the opener's last token, so the stop string ends there too.
+    stop = {"channel": "channel", "xtml": "sep"}[family] if inside else written
+    outputs = []
+    for budget in (limits, None):
+        evs = tracked_events(budget, [30, *opener], finish=finish, eos=None)
+        assert evs[-1].suppressed == (budget is not None)
+        asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[*stops, stop])
+        text = texts(asm, evs)
+        assert asm.stopped
+        outputs.append((text, [(e.token, s) for e, s in asm.pending_events]))
+    assert outputs[0] == outputs[1]
+    assert outputs[0][0] == ("", held + written[: written.index(stop)])
+
+
+@pytest.mark.parametrize("family", ["channel", "xtml"])
+def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
+    """The text between the opener and the stop string is the block's."""
+    if family == "channel":
+        tok, block = ChannelStubTokenizer(), [CHANNEL_OPEN, 30]
+        limits = replace(CHANNEL, max_tokens=0)
+    else:
+        tok, block = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP, 30]
+        limits = limits_for(tok, [6, 1, 7], 0)
+    tok._words[30] = "aSTOP"
+    evs = tracked_events(limits, [12, *block], finish=None)
+    assert evs[-1].suppressed
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
+    assert texts(asm, evs) == ("", "w12 ") and asm.stopped
+    assert asm.pending_events == [(e, e is evs[0]) for e in evs]
+
+
 def test_a_suppressed_channel_is_no_reasoning_on_chat():
     tok = ChannelStubTokenizer()
     limits = replace(CHANNEL, max_tokens=0)
