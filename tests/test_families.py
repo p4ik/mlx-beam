@@ -289,6 +289,28 @@ class ScriptTokenizer:
         return self._rfind(tokens, self.think_end_tokens or (-1,))
 
 
+class EuroScriptTokenizer(ScriptTokenizer):
+    """A script whose pieces `<E2>`, `<82>` and `<AC>` are the bytes of a
+    euro sign, read by mlx-lm's BPE detokenizer."""
+
+    BYTES = {"<E2>": b"\xe2", "<82>": b"\x82", "<AC>": b"\xac"}
+
+    def __init__(self, wrapped, pieces):
+        super().__init__(wrapped, pieces)
+        self.raw = [self.BYTES.get(p, p.encode()) for p in self._pieces]
+
+    def decode(self, ids):
+        return b"".join(self.raw[i] for i in ids).decode(errors="replace")
+
+    def convert_ids_to_tokens(self, ids):
+        to_char = {v: k for k, v in tu._byte_decoder().items()}
+        return ["".join(to_char[b] for b in self.raw[i]) for i in ids]
+
+    @property
+    def detokenizer(self):
+        return tu.BPEStreamingDetokenizer(self)
+
+
 def run(
     tok,
     pieces,
@@ -1376,6 +1398,50 @@ def test_budget_forces_the_whole_close_sequence():
     assert tracker.reasoning_tokens == 4 and tracker.thinking_truncated
     assert steps.forced[:10] == [False] * 4 + [True] * 6
     assert not any(steps.forced[10:]) and not tracker.in_reasoning
+
+
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
+@pytest.mark.parametrize(
+    "stop", ["\u20ac", "\u20ac<", None], ids=["character", "into-the-close", "token"]
+)
+def test_harmony_stops_over_the_character_the_close_waited_for(stop, route):
+    """The budget runs out after the first byte of a euro sign and the close
+    waits for the character: a stop string on it, or on it and the close,
+    matches, and a stop token after the close keeps it whole."""
+    pieces = [
+        "<|channel|>", "analysis", "<|message|>", "w20 ", "w21 ", "<E2>", "<82>",
+        "<AC>", "w22 ", "<|end|>", "<|start|>", "assistant", "<|channel|>", "final",
+        "<|message|>", "Hi",
+    ]  # fmt: skip
+    tok = EuroScriptTokenizer(HARMONY, pieces)
+    prompt = tok.ids(["<|start|>", "assistant"])
+    limits = replace(limits_for(tok, prompt), max_tokens=6)
+    tracker, steps = steps_over(tok, limits, pieces, prompt[-1:])
+    # The two bytes after the first went over the budget.
+    assert tracker.reasoning_tokens == 8
+    end = 8 + len(limits.close)
+    assert steps.out[8:end] == list(limits.close), steps.out
+    asm = TextAssembler(
+        tok,
+        prompt_tokens=prompt,
+        stop_words=[stop] if stop else None,
+        route_thinking=route,
+    )
+    reasoning = content = ""
+    for event in tracked_events(limits, steps.out[:end], eos=tok.eos):
+        delta = asm.feed(event)
+        reasoning, content = reasoning + delta.reasoning, content + delta.content
+        if delta.finish_reason:
+            break
+    assert delta.finish_reason == "stop" and asm.stopped == (stop is not None)
+    shown = "w20 w21 " + ("" if stop else "\u20ac")
+    if route:
+        assert (reasoning, content) == (shown, "")
+    elif stop:
+        assert content == "<|channel|>analysis<|message|>" + shown
+    else:
+        assert content.startswith("<|channel|>analysis<|message|>" + shown), content
+        assert "\ufffd" not in content
 
 
 def test_effort_is_passed_through_by_templates_that_do_not_check():
