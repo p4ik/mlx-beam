@@ -1160,6 +1160,7 @@ def test_a_worker_that_is_about_to_turn_ready_at_the_timeout_serves():
         except EngineDead as e:
             started = e
         assert started is engine, started
+        assert entered.is_set()
         assert engine.alive
         assert collect(engine.submit(GenerationRequest([3, 7, 11, 13], max_tokens=4)))
     finally:
