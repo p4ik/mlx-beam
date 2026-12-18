@@ -1946,11 +1946,8 @@ def test_server_template_args_are_overridden_by_the_request():
     assert chat.parse_chat_request({"messages": msgs}, "m").template_kwargs == {}
 
 
-def test_forced_close_keeps_a_replacement_char_without_byte_evidence():
-    # Only a detokenizer that shows its held bytes (BPE, SPM - see the
-    # ByteTokenizer test) can prove a U+FFFD was a cut character. The stub
-    # cannot, so its U+FFFD stays: a spare one is cosmetic, a deleted real
-    # character is not.
+def test_a_forced_close_keeps_a_replacement_char_of_the_vocabulary():
+    # The close cuts no character, so a U+FFFD in the block is text.
     tok = StubTokenizer()
     tok._words[40] = "�\n"
     req = chat.parse_chat_request(
@@ -2435,11 +2432,13 @@ class EuroTokenizer(ByteTokenizer):
         ]
 
 
+@pytest.mark.parametrize("tools", [False, True], ids=["no-tools", "tools"])
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
-def test_the_budget_lets_the_model_finish_a_character_before_the_close(kind):
+def test_the_budget_lets_the_model_finish_a_character_before_the_close(kind, tools):
     tok = EuroTokenizer(kind)
     req, prompt = _chat(tok)
-    limits = limits_for(tok, prompt, max_tokens=5)
+    limits = limits_for(tok, prompt, max_tokens=5, tools=tools)
+    assert bool(limits.tool_start) is tools
     wishes = [THINK_START, 20, 21, 40, 43, 44, 22, 23, 24, 25, 26]
     tracker = ThinkingBudget(limits)
     ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(10)

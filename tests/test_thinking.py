@@ -1,6 +1,6 @@
 """The reasoning budget: admission arithmetic, the forced close, the flags."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 import pytest
@@ -733,6 +733,8 @@ def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
     four = replace(LIMITS, tool_start=(20, 21, 22, 23))
     assert outside_budget(four) == close_tail(LIMITS) + 2
     assert outside_budget(replace(four, tool_start=(20, 21))) == close_tail(LIMITS)
+    # One close waits for one of the two, never for both.
+    assert outside_budget(replace(four, utf8=utf8)) == close_tail(LIMITS) + 2
     with Engine(tiny_hybrid()) as engine:
 
         def cap(limits):
@@ -1730,6 +1732,25 @@ FAMILIES = {
 }
 
 
+@pytest.mark.parametrize("size", [1, 2, 3])
+@pytest.mark.parametrize("missing", [1, 2, 3])
+def test_the_wait_takes_no_more_bytes_than_the_character_needs(missing, size):
+    """The model wants tokens of `size` continuation bytes: one that fits the
+    character is written, for a longer one the token of one byte comes."""
+    words = [f"w{t} ".encode() for t in range(64)]
+    words[24:27] = [b"\xc3", b"\xe2", b"\xf0"]
+    words[27:30] = [b"\x82", b"\x82" * 2, b"\x82" * 3]
+    limits = replace(LIMITS, max_tokens=4, utf8=UTF8Table(words))
+    wishes = [START, 10, 23 + missing] + [26 + size] * 3 + [10, 11, 12]
+    out = Steps(ThinkingBudget(limits), wishes).run(9)
+    tail, left = [], missing
+    while left:
+        tail.append(size if size <= left else 1)
+        left -= tail[-1]
+    assert out[:3] == wishes[:3]
+    assert out[3 : 4 + len(tail)] == [26 + n for n in tail] + [NL], out
+
+
 def _drive(limits, wishes, n):
     tracker = ThinkingBudget(limits)
     steps = Steps(tracker, wishes)
@@ -1786,8 +1807,10 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
             continue
         missing, run_ = 0, []
         for i, token in enumerate(out):
-            began = forced[i] and (i == 0 or not forced[i - 1])
-            assert not (began and missing), (budget, wishes, out)
+            # Read from the tokens: the close where the model wrote another.
+            closed = token == limits.close[0] != wishes[i]
+            assert not (closed and missing), (budget, wishes, out)
+            assert forced[i] or not closed, (budget, wishes, out)
             missing = UTF8.need(missing, token)
             if forced[i]:
                 run_.append(token)
@@ -1798,50 +1821,6 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
                 run_ = []
         reserve = wait_reserve(replace(limits, utf8=UTF8))
         assert flags[0] <= budget + reserve, (budget, wishes, out)
-
-
-# Every fourth id a lead of three bytes, of two, one continuation byte.
-LEADS = UTF8Table(
-    [[b"\xe2", b"\x82", b"\xc3", f"w{t} ".encode()][t % 4] for t in range(64)]
-)
-
-
-def _reasoning(model, budget, prompts):
-    """Runs the prompts in one engine at once; the events of each."""
-    limits = ReasoningLimits(
-        (60,), (61,), (62, 61, 63), seeded=True, max_tokens=budget, utf8=LEADS
-    )
-    with Engine(model) as engine:
-        streams = [
-            engine.submit(GenerationRequest(p, max_tokens=14, reasoning=limits))
-            for p in prompts
-        ]
-        return [list(s) for s in streams]
-
-
-def test_the_engine_waits_for_a_character_in_one_row_and_in_two():
-    """The rows of a batch keep the wait as one row does. The tiny model has
-    near ties, so the runs are judged each, not compared with each other."""
-    model = tiny_hybrid()
-    prompts = [[3, 7, 11, p] for p in range(20, 32)]
-    waited = {1: 0, 2: 0}
-    for limit in (1, 2, 3):
-        runs = [(1, _reasoning(model, limit, [p])) for p in prompts]
-        runs += [
-            (2, _reasoning(model, limit, prompts[i : i + 2])) for i in range(0, 12, 2)
-        ]
-        for rows, streams in runs:
-            for events in streams:
-                missing = 0
-                for i, e in enumerate(events):
-                    began = e.forced and (i == 0 or not events[i - 1].forced)
-                    assert not (began and missing), [x.token for x in events]
-                    waited[rows] += began and i > limit
-                    missing = LEADS.need(missing, e.token)
-                counted = sum(e.reasoning_counted for e in events)
-                assert counted <= limit + LEADS.reserve
-    # The model began a character at the budget in runs of both kinds.
-    assert all(waited.values()), waited
 
 
 def _rows(model, prompts, limits):
@@ -1857,48 +1836,101 @@ def _rows(model, prompts, limits):
         return [list(s) for s in streams]
 
 
-def test_the_engine_waits_for_a_tool_opener_in_one_row_and_in_two():
-    """The free token begins a tool opener of three tokens taken from what
-    the model writes: the model writes it to its end, nothing is forced. An
-    opener whose second token the model does not write: the close comes at
-    once. The other row of a pair has no budget."""
+@dataclass(frozen=True)
+class BudgetEnd:
+    """One row of a group at a budget, and what the model writes there."""
+
+    model: object
+    group: list[list[int]]
+    row: int
+    limits: ReasoningLimits
+    # The tokens of the run without a budget, and where the budget's free one is.
+    wish: tuple[int, ...]
+    free: int
+
+    def run(self, **changes):
+        """The row's events with `changes` to its limits; a second row of
+        the group has no budget."""
+        rows = [replace(self.limits, max_tokens=None)] * len(self.group)
+        rows[self.row] = replace(self.limits, **changes)
+        return _rows(self.model, self.group, rows)[self.row]
+
+
+@pytest.fixture(scope="module")
+def budget_ends():
+    """Where budgets of 3 to 5 tokens end in what the tiny model writes, for
+    one row and for each row of two: three tokens on from there that differ
+    from each other and from the markers."""
     model = tiny_hybrid()
-    free = ReasoningLimits((60,), (61,), (62, 61, 63), seeded=True)
+    unbounded = ReasoningLimits((60,), (61,), (62, 61, 63), seeded=True)
     prompts = [[3, 7, 11, p] for p in range(20, 32)]
     groups = [([p], 0) for p in prompts]
     groups += [(prompts[i : i + 2], k) for i in range(0, 12, 2) for k in (0, 1)]
-    went_on = {1: 0, 2: 0}
+    ends = []
     for group, k in groups:
-        rows = [free] * len(group)
-        wish = _rows(model, group, rows)[k]
+        rows = [unbounded] * len(group)
+        events = _rows(model, group, rows)[k]
         # A budget moves a row's logits in a pair by up to 0.0021 (18.12.2026,
         # M5 Ultra): judge only where the model's choice leads by 0.05.
-        lead = [a[1] - b[1] for a, b in (e.top_logprobs for e in wish)]
-        wish = [e.token for e in wish]
+        lead = [a[1] - b[1] for a, b in (e.top_logprobs for e in events)]
+        wish = tuple(e.token for e in events)
         for limit in (3, 4, 5):
-            rows[k] = replace(free, max_tokens=limit)
-            events = _rows(model, group, rows)[k]
-            f = next((i for i, e in enumerate(events) if e.forced), None)
-            if f is None or f + 2 >= len(wish) or min(lead[: f + 2]) < 0.05:
+            rows[k] = limits = replace(unbounded, max_tokens=limit)
+            forced = [e.forced for e in _rows(model, group, rows)[k]]
+            if True not in forced:
                 continue
-            j = f - 1
-            opener = tuple(wish[j : j + 3])
-            if len(set(opener)) < 3 or set(opener) & {60, 61, 62, 63}:
+            free = forced.index(True) - 1
+            unit = set(wish[free : free + 3])
+            if min(lead[: free + 3]) < 0.05 or len(unit) < 3:
                 continue
-            left = (opener[0], (opener[1] + 1) % 60, opener[2])
-            for tool in (opener, left):
-                rows[k] = replace(free, max_tokens=limit, tool_start=tool)
-                events = _rows(model, group, rows)[k]
-                out = [e.token for e in events]
-                forced = [e.forced for e in events]
-                if tool == opener:
-                    assert out[: j + 3] == wish[: j + 3], (group, limit, out)
-                    assert not any(forced[: j + 3])
-                    went_on[len(group)] += 1
-                else:
-                    assert out[: j + 2] == wish[: j + 1] + [62], (group, limit, out)
-                    assert forced[j + 1] and not any(forced[: j + 1])
-                counted = sum(e.reasoning_counted for e in events)
-                assert counted <= limit + wait_reserve(rows[k])
-    # The model began an opener at the budget in runs of both kinds.
-    assert all(went_on.values()), went_on
+            if not unit & {60, 61, 62, 63}:
+                ends.append(BudgetEnd(model, group, k, limits, wish, free))
+    # One row and two, or the tests on these say nothing about a batch.
+    assert {len(e.group) for e in ends} == {1, 2}
+    return ends
+
+
+def test_the_engine_waits_for_a_character_in_one_row_and_in_two(budget_ends):
+    """The free token is the first of a character's three bytes: the two
+    bytes after it come before the close, the model's own choice or the one
+    token the vocabulary has for them. Nothing of the character is forced."""
+    for at in budget_ends:
+        j = at.free
+        lead, *rest = at.wish[j : j + 3]
+        other = next(t for t in range(60) if t not in at.wish)
+        for tail in (rest, [other, other]):
+            words = [f"w{t} ".encode() for t in range(64)]
+            words[lead] = b"\xe2"
+            for t in tail:
+                words[t] = b"\x82"
+            events = at.run(utf8=UTF8Table(words))
+            out = [e.token for e in events]
+            want = [*at.wish[: j + 1], *tail, 62]
+            assert out[: j + 4] == want, (at, tail, out)
+            assert [e.forced for e in events[: j + 4]] == [False] * (j + 3) + [True]
+            counted = sum(e.reasoning_counted for e in events)
+            assert counted == at.limits.max_tokens + 2, (at, tail, out)
+
+
+def test_the_engine_waits_for_a_tool_opener_in_one_row_and_in_two(budget_ends):
+    """The free token begins a tool opener of three tokens taken from what
+    the model writes: the model writes it to its end, nothing is forced. An
+    opener whose second token the model does not write: the close comes at
+    once."""
+    for at in budget_ends:
+        j = at.free
+        opener = at.wish[j : j + 3]
+        left = (opener[0], (opener[1] + 1) % 60, opener[2])
+        for tool in (opener, left):
+            events = at.run(tool_start=tool)
+            out = tuple(e.token for e in events)
+            forced = [e.forced for e in events]
+            if tool == opener:
+                assert out[: j + 3] == at.wish[: j + 3], (at, out)
+                assert not any(forced[: j + 3])
+            else:
+                assert out[: j + 2] == (*at.wish[: j + 1], 62), (at, out)
+                assert forced[j + 1] and not any(forced[: j + 1])
+            counted = sum(e.reasoning_counted for e in events)
+            limits = replace(at.limits, tool_start=tool)
+            assert counted <= limits.max_tokens + wait_reserve(limits)
