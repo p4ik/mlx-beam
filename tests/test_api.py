@@ -2444,6 +2444,22 @@ def test_the_budget_lets_the_model_finish_a_character_before_the_close(kind):
 
 
 @pytest.mark.parametrize("kind", ["bpe", "spm"])
+def test_an_invalid_byte_before_the_close_stays_as_the_model_wrote_it(kind):
+    """A lone continuation byte opens no character: the close does not wait,
+    and the U+FFFD it shows is the model's, not a cut character."""
+    tok = EuroTokenizer(kind)
+    req, prompt = _chat(tok)
+    limits = limits_for(tok, prompt, max_tokens=4)
+    wishes = [THINK_START, 20, 21, 43, 22, 23, 24, 25, 26]
+    ids = Steps(ThinkingBudget(limits), wishes, prompt=prompt[-1:]).run(8)
+    assert ids[:4] == wishes[:4] and ids[4] == limits.close[0], ids
+    out = chat.ChatResponder(tok, req, prompt).complete(
+        iter(tracked_events(limits, ids)), 0
+    )
+    assert out["choices"][0]["message"]["reasoning"] == "w20 w21 \ufffd", out
+
+
+@pytest.mark.parametrize("kind", ["bpe", "spm"])
 @pytest.mark.parametrize("held", ["fragment", "real"])
 def test_forced_close_drops_a_byte_fragment_but_keeps_a_real_replacement_char(
     kind, held
