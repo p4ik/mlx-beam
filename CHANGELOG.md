@@ -635,7 +635,24 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With `--reasoning-field none`, a think block that the prompt opened
   showed its opener in the content when the model began a tool call that
   it wrote as plain text over several tokens: the call was parsed, the
-  opener stayed. The opener now goes out with the block's first text.
+  opener stayed; a stop string that ended the answer before any text of
+  the block showed the opener alone, and one in the token of a call's
+  opener showed it with an end marker the model did not write. The opener
+  now goes out with the block's first text or its end marker.
+- With `--reasoning-field none` and on `/v1/completions`, a block's end
+  marker (`</think>`, Harmony's `<|end|>`, Muse's `<|eom|>`) that came in
+  one token with a stop string the text finds was missing from the text:
+  `<think>plan</think>` came out as `<think>plan`. The end marker now
+  stays, as when the stream ends behind it.
+- A stop string that began in or before a block's end marker let its own
+  text out when another stop string ended behind the marker in the same
+  token: with the stop strings `k>abX` and `X`, `</think>abX` left `ab` in
+  the answer. The text now ends where the stop string that completes
+  first begins.
+- A tool call whose end marker came in one token with a stop string the
+  text finds counted as cut off: it got no repair, and a call the parser
+  refused went back as text without its end marker. It now counts as
+  closed.
 - With `--reasoning-field none`, a gpt-oss (Harmony) or Muse label that
   named a tool and came in several tokens went to the content piece by
   piece, although the call was parsed: the content held the channel opener

@@ -743,9 +743,34 @@ class MarkedScriptTokenizer(ScriptTokenizer):
         return {self._ids[p]: p for p in self._pieces if p in HARMONY_SPECIALS}
 
 
+@pytest.mark.parametrize("route", [False, True], ids=["inline", "routed"])
+@pytest.mark.parametrize(
+    "stop",
+    [["n <|end|>X", "X"], ["<|end|>X", "X"], ["d|>X", "X"], ["X"]],
+    ids=["before", "whole", "inside", "after"],
+)
+def test_a_stop_string_in_an_end_marker_cuts_it_as_with_a_stand_in(stop, route):
+    """A stop string that begins in the block's end marker or before it: the
+    text before it is the same whether the marker came as text in the token
+    of the stop or as a control token with a stand-in."""
+    head = ["<|start|>", "assistant", "<|channel|>", "analysis", "<|message|>"]
+    out = []
+    for cls, model in (
+        (ScriptTokenizer, ["plan ", "<|end|>X"]),
+        (MarkedScriptTokenizer, ["plan ", "<|end|>", "X"]),
+    ):
+        tok = cls(HARMONY, [*head, *model, "<|end|>"])
+        content, reasoning, _, asm = run(
+            tok, model, prompt=tok.ids(head), route_thinking=route, stop_words=stop
+        )
+        out.append((content, reasoning, asm.stopped_word))
+    assert out[0] == out[1]
+
+
 @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
 @pytest.mark.parametrize("cls", [ScriptTokenizer, MarkedScriptTokenizer])
-@pytest.mark.parametrize("stop", [None, ["zzz"]])
+# "jsonq" holds the label's last part as the possible start of the stop.
+@pytest.mark.parametrize("stop", [None, ["zzz"], ["jsonq"]])
 @pytest.mark.parametrize("lead", [True, False], ids=["prompt-opened", "model-opened"])
 def test_a_label_in_parts_that_turns_out_a_call_is_not_shown_without_routing(
     lead, stop, cls, streaming
@@ -815,6 +840,27 @@ def test_a_muse_recipient_in_parts_is_hidden_only_when_it_names_a_tool(
         streaming=streaming,
     )
     assert content == " to=self<|message|>plan first<|eom|>Done." and not calls
+
+
+def test_a_label_in_parts_its_end_marker_closes_is_shown_as_written_without_routing():
+    """Routing off, a label in parts that its end marker closes, no message
+    behind it, goes out before the marker, as the model wrote it."""
+    head = ["<|start|>", "assistant"]
+    model = [
+        "<|channel|>", "ana", "lysis", "<|end|>", "<|start|>", "assistant",
+        "<|channel|>", "final", "<|message|>", "Done", "<|return|>",
+    ]  # fmt: skip
+    tok = ScriptTokenizer(HARMONY, [*head, *model])
+    prompt = tok.ids(head)
+    asm = TextAssembler(tok, prompt_tokens=prompt, tools=TOOLS, route_thinking=False)
+    evs = tracked_events(
+        limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos, finish=None
+    )
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == (
+        "<|channel|>analysis<|end|><|channel|>final<|message|>Done<|return|>"
+    )
+    assert not [c for d in deltas for c in d.tool_calls]
 
 
 @pytest.mark.parametrize("cut", ["length", "stop"])

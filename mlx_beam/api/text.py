@@ -732,6 +732,54 @@ class TextAssembler:
             # text before it is the previous state's, the rest the state
             # the stop word was matched in (a block that closed, then text).
             head, tail = (before, after) if markers[:-1] else (clean, "")
+            # A block that ended before the stop word shows its end marker,
+            # as when the stream ends there.
+            led_to = None
+            first = None
+            cut = None
+            if markers[:-1]:
+                kinds = [kind for _, kind, _ in self._pieces]
+                at = kinds.index("marker")
+                first, led_to = self._pieces[at][0], self._pieces[at + 1][2]
+                rest = "".join(text for text, _, _ in self._pieces[at + 1 :])
+                written = before + first + rest
+                marker_end = len(before) + len(first)
+                # The automaton starts over behind the marker: of the stop
+                # words that end at its end or behind it, the first to end
+                # (the longest there) ends the text, where it begins.
+                hits = [
+                    (found + len(w), -len(w), found, w)
+                    for w in self._stop_words
+                    if w
+                    and (found := written.find(w, max(0, marker_end - len(w)))) >= 0
+                ]
+                if hits and min(hits)[2] < marker_end:
+                    _, _, cut, self.stopped_word = min(hits)
+            # An end marker after a call closes the opener the content shows,
+            # as on the path without a stop.
+            stray_end = (
+                first == self._think_end
+                and self._prev == "normal"
+                and self._opener_shown
+                and self._stray_end
+            )
+            ends_block = (
+                led_to in ("normal", "frame")
+                and self._prev in ("reasoning", "label")
+                and not self._route
+            ) or stray_end
+            # A call whose end marker came before the stop word ended.
+            call_ended = self._prev == "tool" and led_to is not None
+            # A stop word that begins in the marker cuts it: what of it comes
+            # before the word is text where the marker would be, as for a
+            # marker with a stand-in. One that begins before it cuts the text.
+            if cut is not None:
+                if cut < len(before):
+                    head = before[:cut]
+                elif ends_block:
+                    head += first[: cut - len(before)]
+                tail = ""
+                stray_end = ends_block = call_ended = False
             # The tokens' own text in the content: not the prompt's opener
             # or a held label that goes out with it.
             spoken = ""
@@ -742,19 +790,30 @@ class TextAssembler:
                 # before the stop word; only the label is dropped.
                 delta.reasoning = self._after_label(head) or ""
             elif self._prev != "tool":
-                delta.content = self._flush_label() + self._take_lead() + head
+                # The prompt's opener goes out with text of the block or
+                # its end, not with a stop word alone.
+                lead = self._take_lead() if head else ""
+                delta.content = self._flush_label() + lead + head
                 spoken = head
             else:
-                # The call's last text before the stop word: it belongs to
-                # the cut-off block, which goes back as text unrepaired.
+                # The call's last text before the stop word: it goes back
+                # with the call, closed or cut off.
                 self._tool_text += head
-            if tail:
+            released = len(head) + len(tail)
+            if tail or ends_block or call_ended:
                 if self._prev == "tool":
                     self._pending_tools.append(
                         (self._tool_text, True, self._tool_opener)
                     )
                     self._tool_text = ""
-                elif self._prev in ("reasoning", "label") and not self._route:
+                elif stray_end:
+                    tail = self._think_end + tail
+                elif (
+                    self._prev in ("reasoning", "label")
+                    and not self._route
+                    and led_to != "tool"
+                ):
+                    # A call ends the block as without a stop: no end marker.
                     tail = self._take_lead() + self._think_end + tail
                 delta.content += tail
                 spoken += tail
@@ -762,8 +821,9 @@ class TextAssembler:
             if unit.parts is None:
                 # The tokens held for the stop word are booked with it; this
                 # one is shown if its own text came out before the word.
-                own = bool(spoken) and len(clean) > held_text
-                own = own and event.finish_reason != "stop"
+                own = bool(spoken) and released > held_text
+                # A block end it completed went to the content.
+                own = (own or ends_block) and event.finish_reason != "stop"
                 self._book(event, segment, bool(spoken), own=own)
             else:
                 self._settle(unit, bool(delta.content), bool(delta.content))
