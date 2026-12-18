@@ -526,6 +526,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   its recipient answer text, as the budget already reads it; before, the
   text after such a recipient was routed as reasoning or as a call that
   the budget did not count.
+- A stop string that ended the output at the opener of a channel the
+  reasoning budget closes at once (Gemma 4) dropped the text held back
+  before the opener (since 0.1.0a12). The output is now the same as
+  without a budget.
 - Muse Glimmer got the positions of an image that is not square wrong
   since 0.1.0a5: the tower resampled its position table with height and
   width in order, and the reference implementation - so the trained
