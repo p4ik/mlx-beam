@@ -1039,17 +1039,25 @@ def test_an_exhausted_positive_budget_closes_the_next_channel_at_once():
     assert steps.suppressed == [False] * 6 + [True] * 6 + [False]
 
 
-def test_think_and_xtml_openers_stay_masked_at_budget_zero():
+def test_a_think_opener_stays_masked_at_budget_zero():
     tracker = ThinkingBudget(ReasoningLimits(**{**LIMITS.__dict__, "max_tokens": 0}))
     out = Steps(tracker, [START, 10, 11]).run(3)
     assert START not in out and tracker.reasoning_tokens == 0
-    # XTML's opener is three tokens, cut at the last.
+
+
+def test_an_opener_of_several_tokens_is_closed_at_once_at_budget_zero():
+    """XTML's opener is three tokens and has no label: a mask would leave
+    the tokens before the cut as a fragment, so the opener comes through
+    and the block is closed at once, as for a family without a mask."""
     S1, S2, S3 = 44, 45, 46
     tracker = ThinkingBudget(
         ReasoningLimits((S1, S2, S3), (END,), (NL, END, NL2), max_tokens=0)
     )
-    out = Steps(tracker, [S1, S2, S3, 10, 11]).run(5)
-    assert out[:2] == [S1, S2] and out[2] != S3 and tracker.reasoning_tokens == 0
+    steps = Steps(tracker, [S1, S2, S3, 10, 11, 12, 13, 14])
+    out = steps.run(8)
+    assert out == [S1, S2, S3, 10, NL, END, NL2, 14]
+    assert tracker.reasoning_tokens == 0 and not tracker._block
+    assert steps.suppressed == [False, False] + [True] * 5 + [False]
 
 
 def test_a_labelled_opener_stays_masked_at_budget_zero():
