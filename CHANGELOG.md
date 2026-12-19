@@ -6,6 +6,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+## [0.1.0a13] - 2026-12-19
+
 ### Added
 - The prompt cache can outlive a restart: with `--prompt-cache-dir` the
   engine writes its store on a clean stop (within
