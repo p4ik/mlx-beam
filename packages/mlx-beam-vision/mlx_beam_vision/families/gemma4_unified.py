@@ -1,4 +1,4 @@
-"""Gemma 4's encoder-free vision (the 12B and up): no tower. The
+"""Gemma 4's encoder-free vision (the 12B): no tower. The
 checkpoint's processor cuts an image into 48-pixel patches with their
 (x, y) positions, the embedder projects each patch into the text width
 (LayerNorm, Dense, LayerNorm, plus a factorized position embedding,

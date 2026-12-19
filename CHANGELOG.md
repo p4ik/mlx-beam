@@ -62,7 +62,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#66](https://github.com/p4ik/mlx-beam/pull/66))
 
 ### Fixed
-- Gemma 4 12B and up did not see their images
+- Gemma 4 12B did not see images
   ([#49](https://github.com/p4ik/mlx-beam/pull/49))
 - Muse Glimmer misread images that are not square
   ([#52](https://github.com/p4ik/mlx-beam/pull/52))
@@ -168,8 +168,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#23](https://github.com/p4ik/mlx-beam/pull/23))
 - Official Mistral checkpoints garbled text beyond ASCII and failed at the
   second step of a tool loop ([#24](https://github.com/p4ik/mlx-beam/pull/24))
-- Gemma 4 12B and up: an image prompt in a batch could give wrong answers, also
-  for the prompts beside it ([#25](https://github.com/p4ik/mlx-beam/pull/25))
+- Gemma 4 12B: an image prompt in a batch could give wrong answers, also for
+  the prompts beside it ([#25](https://github.com/p4ik/mlx-beam/pull/25))
 - Prompts that waited for memory could be refused with a 400 as soon as the
   other requests ended ([#25](https://github.com/p4ik/mlx-beam/pull/25))
 - Models with a sliding window, such as Gemma 4, gpt-oss and Muse, could answer
@@ -192,7 +192,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Support for official Mistral checkpoints, which ship `tekken.json` instead of
   a chat template: text, tool calls and images
   ([#15](https://github.com/p4ik/mlx-beam/pull/15))
-- Image input for Gemma 4 12B and up
+- Image input for Gemma 4 12B
   ([#16](https://github.com/p4ik/mlx-beam/pull/16))
 
 ### Fixed
