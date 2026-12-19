@@ -68,14 +68,26 @@ choice["message"]["content"] = text if text else None
 - Versions come from git tags (hatch-vcs); never edit a version string.
   Versions, tags, releases and the `release-0.y` branches are described in
   [RELEASING.md](RELEASING.md).
-- `CHANGELOG.md` keeps an `[Unreleased]` section for everything since the
-  last tag. The measure is always the last tag: `Fixed` is what that tag had
-  wrong; a correction to something added since it goes into that thing's
-  `Added` entry, because no one ever installed the broken version - so before
-  writing a `Fixed` line, name the tag that had the defect; none means no
-  `Fixed` line. Headings in the order Added, Changed, Fixed, one per kind;
-  when two branches meet, their sections are merged, not stacked. A first
-  release has only `Added`.
+- `CHANGELOG.md` keeps an `[Unreleased]` section for the changes since the last
+  tag. Headings in the order Added, Changed, Fixed, one per kind; when two
+  branches meet, their sections are merged, not stacked. A first release has
+  only `Added`.
+- A changelog entry is for something new, something that changed, or a bug that
+  users meet in normal use. A small fix has no entry, and in doubt there is
+  none: the release links the full diff. Tests, tools and refactoring have no
+  entry. A security fix and a change that users have to act on always have one.
+- Write for people who run the server or use its API, not for readers of the
+  code. `Added` names the new thing and what it is for, `Changed` says what is
+  different, `Fixed` says what went wrong. One example of each:
+  - `--prompt-cache-dir` flag to keep the prompt cache across a restart
+  - Minimum mlx version raised from 0.32 to 0.32.4
+  - Gemma 4 12B and up did not see their images
+- An entry is one sentence of at most 30 words, followed by links to its pull
+  requests, which do not count: `([#55](https://github.com/p4ik/mlx-beam/pull/55))`.
+  Changes that belong together share one entry. A second sentence only says
+  what the user has to do. Reasons, measurements and edge cases belong in the
+  pull request. A missing detail is not a review finding.
+- `Fixed` lists only bugs that the last tag already had.
 - Vendored parts are updated in their own commit (`vendor: <part> <old> -> <new>`).
 - Commit identities are GitHub noreply addresses only - author, committer
   and every `Co-authored-by` / `Signed-off-by` trailer
