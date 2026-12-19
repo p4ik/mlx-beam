@@ -27,8 +27,9 @@ in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Changelog at a tag
 
 - The last pull request before a tag turns `[Unreleased]` into
-  `[<version>] - <date>` and opens a new `[Unreleased]` above; the release
-  workflow refuses a tag whose section is missing.
+  `[<version>] - <date>`, ends the section with the `Full Changelog` link from
+  the previous tag to the new one, and opens a new `[Unreleased]` above; the
+  release workflow refuses a tag whose section is missing.
 
 ## The `dev` release
 

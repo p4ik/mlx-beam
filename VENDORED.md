@@ -4,7 +4,7 @@ Third-party code lives under `mlx_beam/_vendor/<part>/` with its own license
 file. Each part is pinned to one upstream commit; `tools/vendor.toml` holds the
 coordinates and `tools/vendor_diff.py` checks the tree against them (every
 difference must be listed here). Updating a part is its own commit
-(`vendor: <part> <old> -> <new>`) and a changelog line.
+(`vendor: <part> <old> -> <new>`).
 
 ## mlx-lm
 
