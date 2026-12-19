@@ -305,8 +305,8 @@ direct forward per text model); the towers themselves in
 `__call__`, `Model.__call__`; `models/gemma4/model.py`, `Model.__call__`:
 one keyword argument, `block_ids` (B, N), the block of every query position
 and -1 for text. On a model whose text config says
-`use_bidirectional_attention: "vision"` (Gemma 4 12B and up, the
-encoder-free ones) a sliding layer's mask becomes transformers'
+`use_bidirectional_attention: "vision"` (Gemma 4 12B, 26B-A4B and
+31B) a sliding layer's mask becomes transformers'
 AND(window, OR(causal, same block)) - an image's tokens attend to each
 other both ways; the full layers stay causal, as upstream's
 `create_masks_for_vision_model` has it. A key before the chunk belongs to

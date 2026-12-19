@@ -81,7 +81,7 @@ choice["message"]["content"] = text if text else None
   different, `Fixed` says what went wrong. One example of each:
   - `--prompt-cache-dir` flag to keep the prompt cache across a restart
   - Minimum mlx version raised from 0.32 to 0.32.4
-  - Gemma 4 12B and up did not see their images
+  - Gemma 4 12B did not see images
 - An entry is one sentence of at most 30 words, followed by links to its pull
   requests, which do not count: `([#55](https://github.com/p4ik/mlx-beam/pull/55))`.
   Changes that belong together share one entry. A second sentence only says
