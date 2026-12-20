@@ -12,6 +12,7 @@
   --sans: "Archivo Variable", "Archivo", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --measure: 60rem;
+  --section-gap: 2.5rem;
   color-scheme: dark;
 }
 
@@ -256,7 +257,7 @@ h1 {
 
 /* sections */
 section {
-  padding: 0 0 4rem;
+  padding: 0 0 var(--section-gap);
 }
 
 h2 {
@@ -638,7 +639,7 @@ footer nav {
 }
 
 .doc h2 {
-  margin: 2.5rem 0 0.75rem;
+  margin: var(--section-gap) 0 0.75rem;
 }
 
 .doc h3 {

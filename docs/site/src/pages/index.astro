@@ -4,7 +4,7 @@ import "../styles/global.css";
 import Header from "../components/Header.astro";
 
 const repo = "https://github.com/p4ik/mlx-beam";
-const install = `uv tool install mlx-beam\nbeam serve --model p4ik/Qwen3.8-27B-MLX-OptiQ-5bit --draft-model bundled`;
+const install = `uv tool install mlx-beam\nbeam serve --model p4ik/Qwen4-35B-A3B-Multilingual-v2-MLX-BEAM-4bit --draft-model bundled`;
 
 // The same list as the README's "Features": present tense only for what
 // is built, planned things say so. Extras are packages or optional installs.
@@ -214,7 +214,7 @@ const features = ["Robust prefix cache", "Expert streaming", "No bloat"];
 
       <section id="how">
         <div class="wrap">
-          <h2>How to install</h2>
+          <h2>How to use</h2>
           <div class="terminal">
             <pre><code>{install}</code></pre>
             <button type="button" data-copy>Copy</button>
