@@ -1288,7 +1288,7 @@ def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
     family, head, marker, end, stops, way
 ):
     """Only the control token ends the call: its text can stand in a value."""
-    value = ["<|", marker[2:-2], "|> Oslo"]
+    value = ["<|", marker[2:-2], "|> <", marker[1:] + marker + " Oslo"]
     if family is HARMONY:
         body = ['{"city": "', *value, '"}']
     else:
@@ -1300,7 +1300,7 @@ def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
         tok, pieces, TOOLS, prompt=tok.ids(FRAME), stop_words=stops, **WAYS[way]
     )
     assert [json.loads(c["function"]["arguments"]) for c in calls] == [
-        {"city": marker + " Oslo"}
+        {"city": f"{marker} {marker}{marker} Oslo"}
     ]
     assert content == reasoning == ""
     assert not any(shown for _, shown in asm.pending_events)
