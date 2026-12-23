@@ -612,7 +612,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     # would move the spans); the probe is for text prompts.
     settled = {k: v for k, v in req.template_kwargs.items() if k == effort_kwarg}
     if not req.images:
-        req.assistant_start = _assistant_start(render, tokens, settled)
+        req.assistant_start = _assistant_start(tokenizer, render, tokens, settled)
     if kwargs.get("enable_thinking") is False:
         # Off without a word from the request: the server's default did it.
         no_switch(
@@ -841,16 +841,24 @@ def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
         )
 
 
-def _assistant_start(render, tokens: list[int], extra: dict) -> int:
+def _assistant_start(tokenizer, render, tokens: list[int], extra: dict) -> int:
     """Where the generation prompt begins: the prompt rendered without it is
     a prefix of the one with it, and what follows that prefix is the
-    assistant's frame. A template that will not render without it puts the
-    start at 0 - the whole prompt is searched, as before."""
+    assistant's frame. A template that writes it in any case has it from the
+    last frame on, in a family whose messages begin with one. A template that
+    will not render without it puts the start at 0 - the whole prompt is
+    searched, as before."""
     try:
         without = list(render(add_generation_prompt=False, **extra))
     except Exception:  # noqa: BLE001 - the template's business
         return 0
-    return _common_prefix(without, tokens)
+    start = _common_prefix(without, tokens)
+    frame_start = getattr(tokenizer, "frame_start", None)
+    if start < len(tokens) or not frame_start:
+        return start
+    frame = list(tokenizer.encode(frame_start, add_special_tokens=False))
+    places = range(len(tokens) - len(frame), -1, -1)
+    return next((i for i in places if tokens[i : i + len(frame)] == frame), start)
 
 
 # Boundaries are found by re-rendering message prefixes; the last few user
