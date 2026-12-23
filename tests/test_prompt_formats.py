@@ -81,7 +81,11 @@ def test_only_mistral_common_gets_ids_of_nine_characters(rendered, name):
     call = {"type": "function", "function": {"name": "calc", "arguments": "{}"}}
     messages = [
         {"role": "user", "content": "a"},
-        {"role": "assistant", "content": None, "tool_calls": [{**call, "id": "call_0"}]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**call, "id": "call_0"}],
+        },
         {"role": "tool", "tool_call_id": "call_0", "content": "1"},
     ]
     _, asked, answered = rendered(name, messages, tools=TOOLS)
