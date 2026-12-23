@@ -121,7 +121,7 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         self._current_tokens = []
         self._current_text = ""
         self._held = ("", False)
-        self._line = None
+        self._line = ""
 
     @property
     def held(self):
@@ -139,7 +139,8 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         )
 
     def _decode_line(self):
-        """(Local) The text of the current tokens, decoded once per token."""
+        """(Local) The text of the current tokens, decoded once per token: None
+        until then."""
         if self._line is None:
             self._line = self._tokenizer.decode(self._current_tokens)
         return self._line
@@ -147,7 +148,7 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
     def finalize(self):
         self._text += self._decode_line()
         self._current_tokens = []
-        self._line = None
+        self._line = ""
         self._current_text = ""
         self._held = ("", False)
 
@@ -172,7 +173,7 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         if self._current_text and self._current_text[-1] == "\n":
             self._text += self._current_text
             self._current_tokens.clear()
-            self._line = None
+            self._line = ""
             self._current_text = ""
         return self._text + self._current_text
 

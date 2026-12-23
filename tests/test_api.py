@@ -3694,6 +3694,17 @@ def test_a_block_that_ends_and_begins_again_in_one_token_stays_reasoning(suppres
     assert asm.pending_events == [(event, False)]
 
 
+def test_a_character_that_begins_behind_a_line_break_in_one_token():
+    """The naive detokenizer starts a new line there, and loses the bytes."""
+    tok = _AnyDetokenizer("naive")
+    tok.raw[50:52] = [b"x\n\xe2\x82", b"\xac!"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1, "length")]
+    content = "".join(asm.feed(e).content for e in evs)
+    assert content == "x\n\ufffd!"
+    assert asm.pending_events == [(evs[0], True), (evs[1], True)]
+
+
 def test_the_naive_detokenizer_decodes_the_line_once_per_token():
     """Also while it holds a character back: the line grows with the answer."""
     tok = _AnyDetokenizer("naive")
