@@ -14,7 +14,7 @@ from heapq import heapify, heappop, heappush
 
 import regex
 
-from mlx_beam.qwen4 import unicode_classes
+from mlx_beam.tokenization import unicode_classes
 
 # The expression as the checkpoint's files write it.
 SPLIT_EXPRESSION = (

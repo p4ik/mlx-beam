@@ -20,7 +20,7 @@ def parse_tool_call(text: str, tools=None):
         raise ValueError("No function name provided.")
     name = head.group(1)
     # Read as the ladder that checks the call reads it, a flat tool's too.
-    schema = repair.schema_for(tools, name) or {}
+    schema = schema_for(tools, name) or {}
     schemas = schema.get("properties")
     schemas = schemas if isinstance(schemas, dict) else {}
     closed = set(schemas) if schema.get("additionalProperties") is False else None

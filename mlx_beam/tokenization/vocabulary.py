@@ -15,8 +15,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from mlx_beam.qwen4.bpe import SPLIT_EXPRESSION, merge_list
-from mlx_beam.qwen4.chat import (
+from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, merge_list
+from mlx_beam.chat_formats.qwen4 import (
     IM_END,
     IM_START,
     THINK_CLOSE,

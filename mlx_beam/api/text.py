@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from mlx_beam import renderer
 from mlx_beam.api import repair
 from mlx_beam.api.text_state_machine import TextStateMachine
+from mlx_beam.tool_schema import schema_for
 from mlx_beam.engine.request import TokenEvent
 
 logger = logging.getLogger(__name__)
@@ -420,7 +421,7 @@ class ToolCallParser:
                 if isinstance(decoded, dict):
                     args = decoded
                     own.append("arguments decoded")
-            schema = repair.schema_for(self._tools, tc["name"])
+            schema = schema_for(self._tools, tc["name"])
             if schema is None and repair.declared_names(self._tools):
                 # A tool the request never declared: the model's text, not a
                 # call the client could run.

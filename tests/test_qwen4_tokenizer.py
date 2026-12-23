@@ -16,7 +16,9 @@ from mlx_beam._vendor.mlx_lm.tokenizer_utils import (
     BytePieceStreamingDetokenizer,
     TokenizerWrapper,
 )
-from mlx_beam.qwen4 import chat, tokenizer, vocabulary
+from mlx_beam.chat_formats import qwen4 as chat
+from mlx_beam.tokenization import qwen4 as tokenizer
+from mlx_beam.tokenization import vocabulary
 from tests import qwen4_stub as stub
 
 VOCABULARY = Path(__file__).parent / "fixtures" / "qwen4-35b-a3b"
@@ -219,7 +221,7 @@ def test_thinking_controls_reach_the_format(tok):
 def test_unknown_keywords_are_ignored_with_a_warning(tok, caplog):
     one = [{"role": "user", "content": "x"}]
 
-    with caplog.at_level(logging.WARNING, logger="mlx_beam.qwen4.tokenizer"):
+    with caplog.at_level(logging.WARNING, logger="mlx_beam.tokenization.qwen4"):
         ids = tok.apply_chat_template(one, tokenize=True, documents=[], add_bos=True)
 
     assert ids == tok.apply_chat_template(one, tokenize=True)

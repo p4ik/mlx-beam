@@ -9,7 +9,8 @@ import os
 
 import pytest
 
-from mlx_beam.qwen4 import tokenizer, vocabulary
+from mlx_beam.tokenization import qwen4 as tokenizer
+from mlx_beam.tokenization import vocabulary
 from tests import qwen4_stub as stub
 
 TOKENS = stub.rank_table()

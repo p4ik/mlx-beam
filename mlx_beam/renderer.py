@@ -17,8 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mlx_beam.api.reasoning import server_effort_problem
-from mlx_beam.qwen4 import serving
-from mlx_beam.qwen4.tokenizer import Qwen4Tokenizer
+from mlx_beam.tokenization.qwen4 import LOADER_KEY, Qwen4Tokenizer, load_wrapper
 
 JINJA = "jinja"
 MISTRAL_COMMON = "mistral-common"
@@ -113,7 +112,7 @@ def choose(model_path: Path, template_flag: str | None = None) -> Renderer:
     original."""
     check_flags(model_path, template_flag)
     if native_format(model_path) == QWEN4:
-        return Renderer(QWEN4, {serving.LOADER_KEY: serving.load_wrapper})
+        return Renderer(QWEN4, {LOADER_KEY: load_wrapper})
     if template_flag is not None or not ships_tekken(model_path):
         return Renderer(JINJA, {"mistral_format": False})
     note = None

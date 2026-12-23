@@ -30,8 +30,10 @@ from mlx_beam.api.text import TextAssembler, ToolCallParser, stop_sequence_ids
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ThinkingBudget
-from mlx_beam.qwen4 import chat as chat_format
-from mlx_beam.qwen4 import serving
+from mlx_beam.chat_formats import qwen4 as chat_format
+from mlx_beam.tokenization import qwen4 as serving
+from mlx_beam.tool_parsers import qwen4 as tool_parser
+from mlx_beam.tool_schema import decode_value
 from mlx_beam.server import BeamServer, Served
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
@@ -216,7 +218,7 @@ def test_the_wrapper_carries_what_no_template_names(tok):
     # The engine's parser for this family reads the calls, not the vendored
     # qwen3_coder.
     assert tok.has_tool_calling and tok.tool_parser_type == "qwen4"
-    assert tok.tool_parser is serving.parse_tool_call
+    assert tok.tool_parser is tool_parser.parse_tool_call
     assert tok.tool_call_start_tokens == (CONTROL["<tool_call>"],)
     assert tok.tool_call_end_tokens == (CONTROL["</tool_call>"],)
     assert tok.eos_token_ids == {IM_END, END_OF_TEXT}
@@ -1988,7 +1990,7 @@ def g_call(**values) -> str:
 
 def test_a_value_is_typed_as_the_family_s_serving_parser_types_it():
     markup = g_call(n="9007199254740993", flag="unknown", s="null")
-    assert serving.parse_tool_call(markup, VALUE_TOOLS)["arguments"] == {
+    assert tool_parser.parse_tool_call(markup, VALUE_TOOLS)["arguments"] == {
         "n": 9007199254740993,
         "flag": "unknown",
         "s": "null",
@@ -2052,7 +2054,7 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
     ],
 )
 def test_the_schema_forms_a_value_is_typed_by(raw, schema, value):
-    decoded = serving.decode_value(raw, schema)
+    decoded = decode_value(raw, schema)
     assert decoded == value and type(decoded) is type(value)
 
 
@@ -2152,13 +2154,13 @@ def test_a_closed_schema_refuses_an_unknown_parameter_in_each_shape(tok, shape):
     assert chat_reply(tok, tools, markup) == ([], content, "stop")
     # The parser reads the schema as the ladder does, so it refuses first.
     with pytest.raises(ValueError, match="'t' is not in the schema"):
-        serving.parse_tool_call(markup, tools)
+        tool_parser.parse_tool_call(markup, tools)
 
 
 def test_a_tool_whose_parameters_are_no_object_is_called_without_a_schema(tok):
     tools = g_tool("wrapped", '{"type": "object"}')
     markup = g_call(s="12")
-    assert serving.parse_tool_call(markup, tools)["arguments"] == {"s": 12}
+    assert tool_parser.parse_tool_call(markup, tools)["arguments"] == {"s": 12}
     calls, _, finish = chat_reply(tok, tools, markup)
     assert (calls, finish) == ([({"s": 12}, None)], "tool_calls")
 
@@ -2235,7 +2237,7 @@ def test_a_value_nested_deeper_than_python_reads_stays_its_text(schema):
     tools[0]["function"]["parameters"] = {"type": "object", "properties": {"v": schema}}
     markup = g_call(v=DEEP)
     ladder = ToolCallParser(
-        serving.parse_tool_call,
+        tool_parser.parse_tool_call,
         tools,
         streaming=False,
         start="<tool_call>",

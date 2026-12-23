@@ -980,9 +980,9 @@ def serve(args) -> int:
         renderer.check_flags(config_folder, template, args.chat_template_args)
         check_kernels_coverage(config_folder, args)
         if args.stream_ngram_table:
-            from mlx_beam.qwen4 import ngram
+            from mlx_beam.engine import ngram_table
 
-            ngram.check_family(config_folder)
+            ngram_table.check_family(config_folder)
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
         model_path = _download(args.model, revision=snapshot_commit(config_folder))
@@ -1022,7 +1022,7 @@ def serve(args) -> int:
         from mlx_beam.engine.records import ReadError
 
         try:
-            streamed["ngram_table"] = ngram.stream_tables(model, model_path)
+            streamed["ngram_table"] = ngram_table.stream_tables(model, model_path)
         except (OSError, ValueError, ReadError) as e:
             log.error("--stream-ngram-table: %s", e)
             return 3

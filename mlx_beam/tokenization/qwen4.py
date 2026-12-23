@@ -6,9 +6,12 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Iterable
+from functools import partial
 
-from mlx_beam.qwen4 import chat, vocabulary
-from mlx_beam.qwen4.bpe import RankBPE
+from mlx_beam.chat_formats import qwen4 as chat
+from mlx_beam.tokenization import vocabulary
+from mlx_beam.tokenization.bpe import RankBPE
+from mlx_beam.tool_parsers.qwen4 import parse_tool_call
 
 logger = logging.getLogger(__name__)
 
