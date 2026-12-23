@@ -1,4 +1,4 @@
-"""Byte pair encoding by rank over the family's split expression.
+"""Byte pair encoding by rank over Qwen4's split expression.
 
 The text is cut into pieces by one regular expression. A piece that is a
 token is that token; any other piece starts as single bytes, and the

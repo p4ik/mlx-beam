@@ -1,4 +1,4 @@
-"""The family's vocabulary, read from the checkpoint's own files.
+"""Qwen4's vocabulary, read from the checkpoint's own files.
 
 The rank table comes from `tiktoken.model` if the folder has it, otherwise
 from `tokenizer.json`. With neither the load stops, and a file that is
