@@ -15,5 +15,5 @@
 - [ ] `uv run pre-commit run --all` is clean
 - [ ] CI is green
 - [ ] `CHANGELOG.md` has an entry if the change needs one (see `AGENTS.md`)
-- [ ] `VENDORED.md` updated (only if `mlx_beam/_vendor/` changed)
+- [ ] `VENDORED.md` updated (only if `mlx_beam/_vendor/` or adapted code changed)
 - [ ] Benchmark on `main` and on this branch attached (only if performance may change)

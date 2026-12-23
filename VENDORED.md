@@ -1,10 +1,12 @@
 # Vendored code
 
-Third-party code lives under `mlx_beam/_vendor/<part>/` with its own license
-file. Each part is pinned to one upstream commit; `tools/vendor.toml` holds the
-coordinates and `tools/vendor_diff.py` checks the tree against them (every
-difference must be listed here). Updating a part is its own commit
-(`vendor: <part> <old> -> <new>`).
+Code that is compared with its upstream lives under `mlx_beam/_vendor/<part>/`
+with its own license file. Each part is pinned to one upstream commit;
+`tools/vendor.toml` holds the coordinates and `tools/vendor_diff.py` checks the
+tree against them (every difference must be listed here). Updating a part is its
+own commit (`vendor: <part> <old> -> <new>`). Adapted code that is no longer
+compared is our own and lies where its task belongs: see
+[Adapted code](#adapted-code).
 
 ## mlx-lm
 
@@ -179,9 +181,9 @@ after it. Tests: `test_batch_matches_solo_on_hybrid`,
 (`test_engine_forces_the_close_and_reports_the_flags`).
 
 `tiled SDPA` - `layers/attention.py`, `scaled_dot_product_attention`: with a
-quantized cache, the tiled attention from the optiq part below runs whenever
-it supports the shape (4/8 bit, group 32/64/128, fp16/bf16 queries, causal or
-no mask, a prefill's worth of query tokens - the threshold is that part's);
+quantized cache, the tiled attention of `mlx_beam/mlx_kernels/fused_quant_sdpa.py`
+([Adapted code](#adapted-code)) runs whenever it supports the shape (4/8 bit, group 32/64/128, fp16/bf16 queries, causal or
+no mask, a prefill's worth of query tokens - the threshold is that file's);
 the stock path stays for everything else.
 
 `packed K/V without a cache` - `layers/attention.py`,
@@ -390,34 +392,6 @@ batch drops its current tokens and logprobs; upstream keeps them, and
 the next tokens and never replaces the current ones), which held the
 arrays of every emptied batch alive. Tests: `tests/test_vendor_mlx_lm.py`
 (`test_an_emptied_batch_keeps_no_current_tokens`).
-
-`text state machine` - `text_state_machine.py`, ours (no upstream file):
-`_build_trie` and `TextStateMachine` as upstream's `generate.py` had them
-at `dcbcf78`, plus `step_pieces`. Upstream replaced the class with a reader
-over five fixed states that returns content, reasoning and tool calls
-(mlx-lm #1973, `ab7f704`). `mlx_beam/api/text.py` drives states of its own
-(`frame`, `label`), ends the text on the state `None` and routes by piece;
-the reader offers none of that. So the old class stays as a local file,
-`generate.py` carries upstream's new class unchanged, and the engine does
-not use the new one. `step_pieces`: `step` released
-the text before a marker and the text after it as one string with only the
-end state, so a `<` held back inside a think block came out with the block's
-close and was read as the answer's, and the raw endpoint had no way to give
-a structural marker back. `step_pieces` returns the released text as
-(text, kind, state) pieces - text by the state it was released in, markers
-as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api.py`
-(`test_a_marker_prefix_held_back_before_the_close_stays_in_the_block`,
-`test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
-`test_the_raw_endpoint_keeps_structural_markers`). `step_pieces` also
-matches the held text again from the trie's root: the class went on from
-the node the held text had reached and walked that text a second time, so
-a stop word whose start repeats (`\n\n`, `###`, `  x`), or that begins
-where another stop word or a marker ends, could leave part of itself in
-the text (`\n\n` as two tokens left one line break), or all of itself and
-the next character (`  ` over ` ` and ` \nb` left `  \n`), repeat text,
-and match a stop word or a marker the text did not hold (`  x` after `a `
-and `x`). Tests: `tests/test_api.py`
-(`test_a_stop_word_begun_in_an_earlier_token_matches_as_written`).
 
 `quantized HF names` - `models/granitemoehybrid/checkpoint.py`, `sanitize`: a dense
 checkpoint quantized under the HF names (mlx-vlm's conversions, the
@@ -818,35 +792,36 @@ either layout (`vision_tower.*` and `model.vision_tower.*`; mlx-lm #2082,
 `models/muse_glimmer/checkpoint.py`;
 `test_muse_glimmer_loads_with_its_tower_under_either_layout` guards it).
 
-## optiq
+## Adapted code
 
-| | |
-|---|---|
-| Upstream | `mlx-optiq` on PyPI (https://mlx-optiq.com); no public source repository, the wheel is the upstream |
-| Version | 0.5.6 (wheel sha256 in `tools/vendor.toml`); 0.5.7 checked 2026-09-15 and 0.5.8-0.5.10 checked 2026-09-17: both files unchanged, nothing taken. New in 0.5.9, noted for later: a GQA decode/verify attention kernel for head dim 256 (`ops/gqa_decode_attention.py`, MLX's own kernel with the template constants for dim 256, up to 16 query positions, enabled per tested model only) and a chunked verify attention for 5-15 positions (`ops/chunked_verify_attention.py`) - both for unquantized KV, so they do not touch the tiled path taken here; candidates for the speculative verify pass once it exists, to be measured on our hardware first |
-| License | MIT, `mlx_beam/_vendor/optiq/LICENSE` |
-| Taken | `runtime/kv/batch.py` as `kv_batch.py`, `runtime/fused_quant_sdpa.py` as `fused_quant_sdpa.py` |
-| Left out | everything else: the package is a server with its own glue, and the only parts the engine needs are the two below |
+Our own code that began as somebody else's. No tool compares it with its
+source: a later release there is something to read for ideas, not something
+these files are taken from again. The file head names source, version and
+license, the license text ships with the package, and `[adapted.<source>]` in
+`tools/vendor.toml` lists files and license text for the inventory check.
 
-Both files are ports, not copies: they were written against mlx-lm 0.31.3
-and installed themselves by monkeypatching at run time. Here they target the
-vendored mlx-lm commit and are wired in explicitly - mlx-lm's
-`layers/attention.py` calls the tiled attention, and the engine builds the quantized per-request caches
-itself and hands them to `BatchGenerator.insert`.
+| File | Source | Version | License |
+|---|---|---|---|
+| `mlx_beam/engine/kv_batch.py` | `mlx-optiq`, `runtime/kv/batch.py` | 0.5.6 | MIT, `licenses/mlx-optiq.txt` |
+| `mlx_beam/mlx_kernels/fused_quant_sdpa.py` | `mlx-optiq`, `runtime/fused_quant_sdpa.py` | 0.5.6 | MIT, `licenses/mlx-optiq.txt` |
+| `mlx_beam/api/text_state_machine.py` | mlx-lm, `generate.py` | `dcbcf78` | MIT, `mlx_beam/_vendor/mlx_lm/LICENSE` |
 
-For these two files the upstream is, in effect, cut off: optiq publishes no
-source repository, the wheel changes are read release by release (the dates
-above), and the ports have moved onto another cache API. They are carried
-here as our own code from now on - a later optiq release is a source of
-ideas to compare against, not something these files get re-vendored from.
+`mlx-optiq` is on PyPI (https://mlx-optiq.com) and has no public source
+repository. 0.5.7 checked 2026-09-15 and 0.5.8-0.5.10 checked 2026-09-17: both files unchanged, nothing taken. New in 0.5.9, noted for later: a GQA decode/verify attention kernel for head dim 256 (`ops/gqa_decode_attention.py`, MLX's own kernel with the template constants for dim 256, up to 16 query positions, enabled per tested model only) and a chunked verify attention for 5-15 positions (`ops/chunked_verify_attention.py`) - both for unquantized KV, so they do not touch the tiled path taken here; candidates for the speculative verify pass once it exists, to be measured on our hardware first.
 
-### Local changes
+The two files from it are ports, not copies: they were written against mlx-lm
+0.31.3 and installed themselves by monkeypatching at run time. Here they target
+the vendored mlx-lm and are wired in explicitly - its `layers/attention.py`
+calls the tiled attention, and the engine builds the quantized per-request
+caches itself and hands them to `BatchGenerator.insert`.
 
-`kv_batch.py` - `BatchQuantizedKVCache`, `MergeableQuantizedKVCache`: imports
-from the vendored package; `state` carries `_idx`, `group_size` and `bits`
-(the old `meta_state` no longer exists upstream); `keys_and_values()` instead
-of returning slices from `update_and_fetch`; `merge` takes bits and group size
-from any cache that carries them - fresh prompts hold no keys, and taking the
+### Changes against the source
+
+`mlx_beam/engine/kv_batch.py` - `BatchQuantizedKVCache`,
+`MergeableQuantizedKVCache`: imports from the vendored mlx-lm; `state` carries
+`_idx`, `group_size` and `bits` (mlx-lm has no `meta_state`);
+`keys_and_values()` instead of returning slices from `update_and_fetch`;
+`merge` takes bits and group size from any cache that carries them - fresh prompts hold no keys, and taking the
 defaults from the first populated cache silently turned a 4-bit configuration
 into 8-bit batches (measured: greedy output under 4, 8 and mixed bits
 byte-identical); `MergeableQuantizedKVCache.keys_and_values` tolerates an
@@ -856,11 +831,11 @@ writing packed rows of one width into another. Dropped: the per-layer
 full state after each prefill call, before it clears the buffer pool - the
 corruption that eval guarded against cannot arise there),
 `quantize_batch_cache_layer`, `install_batch_kv_quant` (the monkeypatch
-installer). Tests: `test_vendor_optiq_kv.py`.
+installer). Tests: `tests/test_quantized_kv.py`.
 
-`fused_quant_sdpa.py`: the tiled attention as a plain function with the
-support check next to it; `install`/`uninstall` and the module-level
-original dropped. The chunk width is an argument (`n_chunk`, default 512).
+`mlx_beam/mlx_kernels/fused_quant_sdpa.py` - the tiled attention as a plain
+function with the support check next to it; `install`/`uninstall` and the
+module-level original dropped. The chunk width is an argument (`n_chunk`, default 512).
 Three changes to the kernel itself: it accepts the bool masks the batch
 caches build (per-row left padding; the original only knew "causal", so it
 never ran on the batch path), it runs from `MIN_TILED_QUERIES` (64) query
@@ -872,6 +847,32 @@ tiles - fp16 stops resolving the sum past a few thousand tokens. Tests:
 `test_tiled_sdpa_matches_stock`,
 `test_tiled_sdpa_matches_stock_with_a_batch_mask`,
 `test_prefill_takes_the_tiled_path`.
+
+`mlx_beam/api/text_state_machine.py` - `_build_trie` and `TextStateMachine`
+as mlx-lm's `generate.py` had them at `dcbcf78`, plus `step_pieces`. mlx-lm
+replaced the class with a reader over five fixed states that returns content,
+reasoning and tool calls (mlx-lm #1973, `ab7f704`). `mlx_beam/api/text.py`
+drives states of its own (`frame`, `label`), ends the text on the state `None`
+and routes by piece; the reader offers none of that, and beam does not use it.
+`step_pieces`: `step` released
+the text before a marker and the text after it as one string with only the
+end state, so a `<` held back inside a think block came out with the block's
+close and was read as the answer's, and the raw endpoint had no way to give
+a structural marker back. `step_pieces` returns the released text as
+(text, kind, state) pieces - text by the state it was released in, markers
+as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api.py`
+(`test_a_marker_prefix_held_back_before_the_close_stays_in_the_block`,
+`test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
+`test_the_raw_endpoint_keeps_structural_markers`). `step_pieces` also
+matches the held text again from the trie's root: the class went on from
+the node the held text had reached and walked that text a second time, so
+a stop word whose start repeats (`\n\n`, `###`, `  x`), or that begins
+where another stop word or a marker ends, could leave part of itself in
+the text (`\n\n` as two tokens left one line break), or all of itself and
+the next character (`  ` over ` ` and ` \nb` left `  \n`), repeat text,
+and match a stop word or a marker the text did not hold (`  x` after `a `
+and `x`). Tests: `tests/test_api.py`
+(`test_a_stop_word_begun_in_an_earlier_token_matches_as_written`).
 
 ## mlx-vlm
 

@@ -117,7 +117,7 @@ jobs:
         run: python3 tools/vendor_diff.py
       - name: The configuration page matches the serve parser
         run: python3 tools/gen_config_reference.py --check
-      - name: Imports point down, and the core never imports the vision package
+      - name: Imports keep the contracts in pyproject.toml
         # The contracts name both packages, so both must be importable.
         run: |
           uv sync

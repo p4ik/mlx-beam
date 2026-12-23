@@ -1,6 +1,6 @@
-# Copyright (c) 2026 Thin Signal (mlx-optiq, MIT). Taken from
-# optiq/runtime/fused_quant_sdpa.py 0.5.6 without the monkeypatch installer;
-# the vendored mlx-lm calls it directly. See VENDORED.md.
+# Copyright (c) 2026 Thin Signal. Adapted from mlx-optiq 0.5.6,
+# optiq/runtime/fused_quant_sdpa.py (MIT; license text in
+# licenses/mlx-optiq.txt). See VENDORED.md, adapted code.
 """Tiled quantized SDPA that never materialises the full scores matrix.
 
 The stock quantized attention computes one ``Q @ K^T`` scores matrix per

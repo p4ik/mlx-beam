@@ -10,6 +10,10 @@ Every change follows the design principles in [DESIGN_PRINCIPLES.md](DESIGN_PRIN
   one line: date, machine, number. Unmeasured values are marked `placeholder`.
 - Do not monkeypatch vendored code. Edit the file under `mlx_beam/_vendor/` and
   record the change in `VENDORED.md`.
+- `mlx_beam/_vendor/` holds code that is compared with its upstream. Adapted code
+  that is no longer compared is our own: it goes where its task belongs, its file
+  head names the source, version and license, the license text ships with the
+  package, and `VENDORED.md` lists it.
 - Health reports what is active, with evidence - not what is configured.
 - Never fall back silently to another inference path. Fail the request.
 - English only: code, comments, docstrings, commits, docs, issues.
