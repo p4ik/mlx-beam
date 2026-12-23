@@ -716,7 +716,7 @@ def keeps_its_block(tokenizer, limits: ReasoningLimits | None) -> bool:
     message already."""
     return (
         limits is not None
-        and (bool(limits.frame) or (bool(limits.labels) and limits.at_frame))
+        and limits.head_to_come
         and not limits.seeded
         and getattr(tokenizer, "thinking_switch", "template") is None
     )
@@ -1070,22 +1070,18 @@ def reasoning_limits(
     labels: tuple[tuple[int, ...], ...] = ()
     verdict = head_may_open = None
     frame: tuple[int, ...] = ()
+    at_frame = False
     opener_counted = True
     think_start = getattr(tokenizer, "think_start", None) or ""
     frame_start = getattr(tokenizer, "frame_start", None)
-    message_start: tuple[int, ...] = ()
-    if frame_start:
-        message_start = tuple(tokenizer.encode(frame_start, add_special_tokens=False))
-    at_frame = bool(message_start) and (
-        tuple(prompt[-len(message_start) :]) == message_start
-    )
     if frame_start and not think_start.startswith("<"):
         # A textual opener (Muse's ` to=`) is the frame's only right after
         # it, and the assembler holds it as a prefix: not counted. The
         # vocabulary may merge its tail into the label (` to`, `=self`), so
         # the budget's opener is what the two forms share; the rest is read
         # from the head with the recipient, judged as the assembler judges.
-        frame = message_start
+        frame = tuple(tokenizer.encode(frame_start, add_special_tokens=False))
+        at_frame = bool(frame) and tuple(prompt[-len(frame) :]) == frame
         opener_counted = False
         plain = tuple(tokenizer.encode(think_start, add_special_tokens=False))
         head = start[: _common_prefix(list(plain), list(start))]
@@ -1159,6 +1155,7 @@ def reasoning_limits(
         mask_opener=getattr(tokenizer, "think_family", None) not in ("channel", "muse"),
         frame=frame,
         at_frame=at_frame,
+        head_to_come=bool(frame) or state == "frame",
         opener_counted=opener_counted,
         head_may_open=head_may_open,
         tool_start=tool_start,
