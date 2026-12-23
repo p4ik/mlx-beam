@@ -169,7 +169,7 @@ jobs:
         if: needs.changes.outputs.tests != 'false'
       - run: uv run beam doctor --json
         if: needs.changes.outputs.tests != 'false'
-      - run: uv run pytest -q -rs --junitxml=tests.xml
+      - run: uv run pytest -q -rfEs --junitxml=tests.xml
         if: needs.changes.outputs.tests != 'false'
       - uses: actions/upload-artifact@v7
         if: needs.changes.outputs.tests != 'false'
@@ -195,7 +195,7 @@ jobs:
           python-version: "3.12"
       - run: uv sync
       - run: uv run beam --version
-      - run: uv run pytest -q -rs --junitxml=tests.xml
+      - run: uv run pytest -q -rfEs --junitxml=tests.xml
       - uses: actions/upload-artifact@v7
         with:
           name: tests-linux-3.12
