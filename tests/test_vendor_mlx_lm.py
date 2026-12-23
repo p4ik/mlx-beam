@@ -190,6 +190,40 @@ def test_the_package_names_the_commit_the_vendor_tool_compares_with():
     assert vendored.UPSTREAM_COMMIT == vendor_tool()[1]["commit"]
 
 
+def vendor_config():
+    import tomllib
+
+    text = (
+        Path(__file__).resolve().parent.parent / "tools" / "vendor.toml"
+    ).read_text()
+    return tomllib.loads(text)
+
+
+def test_the_inventory_of_the_tree_has_no_gap():
+    tool, config = vendor_tool()[0], vendor_config()
+    assert tool.inventory(config["parts"], config["adapted"]) == []
+
+
+def test_a_local_entry_without_a_file_is_a_gap():
+    tool, config = vendor_tool()[0], vendor_config()
+    config["parts"]["mlx-lm"]["local"].append("gone.py")
+    gaps = tool.inventory(config["parts"], config["adapted"])
+    assert gaps == ["mlx-lm: listed as local but not there: gone.py"]
+
+
+def test_adapted_code_without_its_file_license_or_entry_is_a_gap():
+    tool, config = vendor_tool()[0], vendor_config()
+    gone = {"files": ["mlx_beam/engine/gone.py"], "license": "licenses/gone.txt"}
+    unlisted = {"files": ["mlx_beam/engine/utf8.py"], "license": "LICENSE"}
+    adapted = {**config["adapted"], "gone": gone, "unlisted": unlisted}
+    assert tool.inventory(config["parts"], adapted) == [
+        "gone: no file mlx_beam/engine/gone.py",
+        "gone: mlx_beam/engine/gone.py not listed in VENDORED.md",
+        "gone: no license text licenses/gone.txt",
+        "unlisted: mlx_beam/engine/utf8.py not listed in VENDORED.md",
+    ]
+
+
 def test_the_commit_clock_counts_under_the_included_directories(tmp_path):
     # A new model is a new directory: no file of the pin is touched.
     tool, part = vendor_tool()
