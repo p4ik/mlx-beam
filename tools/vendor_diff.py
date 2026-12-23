@@ -196,6 +196,16 @@ def nearest_doc(dest):
     return None
 
 
+def folders(tree: Path) -> list[Path]:
+    """The folders that hold a file. Compiled files alone do not count: git
+    leaves them behind when it removes a folder."""
+    return [
+        d
+        for d in sorted(tree.iterdir())
+        if any(f.is_file() and "__pycache__" not in f.parts for f in d.rglob("*"))
+    ]
+
+
 def adapted_gaps(adapted: dict) -> list[str]:
     """Adapted code without its file, its license text or its entry in
     VENDORED.md."""
@@ -205,7 +215,7 @@ def adapted_gaps(adapted: dict) -> list[str]:
         for file in entry["files"]:
             if not (ROOT / file).is_file():
                 problems.append(f"{name}: no file {file}")
-            if f"`{file}`" not in listed:
+            if f"\n| `{file}` |" not in listed:
                 problems.append(f"{name}: {file} not listed in VENDORED.md")
         if not (ROOT / entry["license"]).is_file():
             problems.append(f"{name}: no license text {entry['license']}")
@@ -219,8 +229,8 @@ def inventory(parts: dict, adapted: dict) -> list[str]:
     dests = {ROOT / p["dest"] for p in parts.values()}
     problems = []
     for tree in VENDOR_TREES:
-        for d in sorted(tree.iterdir()):
-            if d.is_dir() and d.name != "__pycache__" and d not in dests:
+        for d in folders(tree):
+            if d not in dests:
                 problems.append(f"{d.relative_to(ROOT)}: no part in tools/vendor.toml")
     for name, part in parts.items():
         dest = ROOT / part["dest"]
@@ -238,12 +248,8 @@ def inventory(parts: dict, adapted: dict) -> list[str]:
             if f"\n## {name}\n" not in text:
                 problems.append(f"{name}: no '## {name}' section in VENDORED.md")
             continue
-        for sub in sorted(dest.iterdir()):
-            if (
-                sub.is_dir()
-                and sub.name != "__pycache__"
-                and f"`{sub.name}`" not in text
-            ):
+        for sub in folders(dest):
+            if f"`{sub.name}`" not in text:
                 problems.append(
                     f"{name}: {sub.name}/ not mentioned in {doc.relative_to(ROOT)}"
                 )

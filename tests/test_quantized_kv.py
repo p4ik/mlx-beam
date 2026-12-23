@@ -1,4 +1,4 @@
-"""Quantized batch KV cache and tiled quantized SDPA (vendored from mlx-optiq),
+"""Quantized batch KV cache and tiled quantized SDPA (adapted from mlx-optiq),
 and the rotating-merge guard in the vendored mlx-lm."""
 
 import mlx.core as mx

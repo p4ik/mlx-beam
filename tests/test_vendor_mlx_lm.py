@@ -214,14 +214,26 @@ def test_a_local_entry_without_a_file_is_a_gap():
 def test_adapted_code_without_its_file_license_or_entry_is_a_gap():
     tool, config = vendor_tool()[0], vendor_config()
     gone = {"files": ["mlx_beam/engine/gone.py"], "license": "licenses/gone.txt"}
-    unlisted = {"files": ["mlx_beam/engine/utf8.py"], "license": "LICENSE"}
+    # Named in a text of VENDORED.md, but without a row in the table.
+    unlisted = {"files": ["mlx_beam/engine/layout.py"], "license": "LICENSE"}
     adapted = {**config["adapted"], "gone": gone, "unlisted": unlisted}
     assert tool.inventory(config["parts"], adapted) == [
         "gone: no file mlx_beam/engine/gone.py",
         "gone: mlx_beam/engine/gone.py not listed in VENDORED.md",
         "gone: no license text licenses/gone.txt",
-        "unlisted: mlx_beam/engine/utf8.py not listed in VENDORED.md",
+        "unlisted: mlx_beam/engine/layout.py not listed in VENDORED.md",
     ]
+
+
+def test_a_folder_with_compiled_files_only_is_no_part(tmp_path, monkeypatch):
+    tool, config = vendor_tool()[0], vendor_config()
+    left = tmp_path / "gone" / "__pycache__"
+    left.mkdir(parents=True)
+    (left / "x.pyc").touch()
+    monkeypatch.setattr(tool, "VENDOR_TREES", [tmp_path])
+    assert tool.inventory(config["parts"], config["adapted"]) == []
+    (tmp_path / "gone" / "x.py").touch()
+    assert tool.folders(tmp_path) == [tmp_path / "gone"]
 
 
 def test_the_commit_clock_counts_under_the_included_directories(tmp_path):
