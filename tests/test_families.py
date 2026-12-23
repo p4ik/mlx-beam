@@ -1132,6 +1132,22 @@ def test_a_message_to_a_reader_on_the_analysis_channel_is_reasoning(reader, chan
     assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
 
 
+@pytest.mark.parametrize("channel", ["analysis", "commentary"])
+@pytest.mark.parametrize(
+    "recipient, is_call",
+    [("us", False), ("assist", False), ("user", False), ("get", True), ("", False)],
+)
+def test_a_recipient_cut_behind_the_channel_that_could_be_a_reader_is_no_text(
+    recipient, is_call, channel
+):
+    """As before the channel: the message could yet be reasoning or answer."""
+    pieces = ["<|channel|>", channel, " to=", *([recipient] if recipient else [])]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length")
+    assert (content, reasoning) == ("".join(pieces) if is_call else "", "")
+    assert not calls and shown == [is_call] * len(pieces)
+
+
 @pytest.mark.parametrize("reader", ["user", "assistant"])
 @pytest.mark.parametrize("tail", [[], [" code"], [" ", "<|constrain|>", "json"]])
 @pytest.mark.parametrize(
@@ -1304,6 +1320,21 @@ def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
     ]
     assert content == reasoning == ""
     assert not any(shown for _, shown in asm.pending_events)
+
+
+@pytest.mark.parametrize("marker", ["<|end|>", "<|call|>"])
+def test_a_stop_string_that_is_an_end_marker_stops_at_its_text_too(marker):
+    """The client's stop string counts as text, whichever tokens write it."""
+    body = ['{"city": "', "<|", marker[2:-2], "|>", ' Oslo"}']
+    pieces = [*CHANNEL_FIRST, *body]
+    tok = ScriptTokenizer(HARMONY, [*pieces, marker])
+    asm = TextAssembler(
+        tok, prompt_tokens=tok.ids(FRAME), tools=TOOLS, stop_words=[marker]
+    )
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in tok.ids(pieces)]
+    assert asm.stopped and asm.stopped_word == marker
+    written = "".join(CHANNEL_FIRST) + '{"city": "'
+    assert "".join(d.content for d in deltas) == written
 
 
 def test_a_refused_call_of_another_namespace_ends_with_its_message():
