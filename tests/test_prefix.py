@@ -17,10 +17,10 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     RotatingKVCache,
 )
-from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.api import chat
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy, persist
 from mlx_beam.engine import prefix as prefix_module
+from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.persist import (
     CorruptEntry,
     IncompatibleEntry,

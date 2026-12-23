@@ -29,8 +29,8 @@ from mlx_beam.engine import (
 from mlx_beam.engine.kv import describe_caches, for_store, make_request_cache
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.request import SamplingParams
-from tests.test_vendor_mlx_lm import TINY_HYBRID
 from tests.test_quantized_kv import tiny_llama
+from tests.test_vendor_mlx_lm import TINY_HYBRID
 
 
 def tiny_hybrid(seed=0):

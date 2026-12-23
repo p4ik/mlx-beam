@@ -196,7 +196,9 @@ class BatchQuantizedKVCache(BatchKVCache):
         # silently turned a 4-bit configuration into 8-bit batches.
         specs = {(c.bits, c.group_size) for c in caches if hasattr(c, "bits")}
         if len(specs) > 1:
-            raise ValueError(f"cannot merge caches quantized differently: {sorted(specs)}")
+            raise ValueError(
+                f"cannot merge caches quantized differently: {sorted(specs)}"
+            )
         bits, group_size = specs.pop() if specs else (8, 64)
 
         if max_length == 0:

@@ -33,8 +33,8 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     RotatingKVCache,
 )
-from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.kv import KVPolicy
+from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
 from mlx_beam.engine.private_dir import NotPrivate, make_private_dir, why_open
 

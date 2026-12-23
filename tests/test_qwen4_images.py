@@ -23,9 +23,9 @@ from mlx_beam.engine.proposer import trunk
 from mlx_beam.engine.request import ImageSpan
 from tests import test_mrope as mrope
 from tests.test_lookup import periodic, stream
+from tests.test_quantized_kv import tiny_llama
 from tests.test_qwen4_moe import MOE
 from tests.test_speculative import FixedDraftProposer, submit_together, tiny_qwen35
-from tests.test_quantized_kv import tiny_llama
 
 # Eight rotary frequencies: time, height, width in turn.
 CONFIG = copy.deepcopy(MOE)

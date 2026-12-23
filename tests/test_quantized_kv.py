@@ -13,12 +13,12 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchRotatingKVCache,
     RotatingKVCache,
 )
-from mlx_beam.mlx_kernels.fused_quant_sdpa import (
-    fused_quantized_scaled_dot_product_attention,
-)
 from mlx_beam.engine.kv_batch import (
     BatchQuantizedKVCache,
     MergeableQuantizedKVCache,
+)
+from mlx_beam.mlx_kernels.fused_quant_sdpa import (
+    fused_quantized_scaled_dot_product_attention,
 )
 
 TINY_LLAMA = dict(

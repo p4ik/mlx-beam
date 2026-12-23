@@ -19,7 +19,6 @@ from mlx_beam._vendor.mlx_lm.generate import (
     generate_step,
 )
 from mlx_beam._vendor.mlx_lm.models.cache import KVCache, make_prompt_cache
-from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy
 from mlx_beam.engine.kv import (
     DeferredBatchKVCache,
@@ -28,6 +27,7 @@ from mlx_beam.engine.kv import (
     for_store,
     make_request_cache,
 )
+from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.request import PromptProgress
 from tests.test_quantized_kv import tiny_llama
 
