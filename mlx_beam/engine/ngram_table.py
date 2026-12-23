@@ -12,6 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from mlx_beam import families
 from mlx_beam.engine.arrays import reachable
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.records import (
@@ -24,9 +25,6 @@ from mlx_beam.engine.records import (
 
 ROW_SHARDS = "row shards"
 PER_HEAD = "head tables"
-
-# The loader's model packages whose models carry the table.
-PACKAGES = ("qwen4_exp",)
 
 # Scales and biases as stored: the dtype the bytes are read as, and the
 # MLX dtype they are reinterpreted to (bfloat16 never passes float32).
@@ -311,7 +309,7 @@ def check_family(model_path: str | Path) -> None:
     except (OSError, ValueError) as e:
         raise ValueError(f"--stream-ngram-table: config.json: {e}") from None
     kind = config.get("model_type") if isinstance(config, dict) else None
-    if not isinstance(kind, str) or model_package(config) not in PACKAGES:
+    if not isinstance(kind, str) or not families.has_ngram_table(model_package(config)):
         named = f"a {kind} checkpoint" if kind else "a checkpoint without a model_type"
         raise ValueError(
             f"--stream-ngram-table: {named} has no n-gram table to stream "

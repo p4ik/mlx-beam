@@ -7,26 +7,17 @@ loads, since the choice is a tokenizer argument."""
 
 from __future__ import annotations
 
-import hashlib
-import importlib
 import json
-import random
-import re
-import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from mlx_beam import chat_formats, families
+from mlx_beam.chat_formats import PromptFormat
 from mlx_beam.tokenization.qwen4 import LOADER_KEY, Qwen4Tokenizer, load_wrapper
 
 JINJA = "jinja"
 MISTRAL_COMMON = "mistral-common"
 QWEN4 = "qwen4"
-
-# config.json's model_type of the checkpoints whose prompt format is the
-# engine's own: the format is Python in the checkpoint, which never runs.
-NATIVE_FORMATS = {"qwen4_moe": QWEN4}
-
-
 
 
 @dataclass
@@ -36,6 +27,10 @@ class Renderer:
     # loader of a format of the engine's own).
     tokenizer_kwargs: dict = field(default_factory=dict)
     note: str | None = None
+
+    @property
+    def format(self) -> PromptFormat:
+        return chat_formats.by_name(self.name)
 
 
 def ships_tekken(model_path: Path) -> bool:
@@ -61,14 +56,16 @@ def ships_template(model_path: Path) -> bool:
 
 def native_format(model_path: Path) -> str | None:
     """The engine's own format this checkpoint is served with, by the
-    model type in its config.json; None for every other checkpoint."""
+    model type in its config.json; None for every other checkpoint. The
+    checkpoint has the format as Python, which never runs."""
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except (OSError, ValueError):
         return None
     if not isinstance(config, dict):
         return None
-    return NATIVE_FORMATS.get(config.get("model_type"))
+    family = families.by_model_type(config.get("model_type"))
+    return family.prompt_format if family else None
 
 
 def check_flags(model_path: Path, template_flag: str | None = None) -> None:
@@ -106,26 +103,16 @@ def choose(model_path: Path, template_flag: str | None = None) -> Renderer:
     return Renderer(MISTRAL_COMMON, {"mistral_format": True}, note)
 
 
-
-
-def is_mistral_common(tokenizer) -> bool:
-    """Whether the prompt renders through mistral-common: the object behind
-    the engine's tokenizer is transformers' MistralCommonBackend (the mark
-    the vision package reads too). Its validator sets the id format."""
+def prompt_format(tokenizer) -> PromptFormat:
+    """How the prompt of this tokenizer renders, by the object behind the
+    engine's wrapper: the built-in one of Qwen4, transformers'
+    MistralCommonBackend (the mark the vision package reads too), or the
+    tokenizer that renders a Jinja template."""
     inner = getattr(tokenizer, "_tokenizer", tokenizer)
-    return type(inner).__name__ == "MistralCommonBackend"
-
-
-def is_qwen4(tokenizer) -> bool:
-    """Whether the prompt renders through the engine's Qwen4 encoder."""
-    return isinstance(getattr(tokenizer, "_tokenizer", tokenizer), Qwen4Tokenizer)
-
-
-
-
-
-
-
-
-
-
+    if isinstance(inner, Qwen4Tokenizer):
+        name = QWEN4
+    elif type(inner).__name__ == "MistralCommonBackend":
+        name = MISTRAL_COMMON
+    else:
+        name = JINJA
+    return chat_formats.by_name(name)

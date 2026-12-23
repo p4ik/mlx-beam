@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from mlx_beam import renderer
 from mlx_beam.api import repair
 from mlx_beam.api.text_state_machine import TextStateMachine
+from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.tool_schema import schema_for
 
@@ -313,7 +314,7 @@ class ToolCallParser:
         start="",
         end="",
         dialect=None,
-        mistral_common=False,
+        nine_character_ids=False,
     ):
         self._parser = tool_parser
         self._tools = tools
@@ -327,7 +328,7 @@ class ToolCallParser:
         self._json = dialect in JSON_DIALECTS
         # On the mistral-common renderer a fresh id takes the form its
         # validator accepts on the next turn.
-        self._mistral_common = mistral_common
+        self._nine_character_ids = nine_character_ids
 
     def __call__(
         self, blocks: Iterable[tuple[str, bool]]
@@ -450,8 +451,8 @@ class ToolCallParser:
                     )
                     return None
             tc_id = tc.pop("id", None) or (
-                renderer.mistral_tool_call_id()
-                if self._mistral_common
+                mistral_tool_call_id()
+                if self._nine_character_ids
                 else f"call_{uuid.uuid4().hex[:24]}"
             )
             try:
@@ -617,7 +618,7 @@ class TextAssembler:
             start=getattr(tokenizer, "tool_call_start", None),
             end=getattr(tokenizer, "tool_call_end", None),
             dialect=getattr(tokenizer, "tool_parser_type", None),
-            mistral_common=renderer.is_mistral_common(tokenizer),
+            nine_character_ids=renderer.prompt_format(tokenizer).has_nine_character_ids,
         )
         self.tokens = 0
         # Events since the last chunk went out, each with whether text of its

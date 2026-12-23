@@ -19,7 +19,7 @@ def by_name(name: str) -> Family:
 
 def by_model_type(model_type: object) -> Family | None:
     """The recipe for a checkpoint's `model_type`; None for a model without."""
-    return next((f for f in _FAMILIES if model_type in f.model_types), None)
+    return {t: f for f in _FAMILIES for t in f.model_types}.get(model_type)
 
 
 def has_ngram_table(package: str) -> bool:

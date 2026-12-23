@@ -35,7 +35,7 @@ from mlx_beam.engine import (
     QueueFull,
     reset_peak_memory,
 )
-from mlx_beam.renderer import QWEN4, is_qwen4
+from mlx_beam.renderer import prompt_format
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +87,9 @@ class Served:
         # "model", "flag" or "default": where the chat template came from;
         # the renderer's name when it has no template (mistral-common, qwen4),
         # for the engine's own format read from the loaded tokenizer.
-        if is_qwen4(tokenizer):
-            chat_template_source = QWEN4
+        rendering = prompt_format(tokenizer)
+        if rendering.is_built_in:
+            chat_template_source = rendering.name
         self.chat_template_source = chat_template_source
         # The modality frontend a separate package loaded for this
         # checkpoint (mlx-beam-vision), or None: text only.
@@ -212,7 +213,7 @@ class Served:
             "roles": roles.describe(self.tokenizer),
             "detokenizer": None if detokenizer is None else type(detokenizer).__name__,
         }
-        if is_qwen4(self.tokenizer):
+        if prompt_format(self.tokenizer).is_built_in:
             # The file the vocabulary was read from: tiktoken.model or tokenizer.json.
             h["template"]["vocabulary"] = self.tokenizer.vocabulary_source
         h["api"] = {

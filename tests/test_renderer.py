@@ -29,6 +29,7 @@ from mlx_beam.api import chat, messages, responses, roles
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, logprob_entry
+from mlx_beam.chat_formats import mistral_common
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
@@ -147,15 +148,15 @@ def test_the_tool_parser_comes_from_the_vocabulary():
     token gets none."""
     tok = wrapped()
     assert not tok.has_tool_calling
-    assert renderer.install_tool_parser(tok) == "mistral"
+    assert mistral_common.install_tool_parser(tok) == "mistral"
     assert tok.has_tool_calling and tok.tool_parser_type == "mistral"
     assert tok.tool_call_start == "[TOOL_CALLS]" and tok.tool_call_start_tokens == (9,)
     assert tok.tool_parser('calc[ARGS]{"expr": "2+2"}', TOOLS) == {
         "name": "calc",
         "arguments": {"expr": "2+2"},
     }
-    assert renderer.install_tool_parser(tok) == "mistral"  # idempotent
-    assert renderer.install_tool_parser(wrapped(tools_trained=False)) is None
+    assert mistral_common.install_tool_parser(tok) == "mistral"  # idempotent
+    assert mistral_common.install_tool_parser(wrapped(tools_trained=False)) is None
 
 
 def test_the_prompt_path_runs_on_ids_alone():
@@ -164,7 +165,7 @@ def test_the_prompt_path_runs_on_ids_alone():
     kwarg, developer rendered as system), the prompt comes back as ids
     with the tools passed through, and a tool-call turn renders."""
     tok = wrapped()
-    renderer.install_tool_parser(tok)
+    mistral_common.install_tool_parser(tok)
     assert tok.has_chat_template and not tok.has_thinking
     assert roles.describe(tok) == {"developer": "as system"}
     defaults = RequestDefaults.resolve(None, flags={})
@@ -245,7 +246,7 @@ def tekken(tekken_folder):
     """The real backend over that vocabulary, loaded the way the engine loads
     a checkpoint."""
     tok = tokenizer_utils.load(tekken_folder, {"mistral_format": True})
-    renderer.install_tool_parser(tok)
+    mistral_common.install_tool_parser(tok)
     return tok
 
 

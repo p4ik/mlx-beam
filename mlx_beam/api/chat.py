@@ -50,6 +50,7 @@ from mlx_beam.api.text import (
     token_bytes,
     xtc_special_ids,
 )
+from mlx_beam.chat_formats.mistral_common import mistral_tool_call_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 from mlx_beam.engine.thinking import (
     ContextTooLong,
@@ -62,7 +63,7 @@ from mlx_beam.engine.thinking import (
 )
 from mlx_beam.engine.utf8 import UTF8Table
 from mlx_beam.modalities import Image
-from mlx_beam.renderer import is_mistral_common, is_qwen4, mistral_tool_call_ids
+from mlx_beam.renderer import prompt_format
 
 logger = logging.getLogger(__name__)
 
@@ -519,13 +520,15 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     if req.images and frontend is None:
         raise no_vision()
     mirror_reasoning(req.messages, renderer_reasoning_keys(tokenizer))
-    if is_mistral_common(tokenizer):
+    rendering = prompt_format(tokenizer)
+    if rendering.has_nine_character_ids:
         # On the request itself: the boundary re-renders read req.messages.
         mistral_tool_call_ids(req.messages)
-    if is_qwen4(tokenizer):
+    if rendering.takes_text_parts:
         # On the request itself too: every later render reads the same.
         for i, texts in req.text_parts.items():
             req.messages[i]["content"] = [{"type": "text", "text": t} for t in texts]
+    if rendering.checks_effort_pair:
         refuse_named_twice(req.asked_twice)
         asked = settle_effort_switch(
             req.template_kwargs,
@@ -991,7 +994,7 @@ def to_generation_request(
             tokenizer, "thinking_switch", "template"
         ):
             req.template_kwargs["enable_thinking"] = False
-            if is_qwen4(tokenizer):
+            if prompt_format(tokenizer).checks_effort_pair:
                 # No room to think stands for the request's off in the pair.
                 req.asked_switch, req.asked_effort = False, None
             prompt = build_prompt(tokenizer, req, frontend)

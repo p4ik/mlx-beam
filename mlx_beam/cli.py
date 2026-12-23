@@ -848,10 +848,13 @@ def check_effort_default(native_format: str | None, args) -> None:
     """`ValueError` before the load for a switch and effort word in
     `--chat-template-args` that the built-in format refuses: every request
     that leaves the setting to the server would fail."""
-    if native_format is None:
-        return
+    from mlx_beam import chat_formats
     from mlx_beam.api.reasoning import server_effort_problem
 
+    if native_format is None:
+        return
+    if not chat_formats.by_name(native_format).checks_effort_pair:
+        return
     problem = server_effort_problem(args.chat_template_args or {})
     if problem:
         raise ValueError(f"--chat-template-args: {problem}")
@@ -1007,7 +1010,7 @@ def serve(args) -> int:
     if rendering.note:
         log.info("template: %s", rendering.note)
     trust_remote_code = args.trust_remote_code
-    if rendering.name == renderer.QWEN4 and trust_remote_code:
+    if rendering.format.is_built_in and trust_remote_code:
         # The family's format and model are the engine's own code.
         log.info(
             "--trust-remote-code has no effect on this checkpoint: its "
@@ -1051,16 +1054,18 @@ def serve(args) -> int:
             table["files"],
         )
     template_source = "flag" if template else "model"
-    if rendering.name == renderer.QWEN4:
+    if rendering.format.is_built_in:
         log.info(
             "template: the Qwen4 format is built in, vocabulary from %s; "
             "tool calls parsed by %s",
             tokenizer.vocabulary_source,
             tokenizer.tool_parser_type,
         )
-    if rendering.name == renderer.MISTRAL_COMMON:
-        template_source = renderer.MISTRAL_COMMON
-        parser = renderer.install_tool_parser(tokenizer)
+    if rendering.format.finds_parser_in_vocabulary:
+        from mlx_beam.chat_formats.mistral_common import install_tool_parser
+
+        template_source = rendering.name
+        parser = install_tool_parser(tokenizer)
         log.info(
             "template: mistral-common renders the prompt; tool calls %s",
             f"parsed by {parser}" if parser else "not in the vocabulary",
