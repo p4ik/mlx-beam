@@ -559,7 +559,11 @@ class TextAssembler:
         self._label_out = ""
         # The opener of a label that turned out a tool call (Harmony's
         # channel or recipient): what an unparsable call is handed back with.
-        self._label_opener: str | None = None
+        # The label's opener, or the prompt's where the client gets the prompt's
+        # part: a refused call is handed back behind it.
+        self._label_opener = (
+            self._think_start if self._lead and start == "label" else ""
+        )
         self._tool_opener: str | None = None
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
@@ -715,7 +719,7 @@ class TextAssembler:
                     # a stream starts with.
                     openers = getattr(self._tokenizer, "think_openers", None) or ()
                     self._label_opener = next(
-                        (o for o in openers if o.strip() == markers[-1].strip()), None
+                        (o for o in openers if o.strip() == markers[-1].strip()), ""
                     )
                 if opens_label:
                     marker_fate = self._fate("label")
@@ -746,8 +750,7 @@ class TextAssembler:
                             delta.reasoning = rest
                     elif target == "tool":
                         self._tool_text = label + self._label_end + rest
-                        # The prompt's own opener is no text of the model.
-                        self._tool_opener = self._label_opener or ""
+                        self._tool_opener = self._label_opener
                         if shown:
                             delta.content = delta.content[: -len(shown)]
                     elif not shown:  # the label opened the answer; with
