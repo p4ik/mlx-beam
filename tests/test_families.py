@@ -1054,13 +1054,20 @@ def test_a_refused_call_keeps_an_opener_of_several_tokens(is_later, opener):
 @pytest.mark.parametrize(
     "head", [[" to=", "functions.nope"], ["commentary", " to=", "functions.nope"]]
 )
-def test_a_refused_call_behind_the_prompt_s_opener_is_as_the_model_wrote_it(head):
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+def test_a_refused_call_behind_the_prompt_s_opener_is_as_the_model_wrote_it(
+    route, head
+):
+    """Not routed, the client gets the opener the prompt wrote too."""
     frame = ["<|start|>", "assistant", "<|channel|>"]
     pieces = [*head, "<|message|>", "{}", "<|call|>"]
     tok = ScriptTokenizer(HARMONY, [*frame, *pieces])
-    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    asm = TextAssembler(
+        tok, prompt_tokens=tok.ids(frame), tools=TOOLS, route_thinking=route
+    )
     evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
-    assert "".join(asm.feed(e).content for e in evs) == "".join(pieces)
+    lead = "" if route else "<|channel|>"
+    assert "".join(asm.feed(e).content for e in evs) == lead + "".join(pieces)
     assert asm.pending_events == [(e, True) for e in evs]
 
 
