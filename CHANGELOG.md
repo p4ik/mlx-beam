@@ -21,8 +21,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
-- gpt-oss and Muse: a tool call with the text of a marker such as `<|call|>` in
-  its arguments went out cut ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 - gpt-oss gave its reasoning as the answer with thinking off or without room for
   it; such a request is now a 400. Send `reasoning_effort: low` or raise
   `max_tokens`. ([#104](https://github.com/p4ik/mlx-beam/pull/104))
