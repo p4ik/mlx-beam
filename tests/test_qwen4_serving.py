@@ -2429,6 +2429,22 @@ def test_the_template_flag_is_refused_before_a_wrong_template_argument(
     assert "--chat-template-args: " not in caplog.text
 
 
+def test_a_wrong_template_argument_is_refused_before_kernels_that_do_not_cover_the_model(
+    folder, caplog
+):
+    wrong = json.dumps({"reasoning_effort": "bogus"})
+    kernels = ("--exact-verify", "kernels", "--lookup")
+    with caplog.at_level("ERROR"):
+        assert cli.main(serve_arguments(folder, *kernels)) == 3
+        uncovered = caplog.text
+        caplog.clear()
+        flags = (*kernels, "--chat-template-args", wrong)
+        assert cli.main(serve_arguments(folder, *flags)) == 3
+    assert "--exact-verify kernels" in uncovered
+    assert "--chat-template-args: " in caplog.text
+    assert "--exact-verify" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "flag, value",
     [

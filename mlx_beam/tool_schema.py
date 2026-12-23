@@ -21,7 +21,7 @@ def schema_for(tools: Any, name: str) -> dict | None:
 
 
 def schema_type(schema) -> str | None:
-    """The JSON type a parameter's schema names, inferred as the family's
+    """The JSON type a parameter's schema names, inferred as Qwen4's
     serving parser infers it; None when it names none."""
     if not isinstance(schema, dict):
         return None
@@ -79,7 +79,7 @@ def decode_value(raw: str, schema=None):
     """A parameter's text typed by its schema: `null` is None where null is
     admitted, a string keeps the text, another type takes the JSON value of
     that type or else the text, and no type takes any JSON value."""
-    # The format writes a None argument as null, a nullable string's too.
+    # The Qwen4 format writes a None argument as null, a nullable string's too.
     if raw.strip(" \t\r\n") == "null" and admits_null(schema):
         return None
     kind = schema_type(schema)
