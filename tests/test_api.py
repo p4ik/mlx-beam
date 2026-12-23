@@ -3734,16 +3734,22 @@ def test_a_token_is_booked_with_the_chunk_its_first_text_goes_out_in():
 
 
 @pytest.mark.parametrize("kind", DETOKENIZERS)
-def test_each_of_two_unfinished_characters_is_its_own_token_s(kind):
+@pytest.mark.parametrize(
+    "stop, content, shown",
+    [("\ufffdS", "x\ufffd", [1, 1, 0, 0]), ("S", "x\ufffd\ufffd", [1, 1, 1, 0])],
+    ids=["at-the-second", "behind-both"],
+)
+def test_each_of_two_unfinished_characters_is_its_own_token_s(
+    stop, content, shown, kind
+):
     """Two lead bytes are two U+FFFD: a stop string that begins at the second
     leaves the first one's token alone in the content."""
     tok = _AnyDetokenizer(kind)
     tok.raw[50], tok.raw[51], tok.raw[52] = b"x", b"\xe2", b"STOP"
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["\ufffdS"])
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[stop])
     evs = [TokenEvent(t, -0.1) for t in (50, 51, 51, 52)]
-    assert "".join(asm.feed(e).content for e in evs) == "x\ufffd" and asm.stopped
-    shown = [True, True, False, False]
-    assert asm.pending_events == list(zip(evs, shown, strict=True))
+    assert "".join(asm.feed(e).content for e in evs) == content and asm.stopped
+    assert asm.pending_events == list(zip(evs, map(bool, shown), strict=True))
 
 
 def test_a_space_the_detokenizer_held_is_its_own_token_s_at_a_text_stop():
