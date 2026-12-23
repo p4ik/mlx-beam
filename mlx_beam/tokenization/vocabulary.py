@@ -15,7 +15,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, merge_list
 from mlx_beam.chat_formats.qwen4 import (
     IM_END,
     IM_START,
@@ -24,6 +23,7 @@ from mlx_beam.chat_formats.qwen4 import (
     TOOL_CALL_CLOSE,
     TOOL_CALL_OPEN,
 )
+from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, merge_list
 
 TIKTOKEN_MODEL = "tiktoken.model"
 TOKENIZER_JSON = "tokenizer.json"

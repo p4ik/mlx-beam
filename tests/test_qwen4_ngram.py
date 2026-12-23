@@ -27,8 +27,8 @@ from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import NGramEmbedding
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest
-from mlx_beam.engine.arrays import materialize
 from mlx_beam.engine import ngram_table as ngram
+from mlx_beam.engine.arrays import materialize
 from tests import test_model_classes_text as classes
 from tests.test_model_classes import SYSTEM, A, B, collect
 from tests.test_qwen4_moe import MOE, PROMPT, TABLE, as_checkpoint, packing

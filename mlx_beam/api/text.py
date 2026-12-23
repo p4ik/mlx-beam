@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 from mlx_beam import renderer
 from mlx_beam.api import repair
 from mlx_beam.api.text_state_machine import TextStateMachine
-from mlx_beam.tool_schema import schema_for
 from mlx_beam.engine.request import TokenEvent
+from mlx_beam.tool_schema import schema_for
 
 logger = logging.getLogger(__name__)
 

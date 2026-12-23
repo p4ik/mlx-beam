@@ -49,8 +49,6 @@ def declared_names(tools: Any) -> set[str]:
     return names
 
 
-
-
 def _matches(value: Any, kind: str) -> bool:
     if kind == "integer":
         return isinstance(value, int) and not isinstance(value, bool)

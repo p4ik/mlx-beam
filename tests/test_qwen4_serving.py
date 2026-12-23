@@ -27,14 +27,14 @@ from mlx_beam.api.reasoning import (
     renderer_reasoning_keys,
 )
 from mlx_beam.api.text import TextAssembler, ToolCallParser, stop_sequence_ids
+from mlx_beam.chat_formats import qwen4 as chat_format
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ThinkingBudget
-from mlx_beam.chat_formats import qwen4 as chat_format
+from mlx_beam.server import BeamServer, Served
 from mlx_beam.tokenization import qwen4 as serving
 from mlx_beam.tool_parsers import qwen4 as tool_parser
 from mlx_beam.tool_schema import decode_value
-from mlx_beam.server import BeamServer, Served
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
