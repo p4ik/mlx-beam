@@ -726,8 +726,8 @@ anything else is read; with it, `AutoTokenizer.from_pretrained` is not
 called and no argument is passed on, `trust_remote_code` included. Upstream
 loads every tokenizer through `AutoTokenizer`; a Qwen4 MoE checkpoint
 ships its tokenizer and prompt format as Python (`auto_map`), which this
-tree never runs - `mlx_beam/qwen4` reads the vocabulary files and encodes
-itself, and `mlx_beam.renderer.choose` hands its loader in under the key.
+tree never runs - `mlx_beam/tokenization/qwen4.py` reads the vocabulary
+files and encodes itself, and `mlx_beam.renderer.choose` hands its loader in under the key.
 Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
 (`test_no_code_of_the_checkpoint_runs_at_load`,
 `test_a_start_with_remote_code_allowed_runs_none_of_it`).

@@ -137,17 +137,13 @@ layers = [
   "cli",
   "server",
   "api",
-  "renderer : modalities : qwen4",
+  "renderer : modalities : chat_formats : tokenization : tool_parsers",
   "engine",
   "_vendor",
-  "mlx_kernels : package",
+  "mlx_kernels : tool_schema : package",
 ]
 exhaustive = true
 exhaustive_ignores = ["_version"]
-ignore_imports = [
-  "mlx_beam.renderer -> mlx_beam.api.reasoning",
-  "mlx_beam.qwen4.serving -> mlx_beam.api.repair",
-]
 
 [[tool.importlinter.contracts]]
 name = "the vendored mlx-vlm may use mlx-lm, not the reverse"

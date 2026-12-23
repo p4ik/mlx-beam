@@ -16,7 +16,6 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mlx_beam.api.reasoning import server_effort_problem
 from mlx_beam.tokenization.qwen4 import LOADER_KEY, Qwen4Tokenizer, load_wrapper
 
 JINJA = "jinja"
@@ -79,26 +78,16 @@ def native_format(model_path: Path) -> str | None:
     return NATIVE_FORMATS.get(config.get("model_type"))
 
 
-def check_flags(
-    model_path: Path,
-    template_flag: str | None = None,
-    template_args: dict | None = None,
-) -> None:
+def check_flags(model_path: Path, template_flag: str | None = None) -> None:
     """`ValueError` for a flag the checkpoint's format cannot take. It
     reads config.json alone, so it can run before the weights are there."""
     name = native_format(model_path)
-    if name is None:
-        return
-    if template_flag is not None:
+    if name is not None and template_flag is not None:
         raise ValueError(
             "--chat-template cannot replace the prompt format of this "
             f"checkpoint: the {name} format is built into mlx-beam and has no "
             "template, and its token ids do not come from a rendered text"
         )
-    # Else every request that leaves the setting to the server would fail.
-    problem = server_effort_problem(template_args or {})
-    if problem:
-        raise ValueError(f"--chat-template-args: {problem}")
 
 
 def choose(model_path: Path, template_flag: str | None = None) -> Renderer:

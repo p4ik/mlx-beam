@@ -1,5 +1,8 @@
 """The tokenizer object of a Qwen4 checkpoint, with the methods the engine's
-tokenizer wrapper and the API call on a transformers tokenizer."""
+tokenizer wrapper and the API call on a transformers tokenizer, and the
+wrapper around it as the server loads it: with what the wrapper cannot read
+from a template - the tool-call parser, the bytes of a token for the stream,
+and the close a reasoning budget forces."""
 
 from __future__ import annotations
 
@@ -330,7 +333,7 @@ def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
         tool_call_start=qwen3_coder.tool_call_start,
         tool_call_end=qwen3_coder.tool_call_end,
     )
-    # The parser that runs is `parse_tool_call` above; the name is no JSON
+    # The parser that runs is tool_parsers/qwen4.py; the name is no JSON
     # dialect, so the call's markup is not mended as JSON, as for qwen3_coder.
     wrapper._tool_parser_type = "qwen4"
     # The format writes no line break around the end marker.
