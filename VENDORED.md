@@ -241,11 +241,13 @@ is the reasoning, `final` the answer, a `commentary` with a `to=functions.*`
 recipient a tool call; the recipient may also precede the channel, so ` to=`
 opens a label as well) and Muse (ATEM: ` to=` after `<|start|>assistant`
 names the recipient - `self` reasons, a tool's name calls it, none answers).
-The wrapper reports the family (`think_family`), every opener
-(`think_openers`), the close a budget forces (`think_close_tokens`: the end
-marker plus the answer's opener, since neither family closes the block on
-its own), whether the tool call comes through the label
-(`tool_call_via_label`) and the parser's name (`tool_parser_type`). Two
+The markers of the three families are data in `mlx_beam/families/`, found by
+the control tokens of the vocabulary, and the wrapper hands them out as
+`think_markers`: the family's name, every opener, what the label says and
+whether the tool call comes through it. Beside them it has the close a budget
+forces as tokens (`think_close_tokens`: the end marker plus the answer's
+opener, since neither family closes the block on its own) and the parser's
+name (`tool_parser_type`). Two
 parsers of ours in `tool_parsers/`: `harmony.py`
 (JSON body after the header; the tool is the one the header has as its
 recipient) and `atem.py` (the `<atem:invoke>` block,
@@ -266,8 +268,7 @@ does the `muse_spark` model package in its `TOKENIZER_DEFAULTS`
 tokenizer with the Muse vocabulary whichever way that name came;
 upstream's parser is left to a tokenizer of another vocabulary that names
 it. Test: `test_a_muse_vocabulary_parses_its_calls_with_atem`. Upstream's
-`[THINK]` pair (mlx-lm #1974) is in `THINK_FAMILIES` as a `think` family
-like the other pairs.
+`[THINK]` pair (mlx-lm #1974) is a `think` family like the other pairs.
 
 `layer hook` - `models/qwen3_5/model.py`, `Qwen3_5TextModel.__call__`;
 `models/qwen3/model.py`, `Qwen3Model.__call__`; `models/qwen3_moe/model.py`,
@@ -567,14 +568,14 @@ Tests:
 `test_rotating_mask_trims_what_the_update_trims`,
 `test_a_joined_row_matches_its_solo_run_after_a_one_token_call`.
 
-`labelled channel` - `tokenizer_utils.py`, `_infer_thinking` and
-`TokenizerWrapper.think_label_end`: upstream takes `<|channel>thought` as
+`labelled channel` - `tokenizer_utils.py`, `_infer_thinking`, with the
+markers in `mlx_beam/families/gemma4.py`: upstream takes `<|channel>thought` as
 the opener of Gemma 4's think block, two tokens with the label fixed.
 After a tool response the template leaves the turn open and the model
 opens the channel itself, writing the label as ` thought` (a different
 token): upstream's opener never matches and `<|channel> thought\n
 <channel|>` lands in the text. The opener is now `<|channel>` alone, and
-`think_label_end` (`"\n"`) says that a label follows it up to the line
+`label_end` (`"\n"`) says that a label follows it up to the line
 end; the engine's text automaton reads the label at runtime and strips it
 whatever token it comes as, which is also what the template's own
 `strip_thinking` does. The budget then counts the marker token like any

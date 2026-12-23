@@ -12,6 +12,8 @@ from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, initial_state, stop_sequence_ids
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
+from mlx_beam.families import Markers
+from mlx_beam.families.gpt_oss import GPT_OSS
 from tests.stub_tokenizer import (
     ASST,
     CHANNEL_CLOSE,
@@ -1738,7 +1740,7 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
     tok = TokenizerWrapper(Gemmaish())
     assert tok.think_start == "<|channel>" and tok.think_start_tokens == (5,)
     assert tok.think_end == "<channel|>" and tok.think_end_tokens == (6,)
-    assert tok.think_label_end == "\n"
+    assert tok.think_markers.label_end == "\n"
     # The engine's budget matches the opener on that one token too.
     limits = chat.reasoning_limits(tok, [9], 100)
     assert limits.start == (5,) and limits.end == (6,)
@@ -1755,7 +1757,7 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
         }
 
     tok = TokenizerWrapper(Qwenish())
-    assert tok.think_start == "<think>" and tok.think_label_end is None
+    assert tok.think_start == "<think>" and tok.think_markers.label_end is None
     assert tok.has_thinking and tok.thinking_switch == "template"
 
     class Graniteish(Qwenish):
@@ -1808,6 +1810,7 @@ def test_a_past_tool_call_renders_through_the_deepseek_renderer():
     class Rendered:
         has_chat_template = has_tool_calling = True
         has_thinking = False
+        think_markers = Markers()
         chat_template = think_start = think_end = None
         tool_call_start = tool_call_end = None
         structural_markers = ()
@@ -1855,7 +1858,7 @@ def test_the_bracket_pair_is_a_think_family_behind_the_same_gate():
     switch makes it one."""
     tok = word_tokenizer(BRACKETS)
     assert (tok.think_start, tok.think_end) == BRACKETS
-    assert tok.think_family == "think" and len(tok.think_start_tokens) == 1
+    assert tok.think_markers.name == "think" and len(tok.think_start_tokens) == 1
     assert not tok.has_thinking and tok.thinking_switch is None
     chat.no_switch(tok, "chat")
 
@@ -1894,7 +1897,7 @@ def test_think_markers_a_template_writes_as_text_open_a_block():
         template=USER + "{% if add_generation_prompt %} <think>{% endif %}"
     )
     assert (tok.think_start, tok.think_end) == ("<think>", "</think>")
-    assert tok.think_family == "think" and len(tok.think_start_tokens) == 3
+    assert tok.think_markers.name == "think" and len(tok.think_start_tokens) == 3
     assert tok.has_thinking and tok.thinking_switch is None
     prompt = prompt_for(tok)
     assert initial_state(tok, prompt)[0] == "reasoning"
@@ -3984,7 +3987,15 @@ class _SharedEndTokenizer(ChannelStubTokenizer):
     """Harmony's shape: the block's end marker also ends every message,
     and a label names the channel - `analysis` reasons, `thought` answers."""
 
-    think_family = "harmony"
+    think_markers = replace(
+        GPT_OSS.markers,
+        start="<|channel>",
+        end="<channel|>",
+        openers=("<|channel>",),
+        label_end="\n",
+        calls_via_label=False,
+        frame=None,
+    )
     structural_markers = ("<channel|>",)
 
     def __init__(self):

@@ -1,0 +1,32 @@
+"""Muse (ATEM)."""
+
+from mlx_beam.families.recipe import Family, Markers
+
+# The message frame of gpt-oss without channels. The recipient behind
+# `<|start|>assistant` says what follows: `self` is the reasoning, a tool's
+# name a call, none or `user` the answer.
+MUSE = Family(
+    name="muse",
+    markers=Markers(
+        name="muse",
+        start=" to=",
+        end="<|eom|>",
+        openers=(" to=",),
+        vocabulary=("<|start|>", "<|message|>", "<|eom|>", "<|eot|>"),
+        vocabulary_without=("<|channel|>",),
+        vocabulary_proves_thinking=True,
+        label_end="<|message|>",
+        label_names="recipient",
+        reasoning_label="self",
+        recipient_opener=" to=",
+        calls_via_label=True,
+        # Only the end of the head says whether the recipient reasons.
+        can_mask_opener=False,
+        forced_close="<|eom|><|start|>assistant<|message|>",
+        frame="<|start|>assistant",
+        structural=("<|start|>assistant", "<|message|>", "<|eom|>"),
+        # Upstream's parser reads a string argument as JSON (VENDORED.md,
+        # marker families).
+        parser_instead_of=(("muse_spark", "atem"),),
+    ),
+)

@@ -210,7 +210,7 @@ def test_no_code_of_the_checkpoint_runs_at_load(folder, monkeypatch):
 def test_the_wrapper_carries_what_no_template_names(tok):
     assert type(tok._detokenizer).__name__ == "BytePieceStreamingDetokenizer"
     assert tok.has_chat_template and tok.chat_template is None
-    assert (tok.has_thinking, tok.think_family) == (True, "think")
+    assert (tok.has_thinking, tok.think_markers.name) == (True, "think")
     assert tok.thinking_switch == "template"
     assert (tok.think_start_tokens, tok.think_end_tokens) == ((THINK,), (THINK_END,))
     # A forced close is the end marker alone: the format has no line break.

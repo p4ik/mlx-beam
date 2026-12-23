@@ -131,18 +131,19 @@ class Served:
         """The think family and its markers as the tokenizer found them:
         the evidence behind capabilities.thinking."""
         t = self.tokenizer
-        if not getattr(t, "think_start", None):
+        markers = t.think_markers
+        if not markers.start:
             return {"family": None}
         return {
-            "family": getattr(t, "think_family", None),
+            "family": markers.name,
             # How a request switches the block off: the template's kwarg, or
             # not at all (then capabilities.thinking is false unless the
             # template or the family opens it).
             "switch": getattr(t, "thinking_switch", None),
-            "start": getattr(t, "think_start", None),
-            "end": getattr(t, "think_end", None),
-            "openers": list(getattr(t, "think_openers", None) or ()),
-            "label_end": getattr(t, "think_label_end", None),
+            "start": markers.start,
+            "end": markers.end,
+            "openers": list(markers.openers),
+            "label_end": markers.label_end,
             "close_tokens": list(getattr(t, "think_close_tokens", None) or ()),
         }
 
@@ -154,7 +155,7 @@ class Served:
             "parser": getattr(t, "tool_parser_type", None),
             "start": getattr(t, "tool_call_start", None),
             "end": getattr(t, "tool_call_end", None),
-            "via_label": bool(getattr(t, "tool_call_via_label", False)),
+            "via_label": t.think_markers.calls_via_label,
             # The repair ladder's counters since start: calls read as they
             # were, after the JSON was mended, after values were coerced,
             # and calls no rung made valid (returned as text).
