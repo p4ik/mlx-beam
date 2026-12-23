@@ -1027,6 +1027,30 @@ def test_text_between_an_answer_s_label_and_a_stop_string_is_the_answer_s(
     assert [shown for _, shown in asm.pending_events][-1] is True
 
 
+@pytest.mark.parametrize("opener", [[" to="], [" to", "="], [" to", "=get_time"]])
+@pytest.mark.parametrize("is_later", [False, True], ids=["first", "later"])
+def test_a_refused_call_keeps_an_opener_of_several_tokens(is_later, opener):
+    """Muse's vocabulary writes ` to=` as two tokens, the name in the second."""
+    name = [] if opener[-1].endswith("time") else ["get_time"]
+    frame = ["<|start|>", "assistant"]
+    later = ["Hi", "<|eom|>", *frame] if is_later else []
+    pieces = [
+        *later,
+        *opener,
+        *name,
+        "<|message|>",
+        "no call",
+        "</atem:function_calls>",
+    ]
+    tok = ScriptTokenizer(MUSE, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    content = "".join(asm.feed(e).content for e in evs)
+    assert content == "Hi" * bool(later) + "".join(pieces[len(later) :])
+    shown = [asm.pending_events[i][1] for i in range(len(later), len(evs))]
+    assert all(shown)
+
+
 @pytest.mark.parametrize(
     "head", [[" to=", "functions.nope"], ["commentary", " to=", "functions.nope"]]
 )
