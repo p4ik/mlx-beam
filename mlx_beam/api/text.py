@@ -1236,6 +1236,8 @@ class TextAssembler:
             if "marker" not in kinds:
                 break
             behind = kinds.index("marker") + 1
+            if current is None and behind == len(pieces):
+                break  # a stop string of the client, which may be the marker
             text = "".join(text for text, _, _ in pieces[:behind])
             end = self._decided + len(call_text) + len(text)
             if not self._is_plain_text(pieces[behind - 1][0], end):
@@ -1263,6 +1265,18 @@ class TextAssembler:
                 return False
         return True
 
+    def _reader_labels(self, name: str) -> set[str]:
+        """The labels of no call that the recipient begun in `name` can still
+        become."""
+        head, recipient = "", name.strip()
+        if self._label_opener.strip() != "to=":
+            # Harmony's recipient behind the channel; none begun is a call's.
+            channel, to, recipient = name.partition("to=")
+            head, recipient = channel + to, recipient.strip()
+            if not recipient:
+                return set()
+        return {head + r for r in ("self", *_READERS) if r.startswith(recipient)}
+
     def _flush_label(self, *, is_whole: bool = False) -> str:
         """The label as text, when its block or the stream ends before the
         label does: held with routing off, else that of a call cut in its
@@ -1278,8 +1292,7 @@ class TextAssembler:
             names = {name.strip()}
             if name == self._label and not is_whole:
                 # No marker ends the name: it may go on.
-                readers = ("self", *_READERS)
-                names |= {r for r in readers if r.startswith(name.strip())}
+                names |= self._reader_labels(name)
             targets = {
                 route_label(self._tokenizer, name, self._label_opener) for name in names
             }

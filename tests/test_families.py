@@ -1135,12 +1135,13 @@ def test_a_message_to_a_reader_on_the_analysis_channel_is_reasoning(reader, chan
 @pytest.mark.parametrize("channel", ["analysis", "commentary"])
 @pytest.mark.parametrize(
     "recipient, is_call",
-    [("us", False), ("assist", False), ("user", False), ("get", True), ("", False)],
+    [("us", False), ("assist", False), ("user", False), ("get", True), ("", True)],
 )
 def test_a_recipient_cut_behind_the_channel_that_could_be_a_reader_is_no_text(
     recipient, is_call, channel
 ):
-    """As before the channel: the message could yet be reasoning or answer."""
+    """The message could yet be reasoning or answer; without a letter of the
+    name it is taken for a call's."""
     pieces = ["<|channel|>", channel, " to=", *([recipient] if recipient else [])]
     tok = ScriptTokenizer(HARMONY, pieces)
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length")
