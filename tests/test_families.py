@@ -1027,6 +1027,19 @@ def test_text_between_an_answer_s_label_and_a_stop_string_is_the_answer_s(
     assert [shown for _, shown in asm.pending_events][-1] is True
 
 
+@pytest.mark.parametrize(
+    "head", [[" to=", "functions.nope"], ["commentary", " to=", "functions.nope"]]
+)
+def test_a_refused_call_behind_the_prompt_s_opener_is_as_the_model_wrote_it(head):
+    frame = ["<|start|>", "assistant", "<|channel|>"]
+    pieces = [*head, "<|message|>", "{}", "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    assert "".join(asm.feed(e).content for e in evs) == "".join(pieces)
+    assert asm.pending_events == [(e, True) for e in evs]
+
+
 def test_a_suppressed_opener_behind_held_text_is_no_content():
     """The block is hidden, the text before its opener is the answer's."""
     frame, pieces = ["<|start|>", "assistant"], ["<", " to=self", "<|message|>", "X"]
