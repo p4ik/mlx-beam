@@ -1344,6 +1344,26 @@ def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
     assert not any(shown for _, shown in asm.pending_events)
 
 
+def test_a_stop_string_behind_a_marker_s_text_in_one_token_leaves_the_call_whole():
+    pieces = [*CHANNEL_FIRST, '{"city": "', "<|", "call", '|> Oslo"}HALT']
+    tok = ScriptTokenizer(HARMONY, [*pieces, "<|call|>"])
+    content, _, calls, asm = run(
+        tok, pieces, TOOLS, prompt=tok.ids(FRAME), stop_words=["HALT"]
+    )
+    assert asm.stopped and content == ""
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [
+        {"city": "<|call|> Oslo"}
+    ]
+
+
+@pytest.mark.parametrize("recipient", ["se", "us", "use"])
+def test_a_recipient_cut_behind_the_prompt_s_opener_is_no_text(recipient):
+    """Muse: `self` or `user` could yet stand there."""
+    tok = ScriptTokenizer(MUSE, [" to=", recipient])
+    out = fed(tok, [recipient], [*FRAME, " to="], "length")
+    assert out == ("", "", [], [False])
+
+
 @pytest.mark.parametrize("marker", ["<|end|>", "<|call|>"])
 def test_a_stop_string_that_is_an_end_marker_stops_at_its_text_too(marker):
     """The client's stop string counts as text, whichever tokens write it."""

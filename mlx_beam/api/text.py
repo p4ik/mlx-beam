@@ -1269,7 +1269,8 @@ class TextAssembler:
         """The labels of no call that the recipient begun in `name` can still
         become."""
         head, recipient = "", name.strip()
-        if self._label_opener.strip() != "to=":
+        # Without an opener of the model's the prompt wrote the family's.
+        if (self._label_opener or self._think_start).strip() != "to=":
             # Harmony's recipient behind the channel; none begun is a call's.
             channel, to, recipient = name.partition("to=")
             head, recipient = channel + to, recipient.strip()
