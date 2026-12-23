@@ -10,6 +10,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With a stop string or a refused tool call, the log probabilities could miss
   tokens of the answer or list tokens that are not in it
   ([#102](https://github.com/p4ik/mlx-beam/pull/102))
+- A tool call that was refused could be missing from the answer or stand behind
+  the text that followed it ([#102](https://github.com/p4ik/mlx-beam/pull/102))
 
 ## [0.1.0a13] - 2026-12-19
 

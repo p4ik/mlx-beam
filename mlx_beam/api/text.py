@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import uuid
 from collections import deque
@@ -908,20 +907,23 @@ class TextAssembler:
         held, unfinished = self._ahead
         self._ahead = self._detok.held
         ahead, still_unfinished = self._ahead
-        start = len(os.path.commonprefix([held, written + ahead]))
+        text = written + ahead
+        start = 0
+        while start < len(held) and held[start] == text[start : start + 1]:
+            start += 1
         if start < len(held):
             # The tokenizer dropped a space it held: no token's text.
             self._drop(self._read + start, len(held) - start)
-        elif unfinished and len(written + ahead) + still_unfinished <= len(held):
+        elif unfinished and len(text) + still_unfinished <= len(held):
             # The character is whole and cut from the start of the output.
             self._drop(self._read + start, 1)
         if (
             unfinished
             and not self._detok.continued
-            and (written + ahead)[start : start + 1] == "\ufffd"
+            and text[start : start + 1] == "\ufffd"
         ):
             start += 1  # U+FFFD stands for the character the tokens before cut
-        end = len(written) + len(ahead) + still_unfinished
+        end = len(text) + still_unfinished
         self._spans.append((event, self._read + start, self._read + end))
         self._read += len(written)
 
