@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from mlx_beam.api import chat, messages, responses
+from mlx_beam.api import chat, messages
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import initial_state

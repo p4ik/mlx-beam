@@ -6,6 +6,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+### Changed
+- `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
+  gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
+
 ### Fixed
 - With a stop string or a refused tool call, the log probabilities could miss
   tokens of the answer or list tokens that are not in it
@@ -17,6 +21,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- gpt-oss and Muse: a tool call with the text of a marker such as `<|call|>` in
+  its arguments went out cut ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- gpt-oss gave its reasoning as the answer with thinking off or without room for
+  it; such a request is now a 400. Send `reasoning_effort: low` or raise
+  `max_tokens`. ([#104](https://github.com/p4ik/mlx-beam/pull/104))
 
 ## [0.1.0a13] - 2026-12-19
 

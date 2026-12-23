@@ -242,10 +242,9 @@ names the recipient - `self` reasons, a tool's name calls it, none answers).
 The wrapper reports the family (`think_family`), every opener
 (`think_openers`), the close a budget forces (`think_close_tokens`: the end
 marker plus the answer's opener, since neither family closes the block on
-its own), the answer's opener for a request with thinking off
-(`answer_opener_tokens`: these templates have no switch), whether the tool
-call comes through the label (`tool_call_via_label`) and the parser's name
-(`tool_parser_type`). Two parsers of ours in `tool_parsers/`: `harmony.py`
+its own), whether the tool call comes through the label
+(`tool_call_via_label`) and the parser's name (`tool_parser_type`). Two
+parsers of ours in `tool_parsers/`: `harmony.py`
 (JSON body after the header; the tool is the one the header has as its
 recipient) and `atem.py` (the `<atem:invoke>` block,
 values typed by the tool's schema). Routing by label is in
@@ -628,14 +627,12 @@ returns the block as text. Test:
 (Granite 4.0 carries `<think>` tokens, its template never writes them, the
 model never thinks). The wrapper now reads the template: `thinking_switch` is
 `"template"` when it takes the kwarg (`enable_thinking` or `thinking`,
-as text or as a renderer's parameter), `"opener"` when the family's
-answer can be opened in the prompt instead (Harmony), `None` otherwise;
+as text or as a renderer's parameter), `None` otherwise;
 `has_thinking` holds when there is a switch, the family carries the
 reasoning in its frame (Harmony, Muse), or the template opens the marker
-itself (distilled reasoning models). Muse lost its `answer_opener`: primed
-with `<|message|>` the model keeps reasoning inside the answer, so the
-API refuses `enable_thinking: false` for a model without a switch
-(`mlx_beam/api/chat.py`, `no_switch`). For two of upstream's inferences
+itself (distilled reasoning models). Kept from its block, a model without
+a switch reasons in the answer, so the API refuses `enable_thinking: false`
+for it (`mlx_beam/api/chat.py`, `no_switch`). For two of upstream's inferences
 (mlx-lm #1974) the marker's name in the template is no evidence that the
 template opens it: `<think>` read from the template text when the
 vocabulary has no such token, which that same text selected, and the pair
@@ -656,7 +653,8 @@ evidence of a switch or of an opened block. Tests: `tests/test_api.py`
 `test_a_template_that_only_names_a_marker_opens_no_block`),
 `tests/test_renderer.py`
 (`test_a_think_pair_in_the_vocabulary_is_no_capability_on_ids_alone`),
-`tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`).
+`tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`),
+`tests/test_harmony_without_reasoning.py`.
 
 `parameter end` - `tool_parsers/qwen3_coder.py`, `_parameter_bodies` and
 `_closed_parameters`: upstream cuts every parameter at the first

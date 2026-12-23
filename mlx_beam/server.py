@@ -134,18 +134,15 @@ class Served:
             return {"family": None}
         return {
             "family": getattr(t, "think_family", None),
-            # How a request switches the block off: the template's kwarg,
-            # the answer's opener, or not at all (then capabilities.thinking
-            # is false unless the template or the family opens it).
+            # How a request switches the block off: the template's kwarg, or
+            # not at all (then capabilities.thinking is false unless the
+            # template or the family opens it).
             "switch": getattr(t, "thinking_switch", None),
             "start": getattr(t, "think_start", None),
             "end": getattr(t, "think_end", None),
             "openers": list(getattr(t, "think_openers", None) or ()),
             "label_end": getattr(t, "think_label_end", None),
             "close_tokens": list(getattr(t, "think_close_tokens", None) or ()),
-            "answer_opener_tokens": list(
-                getattr(t, "answer_opener_tokens", None) or ()
-            ),
         }
 
     def tool_markers(self) -> dict:

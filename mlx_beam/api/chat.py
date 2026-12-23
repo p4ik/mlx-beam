@@ -621,14 +621,6 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             by_default=req.thinking_requested is None,
             prompt=tokens[req.assistant_start :],
         )
-    opener = getattr(tokenizer, "answer_opener_tokens", None)
-    if opener and kwargs.get("enable_thinking") is False and not req.tools:
-        # A family whose template has no switch (Harmony): the answer is
-        # opened in the prompt, so the model writes it without a block.
-        # Not with tools on offer: a call needs the channel or recipient
-        # the opener would skip past (Harmony's `commentary`), so there
-        # the model keeps the choice.
-        tokens += list(opener)
     return tokens
 
 
@@ -677,16 +669,15 @@ def no_switch(
     tokenizer, surface: str, by_default: bool = False, prompt: list[int] | None = None
 ) -> None:
     """A model that thinks but cannot be told not to: its template has no
-    switch and the family's answer cannot be opened in the prompt either
-    (Muse keeps reasoning inside a primed answer, measured). The request
-    is refused rather than answered with a block in disguise; the hint
-    names the surface's own fields, an effort level only where the
-    template takes a word. `by_default`: the server's default switched
-    thinking off, not the request - the hint names the switch, and the
-    bound as what applies once it is on (the bound alone keeps the
-    default and runs into this refusal again). `prompt`: the generation
-    prompt; where it leaves the block to the model, the bound is named as
-    no_room names it, at the smallest block."""
+    switch, and kept from its block it reasons in the answer (gpt-oss and
+    Muse, measured). The request is refused rather than answered with a
+    block in disguise; the hint names the surface's own fields, an effort
+    level only where the template takes a word. `by_default`: the server's
+    default switched thinking off, not the request - the hint names the
+    switch, and the bound as what applies once it is on (the bound alone
+    keeps the default and runs into this refusal again). `prompt`: the
+    generation prompt; where it leaves the block to the model, the bound is
+    named as no_room names it, at the smallest block."""
     if not getattr(tokenizer, "has_thinking", False) or (
         getattr(tokenizer, "thinking_switch", "template") is not None
     ):
@@ -719,12 +710,13 @@ def no_switch(
 
 
 def keeps_its_block(tokenizer, limits: ReasoningLimits | None) -> bool:
-    """A model that writes its block's head whatever the budget is and has
-    no switch to leave the block out (Muse): a frame family without a
-    switch, the block not yet opened by the prompt."""
+    """A model that reasons in a message of its own, which the message's
+    head names (Harmony, Muse), and has no switch to leave it out: kept from
+    it, the model reasons in the answer. Not where the prompt has opened the
+    message already."""
     return (
         limits is not None
-        and bool(limits.frame)
+        and (bool(limits.frame) or (bool(limits.labels) and limits.at_frame))
         and not limits.seeded
         and getattr(tokenizer, "thinking_switch", "template") is None
     )
@@ -742,7 +734,7 @@ def no_room(
 ) -> None:
     """Raises the 400 for a budget below the smallest block on a model that
     keeps its block: closed at its head, the block leaves the model at the
-    answer's opener, where it reasons on (Muse, measured). The message names
+    answer's opener, where it reasons on (measured). The message names
     every cause and a change for each; with all of them made the request is
     served. `max_reasoning` is the bound that applies, `reasoning_cap` what
     the reserve leaves, `prompt` the prompt's length in `max_context` (None:
@@ -983,18 +975,6 @@ def to_generation_request(
             len(prompt),
             min_response,
         )
-    if (
-        req.tools
-        and req.template_kwargs.get("enable_thinking") is False
-        and getattr(tokenizer, "answer_opener_tokens", None)
-    ):
-        # A family without a template switch (Harmony), thinking off with
-        # tools on offer: the answer's opener stays out of the prompt
-        # (build_prompt - a call needs the channel it would skip past), so
-        # the block is kept out by the budget instead. Zero masks the
-        # reasoning label behind the shared opener and leaves the answer's
-        # and the tools' channels open: the model may call, not think.
-        limit = 0
     if limit == 0 and getattr(tokenizer, "has_thinking", False):
         # No room to think: ask the template to leave the block out, which
         # a Qwen template does; then check whether it did. A model without
@@ -1090,18 +1070,22 @@ def reasoning_limits(
     labels: tuple[tuple[int, ...], ...] = ()
     verdict = head_may_open = None
     frame: tuple[int, ...] = ()
-    at_frame = False
     opener_counted = True
     think_start = getattr(tokenizer, "think_start", None) or ""
     frame_start = getattr(tokenizer, "frame_start", None)
+    message_start: tuple[int, ...] = ()
+    if frame_start:
+        message_start = tuple(tokenizer.encode(frame_start, add_special_tokens=False))
+    at_frame = bool(message_start) and (
+        tuple(prompt[-len(message_start) :]) == message_start
+    )
     if frame_start and not think_start.startswith("<"):
         # A textual opener (Muse's ` to=`) is the frame's only right after
         # it, and the assembler holds it as a prefix: not counted. The
         # vocabulary may merge its tail into the label (` to`, `=self`), so
         # the budget's opener is what the two forms share; the rest is read
         # from the head with the recipient, judged as the assembler judges.
-        frame = tuple(tokenizer.encode(frame_start, add_special_tokens=False))
-        at_frame = bool(frame) and tuple(prompt[-len(frame) :]) == frame
+        frame = message_start
         opener_counted = False
         plain = tuple(tokenizer.encode(think_start, add_special_tokens=False))
         head = start[: _common_prefix(list(plain), list(start))]

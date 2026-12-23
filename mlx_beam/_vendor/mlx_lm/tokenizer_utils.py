@@ -475,15 +475,12 @@ THINK_FAMILIES = {
 }
 
 # Per family: the openers that start a label (all route through the label),
-# the sequence the budget forces to close the block and open the answer,
-# the opener of the answer for a request that switched thinking off (the
-# templates of these families have no switch), and the text the automaton
-# strips as frame in the answer.
+# the sequence the budget forces to close the block and open the answer, and
+# the text the automaton strips as frame in the answer.
 FAMILY_MARKERS = {
     "harmony": {
         "openers": ("<|channel|>", " to="),
         "close": "<|end|><|start|>assistant<|channel|>final<|message|>",
-        "answer_opener": "<|channel|>final<|message|>",
         "structural": ("<|start|>assistant", "<|end|>"),
         # The marker that begins a message: only right after it is a
         # textual opener (` to=`) the frame's, not the answer's text.
@@ -495,8 +492,6 @@ FAMILY_MARKERS = {
     "muse": {
         "openers": (" to=",),
         "close": "<|eom|><|start|>assistant<|message|>",
-        # No answer_opener: primed with `<|message|>` the model keeps
-        # reasoning inside the answer (measured), so there is no switch.
         "structural": ("<|start|>assistant", "<|message|>", "<|eom|>"),
         "frame": "<|start|>assistant",
         "reasoning_label": "self",
@@ -546,11 +541,10 @@ def _infer_structural_markers(tokenizer):
     return ()
 
 
-def _infer_thinking_switch(tokenizer, chat_template, kwarg, family):
+def _infer_thinking_switch(tokenizer, chat_template, kwarg):
     """How a request switches the reasoning off: "template" when the
-    template takes the kwarg, "opener" when the family's answer can be
-    opened in the prompt instead, None when neither - then the model
-    thinks as it was trained to, or not at all."""
+    template takes the kwarg, else None - then the model thinks as it was
+    trained to, or not at all."""
     renderers = [chat_template] if callable(chat_template) else []
     if (
         getattr(type(tokenizer), "apply_chat_template", None)
@@ -566,8 +560,6 @@ def _infer_thinking_switch(tokenizer, chat_template, kwarg, family):
     text = getattr(tokenizer, "chat_template", None)
     if isinstance(text, str) and kwarg in text:
         return "template"
-    if "answer_opener" in FAMILY_MARKERS.get(family, {}):
-        return "opener"
     return None
 
 
@@ -670,11 +662,6 @@ class TokenizerWrapper:
             if "close" in family
             else None
         )
-        self._answer_opener_tokens = (
-            tuple(tokenizer.encode(family["answer_opener"], add_special_tokens=False))
-            if "answer_opener" in family
-            else None
-        )
         self._frame_start = family.get("frame")
         label = family.get("reasoning_label")
         label_end = THINK_LABEL_END.get(self._think_start) if self._think_start else None
@@ -702,7 +689,7 @@ class TokenizerWrapper:
         self._chat_template = chat_template
         self._thinking_kwarg, has_custom_renderer = _infer_thinking_kwarg(tokenizer)
         self._thinking_switch = _infer_thinking_switch(
-            tokenizer, chat_template, self._thinking_kwarg, self._think_family
+            tokenizer, chat_template, self._thinking_kwarg
         )
         # A reserved marker pair in the vocabulary is no capability: the
         # model thinks when its template can switch it, opens it, or the
@@ -837,12 +824,6 @@ class TokenizerWrapper:
         """The sequence a budget forces to end the block, when the family
         closes with more than the end marker; None: the caller's default."""
         return self._think_close_tokens
-
-    @property
-    def answer_opener_tokens(self):
-        """What a prompt gets appended when thinking is switched off and the
-        template has no switch of its own; None otherwise."""
-        return self._answer_opener_tokens
 
     @property
     def reasoning_label_tokens(self):

@@ -92,8 +92,8 @@ def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
     """A prompt that ends inside an open think block continues as reasoning -
     or inside the opener's label, when the label's end is still to come;
     the second value is that open marker as the prompt carries it. A label
-    already complete is routed: a prompt ending in the answer's opener
-    (thinking switched off) starts in the answer."""
+    already complete is routed: a prompt ending in the answer's opener starts
+    in the answer."""
     if getattr(tokenizer, "has_thinking", False):
         start = tokenizer.rfind_think_start(prompt_tokens)
         if start > tokenizer.rfind_think_end(prompt_tokens):
@@ -109,12 +109,7 @@ def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
     frame = getattr(tokenizer, "frame_start", None)
     if frame:
         # The generation prompt of these families ends with the message's
-        # frame: what comes first is the recipient or the channel, not
-        # text - unless the prompt already opened the answer (thinking
-        # switched off appends the answer's opener).
-        opener = tuple(getattr(tokenizer, "answer_opener_tokens", None) or ())
-        if opener and tuple(prompt_tokens[-len(opener) :]) == opener:
-            return "normal", ""
+        # frame: what comes first is the recipient or the channel, not text.
         return "frame", ""
     return "normal", ""
 
