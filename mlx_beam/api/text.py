@@ -677,7 +677,11 @@ class TextAssembler:
         returned = ""
         opens_label = bool(markers) and current == "label" and self._prev != "label"
         # What comes before a block's opener is the answer's, hidden or not.
-        answer_before = opens_label or (bool(markers) and current == "reasoning")
+        opens_block = current == "reasoning" and self._prev not in (
+            "reasoning",
+            "label",
+        )
+        answer_before = opens_label or (bool(markers) and opens_block)
         if markers:
             fate = answer_before or self._fate(self._prev)
             self._decide(
@@ -924,6 +928,8 @@ class TextAssembler:
         ):
             start += 1  # U+FFFD stands for the character the tokens before cut
         end = len(text) + still_unfinished
+        if unfinished and not (written or self._detok.continued or ahead != held):
+            end = start  # the token has no text of its own
         self._spans.append((event, self._read + start, self._read + end))
         self._read += len(written)
 

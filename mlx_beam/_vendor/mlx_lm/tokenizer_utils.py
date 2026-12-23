@@ -95,7 +95,7 @@ def _continues(data: bytes, more: bytes) -> bool:
         codecs.getincrementaldecoder("utf-8")().decode(unfinished + more[:1])
     except UnicodeDecodeError:
         return False
-    return bool(unfinished)
+    return bool(unfinished and more)
 
 
 class NaiveStreamingDetokenizer(StreamingDetokenizer):
@@ -121,6 +121,7 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         self._current_tokens = []
         self._current_text = ""
         self._held = ("", False)
+        self._line = None
 
     @property
     def held(self):
@@ -128,17 +129,25 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         return self._held
 
     def add_token(self, token):
-        # (Local) One character of two tokens makes their text shorter together.
-        line, size = self._current_tokens, lambda ids: len(self._tokenizer.decode(ids))
-        self.continued = self._held[1] and (
-            size([*line, token]) < size(line) + size([token])
-        )
+        unfinished, before = self._held[1], self._line
         self._current_tokens.append(token)
         self.tokens.append(token)
+        self._line = None
+        # (Local) One character of two tokens makes their text shorter together.
+        self.continued = unfinished and (
+            len(self._decode_line()) < len(before) + len(self._tokenizer.decode([token]))
+        )
+
+    def _decode_line(self):
+        """(Local) The text of the current tokens, decoded once per token."""
+        if self._line is None:
+            self._line = self._tokenizer.decode(self._current_tokens)
+        return self._line
 
     def finalize(self):
-        self._text += self._tokenizer.decode(self._current_tokens)
+        self._text += self._decode_line()
         self._current_tokens = []
+        self._line = None
         self._current_text = ""
         self._held = ("", False)
 
@@ -146,7 +155,7 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
     def text(self):
         if self._current_tokens:
             self._held = ("", False)
-            self._current_text = self._tokenizer.decode(self._current_tokens)
+            self._current_text = self._decode_line()
             if self._current_text.endswith("\ufffd"):
                 # An incomplete character can decode to several replacements.
                 whole = self._current_text.rstrip("\ufffd")
@@ -163,6 +172,7 @@ class NaiveStreamingDetokenizer(StreamingDetokenizer):
         if self._current_text and self._current_text[-1] == "\n":
             self._text += self._current_text
             self._current_tokens.clear()
+            self._line = None
             self._current_text = ""
         return self._text + self._current_text
 
