@@ -982,6 +982,18 @@ def test_a_call_without_tools_on_offer_is_the_text_the_model_wrote(
     assert all(shown)
 
 
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+@CALL_HEADS
+def test_a_head_cut_without_tools_on_offer_is_the_text_the_model_wrote(
+    family, head, good, bad, end, route
+):
+    pieces = head[:2] if head[0] == " to=" else head[:4]
+    tok = ScriptTokenizer(family, pieces)
+    kw = {"route_thinking": route, "tools_enabled": False}
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length", **kw)
+    assert (content, reasoning, calls) == ("".join(pieces), "", []) and all(shown)
+
+
 @pytest.mark.parametrize("way", WAYS)
 def test_a_refused_call_begins_where_the_prompt_ended(way):
     """The prompt wrote the channel opener: the model's text begins behind
@@ -1130,6 +1142,15 @@ def test_a_message_to_a_reader_on_the_analysis_channel_is_reasoning(reader, chan
     pieces = [" to=", reader, "<|channel|>", channel, "<|message|>", "hm", "<|end|>"]
     tok = ScriptTokenizer(HARMONY, pieces)
     assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
+
+
+@pytest.mark.parametrize("recipient", ["users", "assistant2"])
+def test_a_recipient_that_only_begins_like_a_reader_is_a_call(recipient):
+    pieces = ["<|channel|>", "commentary", " to=", recipient, "<|message|>", "{}"]
+    pieces += ["<|call|>"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME)
+    assert (content, reasoning, calls) == ("".join(pieces), "", []) and all(shown)
 
 
 @pytest.mark.parametrize("channel", ["analysis", "commentary"])
