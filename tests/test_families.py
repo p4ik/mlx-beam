@@ -189,13 +189,21 @@ def test_only_harmony_and_muse_think_by_their_vocabulary(specials, family, think
     "block, family",
     [(("<think>", "</think>"), "think"), (GEMMA_SPECIALS, "channel")],
 )
-@pytest.mark.parametrize("frame", ["harmony", "muse"])
-def test_structural_markers_are_read_apart_from_the_block(block, family, frame):
+@pytest.mark.parametrize(
+    "frame, markers",
+    [
+        (HARMONY_SPECIALS, ("<|start|>assistant", "<|end|>")),
+        (MUSE_SPECIALS, ("<|start|>assistant", "<|message|>", "<|eom|>")),
+    ],
+    ids=["harmony", "muse"],
+)
+def test_structural_markers_are_read_apart_from_the_block(
+    block, family, frame, markers
+):
     """A vocabulary can hold the block of one family and the frame of another."""
-    specials = HARMONY_SPECIALS if frame == "harmony" else MUSE_SPECIALS
-    tok = tu.TokenizerWrapper(FakeHF([*block, *specials], NO_SWITCH))
+    tok = tu.TokenizerWrapper(FakeHF([*block, *frame], NO_SWITCH))
     assert tok.think_family == family
-    assert tok.structural_markers == tu.FAMILY_MARKERS[frame]["structural"]
+    assert tok.structural_markers == markers
 
 
 class MergingHF(FakeHF):
