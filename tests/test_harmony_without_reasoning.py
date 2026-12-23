@@ -348,23 +348,32 @@ class Opens(FakeHF):
 
 
 class EndsInALineBreak(Opens):
-    HEAD = "\\n"
+    HEAD = "{{- '\\n' -}}"
 
 
-class WritesTheFrameItself(FakeHF):
-    """The frame stands in the text with and without a generation prompt."""
+def _always(cls):
+    """`cls` with a template that writes its generation prompt in any case."""
 
-    def __init__(self, specials, template):
-        condition = "{%- if add_generation_prompt -%}"
-        assert template.count(condition) == 1
-        super().__init__(specials, template.replace(condition, "{%- if true -%}"))
+    class Always(cls):
+        def __init__(self, specials, template):
+            super().__init__(specials, template)
+            asked = "{%- if add_generation_prompt -%}"
+            assert self.chat_template.count(asked) == 1
+            self.chat_template = self.chat_template.replace(asked, "{%- if true -%}")
+
+    return Always
 
 
 @WITH_AND_WITHOUT_TOOLS
-@pytest.mark.parametrize("cls", [EndsInALineBreak, WritesTheFrameItself])
-def test_a_template_with_another_end_that_opens_nothing_is_refused_too(cls, tools):
+@pytest.mark.parametrize(
+    "cls, end",
+    [(EndsInALineBreak, "assistant\n"), (_always(Opens), "assistant")],
+    ids=["line-break", "always"],
+)
+def test_a_template_with_another_end_that_opens_nothing_is_refused_too(cls, end, tools):
     """The model writes the head, whatever the prompt's last token is."""
     tok = wrapper(HARMONY_SPECIALS, "gpt-oss-20b", cls=cls)
+    assert tok.decode(_generation(tok, "chat", {}).tokens).endswith(end)
     err = _no_block(tok, "chat", _with("chat", {"max_reasoning_tokens": 0}, tools))
     assert f"give max_reasoning_tokens at least {SMALLEST}" in str(err)
     with pytest.raises(ApiError, match=f"of at least {SMALLEST}"):
@@ -397,10 +406,12 @@ OPENS = pytest.mark.parametrize(
 
 @WITH_AND_WITHOUT_TOOLS
 @pytest.mark.parametrize("value", range(SMALLEST))
+@pytest.mark.parametrize("wrote", ["when-asked", "always"])
 @OPENS
 def test_a_template_that_opens_the_message_itself_takes_any_budget(
-    cls, state, value, tools
+    cls, state, wrote, value, tools
 ):
+    cls = _always(cls) if wrote == "always" else cls
     tok = wrapper(HARMONY_SPECIALS, "gpt-oss-20b", cls=cls)
     fields = _with("chat", {"max_reasoning_tokens": value}, tools)
     assert _generation(tok, "chat", fields).reasoning.max_tokens == value
