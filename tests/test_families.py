@@ -1271,6 +1271,40 @@ def test_the_end_of_the_message_ends_the_call_in_it(
         assert (content, reasoning) == (called + "Bye", "hm")
 
 
+@pytest.mark.parametrize("way", ["routed", "unrouted"])
+@pytest.mark.parametrize("stops", [None, ["|> Oslo~"]], ids=["free", "held"])
+@pytest.mark.parametrize(
+    "family, head, marker, end",
+    [
+        (HARMONY, CHANNEL_FIRST, "<|end|>", "<|call|>"),
+        (HARMONY, RECIPIENT_FIRST, "<|end|>", "<|call|>"),
+        (HARMONY, CHANNEL_FIRST, "<|call|>", "<|call|>"),
+        (HARMONY, CHANNEL_FIRST, "<|end|>", "<|end|>"),
+        (MUSE, MUSE_HEAD, "<|eom|>", "</atem:function_calls>"),
+    ],
+)
+def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
+    family, head, marker, end, stops, way
+):
+    """Only the control token ends the call: its text can stand in a value."""
+    value = ["<|", marker[2:-2], "|> Oslo"]
+    if family is HARMONY:
+        body = ['{"city": "', *value, '"}']
+    else:
+        before, _, after = ATEM_CALL.partition("Oslo")
+        body = ["<atem:function_calls>\n" + before, *value, after]
+    pieces = [*head, *body, end]
+    tok = ScriptTokenizer(family, [*pieces, marker])
+    content, reasoning, calls, asm = run(
+        tok, pieces, TOOLS, prompt=tok.ids(FRAME), stop_words=stops, **WAYS[way]
+    )
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [
+        {"city": marker + " Oslo"}
+    ]
+    assert content == reasoning == ""
+    assert not any(shown for _, shown in asm.pending_events)
+
+
 def test_a_refused_call_of_another_namespace_ends_with_its_message():
     pieces = [" to=", "browser.search", "<|channel|>", "analysis", "<|message|>"]
     pieces += ["{}", "<|end|>", *FRAME, "<|channel|>", "analysis", "<|message|>", "hm"]
