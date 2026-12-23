@@ -745,7 +745,8 @@ class TextAssembler:
                             delta.reasoning = rest
                     elif target == "tool":
                         self._tool_text = label + self._label_end + rest
-                        self._tool_opener = self._label_opener
+                        # The prompt's own opener is no text of the model.
+                        self._tool_opener = self._label_opener or ""
                         if shown:
                             delta.content = delta.content[: -len(shown)]
                     elif not shown:  # the label opened the answer; with
