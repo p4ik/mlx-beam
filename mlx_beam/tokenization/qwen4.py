@@ -12,6 +12,23 @@ from mlx_beam.qwen4.bpe import RankBPE
 
 logger = logging.getLogger(__name__)
 
+# The key the tokenizer loader takes this module's `load_wrapper` under.
+LOADER_KEY = "native_loader"
+
+# Content parts whose placeholder a processor must expand to the features'
+# length; rendered as they are, the prompt would hold one pad token each.
+MEDIA_PARTS = ("image", "image_url", "video", "video_url", "audio", "audio_url")
+
+# What transformers' callers may ask of the output; the tokenizer refuses
+# every form other than one list of ids.
+_OUTPUT_ARGUMENTS = (
+    "padding",
+    "truncation",
+    "max_length",
+    "return_tensors",
+    "return_dict",
+)
+
 
 class Qwen4Tokenizer:
     """Encodes text and conversations to ids and decodes ids, on bytes.
@@ -170,3 +187,149 @@ def load(folder: str | os.PathLike) -> Qwen4Tokenizer:
     """The tokenizer of the checkpoint in `folder`, from its files alone;
     `vocabulary.VocabularyError` when they give no vocabulary."""
     return Qwen4Tokenizer(vocabulary.read(folder))
+
+
+class ServedTokenizer(Qwen4Tokenizer):
+    """The tokenizer as the API calls it: text parts in `apply_chat_template`, image
+    parts too in `encode_with_images`, and the template arguments the format reads."""
+
+    # What the format reads, for the API: no template text to search.
+    effort_kwarg = "reasoning_effort"
+    reasoning_keys_read = ("reasoning_content",)
+    # A tool call inside the think block is reasoning: the family's reference
+    # parser reads the block first. The text and the budget both follow this.
+    calls_end_reasoning = False
+
+    @property
+    def marker_tokens(self) -> dict[int, str]:
+        """The format's markers by control-token id. The family's reference
+        parser finds its boundaries by these ids: the same text written with
+        ordinary tokens is text."""
+        markers = (chat.THINK_OPEN, chat.THINK_CLOSE)
+        markers += (chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE)
+        return {self._controls[text]: text for text in markers}
+
+    def apply_chat_template(
+        self,
+        conversation,
+        tools=None,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        preserve_thinking: bool | None = True,
+        **kwargs,
+    ):
+        conversation = list(conversation)
+        _refuse_media(conversation, (), "this renderer is text only")
+        # A Jinja template ignores a variable it does not read, and a request
+        # may carry any; the base would warn on every render.
+        output = {k: kwargs[k] for k in _OUTPUT_ARGUMENTS if k in kwargs}
+        return super().apply_chat_template(
+            conversation,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=tokenize,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+            **output,
+        )
+
+    def encode_with_images(
+        self,
+        conversation,
+        tools=None,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        preserve_thinking: bool | None = True,
+        **kwargs,
+    ) -> list[int]:
+        """The ids of `conversation` with one vision-start, image-pad and
+        vision-end per `{"type": "image"}` part, the pads in `image_order`;
+        a video or audio part raises `ValueError`."""
+        conversation = list(conversation)
+        _refuse_media(conversation, ("image",), "only images are served")
+        output = {k: kwargs[k] for k in _OUTPUT_ARGUMENTS if k in kwargs}
+        return super().apply_chat_template(
+            conversation,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=True,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+            **output,
+        )
+
+    def image_order(
+        self, conversation, preserve_thinking: bool | None = True, **kwargs
+    ) -> list[int]:
+        """Each `{"type": "image"}` part's index in `conversation`, in the
+        order `encode_with_images` writes their pads: the format puts each
+        run of tool results into the order of its calls."""
+        tagged, n = [], 0
+        for message in conversation:
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image":
+                        part = {**part, "index": n}
+                        n += 1
+                    parts.append(part)
+                message = {**message, "content": parts}
+            tagged.append(message)
+        rendered = chat.normalize_messages(tagged, preserve_thinking=preserve_thinking)
+        return [
+            part["index"]
+            for message in rendered
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") == "image"
+        ]
+
+
+def _refuse_media(conversation, allowed: tuple[str, ...], why: str) -> None:
+    for message in conversation:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in MEDIA_PARTS and kind not in allowed:
+                raise ValueError(
+                    f"a content part of type {kind!r} cannot be rendered: {why}, "
+                    "and nothing expands the part's placeholder"
+                )
+
+
+def load_wrapper(model_path: str | os.PathLike, eos_token_ids=None):
+    """The engine's tokenizer wrapper for the checkpoint in `model_path`,
+    from its vocabulary files alone; `vocabulary.VocabularyError` when they
+    give no vocabulary."""
+    from mlx_beam._vendor.mlx_lm.tokenizer_utils import (
+        BytePieceStreamingDetokenizer,
+        TokenizerWrapper,
+    )
+    from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder
+
+    tokenizer = ServedTokenizer(vocabulary.read(model_path))
+    if isinstance(eos_token_ids, int):
+        eos_token_ids = [eos_token_ids]
+    wrapper = TokenizerWrapper(
+        tokenizer,
+        # A token may end inside a character: the stream joins bytes.
+        partial(BytePieceStreamingDetokenizer, byte_piece=tokenizer.token_bytes),
+        eos_token_ids=eos_token_ids,
+        # No template names the parser; the format's call is the one this
+        # parser reads, and the two markers are one control token each.
+        tool_parser=parse_tool_call,
+        tool_call_start=qwen3_coder.tool_call_start,
+        tool_call_end=qwen3_coder.tool_call_end,
+    )
+    # The parser that runs is `parse_tool_call` above; the name is no JSON
+    # dialect, so the call's markup is not mended as JSON, as for qwen3_coder.
+    wrapper._tool_parser_type = "qwen4"
+    # The format writes no line break around the end marker.
+    wrapper._think_close_tokens = tuple(wrapper.think_end_tokens)
+    return wrapper
