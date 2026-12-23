@@ -144,11 +144,8 @@ def test_harmony_is_inferred_from_vocab_and_template():
     assert t.structural_markers == ("<|start|>assistant", "<|end|>")
     close = t._tokenizer.encode("<|end|><|start|>assistant<|channel|>final<|message|>")
     assert t.think_close_tokens == tuple(close)
-    assert t.answer_opener_tokens == tuple(
-        t._tokenizer.encode("<|channel|>final<|message|>")
-    )
     assert t.frame_start == "<|start|>assistant"
-    assert t.has_thinking and t.thinking_switch == "opener"
+    assert t.has_thinking and t.thinking_switch is None
     assert t.reasoning_label_tokens == tuple(t._tokenizer.encode("analysis"))
     assert t.think_label_end_tokens == tuple(t._tokenizer.encode("<|message|>"))
 
@@ -159,9 +156,6 @@ def test_muse_is_inferred_from_vocab_and_template():
     assert t.think_start == " to=" and t.think_end == "<|eom|>"
     assert t.think_label_end == "<|message|>" and t.think_openers == (" to=",)
     assert t.tool_call_via_label and t.tool_call_end == "</atem:function_calls>"
-    # No opener: primed with <|message|> the model keeps reasoning inside
-    # the answer, so the family has no switch at all.
-    assert t.answer_opener_tokens is None
     assert t.has_thinking and t.thinking_switch is None
     assert t.frame_start == "<|start|>assistant"
     # This vocabulary keeps `to=self` in one token: the opener's token form
@@ -255,7 +249,6 @@ class ScriptTokenizer:
         self.think_label_end_tokens = self.encode(self.think_label_end or "")
         self.reasoning_label_tokens = self.encode(label)
         self.think_close_tokens = self.encode(family.get("close", "")) or None
-        self.answer_opener_tokens = self.encode(family.get("answer_opener", "")) or None
 
     @property
     def detokenizer(self):
@@ -1887,35 +1880,6 @@ def test_the_budget_asks_the_router_which_labels_are_reasoning():
     assert chat.reasoning_limits(MUSE, [], 4).labels == ()
 
 
-def test_thinking_off_opens_the_answer_in_the_prompt():
-    for tok, opener in ((HARMONY, "<|channel|>final<|message|>"),):
-        req = chat.parse_chat_request(
-            {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": False},
-            "m",
-        )
-        tokens = chat.build_prompt(tok, req)
-        tail = tok._tokenizer.encode(opener)
-        assert tokens[-len(tail) :] == tail
-        assert initial_state(tok, tokens) == ("normal", "")
-        on = chat.parse_chat_request(
-            {"messages": [{"role": "user", "content": "hi"}]}, "m"
-        )
-        assert chat.build_prompt(tok, on)[-len(tail) :] != tail
-        # With tools on offer the opener stays out: a call needs the channel
-        # or recipient it would skip past, so the frame is left to the model.
-        with_tools = chat.parse_chat_request(
-            {
-                "messages": [{"role": "user", "content": "hi"}],
-                "enable_thinking": False,
-                "tools": TOOLS,
-            },
-            "m",
-        )
-        tokens = chat.build_prompt(tok, with_tools)
-        assert tokens[-len(tail) :] != tail
-        assert initial_state(tok, tokens) == ("frame", "")
-
-
 def test_a_family_without_a_switch_refuses_thinking_off():
     """Muse: no template switch, and a primed answer keeps the reasoning
     inside it - so the request is refused, with and without tools, and
@@ -2066,34 +2030,6 @@ def test_without_an_effort_kwarg_the_refusal_names_only_the_bound():
     assert err.param == "reasoning.effort"
     assert "reasoning.max_tokens" in str(err)
     assert "reasoning.effort: low" not in str(err)
-
-
-def test_thinking_off_with_tools_is_a_zero_budget():
-    """Without the opener in the prompt the block is kept out by the
-    budget: zero masks the reasoning label behind the shared opener
-    (Harmony's `analysis`), the answer's and the tools' channels stay
-    open. Without tools the opener does the job and no budget is set.
-    Muse refuses thinking off altogether (above)."""
-    for tok in (HARMONY,):
-        req = chat.parse_chat_request(
-            {
-                "messages": [{"role": "user", "content": "hi"}],
-                "enable_thinking": False,
-                "tools": TOOLS,
-            },
-            "m",
-        )
-        gen = chat.to_generation_request(tok, req)
-        assert gen.reasoning is not None and gen.reasoning.max_tokens == 0
-        tracker = ThinkingBudget(gen.reasoning)
-        # Harmony: the label after the shared marker.
-        label = tuple(getattr(tok, "reasoning_label_tokens", None) or ())[:1]
-        assert tracker._block and tracker._cut == tuple(tok.think_start_tokens) + label
-        without = chat.parse_chat_request(
-            {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": False},
-            "m",
-        )
-        assert chat.to_generation_request(tok, without).reasoning.max_tokens is None
 
 
 def test_developer_is_rendered_as_the_template_takes_it():
@@ -2632,11 +2568,11 @@ def test_a_context_short_of_the_reserve_names_the_room_of_a_block():
     class Masked(StubTokenizer):
         thinking_switch = None
 
-    for tok, text in ((HARMONY, TEXT), (Masked(), "w1")):
-        req = _request("chat", fields, RESERVE, text)
-        context = len(chat.build_prompt(tok, req)) + 300
-        with pytest.raises(ContextTooLong, match="the answer needs 512"):
-            _generation(tok, "chat", fields, RESERVE, context, text)
+    tok = Masked()
+    req = _request("chat", fields, RESERVE, "w1")
+    context = len(chat.build_prompt(tok, req)) + 300
+    with pytest.raises(ContextTooLong, match="the answer needs 512"):
+        _generation(tok, "chat", fields, RESERVE, context, "w1")
 
 
 def test_a_server_context_that_cannot_hold_the_room_names_its_flags():
@@ -2762,7 +2698,7 @@ def test_a_default_budget_that_holds_no_block_is_refused_at_start():
 
     switched = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
     switched._thinking_switch = "template"
-    for tok in (HARMONY, Seeding(), NoSwitch(), switched):
+    for tok in (Seeding(), NoSwitch(), switched):
         assert not refused(tok, 1)
     opens = wrapper(MUSE_SPECIALS, "muse-glimmer-30b", cls=OpensTheBlock)
     for value in (1, 2):
@@ -2793,17 +2729,10 @@ def test_the_answer_keeps_its_reserve_after_the_smallest_block():
 
 def test_a_family_that_can_leave_the_block_out_keeps_a_budget_of_zero():
     """Guards: the refusal is for a family that can neither switch its
-    reasoning off nor be kept from the block. Harmony's answer is opened
-    in the prompt, a template with a switch leaves the block out (a frame
-    family's too), a block the template itself opens is closed from the
-    first token, and a tag the model would write is masked."""
-    for fields, defaults in (
-        ({"max_tokens": 64}, RESERVE),
-        ({"max_reasoning_tokens": 0}, DEFAULTS),
-        ({"enable_thinking": False, "tools": TOOLS}, DEFAULTS),
-    ):
-        gen = _generation(HARMONY, "chat", fields, defaults)
-        assert gen.reasoning.max_tokens == 0, fields
+    reasoning off nor be kept from the block. A template with a switch
+    leaves the block out (a frame family's too), a block the template
+    itself opens is closed from the first token, and a tag the model would
+    write is masked."""
     words = {"messages": [{"role": "user", "content": "w1"}]}
     req = chat.parse_chat_request({**words, "max_tokens": 64}, "m", RESERVE)
     gen = chat.to_generation_request(Seeding(), req, RESERVE)

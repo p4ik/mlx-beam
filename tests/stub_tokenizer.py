@@ -202,7 +202,6 @@ class MuseStubTokenizer(StubTokenizer):
     think_openers = (" to=",)
     frame_start = "<|start|>assistant"
     structural_markers = ("<|start|>assistant", "<|message|>", "<|eom|>")
-    answer_opener_tokens = None
     tool_call_via_label = True
     tool_call_start = "<atem:function_calls>"
     tool_call_end = "</atem:function_calls>"

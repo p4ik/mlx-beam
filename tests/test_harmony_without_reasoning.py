@@ -15,7 +15,6 @@ from mlx_beam.api.text import initial_state
 from mlx_beam.engine import Engine
 from mlx_beam.engine.thinking import ThinkingBudget
 from mlx_beam.server import BeamServer, Served
-from tests.stub_tokenizer import StubTokenizer
 from tests.test_families import (
     ANSWER,
     DEFAULTS,
@@ -406,19 +405,6 @@ def test_the_reasoning_label_is_masked_once_the_budget_is_used_up():
     wishes = head + [50] * (len(close) + 1) + again
     Steps(tracker, wishes, 300).run(len(head) + 1 + len(close))
     assert tracker._block and tracker._cut == tuple(head[:2])
-
-
-@pytest.mark.parametrize("bound", [0, 1])
-def test_a_family_whose_opener_is_masked_keeps_a_budget_of_zero(bound):
-    """No switch and `<think>`: the budget keeps the block out."""
-
-    class Masked(StubTokenizer):
-        thinking_switch = None
-
-    turn = [{"role": "user", "content": "w1"}]
-    fields = {"messages": turn, "max_reasoning_tokens": bound}
-    gen = _generation(Masked(), "chat", fields)
-    assert gen.reasoning.max_tokens == bound and gen.reasoning.mask_opener
 
 
 def test_muse_answers_as_before():
