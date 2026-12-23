@@ -710,11 +710,12 @@ class TextAssembler:
                 delta.content = held + shown
                 if self._prev != "label":
                     self._label = ""
-                    # Which opener it was (the segment carried it): a call
-                    # that does not parse is handed back behind the same one.
+                    # Which opener it was: a call that does not parse is handed
+                    # back behind the same one. The detokenizer drops the space
+                    # a stream starts with.
                     openers = getattr(self._tokenizer, "think_openers", None) or ()
                     self._label_opener = next(
-                        (o for o in openers if o in segment), None
+                        (o for o in openers if o.strip() == markers[-1].strip()), None
                     )
                 if opens_label:
                     marker_fate = self._fate("label")
