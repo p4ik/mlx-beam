@@ -13,9 +13,10 @@
                                          vendored tree carries it, no diff
 
 A part is pinned to a git commit (repo + commit, with an include list or a
-dest-to-upstream file map). Exit status 1 when a file differs that tools/vendor.toml does not list as
-modified, when a listed file is missing or identical, or when the vendored
-tree carries files that are neither upstream's nor listed as local.
+dest-to-upstream file map). Exit status 1 when a file differs that
+tools/vendor.toml does not list as modified, when a listed file is missing or
+identical, or when the vendored tree carries files that are neither upstream's
+nor listed as local.
 
 A part may declare `rewrite` rules (regular expressions, matched per line in
 every Python file). The vendored tree carries upstream's text with the rules
@@ -197,29 +198,40 @@ def nearest_doc(dest):
 
 
 def folders(tree: Path) -> list[Path]:
-    """The folders that hold a file. Compiled files alone do not count: git
-    leaves them behind when it removes a folder."""
+    """The folders that hold a file. What git ignores does not count: it stays
+    behind when git removes a folder."""
+
+    def is_ignored(file: Path) -> bool:
+        return "__pycache__" in file.parts or file.name == ".DS_Store"
+
     return [
         d
         for d in sorted(tree.iterdir())
-        if any(f.is_file() and "__pycache__" not in f.parts for f in d.rglob("*"))
+        if any(f.is_file() and not is_ignored(f) for f in d.rglob("*"))
     ]
 
 
 def adapted_gaps(adapted: dict) -> list[str]:
-    """Adapted code without its file, its license text or its entry in
-    VENDORED.md."""
-    listed = (ROOT / "VENDORED.md").read_text()
+    """Adapted code without its file, its license text or its row in
+    VENDORED.md, and a row without its entry."""
+    section = (ROOT / "VENDORED.md").read_text().partition("\n## Adapted code\n")[2]
+    rows = re.findall(r"^\| `([^`]+)` \|", section.partition("\n## ")[0], re.M)
     problems = []
     for name, entry in adapted.items():
         for file in entry["files"]:
             if not (ROOT / file).is_file():
                 problems.append(f"{name}: no file {file}")
-            if f"\n| `{file}` |" not in listed:
+            if file not in rows:
                 problems.append(f"{name}: {file} not listed in VENDORED.md")
-        if not (ROOT / entry["license"]).is_file():
+        license_text = ROOT / entry["license"]
+        if not license_text.is_file() or not license_text.read_text().strip():
             problems.append(f"{name}: no license text {entry['license']}")
-    return problems
+    files = {file for entry in adapted.values() for file in entry["files"]}
+    return problems + [
+        f"{file}: listed in VENDORED.md, but not in tools/vendor.toml"
+        for file in rows
+        if file not in files
+    ]
 
 
 def inventory(parts: dict, adapted: dict) -> list[str]:

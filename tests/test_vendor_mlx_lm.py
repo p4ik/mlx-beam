@@ -211,7 +211,20 @@ def test_a_local_entry_without_a_file_is_a_gap():
     assert gaps == ["mlx-lm: listed as local but not there: gone.py"]
 
 
-def test_adapted_code_without_its_file_license_or_entry_is_a_gap():
+def test_a_vendored_folder_without_a_part_or_a_mention_is_a_gap(monkeypatch):
+    tool, config = vendor_tool()[0], vendor_config()
+    gone = config["parts"].pop("mlx-lm")
+    gaps = tool.inventory(config["parts"], config["adapted"])
+    assert gaps == [f"{gone['dest']}: no part in tools/vendor.toml"]
+    # A text that names none of the towers.
+    other = tool.ROOT / "licenses" / "mlx-optiq.txt"
+    monkeypatch.setattr(tool, "nearest_doc", lambda dest: other)
+    gaps = tool.inventory(config["parts"], config["adapted"])
+    said = "mlx-vlm-vision: qwen3_vl/ not mentioned in licenses/mlx-optiq.txt"
+    assert said in gaps
+
+
+def test_adapted_code_without_its_file_license_or_entry_is_a_gap(tmp_path, monkeypatch):
     tool, config = vendor_tool()[0], vendor_config()
     gone = {"files": ["mlx_beam/engine/gone.py"], "license": "licenses/gone.txt"}
     # Named in a text of VENDORED.md, but without a row in the table.
@@ -223,13 +236,22 @@ def test_adapted_code_without_its_file_license_or_entry_is_a_gap():
         "gone: no license text licenses/gone.txt",
         "unlisted: mlx_beam/engine/layout.py not listed in VENDORED.md",
     ]
+    empty = tmp_path / "empty.txt"
+    empty.touch()
+    config["adapted"]["mlx-optiq"]["license"] = str(empty)
+    file = config["adapted"]["mlx-lm"]["files"].pop()
+    assert tool.inventory(config["parts"], config["adapted"]) == [
+        f"mlx-optiq: no license text {empty}",
+        f"{file}: listed in VENDORED.md, but not in tools/vendor.toml",
+    ]
 
 
-def test_a_folder_with_compiled_files_only_is_no_part(tmp_path, monkeypatch):
+def test_a_folder_with_ignored_files_only_is_no_part(tmp_path, monkeypatch):
     tool, config = vendor_tool()[0], vendor_config()
     left = tmp_path / "gone" / "__pycache__"
     left.mkdir(parents=True)
     (left / "x.pyc").touch()
+    (tmp_path / "gone" / ".DS_Store").touch()
     monkeypatch.setattr(tool, "VENDOR_TREES", [tmp_path])
     assert tool.inventory(config["parts"], config["adapted"]) == []
     (tmp_path / "gone" / "x.py").touch()
