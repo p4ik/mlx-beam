@@ -19,7 +19,7 @@ from mlx_beam._vendor.mlx_lm.generate import (
     generate_step,
 )
 from mlx_beam._vendor.mlx_lm.models.cache import KVCache, make_prompt_cache
-from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
+from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy
 from mlx_beam.engine.kv import (
     DeferredBatchKVCache,
@@ -29,7 +29,7 @@ from mlx_beam.engine.kv import (
     make_request_cache,
 )
 from mlx_beam.engine.request import PromptProgress
-from tests.test_vendor_optiq_kv import tiny_llama
+from tests.test_quantized_kv import tiny_llama
 
 PROMPT = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43] * 35  # 420 tokens
 

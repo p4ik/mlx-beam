@@ -11,7 +11,7 @@ from mlx_beam.api.access import Access, AccessError
 from mlx_beam.engine import Engine
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
-from tests.test_vendor_optiq_kv import tiny_llama
+from tests.test_quantized_kv import tiny_llama
 
 
 def test_the_policy_follows_the_bind():

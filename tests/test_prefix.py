@@ -17,7 +17,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     RotatingKVCache,
 )
-from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
+from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.api import chat
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy, persist
 from mlx_beam.engine import prefix as prefix_module
@@ -41,7 +41,7 @@ from tests.test_engine import (
     wait_loaded,
 )
 from tests.test_model_classes import SYSTEM, A, B, plain, tiny
-from tests.test_vendor_optiq_kv import tiny_llama
+from tests.test_quantized_kv import tiny_llama
 
 
 def run(engine, tokens, max_tokens=4, boundaries=(), system_end=None):

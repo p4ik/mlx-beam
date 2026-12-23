@@ -9,7 +9,7 @@ import mlx.nn as nn
 from mlx.utils import tree_map
 
 from mlx_beam._vendor.mlx_lm.kernels.sparse_attention import indexed_attention, supports
-from mlx_beam._vendor.optiq import fused_quant_sdpa
+from mlx_beam.mlx_kernels import fused_quant_sdpa
 
 __all__ = [
     "MultiLinear",

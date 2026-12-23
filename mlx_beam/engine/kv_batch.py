@@ -23,7 +23,7 @@ from typing import List
 import mlx.core as mx
 from mlx.utils import tree_map, tree_reduce
 
-from ..mlx_lm.models.cache import (
+from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchKVCache,
     QuantizedKVCache,
     create_causal_mask,

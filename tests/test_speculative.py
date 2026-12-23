@@ -20,7 +20,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     make_prompt_cache,
 )
-from mlx_beam._vendor.optiq.kv_batch import BatchQuantizedKVCache
+from mlx_beam.engine.kv_batch import BatchQuantizedKVCache
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.proposer import (

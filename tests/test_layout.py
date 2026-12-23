@@ -32,7 +32,7 @@ from mlx_beam.engine.proposer import check_head, trunk
 from tests.test_engine import GEMMA4_SHARED, TINY_QWEN35_WRAPPED, collect
 from tests.test_model_classes import CLASSES
 from tests.test_mrope import VL_CONFIG
-from tests.test_vendor_optiq_kv import tiny_llama
+from tests.test_quantized_kv import tiny_llama
 
 GEMMA3 = dict(
     model_type="gemma3",
