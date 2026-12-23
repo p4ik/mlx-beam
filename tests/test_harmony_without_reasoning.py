@@ -21,6 +21,7 @@ from tests.test_families import (
     HARMONY,
     HARMONY_SPECIALS,
     MUSE,
+    MUSE_SPECIALS,
     RESERVE,
     TEXT,
     TOOLS,
@@ -416,6 +417,38 @@ def test_a_template_that_opens_the_message_itself_takes_any_budget(
     fields = _with("chat", {"max_reasoning_tokens": value}, tools)
     assert _generation(tok, "chat", fields).reasoning.max_tokens == value
     chat.check_default_budget(tok, _flags(max_reasoning_tokens=value))
+
+
+HISTORY = [
+    {"role": "user", "content": "hi"},
+    {"role": "assistant", "content": "Bye"},
+    {"role": "user", "content": "again"},
+]
+
+
+@pytest.mark.parametrize(
+    "specials, template, cls",
+    [
+        (HARMONY_SPECIALS, "gpt-oss-20b", Opens),
+        (HARMONY_SPECIALS, "gpt-oss-20b", OpensTheAnswer),
+        (HARMONY_SPECIALS, "gpt-oss-20b", OpensTheBlock),
+        (MUSE_SPECIALS, "muse-glimmer-30b", FakeHF),
+    ],
+    ids=["head", "answer", "block", "muse"],
+)
+def test_the_message_begins_at_its_frame_also_when_the_template_always_writes_it(
+    specials, template, cls
+):
+    """Not at the frame of an earlier answer, and with the frame itself."""
+    begins = []
+    for tokenizer in (cls, _always(cls)):
+        tok = wrapper(specials, template, cls=tokenizer)
+        req = chat.parse_chat_request({"messages": HISTORY}, "m")
+        prompt = chat.build_prompt(tok, req)
+        frame = tok._tokenizer.encode("<|start|>assistant")
+        assert prompt[req.assistant_start :][: len(frame)] == frame
+        begins.append(req.assistant_start)
+    assert begins[0] == begins[1] > len(prompt) // 2
 
 
 @OPENS
