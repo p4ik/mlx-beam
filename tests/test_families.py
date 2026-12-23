@@ -1131,6 +1131,21 @@ def test_a_message_to_a_reader_on_the_analysis_channel_is_reasoning(reader, chan
     assert fed(tok, pieces, FRAME)[:3] == ("", "hm", [])
 
 
+@pytest.mark.parametrize("reader", ["user", "assistant"])
+@pytest.mark.parametrize("tail", [[], [" code"], [" ", "<|constrain|>", "json"]])
+@pytest.mark.parametrize(
+    "channel, content, reasoning",
+    [("analysis", "", "hm"), ("commentary", "hm", ""), ("final", "hm", "")],
+)
+def test_a_reader_behind_the_channel_leaves_the_message_to_the_channel(
+    channel, content, reasoning, tail, reader
+):
+    pieces = ["<|channel|>", channel, " to=", reader, *tail, "<|message|>", "hm"]
+    pieces += ["<|end|>"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    assert fed(tok, pieces, FRAME)[:3] == (content, reasoning, [])
+
+
 def test_a_label_shown_as_it_comes_is_listed_as_it_comes():
     """Routing off and no tools on offer: nothing waits for the label's end,
     each token's log probability goes out with its text."""
@@ -1203,6 +1218,65 @@ def test_a_call_the_message_ends_in_its_head_is_the_text_the_model_wrote(route):
     assert content == "".join(pieces[:5]) + answer
     assert reasoning == "" and not calls
     assert shown == [True] * 5 + [False] * 2 + [not route] * 3 + [True]
+
+
+@pytest.mark.parametrize("way", ["routed", "unrouted"])
+@pytest.mark.parametrize(
+    "family, recipient, end",
+    [
+        (HARMONY, "assist", "<|end|>"),
+        (HARMONY, "us", "<|end|>"),
+        (MUSE, "use", "<|eom|>"),
+        (MUSE, "se", "<|eom|>"),
+        (HARMONY, "user", "<|end|>"),
+        (MUSE, "self", "<|eom|>"),
+    ],
+)
+def test_the_end_of_the_message_ends_the_recipient(family, recipient, end, way):
+    """A name that only begins like a reader's is a tool's once it is whole."""
+    pieces = [" to=", recipient, end]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    is_reader = way == "routed" and recipient in ("user", "self")
+    assert content == ("" if is_reader else "".join(pieces))
+    assert (reasoning, calls) == ("", []) and shown == [not is_reader] * 3
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("is_good", [True, False], ids=["whole", "refused"])
+@CALL_HEADS
+def test_the_end_of_the_message_ends_the_call_in_it(
+    family, head, good, bad, end, is_good, way
+):
+    """The model ended the call's message without the end of a call: the call
+    is judged there, and the next messages go where they belong."""
+    first, last = [*head, good if is_good else bad], ["<|message|>", "Bye"]
+    if family is HARMONY:
+        block = ["<|channel|>", "analysis", "<|message|>", "hm", "<|end|>", *FRAME]
+        first, rest = [*first, "<|end|>"], [*FRAME, *block, "<|channel|>", "final"]
+    else:
+        block = [" to=", "self", "<|message|>", "hm", "<|eom|>", *FRAME]
+        first, rest = [*first, "<|eom|>"], [*FRAME, *block, " to=", "user"]
+    pieces = [*first, *rest, *last]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    if way == "raw":
+        assert content == "".join(pieces) and not calls
+        return
+    called = "" if is_good else "".join(first)
+    assert calls == (["get_weather"] if is_good else [])
+    assert shown[: len(first)] == [not is_good] * len(first)
+    assert content.startswith(called) and content.endswith("Bye")
+    if way == "routed":
+        assert (content, reasoning) == (called + "Bye", "hm")
+
+
+def test_a_refused_call_of_another_namespace_ends_with_its_message():
+    pieces = [" to=", "browser.search", "<|channel|>", "analysis", "<|message|>"]
+    pieces += ["{}", "<|end|>", *FRAME, "<|channel|>", "analysis", "<|message|>", "hm"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, reasoning, calls, _ = fed(tok, pieces, FRAME, "length")
+    assert (content, reasoning, calls) == ("".join(pieces[:7]), "hm", [])
 
 
 class MarkedScriptTokenizer(ScriptTokenizer):
@@ -1371,7 +1445,7 @@ def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
 @pytest.mark.parametrize(
     "family, prompt, pieces, shown",
     [
-        (MUSE, [" to="], ["se", "<|eom|>X"], [False, True]),
+        (MUSE, [" to="], ["self", "<|eom|>X"], [False, True]),
         (HARMONY, ["<|channel|>"], ["<|message|>X"], [True]),
         (MUSE, [], [" to", "=user<|message|>X"], [False, True]),
     ],
@@ -1596,6 +1670,9 @@ def test_parsers_refuse_what_is_not_a_call():
         harmony.parse_tool_call("functions.x<|message|>{}")
     with pytest.raises(ValueError):
         harmony.parse_tool_call("commentary to=functions.x<|message|>[1, 2]")
+    for name in ("get_weather!", "get_weather/now", "get_weather,json"):
+        with pytest.raises(ValueError):
+            harmony.parse_tool_call(f"commentary to=functions.{name}<|message|>{{}}")
     with pytest.raises(ValueError):
         atem.parse_tool_call("no block here")
     out = atem.parse_tool_call(
