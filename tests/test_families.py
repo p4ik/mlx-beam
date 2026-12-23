@@ -251,6 +251,7 @@ class ScriptTokenizer:
         self.think_start_tokens = self.encode(self.think_start)
         self.think_end_tokens = self.encode(self.think_end)
         self.tool_call_start_tokens = self.encode(self.tool_call_start or "")
+        self.tool_call_end_tokens = self.encode(self.tool_call_end or "")
         self.think_label_end_tokens = self.encode(self.think_label_end or "")
         self.reasoning_label_tokens = self.encode(label)
         self.think_close_tokens = self.encode(family.get("close", "")) or None

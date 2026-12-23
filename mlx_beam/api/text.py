@@ -589,6 +589,18 @@ class TextAssembler:
             self._think_start if self._lead and start == "label" else ""
         )
         self._tool_opener: str | None = None
+        # The markers that end a call in a label family, by their control token.
+        ends = {
+            self._think_end: getattr(tokenizer, "think_end_tokens", None),
+            getattr(tokenizer, "tool_call_end", None): getattr(
+                tokenizer, "tool_call_end_tokens", None
+            ),
+        }
+        self._call_ends = {
+            marker: ids[0]
+            for marker, ids in ends.items()
+            if via_label and marker and ids and len(ids) == 1
+        }
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
         # alike; only an eos token is dropped unseen (feed).
@@ -1060,6 +1072,8 @@ class TextAssembler:
         self._state, pieces, current = TextStateMachine.step_pieces(
             self._state, segment
         )
+        if self._prev == "tool" and self._call_ends:
+            pieces, current = self._keep_call_open(pieces, current)
         if self._marker_text:
             pieces = [(self._spelled(text), *rest) for text, *rest in pieces]
         self._pieces = pieces
@@ -1209,6 +1223,45 @@ class TextAssembler:
 
     def _tail_len(self) -> int:
         return max((len(w) for w in self._stop_words), default=0)
+
+    def _keep_call_open(
+        self, pieces: list[tuple[str, str, str]], current: str | None
+    ) -> tuple[list[tuple[str, str, str]], str | None]:
+        """The pieces and the state of a step that began in a call. Ordinary
+        tokens that write an end marker write a value's text: the call goes on
+        behind it."""
+        call_text = ""
+        while True:
+            kinds = [kind for _, kind, _ in pieces]
+            if "marker" not in kinds:
+                break
+            behind = kinds.index("marker") + 1
+            text = "".join(text for text, _, _ in pieces[:behind])
+            end = self._decided + len(call_text) + len(text)
+            if not self._is_plain_text(pieces[behind - 1][0], end):
+                break
+            call_text += text
+            rest = "".join(text for text, _, _ in pieces[behind:]) + self._state[3]
+            name, root, states, _ = self._enter("tool")
+            self._state, pieces, current = TextStateMachine.step_pieces(
+                (name, root, states, ""), rest
+            )
+        if call_text:
+            pieces = [(call_text, "text", "tool"), *pieces]
+        return pieces, current
+
+    def _is_plain_text(self, marker: str, end: int) -> bool:
+        """Whether ordinary tokens wrote the call's end marker that ends at
+        `end` in the stream, not its control token."""
+        control = self._call_ends.get(marker)
+        if control is None:
+            return False
+        for event, start, stop in reversed(self._spans):
+            if stop <= end - len(marker):
+                break
+            if start < end and event.token == control:
+                return False
+        return True
 
     def _flush_label(self, *, is_whole: bool = False) -> str:
         """The label as text, when its block or the stream ends before the
