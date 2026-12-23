@@ -347,6 +347,32 @@ class Opens(FakeHF):
         super().__init__(specials, template.replace(plain, text))
 
 
+class EndsInALineBreak(Opens):
+    HEAD = "\\n"
+
+
+class WritesTheFrameItself(FakeHF):
+    """The frame stands in the text with and without a generation prompt."""
+
+    def __init__(self, specials, template):
+        condition = "{%- if add_generation_prompt -%}"
+        assert template.count(condition) == 1
+        super().__init__(specials, template.replace(condition, "{%- if true -%}"))
+
+
+@WITH_AND_WITHOUT_TOOLS
+@pytest.mark.parametrize("cls", [EndsInALineBreak, WritesTheFrameItself])
+def test_a_template_with_another_end_that_opens_nothing_is_refused_too(cls, tools):
+    """The model writes the head, whatever the prompt's last token is."""
+    tok = wrapper(HARMONY_SPECIALS, "gpt-oss-20b", cls=cls)
+    err = _no_block(tok, "chat", _with("chat", {"max_reasoning_tokens": 0}, tools))
+    assert f"give max_reasoning_tokens at least {SMALLEST}" in str(err)
+    with pytest.raises(ApiError, match=f"of at least {SMALLEST}"):
+        _generation(tok, "chat", _with("chat", {"enable_thinking": False}, tools))
+    with pytest.raises(ValueError, match=f"refuses a budget below {SMALLEST}"):
+        chat.check_default_budget(tok, _flags(max_reasoning_tokens=2))
+
+
 class OpensTheAnswer(Opens):
     HEAD = "<|channel|>final<|message|>"
 

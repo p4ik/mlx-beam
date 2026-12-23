@@ -633,8 +633,7 @@ HEAD_TEMPLATE = (
 def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
     """No room to think and a prompt inside a head: only a head that means
     reasoning leaves a block to close, and only that is refused when the
-    close does not fit. With tools on offer, so that the answer's opener
-    stays out of the prompt and the head is the prompt's end."""
+    close does not fit."""
 
     def served(head, max_tokens=4):
         hf = FakeHF(HARMONY_SPECIALS, HEAD_TEMPLATE.replace("HEAD", head))
