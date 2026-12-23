@@ -12,7 +12,8 @@ import json
 import re
 from typing import Any, Optional
 
-_RECIPIENT = re.compile(r"\s*functions\.([\w.\-]+)")
+# The name is whole: `get_weather!` does not call `get_weather`.
+_RECIPIENT = re.compile(r"\s*functions\.([\w.\-]+)(?=\s|<\||$)")
 
 
 def parse_tool_call(text: str, _: Optional[Any] = None):

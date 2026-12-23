@@ -54,11 +54,16 @@ def route_label(tokenizer, label: str, opener: str = "") -> str:
     """Where the text after a label goes: reasoning, normal (the answer) or
     tool. Gemma's channels are all reasoning; Harmony's `analysis` is,
     `final` is the answer, a `commentary` with a recipient a tool call -
-    also when the recipient comes first, behind the opener ` to=`; Muse's
+    also when the recipient comes first, behind the opener ` to=`, and not
+    when it is a reader's (`user`, `assistant`); Muse's
     `self` is the reasoning, `user` the answer, any other recipient a tool."""
     family = getattr(tokenizer, "think_family", None)
     label = label.strip()
     if family == "harmony":
+        if opener.strip() != "to=":
+            channel, _, recipient = label.partition("to=")
+            if re.match(r"\s*(user|assistant)(\s|<\||$)", recipient):
+                label = channel
         if "to=" in label or label.startswith("functions."):
             return "tool"
         if opener.strip() == "to=":
@@ -261,6 +266,9 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
         transitions["tool"] = (
             [(tokenizer.tool_call_end, "normal")] if tokenizer.tool_call_end else []
         )
+        if via_label and thinking:
+            # The call is a message: its end ends a call the model left open.
+            transitions["tool"].append((tokenizer.think_end, "normal"))
     for w in getattr(tokenizer, "structural_markers", None) or ():
         if frame and w == frame:
             transitions.setdefault("normal", []).append((w, "frame"))
@@ -773,6 +781,7 @@ class TextAssembler:
                             # Harmony's recipient in the channel's place: the
                             # parser reads the tool behind it.
                             self._tool_text = self._tool_opener + self._tool_text
+                            self._tool_opener = ""
                         if shown:
                             delta.content = delta.content[: -len(shown)]
                     elif not shown:  # the label opened the answer; with
@@ -840,7 +849,11 @@ class TextAssembler:
                 # marker is the answer's, not the call's.
                 self._tool_text += head
                 head = ""
-                marker_fate = self._end_call(delta, closed=True)
+                # A label family's message can end before its call does.
+                message_ended = markers[:1] == [self._think_end]
+                if message_ended:
+                    self._tool_text += self._think_end
+                marker_fate = self._end_call(delta, closed=not message_ended)
                 returned = delta.content
             elif self._prev in ("reasoning", "label"):
                 # Text held back before the end marker (a `<` that could
@@ -849,7 +862,7 @@ class TextAssembler:
                     delta.reasoning = (
                         self._after_label(head) or "" if self._prev == "label" else head
                     )
-                    head = self._flush_label()
+                    head = self._flush_label(is_whole=True)
                     if head:
                         # The message of a call ended in its head.
                         head += self._think_end
@@ -1197,11 +1210,11 @@ class TextAssembler:
     def _tail_len(self) -> int:
         return max((len(w) for w in self._stop_words), default=0)
 
-    def _flush_label(self) -> str:
+    def _flush_label(self, *, is_whole: bool = False) -> str:
         """The label as text, when its block or the stream ends before the
         label does: held with routing off, else that of a call cut in its
         head - a name that could yet become a reader's or Muse's `self` is
-        none."""
+        none, unless it `is_whole` (the message ended behind it)."""
         out, self._label_out = self._label_out, ""
         if self._route and self._label_may_call:
             name = self._label
@@ -1210,7 +1223,7 @@ class TextAssembler:
                 for marker in (self._label_end, self._think_start, self._think_end):
                     name = _without_start_of(marker, name)
             names = {name.strip()}
-            if name == self._label:
+            if name == self._label and not is_whole:
                 # No marker ends the name: it may go on.
                 readers = ("self", *_READERS)
                 names |= {r for r in readers if r.startswith(name.strip())}
