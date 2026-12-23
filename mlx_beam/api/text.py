@@ -327,7 +327,8 @@ class ToolCallParser:
                     head = self._parse(text[:pos], closed)
                     if head is not None:
                         calls.extend(head)
-                        unparsed.append(self._raw(text[pos:], closed, opener))
+                        # From the marker of the next call on, which it holds.
+                        unparsed.append(text[pos:] + (self._end if closed else ""))
                         break
                 else:
                     unparsed.append(self._raw(text, closed, opener))
@@ -354,8 +355,6 @@ class ToolCallParser:
         # family hands back the opener the model used (`<|channel|>` or the
         # recipient's ` to=`), not the parser's default.
         start = opener if opener is not None else self._start
-        if text.startswith(start):
-            return text + (self._end if closed else "")
         return start + text + (self._end if closed else "")
 
     def _read(self, text: str) -> list[dict]:
@@ -908,6 +907,9 @@ class TextAssembler:
         if start < len(held):
             # The tokenizer dropped a space it held: no token's text.
             self._drop(self._read + start, len(held) - start)
+        elif unfinished and len(written + ahead) + still_unfinished <= len(held):
+            # The character is whole and cut from the start of the output.
+            self._drop(self._read + start, 1)
         if (
             unfinished
             and not self._detok.continued
@@ -924,7 +926,11 @@ class TextAssembler:
         def moved(place: int) -> int:
             return max(at, place - length) if place > at else place
 
-        self._spans = deque((e, moved(a), moved(b)) for e, a, b in self._spans)
+        for i in range(len(self._spans) - 1, -1, -1):
+            event, start, end = self._spans[i]
+            if end <= at:
+                break
+            self._spans[i] = (event, moved(start), moved(end))
 
     @property
     def _decided(self) -> int:

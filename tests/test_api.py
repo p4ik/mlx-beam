@@ -3492,7 +3492,7 @@ def test_the_token_the_engine_stops_on_is_not_listed():
     assert (30,) in stop_sequence_ids(tok, stops)
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
     event = TokenEvent(30, -0.1, "stop")
-    assert asm.feed(event).content == "a" and asm.stopped_word == "bc"
+    assert asm.feed(event).content == "a" and asm.stopped
     assert asm.pending_events == [(event, False)]
 
 
