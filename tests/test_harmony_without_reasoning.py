@@ -37,8 +37,8 @@ from tests.test_vendor_optiq_kv import tiny_llama
 
 # The channel's marker, the label, its end and one free token.
 SMALLEST = 4
-# The first limit a reserve of 512 leaves a block: the close's six tokens after
-# the end marker beside the budget.
+# The first limit a reserve of 512 leaves a block: the close's six tokens beside
+# the budget.
 ROOM = 512 + 6 + SMALLEST
 TOOLED = {
     "chat": TOOLS,

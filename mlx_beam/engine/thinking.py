@@ -54,8 +54,8 @@ class ReasoningLimits:
     # prompt ends with them, so the opener may be the first token.
     frame: tuple[int, ...] = ()
     at_frame: bool = False
-    # A family that names its reasoning in the head of a message of its own
-    # (Harmony, Muse), and the prompt leaves that head to the model.
+    # A family that names its reasoning in the head of a message of its own;
+    # Harmony: while the prompt leaves that head to the model.
     head_to_come: bool = False
     # Whether the opener itself is a reasoning token: a marker (`<|channel|>`)
     # is, a textual opener the assembler holds as a prefix (` to`) is not -
