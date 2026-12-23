@@ -3694,6 +3694,20 @@ def test_a_block_that_ends_and_begins_again_in_one_token_stays_reasoning(suppres
     assert asm.pending_events == [(event, False)]
 
 
+@pytest.mark.parametrize("finish", ["length", "stop"])
+def test_an_answer_that_ends_with_a_line_break_has_its_last_line_once(finish):
+    """The naive detokenizer keeps the text of the line it reads."""
+    tok = _AnyDetokenizer("naive")
+    tok.raw[50:52] = [b"Hello", b"\n"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1)]
+    evs.append(
+        TokenEvent(tok.encode("w3")[0] if finish == "length" else EOS, -0.1, finish)
+    )
+    content = "".join(asm.feed(e).content for e in evs)
+    assert content.count("Hello\n") == 1
+
+
 def test_a_character_that_begins_behind_a_line_break_in_one_token():
     """The naive detokenizer starts a new line there, and loses the bytes."""
     tok = _AnyDetokenizer("naive")
