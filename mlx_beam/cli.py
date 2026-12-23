@@ -666,10 +666,13 @@ def _settings_digest(frontend) -> str:
     processor's `to_dict()`, or mistral-common's image config."""
     import dataclasses
 
+    from mlx_beam.chat_formats.mistral_common import image_config
+    from mlx_beam.renderer import prompt_format
+
     renderer = getattr(frontend, "renderer", None)
-    if renderer is not None:
+    if renderer is not None and prompt_format(renderer).prepares_images:
         try:
-            config = renderer.tokenizer.instruct_tokenizer.image_encoder.image_config
+            config = image_config(renderer)
         except AttributeError as e:
             raise StartupError(
                 f"the renderer {type(renderer).__name__} names no image settings: {e}"

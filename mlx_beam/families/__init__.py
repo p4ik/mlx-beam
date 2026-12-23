@@ -6,7 +6,13 @@ from __future__ import annotations
 from mlx_beam.families.qwen4 import QWEN4
 from mlx_beam.families.recipe import Family
 
-__all__ = ["Family", "by_model_type", "by_name", "has_ngram_table"]
+__all__ = [
+    "Family",
+    "by_model_type",
+    "by_name",
+    "has_ngram_table",
+    "ngram_table_paths",
+]
 
 _FAMILIES = (QWEN4,)
 
@@ -26,3 +32,9 @@ def has_ngram_table(package: str) -> bool:
     """Whether models of this package have an n-gram table that can stay on
     disk."""
     return any(package in family.ngram_table_packages for family in _FAMILIES)
+
+
+def ngram_table_paths() -> tuple[str, ...]:
+    """Where the tensors of a decoder layer's n-gram table are, for every
+    family that has one."""
+    return tuple(f.ngram_table_path for f in _FAMILIES if f.ngram_table_packages)

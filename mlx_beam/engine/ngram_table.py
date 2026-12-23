@@ -35,7 +35,8 @@ _FLOATS = {
 }
 
 _KEY = re.compile(
-    r"^(?P<prefix>.*?)layers\.(?P<layer>\d+)\.ple\.ple_embedding\.ngram_embedding\."
+    r"^(?P<prefix>.*?)layers\.(?P<layer>\d+)\."
+    rf"(?:{'|'.join(map(re.escape, families.ngram_table_paths()))})\."
     r"(?P<rest>.+)$"
 )
 _SHARD = re.compile(r"^(?:shards\.|shard_)(\d+)\.(weight|scales|biases)$")
@@ -142,13 +143,11 @@ class NGramStream:
 
 
 def _ple_layers(model) -> dict[int, nn.Module]:
-    from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import NGramEmbedding
-
     inner = text_model(model).inner
     out = {}
     for i, layer in enumerate(getattr(inner, "layers", None) or ()):
         ple = getattr(layer, "ple", None)
-        if ple is not None and isinstance(ple.ple_embedding, NGramEmbedding):
+        if ple is not None and hasattr(ple.ple_embedding, "ngram_embedding"):
             out[i] = ple
     return out
 

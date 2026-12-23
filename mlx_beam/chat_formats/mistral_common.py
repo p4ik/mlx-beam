@@ -15,6 +15,7 @@ FORMAT = PromptFormat(
     name="mistral-common",
     has_nine_character_ids=True,
     finds_parser_in_vocabulary=True,
+    prepares_images=True,
 )
 
 # What mistral-common's tool-call marker is called in every tekken
@@ -25,6 +26,12 @@ TOOL_CALL_START = "[TOOL_CALLS]"
 # version that checks one (v3 to v11; v13 on want a non-empty id only).
 TOOL_CALL_ID = re.compile(r"^[a-zA-Z0-9]{9}$")
 _BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
+
+
+def image_config(renderer) -> object:
+    """The settings mistral-common prepares images with; AttributeError when
+    the renderer has none."""
+    return renderer.tokenizer.instruct_tokenizer.image_encoder.image_config
 
 
 def install_tool_parser(tokenizer) -> str | None:

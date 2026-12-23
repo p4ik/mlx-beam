@@ -9,4 +9,5 @@ QWEN4 = Family(
     control_slots=276,
     reserved_token="<|reserved_token_{id}|>",
     ngram_table_packages=("qwen4_exp",),
+    ngram_table_path="ple.ple_embedding.ngram_embedding",
 )

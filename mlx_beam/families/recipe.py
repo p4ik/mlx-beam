@@ -19,5 +19,7 @@ class Family:
     # one the checkpoint gives no name.
     control_slots: int = 0
     reserved_token: str = ""
-    # Model packages whose n-gram table can stay on disk.
+    # Model packages whose n-gram table can stay on disk, and where a decoder
+    # layer has the table in the names of the checkpoint's tensors.
     ngram_table_packages: tuple[str, ...] = ()
+    ngram_table_path: str = ""
