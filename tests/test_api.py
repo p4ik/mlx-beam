@@ -3513,6 +3513,15 @@ def test_a_refused_call_keeps_every_opener_the_model_wrote():
     assert asm.pending_events == [(e, True) for e in evs]
 
 
+@pytest.mark.filterwarnings("error")
+def test_the_assembly_of_text_raises_no_warning():
+    tok = _AnyDetokenizer("bpe")
+    tok.raw[50:52] = [b"a ", b"b"]
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["Q"])
+    evs = [TokenEvent(50, -0.1), TokenEvent(51, -0.1, "length")]
+    assert "".join(asm.feed(e).content for e in evs) == "a b"
+
+
 def test_a_word_mark_written_in_bytes_and_cut_at_the_start_is_in_no_text():
     """SentencePiece drops the space the output starts with: the tokens that
     wrote its bytes have no text."""
