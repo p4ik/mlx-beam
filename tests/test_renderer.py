@@ -33,6 +33,7 @@ from mlx_beam.chat_formats import mistral_common
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
+from tests.test_families import FakeHF
 from tests.test_quantized_kv import tiny_llama
 
 TOOLS = [
@@ -250,13 +251,14 @@ def tekken(tekken_folder):
     return tok
 
 
-def _started(folder, monkeypatch, *flags):
+def _started(folder, monkeypatch, *flags, tokenizer=None):
     """What `beam serve` hands to the server for the checkpoint in `folder`,
-    with a tiny model in place of its own."""
+    with a tiny model in place of its own and `tokenizer`, when given."""
     served = []
 
     def load(path, tokenizer_config, **kwargs):
-        return tiny_llama(), tokenizer_utils.load(Path(path), tokenizer_config)
+        loaded = tokenizer or tokenizer_utils.load(Path(path), tokenizer_config)
+        return tiny_llama(), loaded
 
     monkeypatch.setattr(utils, "load", load)
     monkeypatch.setattr(server, "serve", lambda s, host, port: served.append(s))
@@ -276,6 +278,18 @@ def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
     assert started.chat_template_source == "mistral-common"
     said = "mistral-common renders the prompt; tool calls parsed by mistral"
     assert said in caplog.text
+
+
+@pytest.mark.parametrize("flags", [(), ("--chat-template", "{{ messages }}")])
+def test_a_start_with_a_template_names_no_other_renderer(
+    flags, tmp_path, monkeypatch, caplog
+):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    tok = TokenizerWrapper(FakeHF((), "{{ messages }}"))
+    with caplog.at_level("INFO"):
+        started = _started(tmp_path, monkeypatch, *flags, tokenizer=tok)
+    assert started.chat_template_source == ("flag" if flags else "model")
+    assert "mistral-common" not in caplog.text and "Qwen4" not in caplog.text
 
 
 def test_only_a_built_in_format_refuses_an_effort_word_at_the_start(
