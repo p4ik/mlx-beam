@@ -464,6 +464,7 @@ def test_a_stop_word_only_the_text_finds_books_every_token(
             [0, 0, 0],
         ),
         ([THINK_START], True, ["STOP"], ["x</think>hiSTOP"], None, "hi|x", [1]),
+        ([], True, ["STOP"], ["hi<think>xSTOP"], None, "hi|x", [1]),
         ([THINK_START], True, ["STOP"], ["</think", ">aSTOP"], None, "a|", [0, 1]),
         (
             [THINK_START],
@@ -496,6 +497,7 @@ def test_a_stop_word_only_the_text_finds_books_every_token(
         "behind-the-prompt-s-opener",
         "routed-in-the-block",
         "routed-block-end-in-the-token",
+        "routed-block-start-in-the-token",
         "routed-block-end-split",
         "unrouted-block-end-split",
         "routed-block-end-split-in-the-marker",
@@ -3657,6 +3659,54 @@ def test_a_token_without_text_is_no_content():
     evs = [TokenEvent(t, -0.1) for t in (30, 31, 32)]
     assert "".join(asm.feed(e).content for e in evs) == "<b"
     assert [shown for _, shown in asm.pending_events] == [True, False, True]
+
+
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+@pytest.mark.parametrize(
+    "words, finish, content, shown",
+    [
+        ([b"\xe2", b"", b"\x82", b"\xac"], None, "\u20ac", [1, 0, 1, 1]),
+        ([b"x", b"\xe2", b""], "length", "x\ufffd", [1, 1, 0]),
+    ],
+    ids=["whole", "cut"],
+)
+def test_a_token_without_text_inside_a_character_is_no_content(
+    kind, words, finish, content, shown
+):
+    tok = _AnyDetokenizer(kind)
+    ids = list(range(50, 50 + len(words)))
+    for t, word in zip(ids, words, strict=True):
+        tok.raw[t] = word
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = [TokenEvent(t, -0.1, finish if t == ids[-1] else None) for t in ids]
+    assert "".join(asm.feed(e).content for e in evs) == content
+    assert asm.pending_events == list(zip(evs, map(bool, shown), strict=True))
+
+
+@pytest.mark.parametrize("suppressed", [False, True])
+def test_a_block_that_ends_and_begins_again_in_one_token_stays_reasoning(suppressed):
+    tok = StubTokenizer()
+    tok._words[30] = "x</think><think>y"
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7, THINK_START])
+    event = TokenEvent(30, -0.1, "length", suppressed=suppressed)
+    delta = asm.feed(event)
+    assert (delta.content, delta.reasoning) == ("", "" if suppressed else "xy")
+    assert asm.pending_events == [(event, False)]
+
+
+def test_the_naive_detokenizer_decodes_the_line_once_per_token():
+    """Also while it holds a character back: the line grows with the answer."""
+    tok = _AnyDetokenizer("naive")
+    tok.raw[50:53] = [b"\xe2", b"\x82", b"\xac"]
+    lines = []
+    decode = tok.decode
+    tok.decode = lambda ids, **kw: lines.append(len(ids)) or decode(ids, **kw)
+    detok = tok.detokenizer
+    lines.clear()
+    for i in range(30):
+        detok.add_token(50 + i % 3)
+        assert detok.last_segment == ("\u20ac" if i % 3 == 2 else "")
+    assert [n for n in lines if n > 1] == list(range(2, 31))
 
 
 def test_a_token_is_booked_with_the_chunk_its_first_text_goes_out_in():
