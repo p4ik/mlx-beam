@@ -7,6 +7,7 @@ prefill chunking - and the store never holds a layer at model precision.
 start of 0 quantizes after every chunk; neither is a reference here.)"""
 
 import copy
+import gc
 import time
 
 import mlx.core as mx
@@ -222,6 +223,8 @@ def test_a_fully_restored_row_hands_over_without_pinning_its_codes():
     # codes a copy of their own that can be left behind.
     entry = [stored_layer(19), stored_layer(19)]
     mx.eval(*_cache_arrays(entry))
+    # What earlier tests left must not come free between two readings.
+    gc.collect()
     active = []
     for _ in range(40):
         batch = _merge_caches([for_prefill(copy.deepcopy(entry), KVPolicy(bits=8))])
