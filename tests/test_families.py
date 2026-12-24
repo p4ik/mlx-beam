@@ -8,11 +8,13 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from mlx_beam import families
 from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
-from mlx_beam._vendor.mlx_lm.tool_parsers import atem, harmony
+from mlx_beam._vendor.mlx_lm.tool_parsers import atem, gemma4, harmony
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
@@ -2376,6 +2378,122 @@ def test_muse_opener_survives_the_trimmed_leading_space():
     content, reasoning, calls, _ = run(ScriptTokenizer(MUSE, pieces), pieces, TOOLS)
     assert reasoning == "" and content == ""
     assert calls[0]["function"]["arguments"] == '{"city": "Kiel"}'
+
+
+HEAD = ["<|channel|>", "commentary to=functions.get_weather", "<|message|>"]
+
+
+def ended(body, finish):
+    """A gpt-oss call with `body`, ended by its marker as an EOS token, by
+    another EOS token, by `max_tokens` or by a stop string."""
+    pieces = [*HEAD, *body, "<|call|>", "STOP"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    tok.eos_token_ids = {tok.eos, *tok.ids(["<|call|>"])}
+    asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS, stop_words=["STOP"])
+    last, reason = {
+        "marker": (["<|call|>"], "stop"),
+        "other eos": ([""], "stop"),
+        "limit": ([], "length"),
+        "stop string": (["STOP"], None),
+    }[finish]
+    ids = tok.ids([*HEAD, *body, *last])
+    evs = [TokenEvent(t, -0.1) for t in ids[:-1]]
+    evs.append(TokenEvent(ids[-1], -0.1, reason))
+    deltas = [asm.feed(e) for e in evs]
+    calls = [c for d in deltas for c in d.tool_calls]
+    content = "".join(d.content for d in deltas)
+    return calls, content, deltas[-1].finish_reason, asm.pending_events
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['{"city": "Oslo",}', '{"city": "Oslo"', '```json\n{"city": "Oslo"}\n```'],
+)
+def test_a_harmony_call_its_own_marker_ends_is_mended(body):
+    """The marker is an EOS token too, so the stream ends with it."""
+    calls, content, finish, _ = ended([body], "marker")
+    assert [c["function"]["arguments"] for c in calls] == ['{"city": "Oslo"}']
+    assert calls[0]["repair_actions"] == ["json repaired"]
+    assert (content, finish) == ("", "tool_calls")
+
+
+@pytest.mark.parametrize("finish", ["other eos", "limit", "stop string"])
+@pytest.mark.parametrize("body", ['{"city": "Oslo",}', '{"city": "Oslo"'])
+def test_a_harmony_call_that_was_cut_is_not_mended(body, finish):
+    calls, content, reason, _ = ended([body], finish)
+    assert not calls and content == "".join([*HEAD, body])
+    assert reason == ("length" if finish == "limit" else "stop")
+
+
+def test_a_readable_gemma_call_that_was_cut_stays_one():
+    """Its channel has a label too, but no call comes through it."""
+    wrapped = SimpleNamespace(
+        think_markers=families.think_markers(GEMMA_SPECIALS),
+        think_start="<|channel>",
+        think_end="<channel|>",
+        tool_call_start=gemma4.tool_call_start,
+        tool_call_end=gemma4.tool_call_end,
+        tool_parser=gemma4.parse_tool_call,
+        tool_parser_type="gemma4",
+        structural_markers=(),
+    )
+    pieces = [gemma4.tool_call_start, "call:get_weather{}"]
+    tok = ScriptTokenizer(wrapped, pieces)
+    asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS)
+    first, last = tok.ids(pieces)
+    asm.feed(TokenEvent(first, -0.1))
+    delta = asm.feed(TokenEvent(last, -0.1, "length"))
+    assert [c["function"]["arguments"] for c in delta.tool_calls] == ["{}"]
+
+
+def test_mending_a_harmony_call_leaves_the_name_of_its_tool():
+    head = ["<|channel|>", "commentary to=functions.set-True", "<|message|>"]
+    pieces = [*head, '{"on": True}', "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    tok.eos_token_ids = {tok.eos, *tok.ids(["<|call|>"])}
+    tools = [
+        {"type": "function", "function": {"name": name, "parameters": {}}}
+        for name in ("set-True", "set-true")
+    ]
+    asm = TextAssembler(tok, prompt_tokens=[], tools=tools)
+    ids = tok.ids(pieces)
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in ids[:-1]]
+    deltas.append(asm.feed(TokenEvent(ids[-1], -0.1, "stop")))
+    [call] = [c["function"] for d in deltas for c in d.tool_calls]
+    assert (call["name"], call["arguments"]) == ("set-True", '{"on": true}')
+
+
+def test_a_stop_string_found_at_the_marker_cuts_a_harmony_call():
+    """The detokenizer holds the space until the stream ends, so the stop
+    string matches at the marker: the rest of the call is no whole one."""
+    pieces = [*HEAD, '{"city": "Oslo and Berlin"}', " ", "<|call|>"]
+    tok = EuroScriptTokenizer(HARMONY, pieces)
+    tok.eos_token_ids = {tok.eos, *tok.ids(["<|call|>"])}
+    asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS, stop_words=['lin"} '])
+    ids = tok.ids(pieces)
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in ids[:-1]]
+    deltas.append(asm.feed(TokenEvent(ids[-1], -0.1, "stop")))
+    assert not any(d.tool_calls for d in deltas)
+    text = "".join(d.content for d in deltas)
+    assert text == "".join([*HEAD, '{"city": "Oslo and Ber'])
+    assert deltas[-1].finish_reason == "stop"
+
+
+def test_a_harmony_call_nothing_can_mend_comes_back_without_the_eos():
+    calls, content, finish, listed = ended(["{no"], "marker")
+    assert not calls and content == "".join([*HEAD, "{no"]) and finish == "stop"
+    assert [shown for _, shown in listed] == [True] * 4 + [False]
+
+
+@pytest.mark.parametrize(
+    "finish, is_call",
+    [("marker", True), ("other eos", False), ("limit", False), ("stop string", False)],
+)
+def test_a_harmony_call_without_a_body_is_one_when_its_marker_ends_it(finish, is_call):
+    """Cut before its arguments, it is no call without arguments."""
+    calls, content, _, _ = ended([], finish)
+    assert [c["function"]["arguments"] for c in calls] == ["{}"] * is_call
+    assert content == ("" if is_call else "".join(HEAD))
 
 
 def test_responses_errors_name_the_responses_fields():

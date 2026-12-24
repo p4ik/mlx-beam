@@ -317,6 +317,7 @@ class ToolCallParser:
         end="",
         dialect=None,
         nine_character_ids=False,
+        label_end=None,
     ):
         self._parser = tool_parser
         self._tools = tools
@@ -331,17 +332,19 @@ class ToolCallParser:
         # On the mistral-common renderer a fresh id takes the form its
         # validator accepts on the next turn.
         self._nine_character_ids = nine_character_ids
+        # What stands between the head of a label family's call and its body.
+        self._label_end = label_end
 
-    def __call__(
-        self, blocks: Iterable[tuple[str, bool]]
-    ) -> tuple[list[dict], list[str]]:
-        """``blocks`` are (text, closed) pairs; an unclosed block was cut off
-        and gets no end marker back."""
+    def __call__(self, blocks: Iterable[tuple]) -> tuple[list[dict], list[str]]:
+        """``blocks`` are (text, closed) pairs, with the opener the model
+        wrote and the end marker to hand back when they are not the parser's
+        own; an unclosed block was cut off and gets no end marker back."""
         calls: list[dict] = []
         unparsed: list[str] = []
         for block in blocks:
             text, closed = block[0], block[1]
             opener = block[2] if len(block) > 2 else None
+            end = block[3] if len(block) > 3 else self._end if closed else ""
             parsed = self._parse(text, closed)
             if parsed is None and self._start and not self._end:
                 # Try the text up to each later start marker, longest first.
@@ -352,14 +355,14 @@ class ToolCallParser:
                     if head is not None:
                         calls.extend(head)
                         # From the marker of the next call on, which it holds.
-                        unparsed.append(text[pos:] + (self._end if closed else ""))
+                        unparsed.append(text[pos:] + end)
                         break
                 else:
-                    unparsed.append(self._raw(text, closed, opener))
+                    unparsed.append(self._raw(text, end, opener))
                     repair.STATS["failed"] += 1
                 continue
             if parsed is None:
-                unparsed.append(self._raw(text, closed, opener))
+                unparsed.append(self._raw(text, end, opener))
                 repair.STATS["failed"] += 1
             else:
                 calls.extend(parsed)
@@ -373,17 +376,25 @@ class ToolCallParser:
             pos = text.find(self._start, pos + 1)
         return positions[::-1]
 
-    def _raw(self, text: str, closed: bool, opener: str | None = None) -> str:
+    def _raw(self, text: str, end: str, opener: str | None = None) -> str:
         # The block's own marker is what the automaton removed; markers
         # inside the text are the model's and stay where they are. A label
         # family hands back the opener the model used (`<|channel|>` or the
         # recipient's ` to=`), not the parser's default.
         start = opener if opener is not None else self._start
-        return start + text + (self._end if closed else "")
+        return start + text + end
 
     def _read(self, text: str) -> list[dict]:
         parsed = self._parser(text, self._tools)
         return [dict(tc) for tc in (parsed if isinstance(parsed, list) else [parsed])]
+
+    def _mended(self, text: str) -> str:
+        """The text with its JSON mended; the head of a label family's call
+        holds the tool's name and stays."""
+        if not self._label_end:
+            return repair.repair_json_text(text)
+        head, end, body = text.partition(self._label_end)
+        return head + end + repair.repair_json_text(body)
 
     def _parse(self, text: str, closed: bool = True) -> list[dict] | None:
         """The repair ladder: the parser's own reading, validated against
@@ -394,11 +405,17 @@ class ToolCallParser:
         block the stream cut off (`closed` false) gets no mending: closing
         its open string and brackets would make a call with truncated
         values look valid."""
+        if self._label_end and not closed:
+            if not text.partition(self._label_end)[2].strip():
+                # Harmony reads no body as no arguments: here the model had
+                # not begun to write them.
+                logger.warning("tool call cut before its arguments: %r", text[:200])
+                return None
         actions: list[str] = []
         try:
             calls = self._read(text)
         except _UNREADABLE as e:
-            mended = repair.repair_json_text(text) if closed and self._json else text
+            mended = self._mended(text) if closed and self._json else text
             if mended == text:
                 logger.warning("tool call not parseable (%s): %r", e, text[:200])
                 return None
@@ -599,6 +616,8 @@ class TextAssembler:
             for marker, ids in ends.items()
             if via_label and marker and ids and len(ids) == 1
         }
+        call_end = getattr(tokenizer, "tool_call_end_tokens", None) or ()
+        self._call_end = call_end[0] if len(call_end) == 1 else None
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
         # alike; only an eos token is dropped unseen (feed).
@@ -620,6 +639,7 @@ class TextAssembler:
             end=getattr(tokenizer, "tool_call_end", None),
             dialect=getattr(tokenizer, "tool_parser_type", None),
             nine_character_ids=renderer.prompt_format(tokenizer).has_nine_character_ids,
+            label_end=markers.label_end if via_label else None,
         )
         self.tokens = 0
         # Events since the last chunk went out, each with whether text of its
@@ -669,9 +689,12 @@ class TextAssembler:
             # A label the stream ended in is the model's text, as written.
             delta.add(TextDelta(content=self._flush_label()), ordered)
             if self._prev == "tool" and self._tool_text:
-                # A call still open when the stream ended was cut.
+                # A call still open when the stream ended was cut, unless its
+                # own end marker is the eos, which is never text (gpt-oss).
                 part = TextDelta()
-                self._end_call(part, closed=False)
+                by_marker = unread and event.token == self._call_end
+                is_whole = by_marker and not self.stopped
+                self._end_call(part, closed=is_whole, end="")
                 delta.add(part, ordered)
             delta.finish_reason = "stop" if self.stopped else event.finish_reason
             if delta.finish_reason == "stop" and self._made_tool_call:
@@ -908,11 +931,16 @@ class TextAssembler:
         self._decide_pieces(marker_fate, rest_fates)
         return delta
 
-    def _end_call(self, delta: TextDelta, *, closed: bool) -> bool:
+    def _end_call(
+        self, delta: TextDelta, *, closed: bool, end: str | None = None
+    ) -> bool:
         """Parses the call whose text is all there (`closed` by its marker, or
         cut off): its calls into the delta, and the text of one that does not
-        parse back into the content. Returns whether text came back."""
+        parse back into the content, with `end` in place of a closed call's
+        marker. Returns whether text came back."""
         block = (self._tool_text, closed, self._tool_opener)
+        if end is not None:
+            block += (end,)
         self._tool_text = ""
         calls, unparsed = self._parse_tools([block])
         back = "".join(unparsed)
