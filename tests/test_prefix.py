@@ -6,6 +6,7 @@ for."""
 
 import json
 import logging
+import sys
 import time
 
 import mlx.core as mx
@@ -320,7 +321,7 @@ def test_system_entry_outlives_the_conversations():
 def test_hybrid_system_entry_needs_its_checkpoint():
     model = tiny_hybrid()
     system = list(range(1, 9))
-    with Engine(model, prompt_cache_size=1) as engine:
+    with Engine(model, prompt_cache_size=2) as engine:
         run(engine, system + [20, 21], 2, boundaries=[8], system_end=8)
         assert engine.prefix_store.describe()["by_type"]["system"] == 1
         run(engine, system + [30, 31, 32], 2, boundaries=[8], system_end=8)
@@ -410,6 +411,102 @@ def test_system_entries_are_capped_so_conversations_keep_their_place():
         _, cached = run(engine, system + [7, 3] + [5, 4], 2, system_end=len(system))
         # The last conversation is still there: more than its system block hit.
         assert cached > len(system)
+
+
+@pytest.mark.parametrize("build", [tiny_llama, tiny_hybrid])
+def test_a_store_with_one_place_keeps_the_conversation(build):
+    """Not its system block alone: the conversation holds that too, and another
+    one with the same system block still starts from it."""
+    model = build()
+    system = [2, 6, 1, 14]
+    first = system + [7, 3]
+    with Engine(model, prompt_cache_size=1) as engine:
+        for _ in range(2):
+            out, _ = run(engine, first, 2, [len(system)], len(system))
+            assert engine.prefix_store.describe()["by_type"] == {
+                "assistant": 1,
+                "system": 0,
+            }
+            turn = first + out + [5, 4]
+            bounds = [len(system), len(first)]
+            _, cached = run(engine, turn, 2, bounds, len(system))
+            assert cached >= len(first)
+            other = system + [9, 9]
+            _, cached = run(engine, other, 2, [len(system)], len(system))
+            assert cached == len(system)
+
+
+def test_a_store_with_one_place_loads_the_conversation(tmp_path):
+    """The one that was used last, where a larger store was saved."""
+    model = tiny_llama()
+    system = [2, 6, 1, 14]
+    kw = {"prompt_cache_dir": str(tmp_path), "cache_identity": IDENTITY}
+    with Engine(model, **kw) as engine:
+        wait_loaded(engine)
+        for turn in ([7, 3], [5, 4, 3]):
+            run(engine, system + turn, 2, system_end=len(system))
+        newest = next(k for k, e in engine.prefix_store.entries() if len(k) > 4)
+    with Engine(model, prompt_cache_size=1, **kw) as engine:
+        wait_loaded(engine)
+        assert [k for k, _ in engine.prefix_store.entries()] == [newest]
+
+
+def steps(call):
+    """The bytecodes that `call` runs: what it costs, on any machine."""
+    count = 0
+
+    def trace(frame, event, _arg):
+        nonlocal count
+        frame.f_trace_opcodes = True
+        count += event == "opcode"
+        return trace
+
+    before = sys.gettrace()
+    # Python 3.12 counts no bytecode before the second `settrace` without this.
+    sys._getframe().f_trace_opcodes = True
+    sys.settrace(trace)
+    try:
+        call()
+    finally:
+        sys.settrace(before)
+    return count
+
+
+def test_a_new_chat_is_looked_up_in_the_same_steps_after_a_long_one():
+    """It parts from the long one behind the system block, in the first tokens
+    that the template writes for every chat."""
+    start = [*range(100, 200), 7, 8]
+
+    def lookup(rest):
+        store = PrefixStore()
+        for n in range(3):
+            talk = start + [n, *range(rest)]
+            store.insert("m", talk, kv_of(len(talk)))
+        found = []
+        taken = steps(lambda: found.append(store.fetch("m", start + [9, 9])))
+        assert found[0].covered == len(start)
+        return taken
+
+    lookup(1)  # the first copy of a class costs once more
+    assert lookup(4000) == lookup(500)
+
+
+def test_a_turn_of_a_long_conversation_takes_no_step_for_each_token():
+    def turn(length):
+        store = PrefixStore()
+        talk = list(range(length))
+        store.insert("m", talk, kv_of(length))
+        found = []
+        looked_up = steps(lambda: found.append(store.fetch("m", talk + [5, 6])))
+        assert found[0].covered == length
+        cache = kv_of(length + 3)
+        stored = steps(lambda: store.insert("m", talk + [5, 6, 7], cache))
+        assert len(store) == 1
+        return looked_up, stored
+
+    short, long = turn(1000), turn(9000)
+    more = [b - a for a, b in zip(short, long, strict=True)]
+    assert max(more) < 8000, f"{more} more steps for 8000 more tokens"
 
 
 def kv_of(tokens):
