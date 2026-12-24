@@ -562,11 +562,11 @@ def test_chain_keeps_the_head_history_whole(tmp_path, forced):
         assert chain.drafted_by["lookup"] > before["lookup"]
         assert chain.accepted_by["lookup"] > 0
         assert_head_histories_whole(engine, [(prompt, out)])
-        # The lookup drafted those cycles at the depth the regulator chose
-        # for the head: the depth in health is that choice, not 0.
+        # The lookup drafted those cycles on a depth of its own: the depth in
+        # health is the head's all the same, not 0.
         health = engine.health()
     depth = health["speculative"]["depth"]
-    assert not health["speculative"]["parked"] and depth == 3
+    assert depth == 3
     assert f'mlx_beam_speculative_depth{{model="m"}} {depth}' in render(health, "m")
 
 

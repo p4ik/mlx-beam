@@ -114,6 +114,7 @@ batch gives no turn to a prefill (`scheduler`): nobody could come in, and the
 round would answer with nothing, which `batch_generate` takes for the end. Tests:
 `test_no_more_rows_than_the_decode_concurrency`,
 `test_a_full_batch_decodes_on_beside_prompts_that_wait`.
+
 `buffer pool` - `generate.py`, `BatchGenerator._trim_pool`: the pool of MLX is
 cleared by the decode step that finds more in it than the KV cache of the batch
 holds, and more than `POOL_FLOOR_PER_ROW` for each row, two at the least. The KV
