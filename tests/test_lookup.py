@@ -547,6 +547,8 @@ def test_chain_keeps_the_head_history_whole(tmp_path, forced):
     model = tiny_qwen35()
     engine, chain, head, _ = chain_engine(tmp_path, model)
     with started(engine):
+        # Where a cycle is dear the regulator takes the plain step instead.
+        engine.speculator.regulator.fixed = 3
         before = dict(chain.drafted_by)
         prompt = [3, 7, 11, 13, 5]
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=12)))
@@ -564,7 +566,7 @@ def test_chain_keeps_the_head_history_whole(tmp_path, forced):
         # for the head: the depth in health is that choice, not 0.
         health = engine.health()
     depth = health["speculative"]["depth"]
-    assert not health["speculative"]["parked"] and depth >= 1
+    assert not health["speculative"]["parked"] and depth == 3
     assert f'mlx_beam_speculative_depth{{model="m"}} {depth}' in render(health, "m")
 
 
