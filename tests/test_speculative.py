@@ -1392,8 +1392,8 @@ def test_sampled_row_speculates_and_matches_its_plain_seeded_transcript(mode):
 
 def test_a_drafter_that_knows_the_targets_logits_is_never_refused():
     """It draws through the row's chooser, which stands at the position each draft
-    is for: with the noise of another one the drafts would miss, and the text
-    would be right all the same, only slower."""
+    is for: without one, or with the noise of another position, the drafts would
+    miss, and the text would be right all the same, only slower."""
 
     class Mirror(OracleProposer):
         """Hands out what it draws from the target's own logits, not the script."""
@@ -1401,19 +1401,19 @@ def test_a_drafter_that_knows_the_targets_logits_is_never_refused():
         def propose(self, uid, hidden, token, choose=None, depth=None):
             at = len(prompt) + self._pos.get(uid, 0)
             script = super().propose(uid, hidden, token, choose, depth)
-            if choose is None or not script.size:
+            if not script.size:
                 return script
+            draw = choose or (lambda row, i: mx.argmax(row, axis=-1))
             return mx.concatenate(
-                [choose(logits[:, at + i], i) for i in range(script.size)]
+                [draw(logits[:, at + i], i) for i in range(script.size)]
             )
 
     model = tiny_qwen35()
-    # Every draw leads the next best one by 0.4 (2026-12-24, M5 Ultra, on the CPU).
-    prompt, n = [14, 28, 42, 56], 12
+    # No filter that could cut a token by rounding, and with the noise every draw
+    # leads the next best one by 0.46 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13], 12
     request = GenerationRequest(
-        prompt,
-        max_tokens=n,
-        sampling=SamplingParams(temperature=0.9, top_k=16, seed=24),
+        prompt, max_tokens=n, sampling=SamplingParams(temperature=0.9, seed=21)
     )
     with Engine(model) as plain:
         truth = collect(plain.submit(request))

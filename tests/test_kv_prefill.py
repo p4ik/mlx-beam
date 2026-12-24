@@ -354,14 +354,14 @@ def test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it():
     assert active[180] - active[20] < 40 * one
 
 
-# A first turn and what the second adds; the last two share their first. Two at a
-# time, in the orders below, rows leave the prompt batch from the front, from the
-# back or together, and the next one joins behind the one that stays.
+# A first turn and what the second adds. Two share their first, and the last one is
+# new: it has none.
 CONVERSATIONS = [
     ([3, 7, 11, 13, 17] * 8, [5, 9, 13, 21] * 3),
     ([2, 6, 1, 2, 8] * 5, [33, 35, 37, 39, 41]),
     ([23, 29, 31, 37, 41, 43] * 10, [50, 52, 54] * 4),
     ([23, 29, 31, 37, 41, 43] * 10, [9, 8, 7, 6] * 3),
+    ([], [44, 46, 48, 49] * 4),
 ]
 
 
@@ -376,12 +376,13 @@ def assert_same_codes(got, want):
     assert all(mx.array_equal(g, w).item() for g, w in zip(got, want, strict=True))
 
 
-def second_turns(model, prefill, order, are_together):
-    """The events of each conversation's second turn, by its index."""
+def second_turns(model, prefill, rows, order, are_together):
+    """The events of each conversation's second turn, by its index; `rows` prompts
+    are read at a time."""
     with Engine(
         model,
         kv_policy=KVPolicy(bits=4, prefill=prefill),
-        prompt_concurrency=2,
+        prompt_concurrency=rows,
         prefill_slice=4,
     ) as engine:
 
@@ -394,8 +395,11 @@ def second_turns(model, prefill, order, are_together):
                 if list(key[:n]) == tokens
             ]
 
-        firsts = [[*p, first_event(engine, p).token] for p, _ in CONVERSATIONS]
-        codes = [codes_of(first) for first in firsts]
+        firsts = [
+            [*prompt, first_event(engine, prompt).token] if prompt else []
+            for prompt, _ in CONVERSATIONS
+        ]
+        kept = [(first, codes_of(first)) for first in firsts if first]
         requests = [
             GenerationRequest(
                 firsts[i] + CONVERSATIONS[i][1], max_tokens=3, top_logprobs=64
@@ -411,7 +415,7 @@ def second_turns(model, prefill, order, are_together):
                 streams.append(engine.submit(request))
                 events.append(list(streams[-1]))
         assert [s.prompt_cached for s in streams] == [len(firsts[i]) for i in order]
-        for first, [before] in zip(firsts, codes, strict=True):
+        for first, [before] in kept:
             after = codes_of(first)
             assert after
             for held in after:
@@ -419,44 +423,81 @@ def second_turns(model, prefill, order, are_together):
     return dict(zip(order, events, strict=True))
 
 
-@pytest.mark.parametrize("order", [(0, 1, 2, 3), (1, 2, 0, 3), (2, 0, 3, 1)])
+@pytest.mark.parametrize(
+    "rows, order",
+    [
+        (2, (0, 1, 2, 3, 4)),
+        (2, (4, 1, 2, 0, 3)),
+        (2, (2, 0, 3, 1, 4)),
+        (3, (0, 1, 2, 3, 4)),
+        (3, (1, 4, 2, 0, 3)),
+    ],
+)
 @pytest.mark.parametrize("prefill", ["exact", "quantized"])
-def test_conversations_restored_side_by_side_keep_their_own_content(prefill, order):
-    """Each answers as it does alone, and what the prompt cache held of it stays
-    as it was, bit for bit."""
+def test_conversations_side_by_side_keep_their_own_content(prefill, rows, order):
+    """Each answers as it does alone, and what the prompt cache held of it stays as
+    it was, bit for bit. In these orders rows leave the batch from the front, the
+    middle, the back or together, and others join behind those that stay."""
     model = tiny_llama()
-    alone = second_turns(model, prefill, order, are_together=False)
-    together = second_turns(model, prefill, order, are_together=True)
+    alone = second_turns(model, prefill, rows, order, are_together=False)
+    together = second_turns(model, prefill, rows, order, are_together=True)
     for i in order:
         for got, want in zip(together[i], alone[i], strict=True):
-            # 2e-6 apart here, up to 3e-3 where rounding moves a code by a step; the
-            # content of another conversation moves them by 1.4 or more, a prefix
-            # in the wrong place by 0.1 (2026-12-24, M5 Ultra, on the CPU).
+            # 2e-6 apart here, up to 3e-3 where rounding moves a code by a step;
+            # content in a wrong place moves one answer by 0.13 to 5 (2026-12-24,
+            # M5 Ultra, on the CPU).
             assert dict(got.top_logprobs) == pytest.approx(
                 dict(want.top_logprobs), abs=0.05
             ), f"conversation {i}"
 
 
+@pytest.mark.parametrize("cancelled", [0, 1])
+@pytest.mark.parametrize("rounds, is_writing", [(1, False), (8, True)])
 @pytest.mark.parametrize("prefill", ["exact", "quantized"])
-def test_a_row_taken_out_of_a_prefill_keeps_its_own_codes(prefill):
-    """What a cancelled request leaves for the prompt cache."""
+def test_a_cancelled_row_takes_its_own_content_and_no_other(
+    prefill, rounds, is_writing, cancelled
+):
+    """While its prompt is read and while it writes: its codes go under its tokens,
+    and the row beside it answers as it does where nobody cancels."""
     model, policy = tiny_llama(), KVPolicy(bits=4, prefill=prefill)
+    pair = [CONVERSATIONS[0], CONVERSATIONS[2]]
     entries = []
-    for prompt, _ in CONVERSATIONS:
+    for prompt, _ in pair:
         entry = make_request_cache(model, policy)
         model(mx.array([prompt]), cache=entry)
         entries.append(for_store(entry))
-    gen = BatchGenerator(model, stop_tokens=[], prefill_slice=4)
-    uids = gen.insert(
-        [more for _, more in CONVERSATIONS],
-        caches=[for_prefill(copy.deepcopy(entry), policy) for entry in entries],
-        all_tokens=[list(prompt) for prompt, _ in CONVERSATIONS],
+
+    def run(is_cancelled):
+        """The log probabilities of the row that stays, and what was taken out."""
+        gen = BatchGenerator(
+            model, max_tokens=12, stop_tokens=[], prefill_slice=4, decode_share=0
+        )
+        uids = gen.insert(
+            [more for _, more in pair],
+            caches=[for_prefill(copy.deepcopy(entry), policy) for entry in entries],
+            all_tokens=[list(prompt) for prompt, _ in pair],
+        )
+        written, taken = [], None
+        for at in range(30):
+            if is_cancelled and at == rounds:
+                [taken] = gen.remove(
+                    [uids[cancelled]], return_prompt_caches=True
+                ).values()
+            _, generated = gen.next()
+            written += [r.logprobs for r in generated if r.uid == uids[1 - cancelled]]
+        gen.close()
+        return written, taken
+
+    want, _ = run(is_cancelled=False)
+    got, (caches, tokens) = run(is_cancelled=True)
+    prompt, more = pair[cancelled]
+    whole = prompt + more
+    assert tokens[: len(whole)] == whole[: len(tokens)]
+    assert (len(tokens) > len(whole)) == is_writing
+    assert_same_codes(
+        first_codes(for_store(caches), len(prompt)),
+        first_codes(entries[cancelled], len(prompt)),
     )
-    gen.next()
-    taken = gen.remove(uids, return_prompt_caches=True)
-    gen.close()
-    for uid, entry, (prompt, more) in zip(uids, entries, CONVERSATIONS, strict=True):
-        caches, tokens = taken[uid]
-        assert tokens == prompt + more[:4]
-        n = len(prompt)
-        assert_same_codes(first_codes(for_store(caches), n), first_codes(entry, n))
+    assert len(got) == len(want) == 12
+    for a, b in zip(got, want, strict=True):
+        assert mx.abs(a - b).max().item() < 0.05

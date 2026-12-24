@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import mlx.core as mx
 import pytest
 
+from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
 from mlx_beam._vendor.mlx_lm.models import qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import ChunkedKVCache
 from mlx_beam.engine import (
@@ -114,19 +115,29 @@ def test_next_event_is_terminal_after_the_end(ending):
         raise AssertionError("next_event waited on an ended stream") from None
 
 
-def test_cancel_drops_the_request():
-    model = tiny_hybrid()
-    with Engine(model) as engine:
-        stream = engine.submit(GenerationRequest([3, 7, 11], max_tokens=200))
-        it = iter(stream)
-        next(it)
+def test_cancel_drops_the_request(monkeypatch):
+    """The worker waits behind the first token until the cancel is there: the
+    request ends then, and does not run on to its limit."""
+    is_cancelled, written = threading.Event(), []
+    step = BatchGenerator.next
+
+    def step_after_the_cancel(gen):
+        assert not written or is_cancelled.wait(60)
+        prompts, tokens = step(gen)
+        written.extend(tokens)
+        return prompts, tokens
+
+    # One decode step a round, however long the prompt took.
+    with Engine(tiny_hybrid(), decode_share=0) as engine:
+        monkeypatch.setattr(BatchGenerator, "next", step_after_the_cancel)
+        stream = engine.submit(GenerationRequest([3, 7, 11], max_tokens=20))
+        first = stream.next_event(timeout=60)
         stream.cancel()
-        rest = list(it)
-        assert len(rest) < 200
-        deadline = time.monotonic() + 5
-        while engine.health()["in_flight"] and time.monotonic() < deadline:
-            time.sleep(0.05)
+        is_cancelled.set()
+        rest = list(stream)
         assert engine.health()["in_flight"] == 0
+    assert len(rest) <= 1
+    assert all(event.finish_reason is None for event in [first, *rest])
 
 
 def test_health_reports_the_kv_layout_actually_built():
