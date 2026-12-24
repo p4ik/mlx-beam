@@ -69,7 +69,7 @@ const families = [
     example: "openai/gpt-oss-20b",
     cells: [
       ["built", "attention sinks", "Attention sinks, MoE; sink layers stay unquantized, since there is no quantized SDPA for them."],
-      ["built", "Harmony", "Harmony channels; reasoning_effort goes into the system prompt."],
+      ["built", "Harmony", "Harmony channels; the template has no switch, so thinking off and a reasoning budget that holds no block are refused, and reasoning_effort steers through the system prompt."],
       ["built", "harmony", "harmony parser; a tool recipient is a call, the analysis channel is reasoning."],
       ["na", "", ""],
       ["na", "", ""],
