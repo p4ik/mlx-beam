@@ -117,8 +117,8 @@ jobs:
         run: python3 tools/vendor_diff.py
       - name: The configuration page matches the serve parser
         run: python3 tools/gen_config_reference.py --check
-      - name: The core never imports the vision package
-        # The contract names both packages, so both must be importable.
+      - name: Imports point down, and the core never imports the vision package
+        # The contracts name both packages, so both must be importable.
         run: |
           uv sync
           uv run lint-imports
@@ -169,8 +169,14 @@ jobs:
         if: needs.changes.outputs.tests != 'false'
       - run: uv run beam doctor --json
         if: needs.changes.outputs.tests != 'false'
-      - run: uv run pytest -q
+      - run: uv run pytest -q -rfEs --junitxml=tests.xml
         if: needs.changes.outputs.tests != 'false'
+      - uses: actions/upload-artifact@v7
+        if: needs.changes.outputs.tests != 'false'
+        with:
+          name: tests-apple-silicon-${{ matrix.python }}
+          path: tests.xml
+          if-no-files-found: error
 
   test-linux:
     needs: changes
@@ -189,7 +195,12 @@ jobs:
           python-version: "3.12"
       - run: uv sync
       - run: uv run beam --version
-      - run: uv run pytest -q
+      - run: uv run pytest -q -rfEs --junitxml=tests.xml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests-linux-3.12
+          path: tests.xml
+          if-no-files-found: error
 
   build:
     needs: changes

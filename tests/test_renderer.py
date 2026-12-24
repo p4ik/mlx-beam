@@ -12,15 +12,17 @@ import importlib.resources
 import json
 import re
 import shutil
+import socket
 import string
+from pathlib import Path
 
 import pytest
 from transformers.tokenization_mistral_common import (
     MistralCommonBackend as RealMistralCommonBackend,
 )
 
-from mlx_beam import renderer
-from mlx_beam._vendor.mlx_lm import tokenizer_utils
+from mlx_beam import cli, renderer, server
+from mlx_beam._vendor.mlx_lm import tokenizer_utils, utils
 from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_beam._vendor.mlx_lm.tool_parsers import mistral
 from mlx_beam.api import chat, messages, responses, roles
@@ -225,9 +227,8 @@ CALL = 'calc[ARGS]{"expr": "2+2"}'
 
 
 @pytest.fixture(scope="module")
-def tekken(tmp_path_factory):
-    """The real backend over the v3 tekken vocabulary mistral-common ships,
-    loaded the way the engine loads a checkpoint: beside a tokenizer.json
+def tekken_folder(tmp_path_factory):
+    """The v3 tekken vocabulary mistral-common ships beside a tokenizer.json
     with a ByteLevel decoder, as the published conversions carry it (what
     the loader read the detokenizer off)."""
     root = tmp_path_factory.mktemp("tekken")
@@ -235,9 +236,53 @@ def tekken(tmp_path_factory):
     with importlib.resources.as_file(data) as src:
         shutil.copy(src, root / "tekken.json")
     (root / "tokenizer.json").write_text(json.dumps({"decoder": {"type": "ByteLevel"}}))
-    tok = tokenizer_utils.load(root, {"mistral_format": True})
+    (root / "config.json").write_text(json.dumps({"model_type": "mistral"}))
+    return root
+
+
+@pytest.fixture(scope="module")
+def tekken(tekken_folder):
+    """The real backend over that vocabulary, loaded the way the engine loads
+    a checkpoint."""
+    tok = tokenizer_utils.load(tekken_folder, {"mistral_format": True})
     renderer.install_tool_parser(tok)
     return tok
+
+
+def _started(folder, monkeypatch, *flags):
+    """What `beam serve` hands to the server for the checkpoint in `folder`,
+    with a tiny model in place of its own."""
+    served = []
+
+    def load(path, tokenizer_config, **kwargs):
+        return tiny_llama(), tokenizer_utils.load(Path(path), tokenizer_config)
+
+    monkeypatch.setattr(utils, "load", load)
+    monkeypatch.setattr(server, "serve", lambda s, host, port: served.append(s))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = str(probe.getsockname()[1])
+    assert cli.main(["serve", "--model", str(folder), "--port", port, *flags]) == 0
+    return served[0]
+
+
+def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
+    tekken_folder, monkeypatch, caplog
+):
+    with caplog.at_level("INFO"):
+        started = _started(tekken_folder, monkeypatch)
+    assert started.tokenizer.tool_parser_type == "mistral"
+    assert started.chat_template_source == "mistral-common"
+    said = "mistral-common renders the prompt; tool calls parsed by mistral"
+    assert said in caplog.text
+
+
+def test_only_a_built_in_format_refuses_an_effort_word_at_the_start(
+    tekken_folder, monkeypatch
+):
+    """A template may know a word that beam does not."""
+    word = json.dumps({"reasoning_effort": "bogus"})
+    _started(tekken_folder, monkeypatch, "--chat-template-args", word)
 
 
 def encode(tok, text):

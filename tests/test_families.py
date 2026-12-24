@@ -164,6 +164,48 @@ def test_muse_is_inferred_from_vocab_and_template():
     assert t.reasoning_label_tokens == ()
 
 
+GEMMA_SPECIALS = ("<|channel>", "<channel|>")
+NO_SWITCH = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+
+@pytest.mark.parametrize(
+    "specials, family, thinks",
+    [
+        (GEMMA_SPECIALS, "channel", False),
+        (HARMONY_SPECIALS, "harmony", True),
+        (MUSE_SPECIALS, "muse", True),
+        (("<think>", "</think>"), "think", False),
+    ],
+)
+def test_only_harmony_and_muse_think_by_their_vocabulary(specials, family, thinks):
+    """Behind a template without a switch the markers prove nothing for the
+    others."""
+    tok = tu.TokenizerWrapper(FakeHF(specials, NO_SWITCH))
+    assert tok.think_family == family and tok.thinking_switch is None
+    assert tok.has_thinking is thinks
+
+
+@pytest.mark.parametrize(
+    "block, family",
+    [(("<think>", "</think>"), "think"), (GEMMA_SPECIALS, "channel")],
+)
+@pytest.mark.parametrize(
+    "frame, markers",
+    [
+        (HARMONY_SPECIALS, ("<|start|>assistant", "<|end|>")),
+        (MUSE_SPECIALS, ("<|start|>assistant", "<|message|>", "<|eom|>")),
+    ],
+    ids=["harmony", "muse"],
+)
+def test_structural_markers_are_read_apart_from_the_block(
+    block, family, frame, markers
+):
+    """A vocabulary can hold the block of one family and the frame of another."""
+    tok = tu.TokenizerWrapper(FakeHF([*block, *frame], NO_SWITCH))
+    assert tok.think_family == family
+    assert tok.structural_markers == markers
+
+
 class MergingHF(FakeHF):
     """A vocabulary that merges the opener's tail into the label, as Muse's
     does (` to=self` is ` to`, `=self`; ` to=` alone is ` to`, `=`)."""

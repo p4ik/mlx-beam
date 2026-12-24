@@ -128,6 +128,27 @@ mlx-beam-vision = { workspace = true }
 [tool.importlinter]
 root_packages = ["mlx_beam", "mlx_beam_vision"]
 
+# Principle 11. `:` separates parts of one layer that may import each other.
+[[tool.importlinter.contracts]]
+name = "imports point down"
+type = "layers"
+containers = ["mlx_beam"]
+layers = [
+  "cli",
+  "server",
+  "api",
+  "renderer : modalities : qwen4",
+  "engine",
+  "_vendor",
+  "package",
+]
+exhaustive = true
+exhaustive_ignores = ["_version"]
+ignore_imports = [
+  "mlx_beam.renderer -> mlx_beam.api.reasoning",
+  "mlx_beam.qwen4.serving -> mlx_beam.api.repair",
+]
+
 [[tool.importlinter.contracts]]
 name = "the core never imports the vision package"
 type = "forbidden"

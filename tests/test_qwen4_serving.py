@@ -2413,8 +2413,29 @@ def test_a_template_flag_stops_the_start_before_anything_loads(
     assert "--chat-template cannot replace the prompt format" in caplog.text
 
 
+def test_the_template_flag_is_refused_before_a_wrong_template_argument(
+    folder, monkeypatch, caplog
+):
+    loaded = []
+    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    wrong = json.dumps({"reasoning_effort": "bogus"})
+    flags = ("--chat-template", "{{ messages }}", "--chat-template-args", wrong)
+    with caplog.at_level("ERROR"):
+        assert cli.main(serve_arguments(folder, *flags)) == 3
+    assert not loaded
+    assert "--chat-template cannot replace the prompt format" in caplog.text
+    assert "--chat-template-args: " not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--chat-template", "{{ messages }}"),
+        ("--chat-template-args", json.dumps({"reasoning_effort": "bogus"})),
+    ],
+)
 def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
-    tmp_path, monkeypatch
+    flag, value, tmp_path, monkeypatch, caplog
 ):
     fetched = []
 
@@ -2424,9 +2445,10 @@ def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
         return str(tmp_path)
 
     monkeypatch.setattr(utils, "snapshot_download", fake)
-    arguments = serve_arguments("org/model", "--chat-template", "{{ messages }}")
-    assert cli.main(arguments) == 3
+    with caplog.at_level("ERROR"):
+        assert cli.main(serve_arguments("org/model", flag, value)) == 3
     assert fetched == [("org/model", ["config.json"])]
+    assert flag in caplog.text
 
 
 def test_the_weights_come_from_the_commit_whose_config_was_checked(
