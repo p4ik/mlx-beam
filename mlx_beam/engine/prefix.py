@@ -144,24 +144,28 @@ class Entry:
     def drop_checkpoint(self, position: int) -> None:
         self.nbytes -= _snapshot_bytes(self.checkpoints.pop(position))
 
-    def shrink(self, room: int) -> None:
-        """Drops checkpoints until the entry fits, the oldest first. The state of
-        the last one before the end stays where a layer cannot trim, or the entry
-        would serve only an exact continuation."""
-        last = None
+    def shrink(self, room: int, resume_at: int | None = None) -> None:
+        """Drops checkpoints until the entry fits, the oldest first. Where a layer
+        cannot trim, the state of one stays, or the entry would serve only an
+        exact continuation: the last one at or before `resume_at`, where the next
+        turn goes back to, else the last one before the end."""
+        kept = None
         if recurrent_layers(self.cache) or stuck_layers(self.cache):
             usable = usable_points(self.cache, self.checkpoints)
-            last = max((p for p in usable if p < self.length), default=None)
+            usable = [p for p in usable if p < self.length]
+            if resume_at is not None:
+                usable = [p for p in usable if p <= resume_at] or usable
+            kept = max(usable, default=None)
         for position in sorted(self.checkpoints):
             if self.nbytes <= room:
                 return
-            if position != last:
+            if position != kept:
                 self.drop_checkpoint(position)
-            elif HEAD in (snap := self.checkpoints[position]):
-                # Without its history a draft head starts anew.
-                self.drop_checkpoint(position)
-                snap = {i: state for i, state in snap.items() if i != HEAD}
-                self.add_checkpoint(position, snap)
+        if self.nbytes > room and HEAD in self.checkpoints.get(kept, {}):
+            # Without its history a draft head starts anew.
+            snap = self.checkpoints[kept]
+            self.drop_checkpoint(kept)
+            self.add_checkpoint(kept, {i: s for i, s in snap.items() if i != HEAD})
 
 
 @dataclass
@@ -312,8 +316,10 @@ class PrefixStore:
         checkpoints: dict[int, dict] | None = None,
         cache_type: str = "assistant",
         file: str | None = None,
+        resume_at: int | None = None,
     ) -> bool:
         """Takes a finished cache in, in place of the entries it continues.
+        `resume_at` is where the next turn is expected to go back to.
         Returns False for one that the budget has no room for even alone, which
         leaves every other entry as it is."""
         entry = Entry(
@@ -323,7 +329,7 @@ class PrefixStore:
         if cache_type == "assistant":
             # Conversations go before system entries.
             room -= sum(self._trie.get(*key).nbytes for key in self._lru["system"])
-        entry.shrink(room)
+        entry.shrink(room, resume_at)
         if entry.nbytes > room:
             # It would push every other conversation out, and then go itself.
             self.stats.refused_for_size += 1
