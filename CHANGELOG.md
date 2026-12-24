@@ -50,6 +50,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A conversation too large for `--prompt-cache-bytes` pushed every other one out
   of the prompt cache and was not stored itself
   ([#117](https://github.com/p4ik/mlx-beam/pull/117))
+- `--decode-concurrency` below `--prompt-concurrency` was raised without a word,
+  and more rows than set could decode. Set `--prompt-concurrency` no higher than
+  `--decode-concurrency`, or the server does not start.
+  ([#118](https://github.com/p4ik/mlx-beam/pull/118))
 
 ## [0.1.0a13] - 2026-12-19
 

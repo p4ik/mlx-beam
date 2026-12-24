@@ -5,6 +5,7 @@ from mlx_beam.engine.core import (
     EngineDead,
     InvalidRequest,
     QueueFull,
+    batch_rows,
     memory_snapshot,
     reset_peak_memory,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "ReasoningLimits",
     "ResultStream",
     "TokenEvent",
+    "batch_rows",
     "memory_snapshot",
     "reset_peak_memory",
 ]

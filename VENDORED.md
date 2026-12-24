@@ -98,6 +98,16 @@ request); on a machine with much shorter steps the sync may cost 15-25 % and
 the async variant should be measured again. Test:
 `test_a_step_evaluates_the_arrays_of_the_cache`.
 
+`row limit` - `generate.py`, `BatchGenerator.__init__` and `_next`:
+`completion_batch_size` holds as it is set, and a prompt is admitted only while
+the rows that decode and those that prefill are fewer. Upstream raises it to
+`prefill_batch_size` without a word, and admits prompts beside a batch with one
+free row: with 1 and 2, or 2 and 2, up to three rows decoded together. A full
+batch gives no turn to a prefill; upstream answers that call with nothing, which
+`batch_generate` takes for the end. Tests:
+`test_no_more_rows_than_the_decode_concurrency`,
+`test_a_full_batch_decodes_on_beside_prompts_that_wait`.
+
 `scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
 three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
 `on_step`). Upstream right-pads every

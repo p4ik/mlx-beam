@@ -1737,7 +1737,7 @@ class BatchGenerator:
         # the worker; 0 = one decode step per prefill step, as upstream.
         self.decode_share = max(0.0, decode_share)
         self.prefill_batch_size = prefill_batch_size
-        self.completion_batch_size = max(completion_batch_size, prefill_batch_size)
+        self.completion_batch_size = completion_batch_size
         self.max_kv_size = max_kv_size
 
         self._stream = stream or generation_stream
@@ -2061,7 +2061,10 @@ class BatchGenerator:
                     break
             self._counters.decode_time += time.perf_counter() - tic
             if sharing and generation_responses:
-                self._prefill_turn = True
+                # A full batch takes no prompt in: the turn would come to nothing.
+                self._prefill_turn = (
+                    len(self._generation_batch) < self.completion_batch_size
+                )
                 return prompt_responses, generation_responses
         self._prefill_turn = False
 
@@ -2080,7 +2083,11 @@ class BatchGenerator:
         # Check if we have sequences and add them to the prompt batch
         n = min(
             self.prefill_batch_size - len(self._prompt_batch),
-            self.completion_batch_size - len(self._generation_batch),
+            # A prompt goes in only with a row to decode in (VENDORED.md,
+            # row limit).
+            self.completion_batch_size
+            - len(self._generation_batch)
+            - len(self._prompt_batch),
             len(self._unprocessed_sequences),
         )
         guarded = n > 0 and self._starved >= 2 and bool(self._currently_processing)
