@@ -547,6 +547,8 @@ def test_chain_keeps_the_head_history_whole(tmp_path, forced):
     model = tiny_qwen35()
     engine, chain, head, _ = chain_engine(tmp_path, model)
     with started(engine):
+        # Where a cycle is dear the regulator takes the plain step instead.
+        engine.speculator.regulator.fixed = 3
         before = dict(chain.drafted_by)
         prompt = [3, 7, 11, 13, 5]
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=12)))
@@ -560,11 +562,11 @@ def test_chain_keeps_the_head_history_whole(tmp_path, forced):
         assert chain.drafted_by["lookup"] > before["lookup"]
         assert chain.accepted_by["lookup"] > 0
         assert_head_histories_whole(engine, [(prompt, out)])
-        # The lookup drafted those cycles at the depth the regulator chose
-        # for the head: the depth in health is that choice, not 0.
+        # The lookup drafted those cycles on a depth of its own: the depth in
+        # health is the head's all the same, not 0.
         health = engine.health()
     depth = health["speculative"]["depth"]
-    assert not health["speculative"]["parked"] and depth >= 1
+    assert depth == 3
     assert f'mlx_beam_speculative_depth{{model="m"}} {depth}' in render(health, "m")
 
 
@@ -968,6 +970,8 @@ def test_a_head_that_loses_beside_a_copying_row_parks_in_a_batch(
     cooldown, the head is asked again after it - and parks again."""
     monkeypatch.setattr(regulator, "PARK_AFTER", 4)
     monkeypatch.setattr(regulator, "COOLDOWN_MIN", 4)
+    monkeypatch.setattr(regulator, "PROBE_EVERY", 4)
+    monkeypatch.setattr(regulator, "PROBE_CYCLES", 2)
 
     def rows(context, logits):
         t = context.size
@@ -989,6 +993,7 @@ def test_a_head_that_loses_beside_a_copying_row_parks_in_a_batch(
         reg.measure = False
         reg.plain_cost = {1: 1.0, 2: 1.0}
         reg.cycle_cost = {(2, k): 1.5 for k in range(1, 17)}
+        reg.acceptance = [0.0] * reg.cap
         head.propose = asking
         requests = [
             GenerationRequest(copying, max_tokens=120),
@@ -1029,8 +1034,11 @@ def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
         def recording(width, k, accepted, seconds, rejected, *rest):
             if width == 2:
                 seen.append(tuple(rest[0]))
-            return observe(width, k, accepted, seconds, rejected, *rest)
+            # A cycle as dear as a plain step: the drafts go on.
+            return observe(width, k, accepted, 0.01, rejected, *rest)
 
+        plain = reg.observe_plain
+        reg.observe_plain = lambda width, seconds: plain(width, 0.01)
         reg.observe_cycle = recording
         requests = [
             GenerationRequest(copying, max_tokens=120),
@@ -1076,7 +1084,11 @@ def test_a_head_that_drafts_nothing_alone_does_not_hold_the_lookup_back(
         def recording(width, k, accepted, seconds, rejected, *rest):
             if width == 2:
                 seen.append(tuple(rest[0]))
-            return observe(width, k, accepted, seconds, rejected, *rest)
+            # A cycle as dear as a plain step: the drafts go on.
+            return observe(width, k, accepted, 0.01, rejected, *rest)
+
+        plain_step = reg.observe_plain
+        reg.observe_plain = lambda width, seconds: plain_step(width, 0.01)
 
         def shy(uid, hidden, token, choose=None, depth=None):
             if not chain.regulated_only:

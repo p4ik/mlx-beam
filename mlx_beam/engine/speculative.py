@@ -28,8 +28,8 @@ exact by construction, `kernels` runs the block through per-row kernels
 
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
-regulator measures the plain step and the cycle per batch width and parks a
-width that loses. `positions` verifies one row at a time: a batch decodes
+regulator measures the plain step and the cycle per batch width, takes the
+faster one and parks a width that keeps losing. `positions` verifies one row at a time: a batch decodes
 plainly under it. No block runs wider than `max_width`. Logits
 processors run per row and verify
 position over the context that position would have seen in a plain step; a
@@ -63,7 +63,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
 from mlx_beam.engine.exact import exact_forward, kernels_gap, stock_projections
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
-from mlx_beam.engine.regulator import PROBE_EVERY, Regulator
+from mlx_beam.engine.regulator import MEASURED, PROBE_EVERY, Regulator
 
 
 class RollbackUnsupported(RuntimeError):
@@ -221,7 +221,7 @@ class Speculator:
 
     def describe(self) -> dict:
         reg = self.regulator.describe()
-        parked = [w for w, p in reg["parked"].items() if p]
+        reasons = {w: why for w, why in reg["reason"].items() if why}
         proposer = self.proposer.describe()
         # A part that drafts as deep as asked runs at the cap at most, whatever
         # depth it was built with; a part on its own depth keeps its own.
@@ -264,9 +264,15 @@ class Speculator:
                 for w, counters in sorted(dict(self.by_width).items())
             },
             # True while any width is parked; by_width says which.
-            "parked": bool(parked),
+            "parked": any(reg["parked"].values()),
+            # Why the last step of a width was a plain one; by_width also names
+            # one that only measures its price.
             "reason": (
-                "; ".join(f"batch width {w}: {reg['reason'][w]}" for w in parked)
+                "; ".join(
+                    f"batch width {w}: {why}"
+                    for w, why in reasons.items()
+                    if why != MEASURED
+                )
                 or None
             ),
             "regulator": reg,
@@ -744,6 +750,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
     def next(self):
         if not self._may_cycle():
             self._plain_run += 1
+            if self.speculator is not None:
+                self.speculator.regulator.unmeasured_step()
             return super().next()
         spec = self.speculator
         width = len(self.uids)
