@@ -1068,8 +1068,9 @@ BF16 = pytest.param(
 
 
 def same_kernels(keep: int, dtype) -> bool:
-    """Whether a block and a shorter forward round alike: bf16 everywhere,
-    float32 from two tokens on (one token takes the GEMV path). Off the GPU
+    """Whether a block and a shorter forward round alike: float32 from two
+    tokens on, where one kind of kernel takes both; bf16 also at one token,
+    whose own kernel rounds to the same value for these inputs. Off the GPU
     the ops path runs, close only."""
     return mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16)
 

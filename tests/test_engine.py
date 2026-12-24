@@ -3,11 +3,13 @@ prompt cache reuse, health with evidence, a dying worker that says so, and
 the prompt cache that outlives a restart through --prompt-cache-dir."""
 
 import fcntl
+import gc
 import hashlib
 import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import threading
@@ -1624,22 +1626,53 @@ def test_an_unchanged_store_is_not_rewritten_on_stop(tmp_path, monkeypatch):
     assert after["generation"] == before["generation"] + 1
 
 
+@pytest.fixture
+def no_buffer_pool():
+    """MLX books a reused buffer at its full length, up to twice what was asked for."""
+    limit = mx.set_cache_limit(0)
+    yield
+    mx.set_cache_limit(limit)
+
+
+def memory_at_rest(engine):
+    """A queue with the active memory after each request. The worker reads it, out
+    of work and its stream done: read by the caller, it can hold the last step."""
+    inbox, readings, worked = engine._inbox, queue.Queue(), True
+    take = inbox.get
+
+    def get(block=True, timeout=None):
+        nonlocal worked
+        if worked and not engine._live:
+            mx.synchronize(engine._gen.stream)
+            readings.put(mx.get_active_memory())
+            worked = False
+        stream = take(block, timeout)
+        worked = True
+        return stream
+
+    inbox.get = get
+    readings.get(timeout=60)  # before the first request
+    return readings
+
+
 @pytest.mark.parametrize("make", [tiny_llama, tiny_hybrid_q])
-def test_a_repeated_prompt_leaves_active_memory_flat(make):
+def test_a_repeated_prompt_leaves_active_memory_flat(make, no_buffer_pool):
     model = make()
     prompt = list(range(1, 21))
     turns, active = [], []
+    # What earlier tests left must not come free between two readings.
+    gc.collect()
     with Engine(model, kv_policy=KVPolicy(bits=8)) as engine:
+        readings = memory_at_rest(engine)
         for _ in range(40):
             stream = engine.submit(
                 GenerationRequest(prompt, max_tokens=2, top_logprobs=3)
             )
             turns.append([(e.token, e.logprob, e.top_logprobs) for e in stream])
-            mx.synchronize()
-            active.append(mx.get_active_memory())
+            active.append(readings.get(timeout=60))
         # The whole prompt but its last token comes from the prompt cache.
         assert stream.prompt_cached == 19
     assert all(turn == turns[0] for turn in turns)
-    # A bound, not equality: the worker is a thread, and single requests
-    # differ by up to 1856 bytes (2026-12-06, M4 Pro, mlx 0.32.5).
-    assert active[39] - active[9] < 4096
+    # Equal requests differ by 0 bytes (3,056 readings, GPU and CPU), with the pool by up
+    # to 9,856 (2026-12-24, M5 Ultra, mlx 0.33.0).
+    assert active[39] <= active[9]
