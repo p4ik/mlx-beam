@@ -287,6 +287,8 @@ class VisionFrontend:
         self.processor = processor
         self.tower = tower
         self.family = family
+        # Whether an image's tokens are a block in the text model.
+        self.image_blocks = families.image_blocks(getattr(tower, "checkpoint", {}))
         # Features can change with the upstream commit of the tower code.
         self.vendored = vendored_in(tower)
         # A tekken checkpoint has no processor: mistral-common (transformers'
@@ -323,7 +325,7 @@ class VisionFrontend:
             out.append("layer_hook")
         if hasattr(module, "positions"):
             out.append("position_ids")
-        if getattr(module, "BLOCKS", False):
+        if self.image_blocks:
             out.append("block_mask")
         return tuple(out)
 
@@ -393,7 +395,6 @@ class VisionFrontend:
                     self.tower.config.spatial_merge_size,
                 )
         spans = []
-        block = bool(getattr(family, "BLOCKS", False))
         for runs, image, enc in zip(
             _spans_from(ids, self.tower.image_token_id, counts),
             images,
@@ -410,7 +411,7 @@ class VisionFrontend:
                         enc.features[off : off + n],
                         image.digest,
                         {k: d[off : off + n] for k, d in enc.deepstack.items()},
-                        block=block,
+                        block=self.image_blocks,
                     )
                 )
                 off += n

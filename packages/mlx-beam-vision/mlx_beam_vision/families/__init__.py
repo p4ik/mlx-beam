@@ -54,6 +54,13 @@ def module_for(family: str) -> ModuleType:
     return importlib.import_module(f"mlx_beam_vision.families.{family}")
 
 
+def image_blocks(config: dict) -> bool:
+    """Whether an image's tokens attend to each other both ways in the text
+    model, as its config says (Gemma 4 from the 12B on, not the E-series)."""
+    text = config.get("text_config") or {}
+    return text.get("use_bidirectional_attention") == "vision"
+
+
 def needs(family: str, config: dict) -> tuple[str, ...]:
     """What the family's tower asks of the prefill for this checkpoint,
     read from the config alone: the features at the placeholder positions
@@ -65,8 +72,7 @@ def needs(family: str, config: dict) -> tuple[str, ...]:
     if hasattr(module, "positions"):
         # The family's text model rotates with several position axes.
         out.append("position_ids")
-    if getattr(module, "BLOCKS", False):
-        # An image's tokens attend to each other both ways in the trunk.
+    if image_blocks(config):
         out.append("block_mask")
     return tuple(out)
 

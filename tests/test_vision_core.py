@@ -208,8 +208,8 @@ def test_prefill_in_slices_and_beside_a_text_row():
 
 
 def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
-    """Gemma 4's encoder-free models: an image's tokens attend to each
-    other both ways in the sliding layers. The frontend marks the span,
+    """Gemma 4 from the 12B on: an image's tokens attend to each other both
+    ways in the sliding layers. The frontend marks the span,
     the prefill hands the trunk the block ids and never cuts the span
     across chunks (a chunk that would reach into it stops at its start,
     the next takes it whole) - the

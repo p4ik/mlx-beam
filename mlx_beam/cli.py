@@ -752,6 +752,8 @@ def cache_identity(model_path: Path, frontend, proposer) -> dict:
             "package": _named_version(top, package),
             "libraries": {name: _installed(name) for name in VISION_LIBRARIES},
             "settings": _settings_digest(frontend),
+            # What the prefill did with an image, the attention mask too.
+            "needs": sorted(getattr(frontend, "needs", ())),
         }
     if proposer is not None:
         identity["head_digest"] = _head_digest(model_path, proposer.describe())

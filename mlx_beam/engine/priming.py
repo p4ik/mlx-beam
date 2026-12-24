@@ -46,8 +46,8 @@ def image_capabilities(model) -> dict[str, bool]:
     tokens' embeddings, every frontend), `layer_hook` (per-layer extras
     ahead of certain layers, DeepStack), `position_ids` (the prompt's
     multimodal positions, Qwen's MRoPE) and `block_mask` (an image's
-    tokens attending both ways within their block, Gemma 4's encoder-free
-    models - the trunk takes `block_ids`). Read from the signature, not
+    tokens attending both ways within their block, Gemma 4 from the 12B
+    on - the trunk takes `block_ids`). Read from the signature, not
     the config, and for `position_ids` from the layout the trunk states
     (`mrope_layout`): a text model that lacks one cannot serve that
     frontend, and the engine refuses the request before the worker sees it."""
