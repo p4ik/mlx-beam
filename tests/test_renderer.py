@@ -294,7 +294,7 @@ def test_a_start_says_how_the_template_writes_the_values_of_a_tool_call(
     tmp_path, monkeypatch, caplog, template, is_on_lines, said
 ):
     tokenizer = checkpoint(tmp_path, template)
-    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
     with caplog.at_level("INFO"):
         started = _started(tmp_path, monkeypatch, tokenizer=tokenizer)
     assert started.health()["tools"].get("values_on_lines") is is_on_lines
