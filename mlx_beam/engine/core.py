@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, StopSequences
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
@@ -107,20 +108,15 @@ class QueueFull(RuntimeError):
 
 
 def _model_args(model: Any) -> list:
-    """Where a model keeps its sizes: its own args, the `text_config` dict a
-    multimodal wrapper stores beside them (qwen3_5, gemma), and the text
-    model's args."""
-    found = []
+    """Where a model keeps its sizes: the args its text model is built from,
+    its own, which some classes call `config`, and the `text_config` dict a
+    multimodal wrapper stores beside them (gemma3n)."""
     args = getattr(model, "args", None)
-    if args is not None:
-        found.append(args)
-        text = getattr(args, "text_config", None)
-        if isinstance(text, dict):
-            found.append(text)
-    inner = text_model(model).args
-    if inner is not None and inner is not args:
-        found.append(inner)
-    return found
+    if args is None:
+        args = getattr(model, "config", None)
+    # The text model's first: a wrapper's own size can be the class's default.
+    found = [text_model(model).args, args, getattr(args, "text_config", None)]
+    return [sizes for sizes in found if sizes is not None]
 
 
 def _model_int(model: Any, names: tuple[str, ...]) -> int | None:
@@ -135,11 +131,19 @@ def _model_int(model: Any, names: tuple[str, ...]) -> int | None:
 
 
 def model_vocab_size(model: Any) -> int | None:
-    return _model_int(model, ("vocab_size",))
+    """What the args say, else the rows of the token embedding; None where the
+    model has tables of several lengths and does not say which is the tokens'."""
+    named = _model_int(model, ("vocab_size", "num_vocab"))
+    if named is not None:
+        return named
+    tables = nn.Embedding, nn.QuantizedEmbedding
+    rows = {m.weight.shape[0] for m in model.modules() if isinstance(m, tables)}
+    return rows.pop() if len(rows) == 1 else None
 
 
 def model_context_length(model: Any) -> int | None:
-    return _model_int(model, ("max_position_embeddings", "max_seq_len", "n_positions"))
+    names = "max_position_embeddings", "max_seq_len", "n_positions"
+    return _model_int(model, (*names, "model_max_length", "block_size"))
 
 
 def _logits_processors(p: SamplingParams):
@@ -318,6 +322,12 @@ class Engine:
         self.max_queued = max_queued
         self._rejected_queue_full = 0
         self.vocab_size = model_vocab_size(model)
+        if self.vocab_size is None:
+            logger.warning(
+                "%s names no vocabulary size: a request with token ids, logit_bias, "
+                "top_k, min_tokens_to_keep or XTC is refused",
+                type(model).__module__,
+            )
         self._dead = False
         decode_concurrency, prompt_concurrency = batch_rows(
             decode_concurrency, prompt_concurrency
@@ -607,6 +617,19 @@ class Engine:
             raise InvalidRequest("temperature must not be negative")
         vocab = self.vocab_size
         if vocab is None:
+            # The ids of the prompt are the tokenizer's, or the server refused them.
+            unchecked = {
+                "logit_bias": p.logit_bias,
+                "top_k": p.top_k > 0,
+                "min_tokens_to_keep": p.min_tokens_to_keep > 1,
+                "xtc_probability": p.xtc_special_tokens,
+            }
+            for name, given in unchecked.items():
+                if given:
+                    raise InvalidRequest(
+                        f"{name} is not served: the vocabulary size of this model, "
+                        "which it is checked against, is unknown"
+                    )
             return
         # Out-of-range ids reach an unchecked gather on the GPU; a top_k at or
         # above the vocabulary raises inside the sampler and kills the worker.

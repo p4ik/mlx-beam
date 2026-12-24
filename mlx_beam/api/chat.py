@@ -17,14 +17,20 @@ from typing import Any
 from jinja2 import Environment
 from jinja2.exceptions import TemplateError
 
-from mlx_beam.api.defaults import RequestDefaults
+from mlx_beam.api.defaults import MIN_REPETITION_PENALTY, RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
     bool_field,
+    check_schema,
+    field_of,
+    half_a_character,
+    holds_half_a_character,
     missing_extra,
     no_vision,
     object_field,
+    schema_key,
     text_field,
+    unreadable,
     unsupported,
 )
 from mlx_beam.api.reasoning import (
@@ -71,6 +77,25 @@ logger = logging.getLogger(__name__)
 
 # What a parser falls back to when no server defaults are handed in (tests).
 DEFAULTS = RequestDefaults()
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where the client sent what became a message, for an error to name."""
+
+    turn: str
+    # Of each content part, and of the arguments of each call, where they are
+    # not where the chat format has them.
+    parts: tuple[str, ...] = ()
+    calls: tuple[str, ...] = ()
+
+    def part(self, j: int) -> str:
+        return self.parts[j] if self.parts else f"{self.turn}.content[{j}]"
+
+    def arguments(self, j: int) -> str:
+        if self.calls:
+            return self.calls[j]
+        return f"{self.turn}.tool_calls[{j}].function.arguments"
 
 
 @dataclass
@@ -123,6 +148,17 @@ class ChatRequest:
     # The text parts of each content the parse joined, by message index: a
     # format that encodes each part apart (Qwen4) takes them as a list.
     text_parts: dict[int, list[str]] = field(default_factory=dict)
+    # Of each message, for an error of the renderer.
+    places: list[Place] = field(default_factory=list)
+
+
+def _is_finite(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer above every float
+        return False
 
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
@@ -131,17 +167,23 @@ def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
     value = body.get(key, default)
     if value is None:
         return default
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-    ):
+    if not _is_finite(value):
         raise ApiError(f"{name} must be a finite number", param=name)
     value = kind(value)
     if (lo is not None and value < lo) or (hi is not None and value > hi):
         bound = f"at least {lo}" if hi is None else f"between {lo} and {hi}"
         raise ApiError(f"{name} must be {bound}", param=name)
     return value
+
+
+# The largest index of an MLX slice, which has 32 bits.
+_MAX_WINDOW = 2**31 - 1
+
+
+def _window(body: dict, key: str) -> int:
+    """How many tokens a penalty looks back; one longer than every context is
+    all of the text."""
+    return min(_number(body, key, 20, 1, None, int), _MAX_WINDOW)
 
 
 def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> SamplingParams:
@@ -151,7 +193,7 @@ def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> Sampling
             if any(isinstance(v, bool) for v in logit_bias.values()):
                 raise ValueError
             logit_bias = {int(k): float(v) for k, v in logit_bias.items()}
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             raise ApiError(
                 "logit_bias must map token ids to numbers", param="logit_bias"
             ) from None
@@ -160,11 +202,9 @@ def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> Sampling
         ):
             raise ApiError("logit_bias values must be in -100..100", param="logit_bias")
     d = defaults
-    penalty = _number(body, "repetition_penalty", d.repetition_penalty, 0.0)
-    if penalty is not None and penalty <= 0.0:
-        raise ApiError(
-            "repetition_penalty must be positive", param="repetition_penalty"
-        )
+    penalty = _number(
+        body, "repetition_penalty", d.repetition_penalty, MIN_REPETITION_PENALTY
+    )
     presence = _number(body, "presence_penalty", d.presence_penalty or 0.0, -2.0, 2.0)
     frequency = _number(
         body, "frequency_penalty", d.frequency_penalty or 0.0, -2.0, 2.0
@@ -179,15 +219,11 @@ def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> Sampling
         xtc_probability=_number(body, "xtc_probability", 0.0, 0.0, 1.0),
         xtc_threshold=_number(body, "xtc_threshold", 0.1, 0.0, 0.5),
         repetition_penalty=penalty if penalty not in (None, 1.0) else None,
-        repetition_context_size=_number(
-            body, "repetition_context_size", 20, 1, None, int
-        ),
+        repetition_context_size=_window(body, "repetition_context_size"),
         presence_penalty=presence or None,
-        presence_context_size=_number(body, "presence_context_size", 20, 1, None, int),
+        presence_context_size=_window(body, "presence_context_size"),
         frequency_penalty=frequency or None,
-        frequency_context_size=_number(
-            body, "frequency_context_size", 20, 1, None, int
-        ),
+        frequency_context_size=_window(body, "frequency_context_size"),
         logit_bias=logit_bias or None,
         seed=_number(body, "seed", None, 0, 2**63 - 1, int),
     )
@@ -231,24 +267,24 @@ def decode_image(part: dict, where: str) -> Image:
     if isinstance(url, dict):
         url = url.get("url")
     if not isinstance(url, str):
-        raise ApiError(f"{where} needs an image_url", param="messages")
+        raise ApiError(f"{where} needs an image_url", param=field_of(where))
     if not url.startswith("data:"):
         raise ApiError(
             f"{where}: only data: URLs are accepted; the server fetches nothing",
-            param="messages",
+            param=field_of(where),
         )
     head, sep, payload = url[5:].partition(",")
     if not sep or ";base64" not in head:
-        raise ApiError(f"{where}: the data URL must be base64", param="messages")
+        raise ApiError(f"{where}: the data URL must be base64", param=field_of(where))
     try:
         # Line breaks between the base64 lines are how some encoders wrap.
         data = base64.b64decode("".join(payload.split()), validate=True)
     except (binascii.Error, ValueError):
         raise ApiError(
-            f"{where}: the data URL is not valid base64", param="messages"
+            f"{where}: the data URL is not valid base64", param=field_of(where)
         ) from None
     if not data:
-        raise ApiError(f"{where}: the image is empty", param="messages")
+        raise ApiError(f"{where}: the image is empty", param=field_of(where))
     return Image(data, head.split(";")[0] or "image/png")
 
 
@@ -257,6 +293,7 @@ def _normalise_messages(
     images: list[Image] | None = None,
     text_parts: dict[int, list[str]] | None = None,
     images_refused: str | None = None,
+    places: list[Place] | None = None,
 ) -> list[dict]:
     """Messages as the template renders them. Text parts fold into a
     string, and `text_parts` keeps them by message index; with `images`
@@ -264,24 +301,30 @@ def _normalise_messages(
     parts (`{"type": "image"}` in place), which is what a vision template
     renders; without it, an image is refused with the extra that serves
     it, or with `images_refused`, why the server refused its vision
-    provider for this model."""
+    provider for this model. An error names a message by `places`, which is
+    filled in the chat format's names when it is empty."""
     if not isinstance(messages, list) or not messages:
         raise ApiError("messages must be a non-empty list", param="messages")
+    places = [] if places is None else places
+    if not places:
+        places += [Place(f"messages[{i}]") for i in range(len(messages))]
     out = []
     for i, m in enumerate(messages):
+        place = places[i]
+        turn = place.turn
         if not isinstance(m, dict) or "role" not in m:
-            raise ApiError(f"messages[{i}] needs a role", param="messages")
+            raise ApiError(f"{turn} needs a role", param=field_of(turn))
         m = dict(m)
         # A role outside the format is refused here; how the template takes
         # `developer` is decided where the prompt is rendered (roles.py).
-        check_role(m["role"], f"messages[{i}]")
+        check_role(m["role"], turn)
         content = m.get("content")
         if isinstance(content, list):
             parts: list[dict] = []
             with_image = False
             for j, part in enumerate(content):
                 kind = part.get("type") if isinstance(part, dict) else None
-                where = f"messages[{i}].content[{j}]"
+                where = place.part(j)
                 if kind == "text":
                     parts.append(
                         {"type": "text", "text": text_field(part, "text", where)}
@@ -296,8 +339,8 @@ def _normalise_messages(
                     raise missing_extra("audio and video input", "audio")
                 else:
                     raise ApiError(
-                        f"messages[{i}].content has an unknown part type {kind!r}",
-                        param="messages",
+                        f"{turn}.content has an unknown part type {kind!r}",
+                        param=field_of(turn),
                     )
             if with_image:
                 m["content"] = parts
@@ -310,27 +353,27 @@ def _normalise_messages(
             # or concatenates it must see "", not None.
             m["content"] = ""
         elif not isinstance(content, str):
-            raise ApiError(f"messages[{i}].content must be text", param="messages")
+            raise ApiError(f"{turn}.content must be text", param=field_of(turn))
         if m.get("tool_calls"):
             if not isinstance(m["tool_calls"], list):
                 raise ApiError(
-                    f"messages[{i}].tool_calls must be a list", param="messages"
+                    f"{turn}.tool_calls must be a list", param=field_of(turn)
                 )
             m["tool_calls"] = [
-                _normalise_tool_call(tc, f"messages[{i}].tool_calls[{j}]")
+                _normalise_tool_call(tc, f"{turn}.tool_calls[{j}]", place.arguments(j))
                 for j, tc in enumerate(m["tool_calls"])
             ]
         out.append(m)
     return out
 
 
-def _normalise_tool_call(tc: Any, where: str) -> dict:
+def _normalise_tool_call(tc: Any, where: str, arguments: str) -> dict:
     """Arguments reach the template as a mapping. The wire carries them as a
     JSON string; templates iterate them (Qwen3.8 raises on a string, Gemma 4
     on anything that is not a mapping), and a call without arguments comes
-    as "" - which is {}, not an error."""
+    as "" - which is {}, not an error. `arguments`: their place, for an error."""
     if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
-        raise ApiError(f"{where} needs a function", param="messages")
+        raise ApiError(f"{where} needs a function", param=field_of(where))
     tc = dict(tc)
     fn = dict(tc["function"])
     args = fn.get("arguments")
@@ -341,20 +384,34 @@ def _normalise_tool_call(tc: Any, where: str) -> dict:
             parsed = json.loads(args)
         except json.JSONDecodeError as e:
             raise ApiError(
-                f"{where}.function.arguments is not JSON: {e.msg}", param="messages"
+                f"{arguments} is not JSON: {e.msg}", param=field_of(arguments)
+            ) from None
+        except (ValueError, RecursionError):
+            raise ApiError(
+                f"{arguments} holds an integer of too many digits or is nested "
+                "too deep",
+                param=field_of(arguments),
             ) from None
         if not isinstance(parsed, dict):
             raise ApiError(
-                f"{where}.function.arguments must be a JSON object", param="messages"
+                f"{arguments} must be a JSON object", param=field_of(arguments)
             )
+        # As for arguments sent as an object, which are read with the body.
+        reason = unreadable(parsed)
+        if reason:
+            raise ApiError(f"{arguments} {reason}", param=field_of(arguments))
         fn["arguments"] = parsed
     elif not isinstance(args, dict):
         raise ApiError(
-            f"{where}.function.arguments must be a JSON object or string",
-            param="messages",
+            f"{arguments} must be a JSON object or string", param=field_of(arguments)
         )
     tc["function"] = fn
     return tc
+
+
+# With these the tokenizer returns something other than the prompt's ids: tensors,
+# or padding of any length.
+_RENDER_SETTINGS = ("padding", "return_tensors", "tokenizer_kwargs")
 
 
 def parse_chat_request(
@@ -383,6 +440,13 @@ def parse_chat_request(
             not isinstance(t, dict) or t.get("type") != "function" for t in tools
         ):
             raise ApiError("tools must be a list of function tools", param="tools")
+        for i, tool in enumerate(tools):
+            # A tool without the key is read as the function itself.
+            function = tool.get("function", tool)
+            if isinstance(function, dict):
+                where = f"tools[{i}]" + ".function" * ("function" in tool)
+                key = schema_key(function)
+                check_schema(function.get(key), f"{where}.{key}")
         if body.get("tool_choice") == "none":
             tools = None
     # Server defaults, then what the request says through its aliases, then
@@ -413,14 +477,28 @@ def parse_chat_request(
         for k, v in object_field(body, "chat_template_kwargs").items()
         if v is not None
     }
+    for name in _RENDER_SETTINGS:
+        if explicit.get(name):
+            raise ApiError(
+                f"chat_template_kwargs.{name} is a setting of the tokenizer, not a "
+                "variable of the chat template",
+                param="chat_template_kwargs",
+            )
+    if not isinstance(explicit.get("reasoning_effort", ""), (str, bool)):
+        raise ApiError(
+            "chat_template_kwargs.reasoning_effort must be a word such as low or "
+            "high, or a boolean",
+            param="chat_template_kwargs",
+        )
     template_kwargs.update(explicit)
     # The switch the template gets: an explicit kwarg beats the alias.
     switch = explicit["enable_thinking"] if "enable_thinking" in explicit else thinking
     stream_opts = object_field(body, "stream_options")
     parts: dict[int, list[str]] = {}
+    places: list[Place] = []
     return ChatRequest(
         messages=_normalise_messages(
-            body.get("messages"), images, parts, images_refused
+            body.get("messages"), images, parts, images_refused, places
         ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
@@ -444,6 +522,7 @@ def parse_chat_request(
         asked_effort=explicit.get("reasoning_effort", aliases.get("reasoning_effort")),
         asked_twice=_named_twice(body, explicit, aliases),
         text_parts=parts,
+        places=places,
     )
 
 
@@ -495,6 +574,21 @@ def _log_refusal(e: BaseException) -> None:
     logger.info("image input refused: %s: %.300s", type(e).__name__, e)
 
 
+def _turns_field(req: ChatRequest) -> str:
+    return "input" if req.surface == "responses" else "messages"
+
+
+def _field_with_half_a_character(req: ChatRequest) -> str | None:
+    texts = [
+        (field_of(place.turn), message)
+        for place, message in zip(req.places, req.messages, strict=False)
+    ]
+    for name, text in [*texts, ("tools", req.tools)]:
+        if holds_half_a_character(json.dumps(text, ensure_ascii=False)):
+            return name
+    return None
+
+
 def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     """The 400 for a renderer's refusal of the messages. With images only a
     ValueError or Jinja's TemplateError is one; anything else failed inside
@@ -510,7 +604,13 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
                 f"the image frontend failed ({type(e).__name__}: {e})"
             ) from e
         _log_refusal(e)
-    return ApiError(f"{rejected}: {e}", param="messages")
+    # The tokenizer's error names neither the text nor the reason; a frontend
+    # wraps it.
+    if isinstance(e.__cause__ or e, (TypeError, UnicodeEncodeError)):
+        name = _field_with_half_a_character(req)
+        if name:
+            return half_a_character(name)
+    return ApiError(f"{rejected}: {e}", param=_turns_field(req))
 
 
 @functools.lru_cache(maxsize=16)
@@ -609,7 +709,10 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     try:
         tokens = render()
     except Exception as e:  # noqa: BLE001 - judged in _refusal
-        if not (level and is_effort_rejection(e)):
+        # Only a word has neighbours; what a client sends under another name of
+        # the effort can be of any type.
+        is_word = isinstance(level, (str, bool)) and level
+        if not (is_word and is_effort_rejection(e)):
             raise _refusal(e, req, rejected) from None
         # The template rejects this word after all (it answers differently
         # with tools in the context, say): climb the ladder and remember
@@ -631,11 +734,11 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
                 _log_refusal(e)
             raise ApiError(
                 f"the chat template accepts none of the {effort_kwarg} levels "
-                f"{', '.join([level, *rungs])}: {e}",
+                f"{', '.join(map(str, [level, *rungs]))}: {e}",
                 param=effort_field(req.surface),
             ) from None
     if not tokens:
-        raise ApiError("the prompt is empty", param="messages")
+        raise ApiError("the prompt is empty", param=_turns_field(req))
     tokens = list(tokens)
     # The rung the ladder settled on, so this render agrees with the last.
     # With images the frontend said where the frame begins (a second build
@@ -1025,7 +1128,11 @@ def to_generation_request(
         tokens=prompt,
         max_tokens=req.max_tokens,
         sampling=with_xtc_specials(tokenizer, req.sampling),
-        stop_sequences=stop_sequence_ids(tokenizer, req.stop),
+        stop_sequences=stop_sequence_ids(
+            tokenizer,
+            req.stop,
+            "stop_sequences" if req.surface == "messages" else "stop",
+        ),
         boundaries=bounds,
         # A template may write the turn after a user message another way than its
         # prompt asked for; most write the next call of a tool loop as it did.

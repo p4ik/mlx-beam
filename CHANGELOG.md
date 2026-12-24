@@ -61,8 +61,29 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
 - The manifest that `config.json` names has to be a file inside the package
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
+- In `chat_template_kwargs`, `padding`, `return_tensors` and `tokenizer_kwargs` are
+  now a 400 unless they are off or empty, and so is a number as `reasoning_effort`
+  ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- A `repetition_penalty` below 0.01, and `NaN` or `1e999` anywhere in a request,
+  are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- A tool schema whose `required` or `type` is malformed, `tools` on
+  `/v1/responses` that is no list, such as `{}`, and JSON nested deeper than 1000
+  levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
+  context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 
 ### Fixed
+- A penalty window longer than the context, such as
+  `presence_context_size: 4294967296`, counts as the whole text, and `true` among
+  the token ids of `prompt` is a 400
+  ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- Baichuan-M1, Phixtral, PLaMo 2 and 3 and Youtu-LLM: token ids outside the
+  vocabulary were not refused ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- With about 1000 files and connections open, requests without streaming got a
+  500 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- Some wrong values, such as half of an emoji in a stop string, gave a 500
+  instead of a 400, and errors repeated a long value in full
+  ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - With a stop string or a refused tool call, the log probabilities could miss
   tokens of the answer or list tokens that are not in it
   ([#102](https://github.com/p4ik/mlx-beam/pull/102))

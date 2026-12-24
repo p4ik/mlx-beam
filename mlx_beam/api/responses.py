@@ -19,6 +19,7 @@ from typing import Any
 from mlx_beam.api.chat import (
     DEFAULTS,
     ChatRequest,
+    Place,
     _normalise_messages,
     _number,
     completion_details,
@@ -32,8 +33,10 @@ from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
     bool_field,
+    check_schema,
     missing_extra,
     object_field,
+    schema_key,
     text_field,
     unsupported,
 )
@@ -54,24 +57,22 @@ class ResponsesRequest:
     tool_choice: str = "auto"
 
 
-def _content_parts(content: Any, item_index: int):
+def _content_parts(content: Any, where: str):
     """A message's content as the chat path takes it: text, or the list of
     parts, which `_normalise_messages` folds (text) or decodes (an image,
-    refused without a frontend)."""
+    refused without a frontend). `where`: its place, for an error."""
     if content is None or isinstance(content, str):
         return content
     if not isinstance(content, list):
-        raise ApiError(
-            f"input[{item_index}].content must be text or parts", param="input"
-        )
+        raise ApiError(f"{where} must be text or parts", param="input")
     parts: list[dict] = []
-    for part in content:
+    for j, part in enumerate(content):
         kind = part.get("type") if isinstance(part, dict) else None
         if kind in ("input_text", "output_text", "text"):
             parts.append(
                 {
                     "type": "text",
-                    "text": text_field(part, "text", f"input[{item_index}]"),
+                    "text": text_field(part, "text", f"{where}[{j}]"),
                 }
             )
         elif kind == "input_image":
@@ -80,21 +81,28 @@ def _content_parts(content: Any, item_index: int):
             raise unsupported(f"input part {kind}", "input")
         else:
             raise ApiError(
-                f"input[{item_index}] has an unknown part type {kind!r}", param="input"
+                f"{where}[{j}] has an unknown part type {kind!r}", param="input"
             )
     return parts
 
 
-def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
+def items_to_messages(
+    inp: Any, instructions: str | None, places: list[Place]
+) -> list[dict]:
+    """The items as messages; `places` gets the place of each."""
     messages: list[dict] = []
     if instructions:
         messages.append({"role": "system", "content": instructions})
+        places.append(Place("instructions"))
     if isinstance(inp, str):
         messages.append({"role": "user", "content": inp})
+        places.append(Place("input"))
         return messages
     if not isinstance(inp, list):
         raise ApiError("input must be a string or a list of items", param="input")
     pending_calls: list[dict] = []
+    # The items of the pending calls.
+    called_by: list[str] = []
     pending_reasoning = ""
     pending_calls_reasoning = ""
 
@@ -106,6 +114,9 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
         if pending_calls_reasoning:
             turn["reasoning_content"] = pending_calls_reasoning
         messages.append(turn)
+        calls = tuple(f"{item}.arguments" for item in called_by)
+        places.append(Place(called_by[0], calls=calls))
+        called_by.clear()
         pending_calls, pending_calls_reasoning = [], ""
 
     for i, item in enumerate(inp):
@@ -123,17 +134,19 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
                 # `developer` stays: the template decides how it renders
                 # (chat.build_prompt, roles.for_template).
                 "role": role,
-                "content": _content_parts(item.get("content"), i),
+                "content": _content_parts(item.get("content"), f"input[{i}].content"),
             }
             if role == "assistant" and pending_reasoning:
                 message["reasoning_content"] = pending_reasoning
                 pending_reasoning = ""
             messages.append(message)
+            places.append(Place(f"input[{i}]"))
         elif kind == "function_call":
             if pending_reasoning:
                 # The block preceded the call: it belongs to that turn.
                 pending_calls_reasoning = pending_reasoning
                 pending_reasoning = ""
+            called_by.append(f"input[{i}]")
             pending_calls.append(
                 {
                     "id": item.get("call_id") or item.get("id") or f"call_{i}",
@@ -147,12 +160,14 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
         elif kind == "function_call_output":
             flush_calls()
             output = item.get("output")
+            parts: tuple[str, ...] = ()
             if isinstance(output, list):
+                parts = tuple(f"input[{i}].output[{j}]" for j in range(len(output)))
                 # A tool's result may be parts (text, an image a screenshot
                 # tool took): the same conversion as a message's content,
                 # so the image reaches the frontend instead of the prompt
                 # as serialized base64.
-                output = _content_parts(output, i)
+                output = _content_parts(output, f"input[{i}].output")
             elif not isinstance(output, str):
                 output = json.dumps(output)
             messages.append(
@@ -162,16 +177,17 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
                     "content": output,
                 }
             )
+            places.append(Place(f"input[{i}]", parts))
         elif kind == "reasoning":
             # The client hands the earlier think block back; a template that
             # reads reasoning_content gets it on the assistant turn that
             # follows (mirror_reasoning fills the other keys).
-            parts = item.get("content") or []
-            if not isinstance(parts, list):
+            thought = item.get("content") or []
+            if not isinstance(thought, list):
                 raise ApiError(f"input[{i}].content must be a list", param="input")
             text = "".join(
-                text_field(part, "text", f"input[{i}]")
-                for part in parts
+                text_field(part, "text", f"input[{i}].content[{j}]")
+                for j, part in enumerate(thought)
                 if isinstance(part, dict)
             )
             if text:
@@ -185,13 +201,11 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
     return messages
 
 
-def _tools_to_chat(tools: Any) -> list[dict] | None:
+def _tools_to_chat(tools: list) -> list[dict] | None:
     if not tools:
         return None
-    if not isinstance(tools, list):
-        raise ApiError("tools must be a list", param="tools")
     out = []
-    for t in tools:
+    for i, t in enumerate(tools):
         kind = t.get("type") if isinstance(t, dict) else None
         if kind != "function":
             raise ApiError(
@@ -202,6 +216,9 @@ def _tools_to_chat(tools: Any) -> list[dict] | None:
         }
         if "function" in t and isinstance(t["function"], dict):
             fn = {**t["function"], **fn}
+        key = schema_key(fn)
+        nested = "" if key == "parameters" and key in t else ".function"
+        check_schema(fn.get(key), f"tools[{i}]{nested}.{key}")
         out.append({"type": "function", "function": fn})
     return out
 
@@ -236,7 +253,11 @@ def parse_responses_request(
     tool_choice = body.get("tool_choice") or "auto"  # null is the default too
     if tool_choice not in ("auto", "none"):
         raise unsupported("tool_choice other than auto or none", "tool_choice")
-    tools = _tools_to_chat(body.get("tools")) if tool_choice != "none" else None
+    # The answer repeats the tools, also when the model may not call them.
+    declared = [] if body.get("tools") is None else body["tools"]
+    if not isinstance(declared, list):
+        raise ApiError("tools must be a list", param="tools")
+    tools = _tools_to_chat(declared) if tool_choice != "none" else None
     max_tokens = _number(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
     )
@@ -260,12 +281,14 @@ def parse_responses_request(
             template_kwargs.pop(name, None)
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
+    places: list[Place] = []
     chat = ChatRequest(
         messages=_normalise_messages(
-            items_to_messages(body.get("input"), body.get("instructions")),
+            items_to_messages(body.get("input"), body.get("instructions"), places),
             images,
             parts,
             images_refused,
+            places,
         ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
@@ -294,6 +317,7 @@ def parse_responses_request(
         asked_switch=aliases.get("enable_thinking"),
         asked_effort=aliases.get("reasoning_effort"),
         text_parts=parts,
+        places=places,
     )
     return ResponsesRequest(
         chat=chat,
@@ -301,7 +325,7 @@ def parse_responses_request(
         instructions=body.get("instructions") or None,
         tool_choice=tool_choice,
         metadata=object_field(body, "metadata"),
-        tools=list(body.get("tools") or []),
+        tools=declared,
     )
 
 
