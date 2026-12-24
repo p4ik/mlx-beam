@@ -17,6 +17,7 @@ start, entries bit for bit (`persist`).
 from __future__ import annotations
 
 import copy
+import logging
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,6 +32,8 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     PromptTrie,
     RotatingKVCache,
 )
+
+logger = logging.getLogger(__name__)
 
 # Bytes of a recurrent snapshot are counted like cache bytes.
 # Eviction order: assistant entries (one per finished turn) go before the
@@ -138,6 +141,9 @@ class Entry:
         self.checkpoints[position] = snap
         self.nbytes += _snapshot_bytes(snap)
 
+    def drop_checkpoint(self, position: int) -> None:
+        self.nbytes -= _snapshot_bytes(self.checkpoints.pop(position))
+
 
 @dataclass
 class Hit:
@@ -158,6 +164,8 @@ class StoreStats:
     tokens_restored: int = 0
     # Entries dropped to make room for a prefill the valve had stalled.
     evicted_for_memory: int = 0
+    # Entries not taken in: the budget in bytes has no room for them.
+    refused_for_size: int = 0
 
 
 def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
@@ -277,13 +285,41 @@ class PrefixStore:
         checkpoints: dict[int, dict] | None = None,
         cache_type: str = "assistant",
         file: str | None = None,
-    ) -> None:
-        # extract() hands out lazy slices of the batch buffers; evaluated
-        # here they own their bytes and the batch can be released.
-        mx.eval(*_cache_arrays(cache))
+    ) -> bool:
+        """Takes a finished cache in, in place of the entries it continues.
+        Returns False for one that the budget has no room for even alone, which
+        leaves every other entry as it is."""
         entry = Entry(
             cache, len(tokens), dict(checkpoints or {}), cache_type, file=file
         )
+        room = self.max_bytes
+        if cache_type == "assistant":
+            # Conversations go before system entries.
+            room -= sum(self._trie.get(*key).nbytes for key in self._lru["system"])
+        # The next turn goes back to one of the last positions; without any, the
+        # entry of a model that cannot trim serves only an exact continuation.
+        # The history of a draft head alone is no state to go back to.
+        points = sorted(entry.checkpoints)
+        states = [p for p in points if entry.checkpoints[p].keys() - {HEAD}]
+        for position in points:
+            if entry.nbytes <= room:
+                break
+            if position not in states[-1:]:
+                entry.drop_checkpoint(position)
+        if entry.nbytes > room:
+            # It would push every other conversation out, and then go itself.
+            self.stats.refused_for_size += 1
+            logger.warning(
+                "prompt cache: %d tokens not kept, they take %.2f GiB and it has "
+                "room for %.2f GiB",
+                len(tokens),
+                entry.nbytes / 2**30,
+                room / 2**30,
+            )
+            return False
+        # extract() hands out lazy slices of the batch buffers; evaluated
+        # here they own their bytes and the batch can be released.
+        mx.eval(*_cache_arrays(cache))
         prev = self._trie.add(model, tokens, entry)
         if prev is not None:
             self._forget(model, tokens, prev)
@@ -314,13 +350,19 @@ class PrefixStore:
                             else snapshot_window(old.cache[i])
                         )
                 inherited[prefix_len] = end
-                for position, snap in inherited.items():
-                    if position <= prefix_len and position not in entry.checkpoints:
+                for position, snap in sorted(inherited.items(), reverse=True):
+                    size = _snapshot_bytes(snap)
+                    if (
+                        position <= prefix_len
+                        and position not in entry.checkpoints
+                        and entry.nbytes + size <= room
+                    ):
                         entry.add_checkpoint(position, snap)
-                        self._nbytes += _snapshot_bytes(snap)
+                        self._nbytes += size
             self._nbytes -= old.nbytes
             self._remove_lru(model, tokens[:prefix_len])
         self._evict()
+        return True
 
     def has(self, model: Any, tokens: list[int]) -> bool:
         try:
@@ -339,7 +381,8 @@ class PrefixStore:
     ) -> bool:
         """Store the first ``upto`` tokens of a finished cache as an entry of
         its own; a recurrent layer needs a checkpoint at exactly ``upto``.
-        Returns False when the prefix is already stored or cannot be cut."""
+        Returns False when the prefix is already stored, cannot be cut or is
+        larger than the budget."""
         if upto <= 0 or upto > len(tokens) or self.has(model, tokens[:upto]):
             return False
         copy_ = copy.deepcopy(cache)
@@ -347,8 +390,7 @@ class PrefixStore:
             return False
         compact_kv(copy_)
         kept = {p: s for p, s in checkpoints.items() if p <= upto}
-        self.insert(model, tokens[:upto], copy_, kept, cache_type)
-        return True
+        return self.insert(model, tokens[:upto], copy_, kept, cache_type)
 
     def _touch(self, model, key, cache_type) -> None:
         q = self._lru[cache_type]
@@ -424,5 +466,6 @@ class PrefixStore:
             "tokens_found": s.tokens_found,
             "tokens_restored": s.tokens_restored,
             "evicted_for_memory": s.evicted_for_memory,
+            "refused_for_size": s.refused_for_size,
             "by_type": {k: len(q) for k, q in self._lru.items()},
         }

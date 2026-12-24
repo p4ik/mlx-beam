@@ -323,6 +323,122 @@ def test_system_entries_are_capped_so_conversations_keep_their_place():
         assert cached > len(system)
 
 
+def kv_of(tokens):
+    """The cache of `tokens` tokens: 1 KiB each."""
+    cache = KVCache()
+    cache.keys = cache.values = mx.zeros((1, 1, tokens, 128))
+    cache.offset = tokens
+    return [cache]
+
+
+@pytest.mark.parametrize("cache_type", ["assistant", "system"])
+def test_an_entry_larger_than_the_budget_pushes_nothing_out(cache_type, caplog):
+    """Neither the other conversations nor the smaller state of its own."""
+    store = PrefixStore(max_bytes=64 << 10)
+    for n in range(3):
+        store.insert("m", [n, 7, 7, 7], kv_of(4))
+    store.insert("m", [9, 8], kv_of(2), cache_type="system")
+    before = store.describe()
+    long = [0, 7, 7, 7, *range(100, 161)]
+    is_stored = store.insert("m", long, kv_of(65), cache_type=cache_type)
+    assert len(store) == before["entries"] == 4 and store.nbytes == before["bytes"]
+    assert not is_stored
+    assert store.describe() == before | {"refused_for_size": 1}
+    assert store.has("m", [0, 7, 7, 7]) and "65 tokens not kept" in caplog.text
+    most = 64
+    if cache_type == "assistant":
+        # Beside the system entry of 2 KiB there is room for 62.
+        most = 62
+        assert not store.insert("m", long[:63], kv_of(63))
+        assert store.describe() == before | {"refused_for_size": 2}
+    # The most that fits still goes in, in place of the others.
+    assert store.insert("m", long[:most], kv_of(most), cache_type=cache_type)
+    assert store.has("m", long[:most]) and store.nbytes == 64 << 10
+
+
+@pytest.mark.parametrize("is_fetched", [False, True])
+def test_restore_points_that_do_not_fit_the_budget_stay_behind(is_fetched):
+    """The next turn takes over the restore points of the one before it, the
+    last ones first, as far as the entry stays within the budget: from that
+    entry, or with the cache that was fetched from it."""
+
+    def state(kib):
+        cache = ArraysCache(1)
+        cache[0] = mx.zeros((1, kib, 256))
+        return cache
+
+    def turn(tokens):
+        return [*kv_of(tokens), state(16)]
+
+    store = PrefixStore(max_bytes=64 << 10)
+    first, second = list(range(8)), list(range(24))
+    points = {4: {1: [mx.zeros((1, 16, 256))]}}
+    store.insert("m", first, turn(8), points)
+    came_along = store.fetch("m", second).checkpoints if is_fetched else {}
+    assert set(came_along) == ({4, 8} if is_fetched else set())
+    # 24 + 16 KiB of its own; one more state of 16 KiB fits, two do not.
+    store.insert("m", second, turn(24), came_along)
+    entries = list(store.entries())
+    assert [list(key) for key, _ in entries] == [second]
+    assert set(entries[0][1].checkpoints) == {8}
+    assert store.nbytes == entries[0][1].nbytes == 56 << 10
+
+
+@pytest.mark.parametrize("has_head", [False, True])
+def test_a_conversation_keeps_its_last_restore_point_or_is_not_taken_in(has_head):
+    """Without any, a turn that goes back a little would find nothing, and the
+    other conversations would have gone for it. The history of a draft head at
+    the end of the conversation is none: no layer has a state there."""
+
+    def state(kib):
+        cache = ArraysCache(1)
+        cache[0] = mx.zeros((1, kib, 256))
+        return cache
+
+    def points(end):
+        history = {end: {HEAD: [mx.zeros((1, 1, 256))]}} if has_head else {}
+        return {n: {1: [mx.zeros((1, 16, 256))]} for n in (4, 8)} | history
+
+    store = PrefixStore(max_bytes=(64 + has_head) << 10)
+    store.insert("m", [99, 98], [*kv_of(2), state(1)])
+    # 40 + 1 KiB of its own: with one state of 16 KiB it fits, with two not.
+    assert store.insert("m", list(range(40)), [*kv_of(40), state(1)], points(40))
+    [entry] = [e for key, e in store.entries() if len(key) == 40]
+    assert set(entry.checkpoints) == {8, *([40] if has_head else [])}
+    assert len(store) == 2 and store.fetch("m", [*range(10), 77]).covered == 8
+    # 50 + 1: it would fit with none.
+    long = list(range(200, 250))
+    assert not store.insert("m", long, [*kv_of(50), state(1)], points(50))
+    assert len(store) == 2 and store.has("m", [99, 98])
+
+
+def test_a_conversation_that_can_be_trimmed_goes_in_without_the_heads_history():
+    """The head then starts anew, which costs drafts and no token."""
+    store = PrefixStore(max_bytes=64 << 10)
+    points = {n: {HEAD: [mx.zeros((1, 8, 256))]} for n in (30, 60)}
+    assert store.insert("m", list(range(60)), kv_of(60), points)
+    assert store.nbytes == 60 << 10 and store.fetch("m", [*range(9), 77]).covered == 9
+
+
+def test_a_conversation_has_to_fit_beside_its_own_system_block():
+    """The first turn with a new system block brings both entries. Together
+    they are too large: the conversation is not taken in, the others stay."""
+    model = tiny_llama()
+    prompt = list(range(1, 41))
+    with Engine(model) as engine:
+        run(engine, prompt)
+        one = engine.prefix_store.nbytes
+    with Engine(model, prompt_cache_bytes=int(1.2 * one)) as engine:
+        for n in range(3):
+            run(engine, [50 + n, 3], 2)
+        before = engine.prefix_store.describe()["by_type"]
+        run(engine, prompt, system_end=20)
+        after = engine.prefix_store.describe()
+    assert before == {"assistant": 3, "system": 0}
+    assert after["by_type"] == {"assistant": 3, "system": 1}
+    assert after["refused_for_size"] == 1
+
+
 def test_a_prefix_entry_owns_only_its_own_tokens():
     """A system entry cut from a long conversation must not keep the whole
     conversation's KV buffers alive."""

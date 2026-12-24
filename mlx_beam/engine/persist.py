@@ -777,15 +777,29 @@ def save_store(
 
 
 def _within_caps(records: list[dict], store: PrefixStore) -> list[dict]:
-    """The records the RAM store would keep, dropped as its eviction would:
-    surplus system entries first, then assistant before system, oldest
-    first, until the counts and bytes fit."""
-    system = [rec for rec in records if rec.get("cache_type") == "system"]
-    assistant = [rec for rec in records if rec.get("cache_type") != "system"]
+    """The records the RAM store would keep: none that is too large with its
+    restore points, the others dropped as its eviction would, surplus system
+    entries first, then assistant before system, oldest first, until the
+    counts and bytes fit."""
+
+    def nbytes(recs: list[dict]) -> int:
+        return sum(int(rec.get("nbytes", 0)) for rec in recs)
+
+    system = [
+        rec
+        for rec in records
+        if rec.get("cache_type") == "system" and nbytes([rec]) <= store.max_bytes
+    ]
     system = system[max(0, len(system) - store.system_cap) :]
+    room = store.max_bytes - nbytes(system)
+    assistant = [
+        rec
+        for rec in records
+        if rec.get("cache_type") != "system" and nbytes([rec]) <= room
+    ]
 
     def total() -> int:
-        return sum(int(rec.get("nbytes", 0)) for rec in system + assistant)
+        return nbytes(system + assistant)
 
     while len(system) + len(assistant) > store.max_entries or total() > store.max_bytes:
         if assistant:
@@ -880,7 +894,7 @@ def load_store(
         ):
             r.sidecars_dropped += 1
         try:
-            store.insert(
+            taken = store.insert(
                 model_key,
                 key,
                 entry.cache,
@@ -891,6 +905,9 @@ def load_store(
         except Exception:  # noqa: BLE001 - one entry, not the start
             r.failures += 1
             log.exception("prompt cache: %s could not be inserted", rec["file"])
+            continue
+        if not taken:
+            r.over_budget += 1
             continue
         r.entries += 1
         r.bytes += entry.nbytes

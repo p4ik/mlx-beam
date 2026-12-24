@@ -347,8 +347,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     cache.add_argument(
         "--prompt-cache-bytes",
         type=_positive_int,
-        help="RAM budget in bytes for the stored prefixes (default: unlimited); "
-        "the store's own limit, separate from the caches of running requests",
+        help="RAM budget in bytes for the stored prefixes (default: unlimited), "
+        "separate from the caches of running requests; a conversation it has no room "
+        "for is not stored",
     )
     cache.add_argument(
         "--prompt-cache-dir",
