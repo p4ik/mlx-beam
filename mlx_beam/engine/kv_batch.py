@@ -1,7 +1,6 @@
-# Copyright (c) 2026 Thin Signal (mlx-optiq, MIT). Ported from
-# optiq/runtime/kv/batch.py 0.5.6 to the vendored mlx-lm cache API; the
-# installer that swapped these classes into BatchGenerator at run time is
-# gone - the engine builds the per-request caches itself. See VENDORED.md.
+# Copyright (c) 2026 Thin Signal. Adapted from mlx-optiq 0.5.6,
+# optiq/runtime/kv/batch.py (MIT; license text in licenses/mlx-optiq.txt).
+# See VENDORED.md, adapted code.
 """Quantized KV cache for the batch generation path.
 
 ``BatchQuantizedKVCache`` is ``QuantizedKVCache``'s storage (a
@@ -18,12 +17,10 @@ harder problem for a much smaller payoff.
 
 from __future__ import annotations
 
-from typing import List
-
 import mlx.core as mx
 from mlx.utils import tree_map, tree_reduce
 
-from ..mlx_lm.models.cache import (
+from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchKVCache,
     QuantizedKVCache,
     create_causal_mask,
@@ -45,7 +42,7 @@ class BatchQuantizedKVCache(BatchKVCache):
 
     step = 256
 
-    def __init__(self, left_padding: List[int], group_size: int = 64, bits: int = 8):
+    def __init__(self, left_padding: list[int], group_size: int = 64, bits: int = 8):
         super().__init__(left_padding)
         self.group_size = group_size
         self.bits = bits
@@ -166,8 +163,12 @@ class BatchQuantizedKVCache(BatchKVCache):
             return k, v, c.offset, c.left_padding + left
 
         a, b = pad(self), pad(other)
-        self.keys = tuple(mx.concatenate([x, y]) for x, y in zip(a[0], b[0]))
-        self.values = tuple(mx.concatenate([x, y]) for x, y in zip(a[1], b[1]))
+        self.keys = tuple(
+            mx.concatenate([x, y]) for x, y in zip(a[0], b[0], strict=False)
+        )
+        self.values = tuple(
+            mx.concatenate([x, y]) for x, y in zip(a[1], b[1], strict=False)
+        )
         self.offset = mx.concatenate([a[2], b[2]])
         self.left_padding = mx.concatenate([a[3], b[3]])
         self._idx = max_idx
@@ -196,7 +197,9 @@ class BatchQuantizedKVCache(BatchKVCache):
         # silently turned a 4-bit configuration into 8-bit batches.
         specs = {(c.bits, c.group_size) for c in caches if hasattr(c, "bits")}
         if len(specs) > 1:
-            raise ValueError(f"cannot merge caches quantized differently: {sorted(specs)}")
+            raise ValueError(
+                f"cannot merge caches quantized differently: {sorted(specs)}"
+            )
         bits, group_size = specs.pop() if specs else (8, 64)
 
         if max_length == 0:
@@ -212,7 +215,7 @@ class BatchQuantizedKVCache(BatchKVCache):
 
         keys = tuple(zeros_like_component(x) for x in first.keys)
         values = tuple(zeros_like_component(x) for x in first.values)
-        for i, (p, c) in enumerate(zip(padding, caches)):
+        for i, (p, c) in enumerate(zip(padding, caches, strict=False)):
             if getattr(c, "keys", None) is None:
                 continue
             n = c.size()

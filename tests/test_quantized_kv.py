@@ -1,4 +1,4 @@
-"""Quantized batch KV cache and tiled quantized SDPA (vendored from mlx-optiq),
+"""Quantized batch KV cache and tiled quantized SDPA (adapted from mlx-optiq),
 and the rotating-merge guard in the vendored mlx-lm."""
 
 import mlx.core as mx
@@ -13,12 +13,12 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchRotatingKVCache,
     RotatingKVCache,
 )
-from mlx_beam._vendor.optiq.fused_quant_sdpa import (
-    fused_quantized_scaled_dot_product_attention,
-)
-from mlx_beam._vendor.optiq.kv_batch import (
+from mlx_beam.engine.kv_batch import (
     BatchQuantizedKVCache,
     MergeableQuantizedKVCache,
+)
+from mlx_beam.mlx_kernels.fused_quant_sdpa import (
+    fused_quantized_scaled_dot_product_attention,
 )
 
 TINY_LLAMA = dict(
@@ -148,7 +148,7 @@ def test_tiled_sdpa_matches_stock_with_a_batch_mask():
     # The batch caches hand attention a bool mask per row (left padding);
     # that is the mask the tiled path sees in the engine.
     from mlx_beam._vendor.mlx_lm.layers.attention import create_causal_mask
-    from mlx_beam._vendor.optiq import fused_quant_sdpa
+    from mlx_beam.mlx_kernels import fused_quant_sdpa
 
     mx.random.seed(4)
     B, Hq, Hkv, L, N, D = 2, 4, 2, 70, 134, 64
@@ -174,7 +174,7 @@ def test_tiled_sdpa_matches_stock_with_a_batch_mask():
 
 
 def test_prefill_takes_the_tiled_path(monkeypatch):
-    from mlx_beam._vendor.optiq import fused_quant_sdpa
+    from mlx_beam.mlx_kernels import fused_quant_sdpa
 
     calls = {"tiled": 0}
     original = fused_quant_sdpa.fused_quantized_scaled_dot_product_attention

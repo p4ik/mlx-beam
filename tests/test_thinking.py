@@ -1247,7 +1247,7 @@ def test_the_suppressed_flag_ends_with_the_last_tail_token():
     from types import SimpleNamespace
 
     from mlx_beam.engine.request import SamplingParams
-    from tests.test_vendor_optiq_kv import tiny_llama
+    from tests.test_quantized_kv import tiny_llama
 
     limits = replace(CHANNEL, max_tokens=0)
     # _on_step reads only the budgets and the observed tuples.

@@ -32,7 +32,7 @@ from mlx_beam.api.text import TextAssembler, logprob_entry
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
-from tests.test_vendor_optiq_kv import tiny_llama
+from tests.test_quantized_kv import tiny_llama
 
 TOOLS = [
     {

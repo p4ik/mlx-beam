@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Light and modular inference engine, built on MLX."
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "VENDORED.md"]
+license-files = ["LICENSE", "NOTICE", "VENDORED.md", "licenses/*.txt"]
 requires-python = ">=3.12"
 authors = [{ name = "the mlx-beam contributors" }]
 keywords = ["mlx", "apple-silicon", "llm", "inference", "moe"]
@@ -80,7 +80,7 @@ version-file = "mlx_beam/_version.py"
 packages = ["mlx_beam"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["mlx_beam", "tests", "README.md", "LICENSE", "NOTICE", "VENDORED.md", "CHANGELOG.md"]
+only-include = ["mlx_beam", "tests", "README.md", "LICENSE", "licenses", "NOTICE", "VENDORED.md", "CHANGELOG.md"]
 
 [tool.black]
 line-length = 88
@@ -140,7 +140,7 @@ layers = [
   "renderer : modalities : qwen4",
   "engine",
   "_vendor",
-  "package",
+  "mlx_kernels : package",
 ]
 exhaustive = true
 exhaustive_ignores = ["_version"]
@@ -148,6 +148,13 @@ ignore_imports = [
   "mlx_beam.renderer -> mlx_beam.api.reasoning",
   "mlx_beam.qwen4.serving -> mlx_beam.api.repair",
 ]
+
+[[tool.importlinter.contracts]]
+name = "the vendored mlx-vlm may use mlx-lm, not the reverse"
+type = "layers"
+containers = ["mlx_beam._vendor"]
+layers = ["mlx_vlm", "mlx_lm"]
+exhaustive = true
 
 [[tool.importlinter.contracts]]
 name = "the core never imports the vision package"

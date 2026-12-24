@@ -7,6 +7,7 @@ prefill chunking - and the store never holds a layer at model precision.
 start of 0 quantizes after every chunk; neither is a reference here.)"""
 
 import copy
+import gc
 import time
 
 import mlx.core as mx
@@ -19,7 +20,6 @@ from mlx_beam._vendor.mlx_lm.generate import (
     generate_step,
 )
 from mlx_beam._vendor.mlx_lm.models.cache import KVCache, make_prompt_cache
-from mlx_beam._vendor.optiq.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy
 from mlx_beam.engine.kv import (
     DeferredBatchKVCache,
@@ -28,8 +28,9 @@ from mlx_beam.engine.kv import (
     for_store,
     make_request_cache,
 )
+from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.request import PromptProgress
-from tests.test_vendor_optiq_kv import tiny_llama
+from tests.test_quantized_kv import tiny_llama
 
 PROMPT = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43] * 35  # 420 tokens
 
@@ -222,6 +223,8 @@ def test_a_fully_restored_row_hands_over_without_pinning_its_codes():
     # codes a copy of their own that can be left behind.
     entry = [stored_layer(19), stored_layer(19)]
     mx.eval(*_cache_arrays(entry))
+    # What earlier tests left must not come free between two readings.
+    gc.collect()
     active = []
     for _ in range(40):
         batch = _merge_caches([for_prefill(copy.deepcopy(entry), KVPolicy(bits=8))])

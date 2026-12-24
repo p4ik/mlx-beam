@@ -13,10 +13,10 @@
                                          vendored tree carries it, no diff
 
 A part is pinned to a git commit (repo + commit, with an include list or a
-dest-to-upstream file map) or to a PyPI wheel (wheel + sha256 + a file map).
-Exit status 1 when a file differs that tools/vendor.toml does not list as
-modified, when a listed file is missing or identical, or when the vendored
-tree carries files that are neither upstream's nor listed as local.
+dest-to-upstream file map). Exit status 1 when a file differs that
+tools/vendor.toml does not list as modified, when a listed file is missing or
+identical, or when the vendored tree carries files that are neither upstream's
+nor listed as local.
 
 A part may declare `rewrite` rules (regular expressions, matched per line in
 every Python file). The vendored tree carries upstream's text with the rules
@@ -24,23 +24,22 @@ applied, and the comparison applies them to upstream's text first: a line
 that differs only by a rule is no difference.
 
 Before any diff, the inventory is checked without network: every directory
-under a _vendor/ tree is a part, every part carries a LICENSE, and the
-nearest VENDORED.md has its section (``## <part>``, or for a package-level
-file one mention of each vendored directory). Exit status 1 on a gap.
+under a _vendor/ tree is a part, every part carries a LICENSE and the files
+it lists as local, and the nearest VENDORED.md has its section (``## <part>``,
+or for a package-level file one mention of each vendored directory). Adapted
+code of our own (``[adapted.<source>]``) is not diffed: its files and license
+text are there, and VENDORED.md lists each file. Exit status 1 on a gap.
     tools/vendor_diff.py --inventory      only that check
 """
 
 import argparse
 import difflib
-import hashlib
 import re
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
-import urllib.request
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,16 +59,6 @@ def checkout(repo, commit, into):
     git("checkout", "-q", "FETCH_HEAD", cwd=into)
 
 
-def unpack_wheel(url, sha256, into):
-    data = urllib.request.urlopen(url, timeout=120).read()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != sha256:
-        raise SystemExit(f"{url}: sha256 {digest} != pinned {sha256}")
-    whl = Path(into) / "wheel.whl"
-    whl.write_bytes(data)
-    zipfile.ZipFile(whl).extractall(into)
-
-
 def upstream_files(src, include):
     for entry in include:
         p = src / entry
@@ -85,15 +74,11 @@ def upstream_files(src, include):
 
 def fetch_upstream(part, tmp):
     """Materialise the upstream at its pin; returns {dest rel path: upstream file}."""
-    if "repo" in part:
-        checkout(part["repo"], part["commit"], tmp)
-        src = Path(tmp) / part["upstream_subdir"]
-        if "files" in part:
-            return {Path(d): src / u for d, u in part["files"].items()}
-        return {rel: src / rel for rel in upstream_files(src, part["include"])}
-    unpack_wheel(part["wheel"], part["sha256"], tmp)
+    checkout(part["repo"], part["commit"], tmp)
     src = Path(tmp) / part["upstream_subdir"]
-    return {Path(d): src / u for d, u in part["files"].items()}
+    if "files" in part:
+        return {Path(d): src / u for d, u in part["files"].items()}
+    return {rel: src / rel for rel in upstream_files(src, part["include"])}
 
 
 def rewritten(part, rel, data):
@@ -113,10 +98,6 @@ def export_part(part, into):
             out = Path(into) / rel
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(rewritten(part, rel, src.read_bytes()))
-
-
-def pin_label(part):
-    return part["commit"][:12] if "repo" in part else f"wheel {part['version']}"
 
 
 def clock_paths(part, upstream, tmp):
@@ -177,7 +158,7 @@ def diff_part(name, part, tick, limits):
         for rel in sorted(present - expected - ours):
             errors.append(f"not upstream's and not listed as local: {rel}")
         print(
-            f"{name} @ {pin_label(part)}: {len(expected)} upstream files, "
+            f"{name} @ {part['commit'][:12]}: {len(expected)} upstream files, "
             f"{len(changed)} modified, {len(ours)} local"
         )
         for rel in changed:
@@ -187,7 +168,7 @@ def diff_part(name, part, tick, limits):
                 difflib.unified_diff(a, b, f"upstream/{rel}", f"vendored/{rel}", n=2)
             )
         stale = False
-        if tick and "repo" in part:
+        if tick:
             days, touched = clock(name, part, upstream, tmp)
             max_days, max_commits = limits
             if max_days is not None and days > max_days:
@@ -216,19 +197,60 @@ def nearest_doc(dest):
     return None
 
 
-def inventory(parts):
-    """The gaps NOTICE used to paper over: a vendored tree without a part,
-    a part without its license file, or without its place in VENDORED.md."""
+def folders(tree: Path) -> list[Path]:
+    """The folders that hold a file. What git ignores does not count: it stays
+    behind when git removes a folder."""
+
+    def is_ignored(file: Path) -> bool:
+        return "__pycache__" in file.parts or file.name == ".DS_Store"
+
+    return [
+        d
+        for d in sorted(tree.iterdir())
+        if any(f.is_file() and not is_ignored(f) for f in d.rglob("*"))
+    ]
+
+
+def adapted_gaps(adapted: dict) -> list[str]:
+    """Adapted code without its file, its license text or its row in
+    VENDORED.md, and a row without its entry."""
+    section = (ROOT / "VENDORED.md").read_text().partition("\n## Adapted code\n")[2]
+    rows = re.findall(r"^\| `([^`]+)` \|", section.partition("\n## ")[0], re.M)
+    problems = []
+    for name, entry in adapted.items():
+        for file in entry["files"]:
+            if not (ROOT / file).is_file():
+                problems.append(f"{name}: no file {file}")
+            if file not in rows:
+                problems.append(f"{name}: {file} not listed in VENDORED.md")
+        license_text = ROOT / entry["license"]
+        if not license_text.is_file() or not license_text.read_text().strip():
+            problems.append(f"{name}: no license text {entry['license']}")
+    files = {file for entry in adapted.values() for file in entry["files"]}
+    return problems + [
+        f"{file}: listed in VENDORED.md, but not in tools/vendor.toml"
+        for file in rows
+        if file not in files
+    ]
+
+
+def inventory(parts: dict, adapted: dict) -> list[str]:
+    """What is not accounted for: a vendored tree without a part, a part
+    without its license file, a file it lists as local or its place in
+    VENDORED.md, and the gaps of the adapted code."""
     dests = {ROOT / p["dest"] for p in parts.values()}
     problems = []
     for tree in VENDOR_TREES:
-        for d in sorted(tree.iterdir()):
-            if d.is_dir() and d.name != "__pycache__" and d not in dests:
+        for d in folders(tree):
+            if d not in dests:
                 problems.append(f"{d.relative_to(ROOT)}: no part in tools/vendor.toml")
     for name, part in parts.items():
         dest = ROOT / part["dest"]
         if not (dest / "LICENSE").is_file():
             problems.append(f"{name}: no LICENSE under {part['dest']}")
+        for file in part["local"]:
+            if not (dest / file).is_file():
+                problems.append(f"{name}: listed as local but not there: {file}")
         doc = nearest_doc(dest)
         if doc is None:
             problems.append(f"{name}: no VENDORED.md above {part['dest']}")
@@ -238,18 +260,12 @@ def inventory(parts):
             if f"\n## {name}\n" not in text:
                 problems.append(f"{name}: no '## {name}' section in VENDORED.md")
             continue
-        for sub in sorted(dest.iterdir()):
-            if (
-                sub.is_dir()
-                and sub.name != "__pycache__"
-                and f"`{sub.name}`" not in text
-            ):
+        for sub in folders(dest):
+            if f"`{sub.name}`" not in text:
                 problems.append(
                     f"{name}: {sub.name}/ not mentioned in {doc.relative_to(ROOT)}"
                 )
-    for p in problems:
-        print(f"ERROR inventory: {p}")
-    return not problems
+    return problems + adapted_gaps(adapted)
 
 
 def main():
@@ -263,8 +279,12 @@ def main():
         "--max-commits", type=int, help="with --clock: exit 2 past this many changes"
     )
     args = ap.parse_args()
-    parts = tomllib.loads(CONFIG.read_text())["parts"]
-    if not inventory(parts):
+    config = tomllib.loads(CONFIG.read_text())
+    parts = config["parts"]
+    gaps = inventory(parts, config["adapted"])
+    for gap in gaps:
+        print(f"ERROR inventory: {gap}")
+    if gaps:
         sys.exit(1)
     if args.inventory:
         return

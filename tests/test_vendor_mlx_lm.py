@@ -190,6 +190,74 @@ def test_the_package_names_the_commit_the_vendor_tool_compares_with():
     assert vendored.UPSTREAM_COMMIT == vendor_tool()[1]["commit"]
 
 
+def vendor_config():
+    import tomllib
+
+    text = (
+        Path(__file__).resolve().parent.parent / "tools" / "vendor.toml"
+    ).read_text()
+    return tomllib.loads(text)
+
+
+def test_the_inventory_of_the_tree_has_no_gap():
+    tool, config = vendor_tool()[0], vendor_config()
+    assert tool.inventory(config["parts"], config["adapted"]) == []
+
+
+def test_a_local_entry_without_a_file_is_a_gap():
+    tool, config = vendor_tool()[0], vendor_config()
+    config["parts"]["mlx-lm"]["local"].append("gone.py")
+    gaps = tool.inventory(config["parts"], config["adapted"])
+    assert gaps == ["mlx-lm: listed as local but not there: gone.py"]
+
+
+def test_a_vendored_folder_without_a_part_or_a_mention_is_a_gap(monkeypatch):
+    tool, config = vendor_tool()[0], vendor_config()
+    gone = config["parts"].pop("mlx-lm")
+    gaps = tool.inventory(config["parts"], config["adapted"])
+    assert gaps == [f"{gone['dest']}: no part in tools/vendor.toml"]
+    # A text that names none of the towers.
+    other = tool.ROOT / "licenses" / "mlx-optiq.txt"
+    monkeypatch.setattr(tool, "nearest_doc", lambda dest: other)
+    gaps = tool.inventory(config["parts"], config["adapted"])
+    said = "mlx-vlm-vision: qwen3_vl/ not mentioned in licenses/mlx-optiq.txt"
+    assert said in gaps
+
+
+def test_adapted_code_without_its_file_license_or_entry_is_a_gap(tmp_path, monkeypatch):
+    tool, config = vendor_tool()[0], vendor_config()
+    gone = {"files": ["mlx_beam/engine/gone.py"], "license": "licenses/gone.txt"}
+    # Named in a text of VENDORED.md, but without a row in the table.
+    unlisted = {"files": ["mlx_beam/engine/layout.py"], "license": "LICENSE"}
+    adapted = {**config["adapted"], "gone": gone, "unlisted": unlisted}
+    assert tool.inventory(config["parts"], adapted) == [
+        "gone: no file mlx_beam/engine/gone.py",
+        "gone: mlx_beam/engine/gone.py not listed in VENDORED.md",
+        "gone: no license text licenses/gone.txt",
+        "unlisted: mlx_beam/engine/layout.py not listed in VENDORED.md",
+    ]
+    empty = tmp_path / "empty.txt"
+    empty.touch()
+    config["adapted"]["mlx-optiq"]["license"] = str(empty)
+    file = config["adapted"]["mlx-lm"]["files"].pop()
+    assert tool.inventory(config["parts"], config["adapted"]) == [
+        f"mlx-optiq: no license text {empty}",
+        f"{file}: listed in VENDORED.md, but not in tools/vendor.toml",
+    ]
+
+
+def test_a_folder_with_ignored_files_only_is_no_part(tmp_path, monkeypatch):
+    tool, config = vendor_tool()[0], vendor_config()
+    left = tmp_path / "gone" / "__pycache__"
+    left.mkdir(parents=True)
+    (left / "x.pyc").touch()
+    (tmp_path / "gone" / ".DS_Store").touch()
+    monkeypatch.setattr(tool, "VENDOR_TREES", [tmp_path])
+    assert tool.inventory(config["parts"], config["adapted"]) == []
+    (tmp_path / "gone" / "x.py").touch()
+    assert tool.folders(tmp_path) == [tmp_path / "gone"]
+
+
 def test_the_commit_clock_counts_under_the_included_directories(tmp_path):
     # A new model is a new directory: no file of the pin is touched.
     tool, part = vendor_tool()

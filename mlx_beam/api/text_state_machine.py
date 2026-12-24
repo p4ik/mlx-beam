@@ -1,6 +1,6 @@
 # Copyright © 2023 Apple Inc.
-# mlx-lm's generate.py at dcbcf78 (MIT), kept for the states and pieces
-# mlx_beam/api/text.py reads; VENDORED.md, text state machine.
+# Adapted from mlx-lm's generate.py at dcbcf78 (MIT; license text in
+# mlx_beam/_vendor/mlx_lm/LICENSE). See VENDORED.md, adapted code.
 
 from collections import deque
 
@@ -74,7 +74,7 @@ class TextStateMachine:
     def __init__(self, transitions=None):
         self._states = {}
         for src, edges in (transitions or {}).items():
-            strings, dst = zip(*edges) if edges else ([], [])
+            strings, dst = zip(*edges, strict=False) if edges else ([], [])
             self._states[src] = (_build_trie(strings), dst)
 
     def make_state(self, initial="normal"):

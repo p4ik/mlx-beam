@@ -12,7 +12,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     make_prompt_cache,
 )
-from mlx_beam._vendor.optiq.kv_batch import (
+from mlx_beam.engine.kv_batch import (
     BatchQuantizedKVCache,
     MergeableQuantizedKVCache,
 )

@@ -32,9 +32,9 @@ from tests.test_families import (
     _request,
     wrapper,
 )
+from tests.test_quantized_kv import tiny_llama
 from tests.test_server import call
 from tests.test_thinking import Steps
-from tests.test_vendor_optiq_kv import tiny_llama
 
 # The channel's marker, the label, its end and one free token.
 SMALLEST = 4
