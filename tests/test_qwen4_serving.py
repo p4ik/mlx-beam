@@ -635,8 +635,9 @@ def test_a_template_argument_the_format_does_not_know_is_left_out(tok, caplog):
         extra = request(tok, chat_template_kwargs={"custom": 1, "max_length": 9})
     assert extra.tokens == plain.tokens
     assert not caplog.records
-    with pytest.raises(ApiError, match="does not support: padding"):
-        request(tok, chat_template_kwargs={"padding": True})
+    # What the format itself refuses reaches the client in its words.
+    with pytest.raises(ApiError, match="unsupported preserve_thinking value"):
+        request(tok, chat_template_kwargs={"preserve_thinking": 1})
 
 
 def test_earlier_reasoning_is_rendered_from_any_key_a_client_uses(tok):

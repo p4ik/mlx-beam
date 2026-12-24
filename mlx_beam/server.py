@@ -14,6 +14,7 @@ import re
 import select
 import signal
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -25,7 +26,7 @@ from mlx_beam import __version__
 from mlx_beam.api import chat, completions, messages, metrics, repair, responses, roles
 from mlx_beam.api.access import Access, check_allowed_origins
 from mlx_beam.api.defaults import RequestDefaults
-from mlx_beam.api.errors import ApiError
+from mlx_beam.api.errors import MAX_NESTING, ApiError, shortened, unreadable
 from mlx_beam.api.reasoning import effort_capability, renderer_reasoning_keys
 from mlx_beam.engine import (
     ContextTooLong,
@@ -56,6 +57,7 @@ SSE_WRITE_BATCH_BYTES = 64 << 10
 
 # An HTTP token (RFC 9110 5.6.2): the only shape a header name has.
 _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class Served:
@@ -240,7 +242,14 @@ class Handler(BaseHTTPRequestHandler):
     _last_write = 0.0
 
     def log_message(self, fmt, *args):  # one line per request, via logging
-        logger.info("%s %s", self.address_string(), fmt % args)
+        line = shortened(fmt % args)
+        # A control character in the path could rewrite the lines of a terminal.
+        line = _CONTROL.sub(lambda char: f"\\x{ord(char[0]):02x}", line)
+        logger.info("%s %s", self.address_string(), line)
+
+    def send_error(self, code, message=None, explain=None):
+        # The standard library's own refusals quote the request line.
+        super().send_error(code, message and shortened(message), explain)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -342,11 +351,26 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("chunked request bodies are not supported", status=411)
         raw = self.rfile.read(length) if length else b""
         try:
-            return json.loads(raw or b"{}")
+            body = json.loads(raw or b"{}")
         except UnicodeDecodeError as e:
             raise ApiError(f"request body is not UTF-8: {e.reason}") from None
         except json.JSONDecodeError as e:
             raise ApiError(f"invalid JSON: {e.msg}") from None
+        except RecursionError:
+            raise ApiError(
+                f"the request body is nested deeper than {MAX_NESTING} levels"
+            ) from None
+        except ValueError:
+            raise ApiError(
+                "the request body holds an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits"
+            ) from None
+        reason = unreadable(body)
+        if reason:
+            fields = body.items() if isinstance(body, dict) else ()
+            field = next((name for name, value in fields if unreadable(value)), None)
+            raise ApiError(f"{field or 'the request body'} {reason}", param=field)
+        return body
 
     # -- admission --------------------------------------------------------
 
@@ -574,8 +598,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _client_gone(self) -> bool:
         try:
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            # Not `select`, which takes no descriptor from 1024 on.
+            watch = select.poll()
+            watch.register(self.connection, select.POLLIN)
+            return (
+                bool(watch.poll(0)) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            )
         except OSError:
             return True
 
@@ -698,6 +726,12 @@ class Handler(BaseHTTPRequestHandler):
         req = completions.parse_completion_request(
             body, self.served.model_name, self.served.defaults
         )
+        if self.served.engine.vocab_size is None and not isinstance(req.prompt, str):
+            raise ApiError(
+                "prompt must be text: the vocabulary size of this model, which token "
+                "ids are checked against, is unknown",
+                param="prompt",
+            )
         gen_request = completions.to_generation_request(tok, req, self.served.defaults)
         responder = completions.CompletionResponder(
             tok, req, gen_request.tokens, fingerprint=self.served.fingerprint

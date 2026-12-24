@@ -28,6 +28,10 @@ MLX_LM_DEFAULTS = {
 # Ours, with no mlx-lm counterpart: no reasoning budget, no reserve.
 BEAM_DEFAULTS = {"max_reasoning_tokens": None, "min_response_tokens": 0}
 
+# Logits can be float16, which ends at 65504: a logit of 600 fits divided by 0.01.
+# At 0.001 log probabilities were NaN (2026-12-24, M5 Ultra, tiny random model).
+MIN_REPETITION_PENALTY = 0.01
+
 # What a request may ask for; a default outside this is refused at start,
 # not on every request that leaves the field empty.
 RANGES = {
@@ -35,15 +39,13 @@ RANGES = {
     "top_p": (0.0, 1.0),
     "min_p": (0.0, 1.0),
     "top_k": (-1, None),
-    "repetition_penalty": (0.0, None),
+    "repetition_penalty": (MIN_REPETITION_PENALTY, None),
     "presence_penalty": (-2.0, 2.0),
     "frequency_penalty": (-2.0, 2.0),
     "max_completion_tokens": (1, None),
     "max_reasoning_tokens": (0, None),
     "min_response_tokens": (0, None),
 }
-# Bounded below without the bound itself (a request refuses a penalty of 0).
-POSITIVE = frozenset({"repetition_penalty"})
 
 # The generation_config.json keys we read, and what they map to.
 GENERATION_CONFIG_KEYS = {
@@ -114,24 +116,21 @@ class RequestDefaults:
             if value is None:
                 continue
             # The request parser's rules (chat.py): a finite number in the
-            # range, and a penalty above zero - a default a request could
-            # not ask for would fail every request that leaves the field.
+            # range - a default a request could not ask for would fail every
+            # request that leaves the field.
             bad = (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
                 or not math.isfinite(value)
             )
             if not bad and (
-                (lo is not None and value < lo)
-                or (hi is not None and value > hi)
-                or (key in POSITIVE and value <= lo)
+                (lo is not None and value < lo) or (hi is not None and value > hi)
             ):
                 bad = True
             if bad:
                 raise ValueError(
                     f"{key} from {sources[key]} is {value!r}; a request may use "
-                    f"{'above ' if key in POSITIVE else ''}{lo} to "
-                    f"{hi if hi is not None else 'any'}"
+                    f"{lo} to {hi if hi is not None else 'any'}"
                 )
         out = cls(**{k: values[k] for k in values})
         out.sources = sources

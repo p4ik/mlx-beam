@@ -22,6 +22,7 @@ from typing import Any
 from mlx_beam.api.chat import (
     DEFAULTS,
     ChatRequest,
+    Place,
     _normalise_messages,
     _number,
     build_prompt,
@@ -29,7 +30,13 @@ from mlx_beam.api.chat import (
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
 from mlx_beam.api.defaults import RequestDefaults
-from mlx_beam.api.errors import ApiError, bool_field, unsupported
+from mlx_beam.api.errors import (
+    ApiError,
+    bool_field,
+    check_schema,
+    field_of,
+    unsupported,
+)
 from mlx_beam.api.text import TextAssembler
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -52,7 +59,9 @@ def _text_blocks(content: Any, where: str) -> str | list[dict]:
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
-        raise ApiError(f"{where} must be a string or a list of blocks", param=where)
+        raise ApiError(
+            f"{where} must be a string or a list of blocks", param=field_of(where)
+        )
     out = []
     for j, block in enumerate(content):
         kind = block.get("type") if isinstance(block, dict) else None
@@ -70,7 +79,9 @@ def _result_content(content: Any, where: str):
     if content is None or isinstance(content, str):
         return content or ""
     if not isinstance(content, list):
-        raise ApiError(f"{where} must be a string or a list of blocks", param=where)
+        raise ApiError(
+            f"{where} must be a string or a list of blocks", param=field_of(where)
+        )
     parts: list[dict] = []
     for j, block in enumerate(content):
         kind = block.get("type") if isinstance(block, dict) else None
@@ -106,20 +117,23 @@ def _image_part(block: dict, where: str) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{media};base64,{data}"}}
 
 
-def _convert_message(m: Any, i: int) -> list[dict]:
+def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
     """One Anthropic message into the OpenAI-shaped messages the chat path
     renders: text and thinking stay with the turn, tool_use becomes the
-    turn's tool_calls, each tool_result its own tool message."""
+    turn's tool_calls, each tool_result its own tool message. `places` gets
+    the place of each."""
     where = f"messages[{i}]"
     if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
         raise ApiError(f"{where}.role must be user or assistant", param="messages")
     role = m["role"]
     content = m.get("content")
     if isinstance(content, str) or content is None:
+        places.append(Place(where))
         return [{"role": role, "content": content or ""}]
     if not isinstance(content, list):
         raise ApiError(f"{where}.content must be a string or blocks", param="messages")
     parts: list[dict] = []
+    part_places: list[str] = []
     thinking: list[str] = []
     tool_calls: list[dict] = []
     out: list[dict] = []
@@ -135,7 +149,9 @@ def _convert_message(m: Any, i: int) -> list[dict]:
             if tool_calls:
                 turn["tool_calls"] = list(tool_calls)
             out.append(turn)
-            parts.clear(), thinking.clear(), tool_calls.clear()
+            places.append(Place(where, tuple(part_places)))
+            for collected in (parts, part_places, thinking, tool_calls):
+                collected.clear()
 
     # Text before a tool_result would render as a user turn before the tool
     # turn, which the templates refuse; Anthropic refuses that order too.
@@ -146,6 +162,7 @@ def _convert_message(m: Any, i: int) -> list[dict]:
         if kind == "text":
             first_part = first_part or here
             parts.append({"type": "text", "text": str(block.get("text", ""))})
+            part_places.append(here)
         elif kind == "thinking":
             first_part = first_part or here
             thinking.append(str(block.get("thinking", "")))
@@ -186,9 +203,11 @@ def _convert_message(m: Any, i: int) -> list[dict]:
                     "content": _result_content(block.get("content"), f"{here}.content"),
                 }
             )
+            places.append(Place(here))
         elif kind == "image":
             first_part = first_part or here
             parts.append(_image_part(block, here))
+            part_places.append(here)
         elif kind == "document":
             raise unsupported("document blocks", "messages")
         else:
@@ -198,6 +217,7 @@ def _convert_message(m: Any, i: int) -> list[dict]:
     flush()
     if not out:
         out.append({"role": role, "content": ""})
+        places.append(Place(where))
     return out
 
 
@@ -212,6 +232,7 @@ def _tools_to_chat(tools: Any) -> list[dict] | None:
             raise ApiError(f"tools[{i}] needs a name", param="tools")
         if t.get("type") not in (None, "custom"):
             raise unsupported(f"tools[{i}].type {t['type']!r} (server tools)", "tools")
+        check_schema(t.get("input_schema"), f"tools[{i}].input_schema")
         out.append(
             {
                 "type": "function",
@@ -245,14 +266,16 @@ def parse_messages_request(
     # that marks blocks (Claude Code marks its system blocks) must not be
     # refused for it.
     messages: list[dict] = []
+    places: list[Place] = []
     system = body.get("system")
     if system is not None:
         messages.append({"role": "system", "content": _text_blocks(system, "system")})
+        places.append(Place("system"))
     raw = body.get("messages")
     if not isinstance(raw, list) or not raw:
         raise ApiError("messages must be a non-empty list", param="messages")
     for i, m in enumerate(raw):
-        messages.extend(_convert_message(m, i))
+        messages.extend(_convert_message(m, i, places))
     tools = _tools_to_chat(body.get("tools"))
     choice = body.get("tool_choice")
     if isinstance(choice, dict):
@@ -302,7 +325,7 @@ def parse_messages_request(
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     chat = ChatRequest(
-        messages=_normalise_messages(messages, images, parts, images_refused),
+        messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
@@ -316,6 +339,7 @@ def parse_messages_request(
         thinking_requested=thinking_requested,
         asked_switch=thinking_requested,
         text_parts=parts,
+        places=places,
     )
     return MessagesRequest(chat=chat, stream=chat.stream)
 

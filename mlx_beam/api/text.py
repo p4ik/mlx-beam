@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 from mlx_beam import renderer
 from mlx_beam.api import repair
+from mlx_beam.api.errors import encode_text
 from mlx_beam.api.text_state_machine import TextStateMachine
 from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent
@@ -131,11 +132,14 @@ def marker_stand_ins(tokenizer) -> dict[str, str]:
 STOPPED = "\udcff"
 
 
-def stop_sequence_ids(tokenizer, stop_words: list[str] | None) -> list[tuple]:
-    """EOS ids plus the encoded stop words, for the engine's stop matcher."""
+def stop_sequence_ids(
+    tokenizer, stop_words: list[str] | None, param: str = "stop"
+) -> list[tuple]:
+    """EOS ids plus the encoded stop words, for the engine's stop matcher.
+    `param`: the field the client sent them in."""
     seqs = [(t,) for t in tokenizer.eos_token_ids]
     for w in stop_words or []:
-        ids = tuple(tokenizer.encode(w, add_special_tokens=False))
+        ids = tuple(encode_text(tokenizer, w, param, add_special_tokens=False))
         if ids:
             seqs.append(ids)
     return seqs
