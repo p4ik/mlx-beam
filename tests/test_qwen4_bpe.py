@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 import regex
 
-from mlx_beam.qwen4 import unicode_classes
-from mlx_beam.qwen4.bpe import SPLIT_EXPRESSION, RankBPE, _spans, splitter
+from mlx_beam.tokenization import unicode_classes
+from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, RankBPE, _spans, splitter
 from tests import qwen4_stub as stub
 
 ROOT = Path(__file__).parent.parent

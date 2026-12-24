@@ -244,7 +244,7 @@ def server_effort_problem(args: dict) -> str | None:
 
 
 def _server_error(problem: str) -> ApiError:
-    # The start refuses these arguments (renderer.check_flags); a caller that
+    # The start refuses these arguments (cli.check_effort_default); a caller that
     # builds the defaults itself still gets the server's error, not the client's.
     return ApiError(f"--chat-template-args: {problem}", status=500, type="server_error")
 

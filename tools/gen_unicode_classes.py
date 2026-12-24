@@ -4,7 +4,7 @@
 The expression names `\\p{L}`, `\\p{M}`, `\\p{N}` and `\\s`. The family's
 reference tokenizer matches them with the tables of one Unicode version; a
 newer table changes token ids. So the classes are data in
-`mlx_beam/qwen4/unicode_classes.py`, written here from the interpreter's
+`mlx_beam/tokenization/unicode_classes.py`, written here from the interpreter's
 `unicodedata`, which must be at the pinned version (Python 3.14 is).
 
     tools/gen_unicode_classes.py          rewrite the module
@@ -19,7 +19,7 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULE = ROOT / "mlx_beam" / "qwen4" / "unicode_classes.py"
+MODULE = ROOT / "mlx_beam" / "tokenization" / "unicode_classes.py"
 PINNED = "16.0.0"
 WIDTH = 80
 

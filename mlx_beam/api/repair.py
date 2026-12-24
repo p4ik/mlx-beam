@@ -49,19 +49,6 @@ def declared_names(tools: Any) -> set[str]:
     return names
 
 
-def schema_for(tools: Any, name: str) -> dict | None:
-    """The declared parameters of the tool called `name`, or None when the
-    request declared no such tool (nothing to validate against)."""
-    for tool in tools or ():
-        if not isinstance(tool, dict):
-            continue
-        fn = tool.get("function", tool)
-        if isinstance(fn, dict) and fn.get("name") == name:
-            params = fn.get("parameters") or fn.get("input_schema")
-            return params if isinstance(params, dict) else {}
-    return None
-
-
 def _matches(value: Any, kind: str) -> bool:
     if kind == "integer":
         return isinstance(value, int) and not isinstance(value, bool)

@@ -844,6 +844,19 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
+def check_effort_default(native_format: str | None, args) -> None:
+    """`ValueError` before the load for a switch and effort word in
+    `--chat-template-args` that the built-in format refuses: every request
+    that leaves the setting to the server would fail."""
+    if native_format is None:
+        return
+    from mlx_beam.api.reasoning import server_effort_problem
+
+    problem = server_effort_problem(args.chat_template_args or {})
+    if problem:
+        raise ValueError(f"--chat-template-args: {problem}")
+
+
 def check_kernels_coverage(config_dir: Path, args) -> None:
     """Under `--exact-verify kernels` with a proposer, stop the start before
     the load when the kernels do not cover the model: config.json read
@@ -977,12 +990,13 @@ def serve(args) -> int:
     try:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
-        renderer.check_flags(config_folder, template, args.chat_template_args)
+        renderer.check_flags(config_folder, template)
+        check_effort_default(renderer.native_format(config_folder), args)
         check_kernels_coverage(config_folder, args)
         if args.stream_ngram_table:
-            from mlx_beam.qwen4 import ngram
+            from mlx_beam.engine import ngram_table
 
-            ngram.check_family(config_folder)
+            ngram_table.check_family(config_folder)
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
         model_path = _download(args.model, revision=snapshot_commit(config_folder))
@@ -1022,7 +1036,7 @@ def serve(args) -> int:
         from mlx_beam.engine.records import ReadError
 
         try:
-            streamed["ngram_table"] = ngram.stream_tables(model, model_path)
+            streamed["ngram_table"] = ngram_table.stream_tables(model, model_path)
         except (OSError, ValueError, ReadError) as e:
             log.error("--stream-ngram-table: %s", e)
             return 3

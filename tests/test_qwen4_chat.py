@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from mlx_beam.qwen4 import chat
+from mlx_beam.chat_formats import qwen4 as chat
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "qwen4-35b-a3b" / "reference.json").read_text(

@@ -1,4 +1,4 @@
-"""The family's vocabulary, read from the checkpoint's own files.
+"""Qwen4's vocabulary, read from the checkpoint's own files.
 
 The rank table comes from `tiktoken.model` if the folder has it, otherwise
 from `tokenizer.json`. With neither the load stops, and a file that is
@@ -15,8 +15,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from mlx_beam.qwen4.bpe import SPLIT_EXPRESSION, merge_list
-from mlx_beam.qwen4.chat import (
+from mlx_beam.chat_formats.qwen4 import (
     IM_END,
     IM_START,
     THINK_CLOSE,
@@ -24,6 +23,7 @@ from mlx_beam.qwen4.chat import (
     TOOL_CALL_CLOSE,
     TOOL_CALL_OPEN,
 )
+from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, merge_list
 
 TIKTOKEN_MODEL = "tiktoken.model"
 TOKENIZER_JSON = "tokenizer.json"

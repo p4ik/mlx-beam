@@ -1,4 +1,4 @@
-"""Byte pair encoding by rank over the family's split expression.
+"""Byte pair encoding by rank over Qwen4's split expression.
 
 The text is cut into pieces by one regular expression. A piece that is a
 token is that token; any other piece starts as single bytes, and the
@@ -14,7 +14,7 @@ from heapq import heapify, heappop, heappush
 
 import regex
 
-from mlx_beam.qwen4 import unicode_classes
+from mlx_beam.tokenization import unicode_classes
 
 # The expression as the checkpoint's files write it.
 SPLIT_EXPRESSION = (
