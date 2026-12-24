@@ -790,7 +790,8 @@ def _within_caps(records: list[dict], store: PrefixStore) -> list[dict]:
         for rec in records
         if rec.get("cache_type") == "system" and nbytes([rec]) <= store.max_bytes
     ]
-    system = system[max(0, len(system) - store.system_cap) :]
+    while len(system) > store.system_cap or nbytes(system) > store.max_bytes:
+        system.pop(0)
     room = store.max_bytes - nbytes(system)
     assistant = [
         rec

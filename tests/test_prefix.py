@@ -412,6 +412,67 @@ def test_a_conversation_keeps_its_last_restore_point_or_is_not_taken_in(has_head
     assert len(store) == 2 and store.has("m", [99, 98])
 
 
+def window_of(tokens, size):
+    """A sliding window of `size` tokens after `tokens`: 1 KiB each."""
+    cache = RotatingKVCache(max_size=size)
+    cache.update_and_fetch(*[mx.zeros((1, 1, tokens, 128))] * 2)
+    return cache
+
+
+@pytest.mark.parametrize("last", ["its end", "without the window"])
+def test_the_restore_point_that_stays_is_one_a_turn_can_go_back_to(last):
+    """The state at the end is the entry itself, and a point inside a long prompt
+    lacks the windows: neither may stay in place of the last usable one."""
+    state = ArraysCache(1)
+    state[0] = mx.zeros((1, 1, 256))
+    window = window_of(8, 4)
+    kib = lambda n: [mx.zeros((1, n, 256))]  # noqa: E731
+    whole = {1: kib(8), 2: prefix_module.snapshot_window(window)}
+    points = {3: whole, 5: whole}
+    points |= {8: whole} if last == "its end" else {7: {1: kib(8)}}
+    # 40 + 1 KiB and the window: with one point of 8 KiB and a window it fits.
+    cache = [*kv_of(8), state, window]
+    own = sum(c.nbytes for c in cache)
+    point = (8 << 10) + sum(a.nbytes for a in whole[2][:2])
+    store = PrefixStore(max_bytes=own + point)
+    assert store.insert("m", list(range(8)), cache, points)
+    [(_, entry)] = store.entries()
+    assert set(entry.checkpoints) == {5}
+    assert store.nbytes == own + point
+    assert store.fetch("m", [*range(6), 77]).covered == 5
+
+
+def test_a_window_that_can_still_be_trimmed_needs_no_restore_point():
+    window = window_of(8, 16)
+    cache = [*kv_of(8), window]
+    store = PrefixStore(max_bytes=sum(c.nbytes for c in cache))
+    points = {5: {1: prefix_module.snapshot_window(window)}}
+    assert store.insert("m", list(range(8)), cache, points)
+    assert store.fetch("m", [*range(6), 77]).covered == 6
+
+
+def test_the_heads_history_in_the_last_restore_point_goes_first():
+    """The caller's restore points stay as they are."""
+    state = ArraysCache(1)
+    state[0] = mx.zeros((1, 1, 256))
+    point = {1: [mx.zeros((1, 8, 256))], HEAD: [mx.zeros((1, 8, 256))]}
+    store = PrefixStore(max_bytes=49 << 10)
+    points = {30: point}
+    assert store.insert("m", list(range(40)), [*kv_of(40), state], points)
+    [(_, entry)] = store.entries()
+    assert set(entry.checkpoints[30]) == {1} and set(point) == {1, HEAD}
+    assert store.nbytes == entry.nbytes == 49 << 10
+
+
+def test_system_entries_beyond_the_budget_leave_room_on_disk_too():
+    """As in RAM: the oldest system entry goes, and the conversation that fits
+    beside the others is loaded."""
+    sizes = [("system", 60), ("system", 60), ("assistant", 30), ("assistant", 50)]
+    records = [{"cache_type": t, "nbytes": n} for t, n in sizes]
+    kept = persist._within_caps(records, PrefixStore(max_bytes=100))
+    assert kept == records[1:3]
+
+
 def test_a_conversation_that_can_be_trimmed_goes_in_without_the_heads_history():
     """The head then starts anew, which costs drafts and no token."""
     store = PrefixStore(max_bytes=64 << 10)
