@@ -64,6 +64,7 @@ def test_the_packed_weights_are_the_model_s(tmp_path, stated, mlx, place):
 # The place of each of eight codes in a word of AutoAWQ, in fours of bits. The load
 # reads what calls itself GPTQ the same way.
 PLACES = mx.array([0, 4, 1, 5, 2, 6, 3, 7], mx.uint32) * 4
+POWERS = mx.array([1 / 16, 1 / 32, 1 / 64, 1 / 128])
 
 
 def words(codes):
@@ -94,8 +95,9 @@ def test_awq_and_gptq_weights_keep_their_values(
         width, length = weight.shape
         codes = mx.random.randint(0, 16, (length, width))
         zeros = mx.random.randint(0, 16, (length // group, width))
-        # Powers of two: every product is exact.
-        scales = 2.0 ** -mx.random.randint(4, 8, zeros.shape)
+        # Powers of two: every product is exact. From a table, because not every GPU
+        # raises to a power exactly.
+        scales = POWERS[mx.random.randint(0, 4, zeros.shape)]
         weights[f"{path}.qweight"] = words(codes)
         weights[f"{path}.scales"] = scales.astype(mx.float16)
         if with_zeros:
