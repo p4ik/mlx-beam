@@ -22,11 +22,9 @@ from mlx_beam.api.chat import (
     Place,
     _normalise_messages,
     _number,
+    ask_thinking,
     completion_details,
-    effort_field,
     parse_sampling,
-    parse_thinking,
-    requested_thinking,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
 from mlx_beam.api.defaults import RequestDefaults
@@ -40,7 +38,8 @@ from mlx_beam.api.errors import (
     text_field,
     unsupported,
 )
-from mlx_beam.api.reasoning import EFFORT_KWARGS, read_aliases
+from mlx_beam.api.fields import RESPONSES, refuse_unserved
+from mlx_beam.api.reasoning import read_aliases
 from mlx_beam.api.text import TextAssembler, TextDelta
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -193,6 +192,14 @@ def items_to_messages(
             if text:
                 pending_reasoning = text
             continue
+        elif kind == "item_reference":
+            raise ApiError(
+                f"input[{i}]: item_reference is not supported: this server keeps no "
+                "state; send store: false, and a client that sends references sends "
+                "the items themselves",
+                param="input",
+                code="unsupported",
+            )
         else:
             raise unsupported(f"input item type {kind}", "input")
     flush_calls()
@@ -233,20 +240,18 @@ def parse_responses_request(
     """`vision` and `images_refused` say how images are served (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    for key in ("previous_response_id", "conversation"):
-        if body.get(key):
+    refuse_unserved(body, RESPONSES)
+    include = body.get("include") or []
+    if not isinstance(include, list):
+        raise ApiError("include must be a list", param="include")
+    for item in include:
+        # The reasoning goes out as text, which a client sends back as it is.
+        if item != "reasoning.encrypted_content":
             raise ApiError(
-                f"{key} is not supported: this server keeps no state, send the full input",
-                param=key,
+                f"include {item!r} is not supported: the response has no such part",
+                param="include",
                 code="unsupported",
             )
-    if body.get("n", 1) not in (None, 1):
-        raise unsupported("n > 1", "n")
-    if body.get("background"):
-        # A background response is a stored one polled later: a service.
-        raise unsupported("background: true", "background")
-    # `store` is accepted either way and answered as `store: false` - the
-    # response object says what this server keeps, which is nothing.
     text_format = object_field(object_field(body, "text"), "format", "text").get("type")
     if text_format not in (None, "text"):
         raise missing_extra("text.format", "structured")
@@ -258,27 +263,11 @@ def parse_responses_request(
     if not isinstance(declared, list):
         raise ApiError("tools must be a list", param="tools")
     tools = _tools_to_chat(declared) if tool_choice != "none" else None
+    bool_field(body, "parallel_tool_calls")
     max_tokens = _number(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
     )
-    template_kwargs: dict[str, Any] = dict(defaults.chat_template_args)
     aliases = read_aliases(body)
-    # A refusal names the surface's field, whichever spelling the word came in.
-    level, thinking = parse_thinking(aliases, effort_field("responses"))
-    if thinking is not None:
-        template_kwargs["enable_thinking"] = thinking
-    if level is not None:
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
-        # A word asks for thinking: it beats a server default that switched
-        # it off (the request is the more specific), not the request's own
-        # enable_thinking.
-        if thinking is None:
-            template_kwargs.pop("enable_thinking", None)
-    elif "reasoning_effort" in aliases:
-        # Effort none: off, and no server-default effort word either.
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     places: list[Place] = []
@@ -298,7 +287,6 @@ def parse_responses_request(
         # so the responder reads no `TextDelta.steps`.
         stop=[],
         tools=tools,
-        reasoning_effort=level,
         max_reasoning_tokens=_number(
             aliases,
             "max_reasoning_tokens",
@@ -310,14 +298,18 @@ def parse_responses_request(
         ),
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
-        template_kwargs=template_kwargs,
         images=images or [],
         surface="responses",
-        thinking_requested=requested_thinking(thinking, level),
-        asked_switch=aliases.get("enable_thinking"),
-        asked_effort=aliases.get("reasoning_effort"),
         text_parts=parts,
         places=places,
+        # A refusal names the surface's field, whichever spelling the word came in.
+        **ask_thinking(
+            body,
+            aliases,
+            defaults,
+            ("enable_thinking", "reasoning.effort"),
+            "responses",
+        ),
     )
     return ResponsesRequest(
         chat=chat,

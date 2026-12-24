@@ -17,6 +17,8 @@ import mlx.nn as nn
 import pytest
 
 from mlx_beam._vendor.mlx_lm.sample_utils import make_repetition_penalty
+from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
+from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
 from mlx_beam.api import chat, completions, messages, responses
 from mlx_beam.api.errors import encode_text, unreadable
 from mlx_beam.api.reasoning import EFFORT_KWARGS
@@ -126,7 +128,6 @@ BODIES = {
         "prompt": "hi hi",
         "max_tokens": 1,
         "stop": ["hi hi"],
-        "echo": True,
         "logprobs": 2,
     },
     "/v1/messages": {
@@ -240,7 +241,14 @@ MARKS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 @pytest.fixture(scope="module")
 def server():
     engine = Engine(tiny_llama(), max_context=128).start()
-    with listening(engine, word_tokenizer(MARKS, TEMPLATE)) as httpd:
+    # One that takes tools, so that their values are read.
+    tokenizer = TokenizerWrapper(
+        word_tokenizer(MARKS, TEMPLATE)._tokenizer,
+        tool_call_start=MARKS[2],
+        tool_call_end=MARKS[3],
+        tool_parser=json_tools.parse_tool_call,
+    )
+    with listening(engine, tokenizer) as httpd:
         yield httpd
     engine.stop()
 

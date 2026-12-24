@@ -331,9 +331,23 @@ def encode_messages(
     return prompt
 
 
+# What a request may set of `encode_messages` beside the tools. The rest stays the
+# renderer's own: the begin marker and the text in front of the conversation.
+VARIABLES = ("drop_thinking",)
+SETTINGS = signature(encode_messages).parameters.keys() - {
+    "messages",
+    "tools",
+    *VARIABLES,
+}
+
+
 def apply_chat_template(
     messages, continue_final_message=False, add_generation_prompt=False, **kwargs
 ):
+    for name in kwargs.keys() & SETTINGS:
+        raise ValueError(
+            f"{name} is a setting of the renderer, not a variable of the chat template"
+        )
     if "enable_thinking" in kwargs:
         kwargs["thinking_mode"] = (
             "thinking" if kwargs.pop("enable_thinking") else "chat"

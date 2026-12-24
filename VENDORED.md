@@ -895,6 +895,21 @@ Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
 (`test_no_code_of_the_checkpoint_runs_at_load`,
 `test_a_start_with_remote_code_allowed_runs_none_of_it`).
 
+`return_dict` - `tokenizer_utils.py`, `TokenizerWrapper.apply_chat_template`: a
+true `return_dict` is a `ValueError`. Upstream sets it to false, so a caller
+that asked for a dict got ids. Test: `tests/test_request_fields.py`
+(`test_the_wrapper_refuses_an_output_it_does_not_give`).
+
+`renderer settings` - `chat_templates/deepseek_v32.py`,
+`apply_chat_template`: an argument of `encode_messages` that is no variable of
+the template is a `ValueError`. Upstream passes every one on, so a request's
+`chat_template_kwargs` could leave out the begin marker
+(`add_default_bos_token`) or put turns in front of the conversation
+(`context`). A renderer names its variables in `VARIABLES` and the rest in
+`SETTINGS`, which the start and the API refuse too. Test:
+`tests/test_request_fields.py`
+(`test_a_renderer_in_python_takes_its_variables_alone`).
+
 `qwen4 positions` - `models/qwen4_exp/layers.py` (`Positions`, `QSAIndexer`,
 `Attention`, `DecoderLayer`) and `models/qwen4_exp/model.py`
 (`Qwen4ExpModel`, `Model`): the trunk takes `position_ids` and `rope_offset`

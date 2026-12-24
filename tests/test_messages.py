@@ -287,9 +287,9 @@ def test_image_blocks_reach_the_frontend_like_chat_parts():
         )
 
 
-def run(ids, finish="stop", tools=None):
+def run(ids, finish="stop", tools=None, **fields):
     tok = StubTokenizer()
-    body = {"max_tokens": 16, "messages": [{"role": "user", "content": "w1"}]}
+    body = {"max_tokens": 16, "messages": [{"role": "user", "content": "w1"}], **fields}
     if tools:
         body["tools"] = tools
     req = messages.parse_messages_request(body, "m")
@@ -297,6 +297,85 @@ def run(ids, finish="stop", tools=None):
     responder = messages.MessagesResponder(tok, req, gen.tokens)
     evs = list(responder.stream(events(ids, finish), cached=3))
     return evs, responder.final
+
+
+def thinking_events(evs) -> list[dict]:
+    """The deltas of the thinking blocks."""
+    deltas = [e["delta"] for e in evs if e["type"] == "content_block_delta"]
+    return [d for d in deltas if d["type"] in ("thinking_delta", "signature_delta")]
+
+
+def test_omitted_thinking_has_a_signature_in_place_of_the_text():
+    ids = [THINK_START, 10, 11, THINK_END, 12, TOOL_START, 20, 21, TOOL_END]
+    omitted = {"thinking": {"type": "adaptive", "display": "omitted"}}
+    shown, whole = run(ids, tools=TOOLS)
+    evs, final = run(ids, tools=TOOLS, **omitted)
+    block, *rest = final["content"]
+    assert block["type"] == "thinking" and block["thinking"] == ""
+    assert block["signature"] and "w10" not in json.dumps(evs)
+    assert [b["type"] for b in rest] == [b["type"] for b in whole["content"][1:]]
+    assert final["usage"] == whole["usage"]
+    # As Anthropic streams it: one delta without a text, then the signature.
+    assert thinking_events(evs) == [
+        {"type": "thinking_delta", "thinking": ""},
+        {"type": "signature_delta", "signature": block["signature"]},
+    ]
+    assert not [d for d in thinking_events(shown) if d["type"] == "signature_delta"]
+
+
+def test_the_next_turn_reads_the_reasoning_of_an_omitted_block():
+    ids = [THINK_START, 10, 11, THINK_END, TOOL_START, 20, 21, TOOL_END]
+    omitted = {"thinking": {"type": "adaptive", "display": "omitted"}}
+
+    def next_turn(**fields):
+        _, final = run(ids, tools=TOOLS, **fields)
+        call = final["content"][-1]
+        result = {"type": "tool_result", "tool_use_id": call["id"], "content": "w3"}
+        turns = [
+            {"role": "user", "content": "w1"},
+            {"role": "assistant", "content": final["content"]},
+            {"role": "user", "content": [result]},
+        ]
+        body = {"max_tokens": 5, "messages": turns, "tools": TOOLS, **fields}
+        return messages.parse_messages_request(body, "m").chat.messages[1]
+
+    assert next_turn(**omitted)["reasoning_content"] == "w10 w11 "
+    assert next_turn()["reasoning_content"] == "w10 w11 "
+
+
+def test_a_signature_is_read_only_where_this_server_wrote_it():
+    def reasoning(block):
+        turns = [
+            {"role": "user", "content": "w1"},
+            {"role": "assistant", "content": [{"type": "thinking", **block}, TEXT]},
+            {"role": "user", "content": "w2"},
+        ]
+        body = {"max_tokens": 5, "messages": turns}
+        parsed = messages.parse_messages_request(body, "m").chat.messages[1]
+        return parsed.get("reasoning_content", "")
+
+    ours = messages._sign("half of \ud83d")
+    assert reasoning({"thinking": "", "signature": ours}) == "half of \ud83d"
+    assert reasoning({"thinking": "w5", "signature": ours}) == "w5"
+    # The block of another server: nothing of it can be read.
+    assert reasoning({"thinking": "", "signature": "EqQBCgIYAhIM"}) == ""
+    for broken in (ours[:-3], f"{ours[:12]}!{ours[12:]}"):
+        with pytest.raises(ApiError, match="is not the one this server sent"):
+            reasoning({"thinking": "", "signature": broken})
+
+
+def test_omitted_thinking_gives_an_event_every_few_seconds(monkeypatch):
+    # A client gives up a stream without events; comments between them are none.
+    seconds = iter(range(0, 1000, 2))
+    monkeypatch.setattr(messages.time, "monotonic", lambda: float(next(seconds)))
+    ids = [THINK_START, *[10] * 12, THINK_END, 12]
+    omitted = {"thinking": {"type": "adaptive", "display": "omitted"}}
+    evs, final = run(ids, **omitted)
+    *pulses, signature = thinking_events(evs)
+    # 12 tokens, 2 s apart: one at the start, then at 6, 12 and 18 s.
+    assert pulses == [{"type": "thinking_delta", "thinking": ""}] * 4
+    assert signature["signature"] == final["content"][0]["signature"]
+    assert messages._thinking_text(final["content"][0], "") == "w10 " * 12
 
 
 def test_blocks_in_order_and_the_stream_events():

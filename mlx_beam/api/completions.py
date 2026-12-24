@@ -22,8 +22,8 @@ from mlx_beam.api.errors import (
     bool_field,
     encode_text,
     object_field,
-    unsupported,
 )
+from mlx_beam.api.fields import COMPLETIONS, refuse_unserved
 from mlx_beam.api.text import TextAssembler, logprob_entry, stop_sequence_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 
@@ -49,12 +49,7 @@ def parse_completion_request(
 ) -> CompletionRequest:
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    if body.get("n", 1) not in (None, 1):
-        raise unsupported("n > 1", "n")
-    if body.get("best_of", 1) not in (None, 1):
-        raise unsupported("best_of", "best_of")
-    if body.get("suffix"):
-        raise unsupported("suffix (insertion)", "suffix")
+    refuse_unserved(body, COMPLETIONS)
     prompt = body.get("prompt")
     # Not isinstance: a boolean is an int too, and MLX makes a mask of booleans.
     ok = isinstance(prompt, str) or (
@@ -63,6 +58,15 @@ def parse_completion_request(
     if not ok:
         raise ApiError("prompt must be a string or a list of token ids", param="prompt")
     stream_opts = object_field(body, "stream_options")
+    echo = bool_field(body, "echo")
+    logprobs = _number(body, "logprobs", None, 0, 20, int)
+    if echo and logprobs is not None:
+        raise ApiError(
+            "echo with logprobs is not supported: this server has no log "
+            "probabilities for the tokens of the prompt",
+            param="logprobs",
+            code="unsupported",
+        )
     return CompletionRequest(
         prompt=prompt,
         model=body.get("model") or default_model,
@@ -72,8 +76,8 @@ def parse_completion_request(
         sampling=parse_sampling(body, defaults),
         stream=bool_field(body, "stream"),
         stop=parse_stop(body),
-        echo=bool_field(body, "echo"),
-        logprobs=_number(body, "logprobs", None, 0, 20, int),
+        echo=echo,
+        logprobs=logprobs,
         stream_usage=bool(stream_opts.get("include_usage", False)),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),

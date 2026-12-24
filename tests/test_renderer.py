@@ -34,6 +34,7 @@ from mlx_beam.chat_formats import mistral_common
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
+from tests.test_api import word_tokenizer
 from tests.test_families import FakeHF
 from tests.test_quantized_kv import TINY_LLAMA, tiny_llama
 from tests.test_tool_parsers import BETWEEN_THE_TAGS, ON_LINES, checkpoint
@@ -253,22 +254,29 @@ def tekken(tekken_folder):
     return tok
 
 
-def _started(folder, monkeypatch, *flags, tokenizer=None):
+def _started(folder, monkeypatch, *flags, tokenizer=None, code=0):
     """What `beam serve` hands to the server for the checkpoint in `folder`,
-    with a tiny model in place of its own and `tokenizer`, when given."""
-    served = []
+    with a tiny model in place of its own and `tokenizer`, when given; None
+    where the start stops with `code`, before it reads the weights."""
+    served, weights = [], []
 
     def load_tokenizer(path, tokenizer_config, **kwargs):
         return tokenizer or tokenizer_utils.load(Path(path), tokenizer_config)
 
     monkeypatch.setattr(utils, "load_tokenizer", load_tokenizer)
-    monkeypatch.setattr(utils, "load_model", lambda *a, **k: (tiny_llama(), {}))
+
+    def load_model(path, **kwargs):
+        weights.append(path)
+        return tiny_llama(), {}
+
+    monkeypatch.setattr(utils, "load_model", load_model)
     monkeypatch.setattr(server, "serve", lambda s, host, port: served.append(s))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = str(probe.getsockname()[1])
-    assert cli.main(["serve", "--model", str(folder), "--port", port, *flags]) == 0
-    return served[0]
+    arguments = ["serve", "--model", str(folder), "--port", port, *flags]
+    assert cli.main(arguments) == code and bool(weights) is (code == 0)
+    return served[0] if served else None
 
 
 def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
@@ -335,12 +343,111 @@ def test_a_start_with_a_template_names_no_other_renderer(
     assert "mistral-common" not in caplog.text and "Qwen4" not in caplog.text
 
 
-def test_only_a_built_in_format_refuses_an_effort_word_at_the_start(
-    tekken_folder, monkeypatch
+@pytest.mark.parametrize(
+    "args, said",
+    [
+        ({"enable_thinking": "maybe"}, "enable_thinking must be true or false"),
+        ({"chat_template": "{{ messages }}"}, "chat_template is a setting"),
+        ({"return_tensors": "np"}, "return_tensors is a setting"),
+        ({"truncation": True, "max_length": 3}, "truncation is a setting"),
+        ({"max_length": 3}, "max_length is a setting"),
+        ({"bos_token": ""}, "bos_token is a setting"),
+    ],
+)
+def test_template_arguments_no_request_could_send_stop_the_start(
+    args, said, tekken_folder, caplog
 ):
-    """A template may know a word that beam does not."""
-    word = json.dumps({"reasoning_effort": "bogus"})
-    _started(tekken_folder, monkeypatch, "--chat-template-args", word)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = str(probe.getsockname()[1])
+    arguments = ["serve", "--model", str(tekken_folder), "--port", port]
+    arguments += ["--chat-template-args", json.dumps(args)]
+    with caplog.at_level("ERROR"):
+        assert cli.main(arguments) == 3
+    assert f"--chat-template-args: {said}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "args, name",
+    [
+        ({"add_default_bos_token": False}, "add_default_bos_token"),
+        ({"thinking_mode": "chat"}, "thinking_mode"),
+        ({"image_token": ""}, "image_token"),
+        ({"reasoning_effort": "bogus"}, "unknown reasoning_effort 'bogus'"),
+        ({"drop_thinking": False, "context": None, "reasoning_effort": "low"}, None),
+    ],
+)
+def test_what_the_tokenizer_keeps_for_itself_stops_the_start(
+    args, name, tmp_path, monkeypatch, caplog
+):
+    inner = word_tokenizer(("<image>",), None)._tokenizer
+    inner._set_model_specific_special_tokens({"image_token": "<image>"})
+    inner.save_pretrained(tmp_path)
+    path = tmp_path / "tokenizer_config.json"
+    config = {**json.loads(path.read_text()), "chat_template_type": "deepseek_v32"}
+    path.write_text(json.dumps(config))
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
+    flags = ("--chat-template-args", json.dumps(args))
+    if name is None:
+        assert _started(tmp_path, monkeypatch, *flags)
+        return
+    with caplog.at_level("ERROR"):
+        assert _started(tmp_path, monkeypatch, *flags, code=3) is None
+    said = name if name.startswith("unknown") else f"{name} is a setting of the"
+    assert f"--chat-template-args: {said}" in caplog.text
+
+
+REQUEST_FIELDS = {
+    "tool_choice": "none",
+    "temperature": 0.2,
+    "max_tokens": 5,
+    "seed": 1,
+    "model": "x",
+    "parallel_tool_calls": False,
+    "response_format": {"type": "text"},
+    "truncate_for_context_length": True,
+}
+
+
+@pytest.mark.parametrize("name, value", REQUEST_FIELDS.items())
+def test_mistral_common_gets_no_field_of_a_request_as_a_template_argument(
+    tekken, name, value
+):
+    def ids(args):
+        body = {"messages": [{"role": "user", "content": "hi"}]}
+        body["chat_template_kwargs"] = args
+        return chat.build_prompt(tekken, chat.parse_chat_request(body, "m"))
+
+    with pytest.raises(ApiError) as refused:
+        ids({name: value})
+    said = f"chat_template_kwargs.{name} is a setting of the renderer"
+    assert refused.value.message.startswith(said)
+    assert (refused.value.status, refused.value.param) == (400, "chat_template_kwargs")
+    # A name that nothing reads changes nothing, as with a template.
+    assert ids({"made_up": value, name: None}) == ids({})
+
+
+def test_a_field_of_a_request_among_the_arguments_of_mistral_common_stops_the_start(
+    tekken_folder, monkeypatch, caplog
+):
+    flags = ("--chat-template-args", '{"temperature": 0.2}')
+    with caplog.at_level("ERROR"):
+        assert _started(tekken_folder, monkeypatch, *flags, code=3) is None
+    assert "--chat-template-args: temperature is a setting of the" in caplog.text
+
+
+def test_an_effort_among_the_template_arguments_reaches_a_renderer_without_a_text(
+    tekken,
+):
+    """No template says that it reads the word: as a request field it is left
+    out, among the template arguments the renderer judges it."""
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    word = {"reasoning_effort": "high"}
+    req = chat.parse_chat_request({**body, **word}, "m")
+    assert chat.build_prompt(tekken, req)
+    req = chat.parse_chat_request({**body, "chat_template_kwargs": word}, "m")
+    with pytest.raises(ApiError, match="'high' is not supported for this model"):
+        chat.build_prompt(tekken, req)
 
 
 def encode(tok, text):

@@ -13,7 +13,9 @@ which comes with the parsed call.
 
 from __future__ import annotations
 
+import base64
 import json
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -25,6 +27,7 @@ from mlx_beam.api.chat import (
     Place,
     _normalise_messages,
     _number,
+    ask_thinking,
     build_prompt,
     parse_sampling,
 )
@@ -35,8 +38,12 @@ from mlx_beam.api.errors import (
     bool_field,
     check_schema,
     field_of,
+    missing_extra,
+    object_field,
+    text_field,
     unsupported,
 )
+from mlx_beam.api.fields import MESSAGES, SIGNED, refuse_unserved
 from mlx_beam.api.text import TextAssembler
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -46,9 +53,40 @@ from mlx_beam.modalities import Image
 class MessagesRequest:
     chat: ChatRequest
     stream: bool = False
+    # thinking.display omitted: the blocks have a signature in place of a text.
+    omit_thinking: bool = False
 
 
 # -- request -----------------------------------------------------------------
+
+# Seconds between the empty deltas of an omitted thinking block. Claude Code gives
+# a stream up after 10 minutes without an event, and comments are none; with an
+# empty delta every 5 s it held 761 s (2026-12-24, M5 Ultra, Claude Code 2.1.355).
+THINKING_PULSE_S = 5.0
+
+
+# The reasoning of a block without a text comes back in its signature, since
+# nothing is stored here and a tool loop needs it. It is no secret: the client
+# may ask for the text itself.
+def _sign(thinking: str) -> str:
+    data = thinking.encode("utf-8", "surrogatepass")
+    return SIGNED + base64.b64encode(data).decode("ascii")
+
+
+def _thinking_text(block: dict, where: str) -> str:
+    """The reasoning of a thinking block: its text, or for an empty one what the
+    signature holds. A signature of another server holds nothing to read."""
+    text = text_field(block, "thinking", where)
+    signature = text_field(block, "signature", where)
+    if text or not signature.startswith(SIGNED):
+        return text
+    try:
+        data = base64.b64decode(signature[len(SIGNED) :], validate=True)
+        return data.decode("utf-8", "surrogatepass")
+    except ValueError:
+        raise ApiError(
+            f"{where}.signature is not the one this server sent", param="messages"
+        ) from None
 
 
 def _text_blocks(content: Any, where: str) -> str | list[dict]:
@@ -66,7 +104,8 @@ def _text_blocks(content: Any, where: str) -> str | list[dict]:
     for j, block in enumerate(content):
         kind = block.get("type") if isinstance(block, dict) else None
         if kind == "text":
-            out.append({"type": "text", "text": str(block.get("text", ""))})
+            text = text_field(block, "text", f"{where}[{j}]")
+            out.append({"type": "text", "text": text})
         else:
             raise ApiError(f"{where}[{j}] has an unsupported block type {kind!r}")
     return out
@@ -86,7 +125,8 @@ def _result_content(content: Any, where: str):
     for j, block in enumerate(content):
         kind = block.get("type") if isinstance(block, dict) else None
         if kind == "text":
-            parts.append({"type": "text", "text": str(block.get("text", ""))})
+            text = text_field(block, "text", f"{where}[{j}]")
+            parts.append({"type": "text", "text": text})
         elif kind == "image":
             parts.append(_image_part(block, f"{where}[{j}]"))
         else:
@@ -161,11 +201,11 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
         here = f"{where}.content[{j}]"
         if kind == "text":
             first_part = first_part or here
-            parts.append({"type": "text", "text": str(block.get("text", ""))})
+            parts.append({"type": "text", "text": text_field(block, "text", here)})
             part_places.append(here)
         elif kind == "thinking":
             first_part = first_part or here
-            thinking.append(str(block.get("thinking", "")))
+            thinking.append(_thinking_text(block, here))
         elif kind == "redacted_thinking":
             continue  # nothing to render: the trace is not ours to read
         elif kind == "tool_use":
@@ -180,7 +220,10 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
                 {
                     "id": str(block.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"),
                     "type": "function",
-                    "function": {"name": str(block.get("name", "")), "arguments": args},
+                    "function": {
+                        "name": str(block.get("name") or ""),
+                        "arguments": args,
+                    },
                 }
             )
         elif kind == "tool_result":
@@ -199,7 +242,7 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
             out.append(
                 {
                     "role": "tool",
-                    "tool_call_id": str(block.get("tool_use_id", "")),
+                    "tool_call_id": str(block.get("tool_use_id") or ""),
                     "content": _result_content(block.get("content"), f"{here}.content"),
                 }
             )
@@ -219,6 +262,24 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
         out.append({"role": role, "content": ""})
         places.append(Place(where))
     return out
+
+
+def _check_edits(edits: Any) -> None:
+    """The 400 for a context edit that takes something out of the conversation.
+    Claude Code sends one that keeps all thinking, which is what happens here."""
+    if edits is None:
+        return
+    for edit in edits if isinstance(edits, list) else [edits]:
+        keep = edit.get("keep") if isinstance(edit, dict) else None
+        keep = keep.get("type") if isinstance(keep, dict) else keep
+        kind = edit.get("type") if isinstance(edit, dict) else None
+        if keep != "all" or not str(kind).startswith("clear_thinking_"):
+            raise ApiError(
+                "context_management.edits is not supported: this server never "
+                "shortens the input",
+                param="context_management",
+                code="unsupported",
+            )
 
 
 def _tools_to_chat(tools: Any) -> list[dict] | None:
@@ -258,9 +319,15 @@ def parse_messages_request(
     `images_refused` as the reason when there is one)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    for key in ("mcp_servers", "container", "context_management"):
-        if body.get(key) is not None:
-            raise unsupported(key, key)
+    refuse_unserved(body, MESSAGES)
+    output = object_field(body, "output_config")
+    for name, schema in (
+        ("output_config.format", object_field(output, "format", "output_config")),
+        ("output_format", object_field(body, "output_format")),  # its older name
+    ):
+        if schema.get("type") not in (None, "text"):
+            raise missing_extra(name, "structured")
+    _check_edits(object_field(body, "context_management").get("edits"))
     # `cache_control` on any block is accepted and ignored: the prefix
     # store caches every turn at message boundaries by itself, and a client
     # that marks blocks (Claude Code marks its system blocks) must not be
@@ -284,8 +351,8 @@ def parse_messages_request(
             tools = None
         elif kind != "auto":
             raise unsupported(f"tool_choice type {kind!r}", "tool_choice")
-    elif choice is not None:
-        raise ApiError("tool_choice must be an object", param="tool_choice")
+        one_call = "disable_parallel_tool_use"
+        bool_field(choice, one_call, name=f"tool_choice.{one_call}")
     max_tokens = _number(
         body, "max_tokens", defaults.max_completion_tokens, 1, None, int
     )
@@ -294,18 +361,18 @@ def parse_messages_request(
         raise ApiError(
             "stop_sequences must be a list of strings", param="stop_sequences"
         )
-    template_kwargs: dict[str, Any] = dict(defaults.chat_template_args)
     max_reasoning = None
-    thinking_requested = None
+    asked: dict[str, Any] = {}
+    if output.get("effort") is not None:
+        asked["reasoning_effort"] = output["effort"]
     thinking = body.get("thinking")
-    if isinstance(thinking, dict):
-        if thinking.get("type") == "disabled":
-            template_kwargs["enable_thinking"] = False
-            thinking_requested = False
-        elif thinking.get("type") in ("enabled", "adaptive"):
-            template_kwargs["enable_thinking"] = True
-            thinking_requested = True
-            budget = thinking.get("budget_tokens")
+    if thinking is not None:
+        kind, budget = thinking.get("type"), thinking.get("budget_tokens")
+        if kind == "disabled":
+            # The word steers the reasoning alone here, and there is none.
+            asked = {"enable_thinking": False}
+        elif kind in ("enabled", "adaptive"):
+            asked["enable_thinking"] = True
             if budget is not None:
                 max_reasoning = _number(
                     thinking,
@@ -316,12 +383,10 @@ def parse_messages_request(
                     int,
                     name="thinking.budget_tokens",
                 )
-        else:
+        elif kind is not None or budget is not None:
             raise ApiError(
-                "thinking.type must be enabled or disabled", param="thinking"
+                "thinking.type must be enabled, adaptive or disabled", param="thinking"
             )
-    elif thinking is not None:
-        raise ApiError("thinking must be an object", param="thinking")
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     chat = ChatRequest(
@@ -333,15 +398,19 @@ def parse_messages_request(
         stop=list(stop),
         tools=tools,
         max_reasoning_tokens=max_reasoning,
-        template_kwargs=template_kwargs,
         images=images or [],
         surface="messages",
-        thinking_requested=thinking_requested,
-        asked_switch=thinking_requested,
         text_parts=parts,
         places=places,
+        **ask_thinking(
+            body, asked, defaults, ("thinking", "output_config.effort"), "messages"
+        ),
     )
-    return MessagesRequest(chat=chat, stream=chat.stream)
+    return MessagesRequest(
+        chat=chat,
+        stream=chat.stream,
+        omit_thinking=(thinking or {}).get("display") == "omitted",
+    )
 
 
 def to_generation_request(
@@ -376,6 +445,8 @@ class MessagesResponder:
         route_thinking: bool = True,
     ):
         self.req = req
+        # A reasoning that stays in the text of the answer could not be left out.
+        route_thinking = route_thinking or req.omit_thinking
         self.id = f"msg_{uuid.uuid4().hex[:24]}"
         self.prompt_len = len(prompt_tokens)
         self.assembler = TextAssembler(
@@ -440,12 +511,23 @@ class MessagesResponder:
         content: list[dict] = []
         index = -1
         current: str | None = None  # "thinking" or "text" while open
+        pulse = 0.0  # when an omitted block last gave an event
         text = ""
         finish = None
 
         def close_current():
             nonlocal current, text
-            if current == "thinking":
+            if current == "thinking" and self.req.omit_thinking:
+                signature = _sign(text)
+                content.append(
+                    {"type": "thinking", "thinking": "", "signature": signature}
+                )
+                yield {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "signature_delta", "signature": signature},
+                }
+            elif current == "thinking":
                 content.append({"type": "thinking", "thinking": text, "signature": ""})
             elif current == "text":
                 content.append({"type": "text", "text": text})
@@ -472,12 +554,16 @@ class MessagesResponder:
                                 "signature": "",
                             },
                         }
+                    # Anthropic sends one delta at least, also without a text.
+                    omitted, now = self.req.omit_thinking, time.monotonic()
+                    if not (omitted and text and now - pulse < THINKING_PULSE_S):
+                        shown, pulse = "" if omitted else step.reasoning, now
+                        yield {
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {"type": "thinking_delta", "thinking": shown},
+                        }
                     text += step.reasoning
-                    yield {
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {"type": "thinking_delta", "thinking": step.reasoning},
-                    }
                 for tc in step.tool_calls:
                     yield from close_current()
                     index += 1

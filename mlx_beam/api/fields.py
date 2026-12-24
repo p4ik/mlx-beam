@@ -1,0 +1,559 @@
+"""The request fields each API has, and what the server does with them.
+
+A field is read, or it asks for nothing the answer would show (a label, a cache
+hint), or it asks for something the server cannot do. That is a 400 with the
+reason, except for the values that ask for what the server does anyway. Two
+kinds of field are ignored, and the log names each once per run: one that this
+API does not have, and one that common clients send on their own (`Ignored`).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from mlx_beam.api.errors import ApiError, field_of
+
+logger = logging.getLogger(__name__)
+
+# How much of what a client made up the server keeps and logs (placeholder).
+MAX_UNKNOWN = 100
+MAX_NAME = 80
+
+
+def _is_one_of(value: Any, values: tuple) -> bool:
+    return any(type(value) is type(usual) and value == usual for usual in values)
+
+
+@dataclass(frozen=True)
+class _Unserved:
+    """A field the server cannot serve: why, and the values that pass because
+    they ask for what it does anyway (null always does)."""
+
+    why: str
+    fine: tuple = ()
+
+    def passes(self, value: Any) -> bool:
+        return _is_one_of(value, self.fine)
+
+    def ignores(self, value: Any) -> bool:
+        return not self.passes(value)
+
+
+@dataclass(frozen=True)
+class Refused(_Unserved):
+    """A 400 with the reason, except for the values in `logged`: they pass as
+    `Ignored` does."""
+
+    logged: tuple = ()
+
+    def ignores(self, value: Any) -> bool:
+        return _is_one_of(value, self.logged)
+
+
+class Ignored(_Unserved):
+    """Served without it, since a 400 would stop a client that sends it unasked:
+    an exception to principle 5, so its reason stands beside it."""
+
+
+# How the signature of a thinking block starts that this server wrote.
+SIGNED = "beam-text:"
+
+
+class _Signature(Ignored):
+    """Of a thinking block: this server's own one holds the reasoning."""
+
+    def passes(self, value: Any) -> bool:
+        return value == "" or isinstance(value, str) and value.startswith(SIGNED)
+
+
+# None: read by the parser, or without effect on the answer. A table stands for
+# an object, a list with one table for a list of objects.
+Table = dict[str, "_Unserved | Table | list[Table] | None"]
+
+# In a table: every other name reaches the parser or the chat template.
+_REST: Table = {"*": None}
+
+_UNKNOWN = "it is unknown"
+_NO_STATE = "this server keeps no state"
+_NOT_HOSTED = "this server hosts no such service"
+_TEXT_ONLY = "this server writes text only"
+_ONE_TIER = "this server has one tier for every request"
+_SHOWS_THINKING = "the server sends the reasoning as the model wrote it"
+_SIZE = "the model's processor decides the size of an image"
+_SEALED = "only the server that wrote it can read it"
+_NO_PLACE = "no chat template has a place for it"
+_VERBOSITY = "no chat template has a switch for it, ask for it in the prompt"
+_NO_PADDING = Refused("this server does not pad its events", (False,))
+
+SAMPLING: Table = dict.fromkeys(
+    (
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "min_tokens_to_keep",
+        "xtc_probability",
+        "xtc_threshold",
+        "repetition_penalty",
+        "repetition_context_size",
+        "presence_penalty",
+        "presence_context_size",
+        "frequency_penalty",
+        "frequency_context_size",
+        "logit_bias",
+        "seed",
+    )
+)
+# The server's own fields beside the APIs'.
+_LIMITS: Table = dict.fromkeys(("max_prompt_tokens", "min_response_tokens"))
+_THINKING: Table = dict.fromkeys(
+    (
+        "enable_thinking",
+        "reasoning_effort",
+        "max_reasoning_tokens",
+        "thinking_token_budget",
+        "chat_template_kwargs",
+    )
+)
+# Who asks, and hints for a prompt cache that works without them.
+_LABELS: Table = dict.fromkeys(
+    (
+        "metadata",
+        "user",
+        "safety_identifier",
+        "prompt_cache_key",
+    )
+)
+_NO_TERM = "the prompt cache keeps an entry until it needs the room"
+_CALLS = "the model decides how many calls a turn has"
+_OPENAI: Table = {
+    **_LABELS,
+    "model": None,
+    "stream": None,
+    "tools": None,
+    "tool_choice": None,
+    # Agents turn it off for every model they do not know.
+    "parallel_tool_calls": Ignored(_CALLS, (True,)),
+    "moderation": Refused(_NOT_HOSTED),
+    "prompt_cache_options": {
+        "mode": Refused("the prompt cache stores every prompt", ("implicit",)),
+        "ttl": Ignored(_NO_TERM),
+        "prewarm": Refused("this server answers every request", (False,)),
+        "comparison_response_id": Refused(_NO_STATE),
+    },
+    "prompt_cache_retention": Ignored(_NO_TERM, ("in_memory",)),
+    "service_tier": Refused(_ONE_TIER, ("auto", "default")),
+    "store": Refused(_NO_STATE, (False,)),
+}
+
+# The helpers of the OpenAI SDK always send it.
+_STRICT = Ignored(
+    "of its schema, a call is checked for the types and the required fields", (False,)
+)
+_CALLERS = Refused("only the model calls tools here", (["direct"], []))
+_DEFERRED = Refused(
+    "there is no tool search, so the model sees every tool from the start", (False,)
+)
+
+# The other values name a size for OpenAI's own processor.
+_DETAIL = Ignored(_SIZE, ("auto",))
+_SOURCES = Ignored("the model reads the text without its sources", ([],))
+_CALLER = Ignored("only the model calls tools here", ({"type": "direct"},))
+
+CHAT: Table = {
+    **_OPENAI,
+    **SAMPLING,
+    **_LIMITS,
+    **_THINKING,
+    "tools": [{**_REST, "function": {**_REST, "strict": _STRICT}}],
+    "messages": [
+        {
+            **_REST,
+            "content": [
+                {
+                    "type": None,
+                    "text": None,
+                    "image_url": {**_REST, "detail": _DETAIL},
+                    "prompt_cache_breakpoint": None,
+                    "cache_control": None,
+                }
+            ],
+            "function_call": Refused("send tool_calls instead"),
+        }
+    ],
+    "max_completion_tokens": None,
+    "max_tokens": None,
+    "stop": None,
+    "n": Refused("this server gives one answer per request", (1, 1.0)),
+    "logprobs": None,
+    "top_logprobs": None,
+    "response_format": None,
+    "reasoning": {"effort": None, "max_tokens": None},
+    "stream_options": {"include_usage": None, "include_obfuscation": _NO_PADDING},
+    "audio": Refused(_TEXT_ONLY),
+    "modalities": Refused(_TEXT_ONLY, (["text"], [])),
+    "function_call": Refused("send tool_choice instead", ("auto", "none")),
+    "functions": Refused("send tools instead", ([],)),
+    "prediction": Refused("this server takes no predicted output"),
+    "verbosity": Refused(_VERBOSITY, ("medium",)),
+    "web_search_options": Refused(_NOT_HOSTED),
+}
+
+COMPLETIONS: Table = {
+    **SAMPLING,
+    **_LIMITS,
+    "model": None,
+    "stream": None,
+    "user": None,
+    "prompt": None,
+    "max_tokens": None,
+    "stop": None,
+    "echo": None,
+    "logprobs": None,
+    "n": Refused("this server gives one answer per request", (1, 1.0)),
+    "best_of": Refused("this server gives one answer per request", (1, 1.0)),
+    "suffix": Refused("this server inserts no text", ("",)),
+    "stream_options": {"include_usage": None, "include_obfuscation": _NO_PADDING},
+}
+
+_RESPONSES_TOOL: Table = {
+    "type": None,
+    "name": None,
+    "description": None,
+    "parameters": None,
+    "function": None,
+    "allowed_callers": _CALLERS,
+    "defer_loading": _DEFERRED,
+    "output_schema": Refused("write the schema into the description", ({},)),
+    "strict": _STRICT,
+}
+_RESPONSES_PART: Table = {
+    "type": None,
+    "text": None,
+    "image_url": None,
+    "prompt_cache_breakpoint": None,
+    "annotations": _SOURCES,
+    "detail": _DETAIL,
+    "file_id": Ignored(_NO_STATE),
+    "logprobs": Ignored(_NO_PLACE, ([],)),
+}
+# Every kind of item that the parser takes, in one table.
+_RESPONSES_ITEM: Table = {
+    "type": None,
+    "id": None,
+    "status": None,
+    "role": None,
+    "content": [_RESPONSES_PART],
+    "call_id": None,
+    "name": None,
+    "arguments": None,
+    "output": [_RESPONSES_PART],
+    "async": Ignored(_NO_PLACE, (False,)),
+    "caller": _CALLER,
+    "encrypted_content": Ignored(_SEALED),
+    "namespace": Ignored(_NO_PLACE),
+    "phase": Ignored(_NO_PLACE),
+    "summary": Ignored("the model reads the full reasoning in content", ([],)),
+}
+RESPONSES: Table = {
+    **_OPENAI,
+    **SAMPLING,
+    **_LIMITS,
+    **_THINKING,
+    "tools": [_RESPONSES_TOOL],
+    "input": [_RESPONSES_ITEM],
+    "instructions": None,
+    "max_output_tokens": None,
+    # The parser refuses every other part. Agents ask for this one on their own.
+    "include": Ignored(
+        "the reasoning goes out as text, which a client sends back as it is", ([],)
+    ),
+    # It counts calls of hosted tools, and the server hosts none.
+    "max_tool_calls": None,
+    "n": Refused("this server gives one answer per request", (1, 1.0)),
+    "reasoning": {
+        "effort": None,
+        "max_tokens": None,
+        "summary": Ignored(_SHOWS_THINKING, ("auto",)),
+        "generate_summary": Ignored(_SHOWS_THINKING, ("auto",)),
+        "context": Refused(
+            "the chat template decides which earlier reasoning the model sees",
+            ("auto",),
+        ),
+        "mode": Refused("this server has one mode", ("standard",)),
+        "experimental": Refused(_NOT_HOSTED, ({},)),
+    },
+    "stream_options": {"include_obfuscation": _NO_PADDING},
+    "text": {
+        "format": None,
+        "verbosity": Refused(_VERBOSITY, ("medium",)),
+    },
+    "top_logprobs": Refused("only /v1/chat/completions gives log probabilities", (0,)),
+    "truncation": Refused("this server never shortens the input", ("disabled",)),
+    "access_programs": {"cyber": Refused(_NOT_HOSTED, ("standard",))},
+    "background": Refused(_NO_STATE, (False,)),
+    "background_options": Refused(_NO_STATE, ({},)),
+    "context_management": Refused("this server never shortens the input", ([],)),
+    "conversation": Refused(f"{_NO_STATE}, send the full input", ("", {})),
+    "previous_response_id": Refused(f"{_NO_STATE}, send the full input", ("",)),
+    "image": {
+        "context_compression": Refused(
+            "this server does not compress images", ("auto", "disabled")
+        )
+    },
+    "prompt": Refused(f"{_NO_STATE}, send the prompt itself"),
+    "storage_routing": Refused(_NO_STATE, ({},)),
+}
+
+_MESSAGES_TOOL: Table = {
+    "type": None,
+    "name": None,
+    "description": None,
+    "input_schema": None,
+    "cache_control": None,
+    "allowed_callers": _CALLERS,
+    "defer_loading": _DEFERRED,
+    # An SDK sets it on every tool of a stream.
+    "eager_input_streaming": Ignored(
+        "a call is sent once it is complete and checked", (False,)
+    ),
+    "input_examples": Refused("write the examples into the description", ([],)),
+    "strict": _STRICT,
+}
+_TEXT: Table = {
+    "type": None,
+    "text": None,
+    "cache_control": None,
+    "citations": _SOURCES,
+}
+_IMAGE: Table = {
+    "source": None,
+    "transformations": Ignored(_SIZE, ({}, {"oversized_image": "downsize"})),
+}
+# Every kind of block that the parser takes, in one table.
+_BLOCK: Table = {
+    **_TEXT,
+    **_IMAGE,
+    "thinking": None,
+    "signature": _Signature(_SEALED),
+    "data": Ignored(_SEALED),
+    "id": None,
+    "name": None,
+    "input": None,
+    "caller": _CALLER,
+    "toolset_name": Ignored(_NO_PLACE),
+    "tool_use_id": None,
+    "content": [{**_TEXT, **_IMAGE}],
+    # A client marks every failed tool with it.
+    "is_error": Ignored("the model reads the failure in the result's text", (False,)),
+    "status": Ignored("the model reads the state in the result's text", ("completed",)),
+}
+MESSAGES: Table = {
+    **SAMPLING,
+    "model": None,
+    "stream": None,
+    "messages": [{"role": None, "content": [_BLOCK]}],
+    "system": [_TEXT],
+    "max_tokens": None,
+    "stop_sequences": None,
+    "tools": [_MESSAGES_TOOL],
+    "tool_choice": {
+        "type": None,
+        "name": None,
+        "disable_parallel_tool_use": Ignored(_CALLS, (False,)),
+    },
+    "chat_template_kwargs": None,
+    "metadata": None,
+    "user_profile_id": None,
+    "workspace_id": None,
+    "cache_control": None,
+    "output_format": None,
+    "thinking": {
+        "type": None,
+        "budget_tokens": None,
+        # An SDK sends it to a model it knows by name.
+        "block_binding": Ignored(
+            "no thinking block is checked against the conversation", ({},)
+        ),
+        "display": Refused(_SHOWS_THINKING, ("omitted",), ("summarized",)),
+    },
+    "output_config": {
+        "effort": None,
+        "format": {"type": None, "schema": None},
+        "task_budget": Refused("max_tokens is the limit here"),
+    },
+    "billing_policy": Refused(_NOT_HOSTED),
+    "compaction": Refused("this server never shortens the input"),
+    "container": Refused(_NOT_HOSTED),
+    # The parser refuses an edit that shortens the input.
+    "context_management": Ignored(
+        "nothing is taken out, but the chat template may leave out the reasoning of "
+        "earlier turns",
+        ({}, {"edits": []}),
+    ),
+    "diagnostics": Refused(_NO_STATE),
+    "fallback_credit_token": Refused(_NOT_HOSTED),
+    "fallbacks": Refused("this server serves one model", ([],)),
+    "inference_geo": Refused("the server runs where it was started"),
+    "mcp_servers": Refused(_NOT_HOSTED, ([],)),
+    "resumption": Refused(_NO_STATE, ({"type": "disabled"},)),
+    "server_timeout_minutes": Refused("max_tokens is the limit here"),
+    "service_tier": Refused(_ONE_TIER, ("auto", "standard_only")),
+    "speed": Refused(_ONE_TIER, ("standard",)),
+    "thread": Refused(f"{_NO_STATE}, send all messages"),
+}
+
+
+_LIMIT_NAMES = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_BUDGET_NAMES = ("max_reasoning_tokens", "thinking_token_budget")
+# What an endpoint has in place of a field of another one.
+_CALLED: tuple[tuple[Table, dict[str, str]], ...] = (
+    (
+        CHAT,
+        {
+            **dict.fromkeys(_LIMIT_NAMES, "max_completion_tokens"),
+            "stop_sequences": "stop",
+            "thinking": "enable_thinking",
+            "output_config": "reasoning_effort",
+            "output_format": "response_format",
+        },
+    ),
+    (
+        COMPLETIONS,
+        {**dict.fromkeys(_LIMIT_NAMES, "max_tokens"), "stop_sequences": "stop"},
+    ),
+    (
+        MESSAGES,
+        {
+            **dict.fromkeys(_LIMIT_NAMES, "max_tokens"),
+            **dict.fromkeys(_BUDGET_NAMES, "thinking.budget_tokens"),
+            "stop": "stop_sequences",
+            "instructions": "system",
+            "enable_thinking": "thinking.type",
+            "reasoning_effort": "output_config.effort",
+            "reasoning": "output_config.effort",
+            "response_format": "output_config.format",
+            "parallel_tool_calls": "tool_choice.disable_parallel_tool_use",
+        },
+    ),
+    (
+        RESPONSES,
+        {
+            **dict.fromkeys(_LIMIT_NAMES, "max_output_tokens"),
+            "system": "instructions",
+            "thinking": "reasoning.effort",
+            "output_config": "reasoning.effort",
+            "output_format": "text.format",
+            "response_format": "text.format",
+            "verbosity": "text.verbosity",
+        },
+    ),
+)
+
+
+def _add_the_fields_of_other_endpoints() -> None:
+    """Accepted, since a client may send the fields of several servers, and named
+    in the log with what this endpoint has instead."""
+    rules = {name: rule for table, _ in _CALLED for name, rule in table.items()}
+    for table, called in _CALLED:
+        for name in sorted(rules.keys() - table.keys()):
+            why = "this endpoint does not have it"
+            if name in called:
+                why = f"this endpoint calls it {called[name]}"
+            rule = rules[name]
+            fine = rule.fine if isinstance(rule, _Unserved) else ()
+            table[name] = Ignored(why, fine)
+
+
+_add_the_fields_of_other_endpoints()
+
+
+def refuse_unserved(body: dict, table: Table, prefix: str = "") -> None:
+    """The 400 for the first field of `body` that asks for something the server
+    cannot do; `prefix` is where the object stands in the request."""
+    for name, value in body.items():
+        rule = table.get(name)
+        if rule is None or value is None or isinstance(rule, Ignored):
+            continue
+        path = f"{prefix}{name}"
+        if isinstance(rule, Refused):
+            if not rule.passes(value) and not rule.ignores(value):
+                shown = "" if isinstance(value, (dict, list)) else f": {_shown(value)}"
+                raise ApiError(
+                    f"{path}{shown} is not supported: {rule.why}",
+                    param=field_of(path),
+                    code="unsupported",
+                )
+        elif isinstance(rule, list):
+            # The parser refuses what is no list of objects, in its own words.
+            for i, item in enumerate(value if isinstance(value, list) else ()):
+                if isinstance(item, dict):
+                    refuse_unserved(item, rule[0], f"{path}[{i}].")
+        elif isinstance(value, dict):
+            refuse_unserved(value, rule, f"{path}.")
+        elif "*" not in rule:
+            raise ApiError(f"{path} must be a JSON object", param=field_of(path))
+
+
+def _shown(value: Any) -> str:
+    if isinstance(value, str) and len(value) > MAX_NAME:
+        value = f"{value[:MAX_NAME]}..."
+    # As JSON, a line break stays in the line.
+    return json.dumps(value)
+
+
+def ignored_fields(
+    body: dict, table: Table, prefix: str = ""
+) -> Iterator[tuple[str, str]]:
+    """Each field of a served request that the answer leaves out of account, and
+    why."""
+    for name, value in body.items():
+        path = f"{prefix}{name}"
+        if name not in table:
+            if "*" not in table:
+                yield path, _UNKNOWN
+            continue
+        rule = table[name]
+        if isinstance(rule, _Unserved):
+            if value is not None and rule.ignores(value):
+                yield path, rule.why
+        elif isinstance(rule, list):
+            for item in value if isinstance(value, list) else ():
+                if isinstance(item, dict):
+                    yield from ignored_fields(item, rule[0], f"{path}[].")
+        elif isinstance(rule, dict) and isinstance(value, dict):
+            yield from ignored_fields(value, rule, f"{path}.")
+
+
+class IgnoredFields:
+    """Names each ignored field once per run in the log. A client can make up
+    the unknown ones, so their number and length are bounded."""
+
+    def __init__(self):
+        self._seen: set[tuple[str, str]] = set()
+        self._unknown = 0
+        self._lock = threading.Lock()
+
+    def note(self, endpoint: str, body: dict, table: Table) -> None:
+        for name, why in ignored_fields(body, table):
+            shown = _shown(name)
+            is_unknown = why == _UNKNOWN
+            with self._lock:
+                if (shown, why) in self._seen:
+                    continue
+                if is_unknown and self._unknown >= MAX_UNKNOWN:
+                    continue
+                self._seen.add((shown, why))
+                self._unknown += is_unknown
+                last = is_unknown and self._unknown == MAX_UNKNOWN
+            logger.warning("%s: request field %s is ignored: %s", endpoint, shown, why)
+            if last:
+                logger.warning(
+                    "%d unknown request fields so far: the log names no more of them",
+                    MAX_UNKNOWN,
+                )

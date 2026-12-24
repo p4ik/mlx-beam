@@ -27,7 +27,15 @@ from mlx_beam.api import chat, completions, messages, metrics, repair, responses
 from mlx_beam.api.access import Access, check_allowed_origins
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import MAX_NESTING, ApiError, shortened, unreadable
+from mlx_beam.api.fields import (
+    CHAT,
+    COMPLETIONS,
+    MESSAGES,
+    RESPONSES,
+    IgnoredFields,
+)
 from mlx_beam.api.reasoning import effort_capability, renderer_reasoning_keys
+from mlx_beam.api.tool_support import takes_tools
 from mlx_beam.engine import (
     ContextTooLong,
     Engine,
@@ -99,6 +107,7 @@ class Served:
         # Why a provider that claimed this checkpoint was not taken (its
         # needs the text model does not meet); health carries it.
         self.vision_refused = vision_refused
+        self.ignored_fields = IgnoredFields()
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
@@ -120,7 +129,7 @@ class Served:
         t = self.tokenizer
         return {
             "chat": bool(getattr(t, "has_chat_template", True)),
-            "tools": bool(getattr(t, "has_tool_calling", False)),
+            "tools": takes_tools(t),
             "thinking": bool(getattr(t, "has_thinking", False)),
             # What the template does with reasoning_effort, measured at
             # load: the kwarg it reads, whether it checks the word, the set.
@@ -707,6 +716,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/chat/completions", body, CHAT)
         gen_request = chat.to_generation_request(
             tok,
             req,
@@ -735,6 +745,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ids are checked against, is unknown",
                 param="prompt",
             )
+        self.served.ignored_fields.note("/v1/completions", body, COMPLETIONS)
         gen_request = completions.to_generation_request(tok, req, self.served.defaults)
         responder = completions.CompletionResponder(
             tok, req, gen_request.tokens, fingerprint=self.served.fingerprint
@@ -751,6 +762,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/messages", body, MESSAGES)
         gen_request = messages.to_generation_request(
             tok,
             req,
@@ -775,6 +787,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/messages", body, MESSAGES)
         self._send_json(
             200,
             messages.count_tokens(self.served.tokenizer, req, self.served.frontend),
@@ -790,6 +803,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/responses", body, RESPONSES)
         gen_request = responses.to_generation_request(
             tok,
             req,
