@@ -16,7 +16,7 @@ Flags take mlx-lm's names where mlx-lm has one. `beam serve --help` prints the s
 
 | Flag | Value | Default | What it does |
 |---|---|---|---|
-| `--model` | text | — | local path or Hugging Face repo id |
+| `--model` | text | — | <span class="hint" tabindex="0" data-tip="local path or Hugging Face repo id; from a repo id, an image part in a file of its own is fetched only when an installed package serves it">local path or Hugging Face repo id</span> |
 | `--model-alias` | text | — | <span class="hint" tabindex="0" data-tip="model id shown to clients (default: --model)">model id shown to clients</span> |
 | `--reasoning-field` | `reasoning` / `reasoning_content` / `both` / `none` | `reasoning` | <span class="hint" tabindex="0" data-tip="where a chat completion carries the model&#x27;s thinking: the field name(s), or none to leave the think markers in the content">where a chat completion carries the model's thinking</span> |
 | `--host` | text | `127.0.0.1` | <span class="hint" tabindex="0" data-tip="address to listen on, IPv4 or IPv6; a name with both listens on IPv4">address to listen on, IPv4 or IPv6</span> |

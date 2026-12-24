@@ -408,7 +408,7 @@ def test_null_and_empty_origins_are_refused_at_start(
         loaded.append(1)
         raise RuntimeError("loaded")
 
-    monkeypatch.setattr(utils, "_download", load)
+    monkeypatch.setattr(utils, "snapshot_download", load)
     monkeypatch.setattr(utils, "load_model", load)
     monkeypatch.setattr(cli, "probe_port", lambda host, port: None)
     with caplog.at_level(logging.ERROR, logger="beam"):

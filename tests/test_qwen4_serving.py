@@ -35,6 +35,7 @@ from mlx_beam.server import BeamServer, Served
 from mlx_beam.tokenization import qwen4 as serving
 from mlx_beam.tool_parsers import qwen4 as tool_parser
 from mlx_beam.tool_schema import decode_value, with_resolved_references
+from tests import hub as local
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
@@ -2521,28 +2522,23 @@ def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
 
 
 def test_the_weights_come_from_the_commit_whose_config_was_checked(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     """A branch that moves after the check of config.json cannot give the
     load the weights of another commit."""
-    checked, moved = "1" * 40, "2" * 40
-    calls = []
-
-    def fake(repo, revision=None, allow_patterns=None):
-        calls.append(revision)
-        commit = revision or (checked if len(calls) == 1 else moved)
-        snapshot = tmp_path / "snapshots" / commit
-        snapshot.mkdir(parents=True, exist_ok=True)
-        (snapshot / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
-        return str(snapshot)
+    hub = local.Hub(tmp_path / "hub")
+    for commit in (local.FIRST, local.SECOND):
+        hub.put("config.json", {"model_type": "qwen4_moe"}, commit)
+    hub.moves_to = local.SECOND
 
     def stop(model_path, template):
         raise ValueError(f"the load stops at {model_path.name}")
 
-    monkeypatch.setattr(utils, "snapshot_download", fake)
     monkeypatch.setattr(renderer, "choose", stop)
-    assert cli.main(serve_arguments("org/model")) == 3
-    assert calls == [None, checked]
+    with local.serving(hub, monkeypatch, tmp_path / "cache"):
+        assert cli.main(serve_arguments("org/model")) == 3
+    assert hub.head == local.SECOND
+    assert f"the load stops at {local.FIRST}" in caplog.text
 
 
 @pytest.mark.parametrize(

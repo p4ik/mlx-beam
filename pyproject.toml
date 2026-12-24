@@ -30,7 +30,8 @@ dependencies = [
   "mlx>=0.32.4; sys_platform == 'darwin'",
   # Carried by the vendored mlx-lm (tokenizers, chat templates, tool parsers).
   "transformers>=5.7,<6",
-  "huggingface_hub",
+  # 1.32.0, the oldest looked at: get_cached_repo_tree names missing files offline.
+  "huggingface_hub>=1.32.0",
   # transformers renders chat templates on 3.1; TemplateError is read as a verdict.
   "jinja2>=3.1",
   "numpy",
@@ -141,6 +142,7 @@ layers = [
   "cli",
   "server",
   "api",
+  "download",
   "renderer : modalities : chat_formats : tokenization : tool_parsers",
   "engine",
   "_vendor",

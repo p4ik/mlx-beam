@@ -1,4 +1,5 @@
-"""Loaded before any test imports MLX, which can read the switch only once."""
+"""Loaded before any test imports MLX or huggingface_hub, which read these switches
+only once."""
 
 import os
 
@@ -7,3 +8,8 @@ import os
 # A block then parts from its single steps. Products of bf16 values are the same either
 # way; those of a float32 state are not: tests/test_float32_state.py.
 os.environ.setdefault("MLX_ENABLE_TF32", "0")
+
+# No test asks the Hub on the internet or takes the token of this machine: a test that
+# needs a Hub serves one with `tests.hub`. Port 9 is closed.
+os.environ["HF_ENDPOINT"] = "http://127.0.0.1:9"
+os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
