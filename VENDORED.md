@@ -61,29 +61,13 @@ without the dot would stay too, and
 `test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep`,
 `test_import_is_self_contained`).
 
-`sidecar download` - `utils.py`, `_download` and `package_files`: after the
-default snapshot (`*.json`, `model*.safetensors`, ...) a second
-`snapshot_download` fetches the files the checkpoint itself names beyond
-those patterns - `mtp_file` in config.json, every `parts.<name>.file` of
-a package manifest, and the weight index's shards outside
-`model*.safetensors`. Without it a Hugging Face repo id loads the trunk
-but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
-(`optiq/…`), and `--draft-model bundled` fails on a fresh machine. The
-second pass asks for the commit the first resolved, the name of the Hub
-cache's snapshot folder (`snapshots/<40 hex>`), so a branch that moves
-between the passes cannot put the sidecars in another snapshot than the
-weights. It asks only for the named files that folder does not hold yet,
-so a complete cache makes no second call. A folder not named so keeps the
-revision as given and asks for every named file. Tests:
-`tests/test_cli.py`, `tests/test_qwen4_ngram.py`.
-
 `quantization of another tool` - `utils.py`, `stated_quantization` and
 `quantization_for_mlx`, both taken out of `load_model`, with
 `_transform_awq_weights`: what a checkpoint says about its packing, and the MLX
 settings for it, can be asked without the weights. The start refuses a format
 that is not read before it fetches them. The settings are upstream's; the errors
 are not: AWQ or GPTQ at other than 4 bits is named with its bits, where upstream
-calls them supported; GPTQ with `desc_act` is refused by its config, where
+calls them supported; either with `desc_act` is refused by its config, where
 upstream refuses the tensors; and a config without `quant_method`, or of ModelOpt
 without `quant_algo`, is a `ValueError`, as is a packed tensor without its
 scales. Upstream loads a `quant_method` of `null` unquantized; here it is refused.

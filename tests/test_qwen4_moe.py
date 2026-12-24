@@ -15,6 +15,7 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
 
+from mlx_beam import download
 from mlx_beam._vendor.mlx_lm import utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import CacheList, make_prompt_cache
@@ -542,11 +543,11 @@ def no_download(monkeypatch) -> list:
     """The models the start asked to fetch; each fetch ends the start."""
     fetched = []
 
-    def fetch(model):
+    def fetch(model, *args, **kwargs):
         fetched.append(model)
         raise ValueError("this test fetches nothing")
 
-    monkeypatch.setattr(utils, "_download", fetch)
+    monkeypatch.setattr(download, "fetch_weights", fetch)
     return fetched
 
 

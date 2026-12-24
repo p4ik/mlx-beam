@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import platform
-import re
 import stat
 import sys
 from pathlib import Path
@@ -76,7 +75,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
-        "--model", type=_text, required=True, help="local path or Hugging Face repo id"
+        "--model",
+        type=_text,
+        required=True,
+        help="local path or Hugging Face repo id; from a repo id, an image part in a "
+        "file of its own is fetched only when an installed package serves it",
     )
     p.add_argument(
         "--model-alias",
@@ -1186,40 +1189,6 @@ def default_flags(args) -> dict:
     }
 
 
-def format_file(model: str) -> Path:
-    """Where the model's config.json is: the folder, or for a repo id the
-    snapshot with that one file fetched."""
-    path = Path(model)
-    if path.exists():
-        return path
-    if model.startswith(("/", ".", "~")):
-        raise StartupError(f"--model {model}: no such folder")
-    from mlx_beam._vendor.mlx_lm import utils
-
-    return Path(utils.snapshot_download(model, allow_patterns=["config.json"]))
-
-
-def files_without_weights(model: str, revision: str | None) -> Path:
-    """The folder with everything of the model but its weights: enough for the
-    checks, and fetched in seconds where the weights take minutes."""
-    path = Path(model)
-    if path.exists():
-        return path
-    from mlx_beam._vendor.mlx_lm import utils
-
-    patterns = [p for p in utils.DEFAULT_ALLOW_PATTERNS if "safetensors" not in p]
-    return Path(
-        utils.snapshot_download(model, revision=revision, allow_patterns=patterns)
-    )
-
-
-def snapshot_commit(folder: Path) -> str | None:
-    """The commit a Hub snapshot folder is named after; None for a local folder."""
-    if folder.parent.name == "snapshots" and re.fullmatch(r"[0-9a-f]{40}", folder.name):
-        return folder.name
-    return None
-
-
 def probe_port(host: str, port: int) -> None:
     """Bind and release the listening socket once, before the load: an
     occupied port or a bad host fails in a second, not after the weights."""
@@ -1244,7 +1213,6 @@ def serve(args) -> int:
 
     from mlx_beam import modalities, renderer
     from mlx_beam._vendor.mlx_lm.utils import (
-        _download,
         load_model,
         load_tokenizer,
     )
@@ -1252,6 +1220,12 @@ def serve(args) -> int:
     from mlx_beam.api.chat import utf8_table
     from mlx_beam.api.default_request import check_default_request
     from mlx_beam.api.defaults import RequestDefaults
+    from mlx_beam.download import (
+        fetch_config,
+        fetch_weights,
+        fetch_without_weights,
+        missing_shards,
+    )
     from mlx_beam.engine import Engine, EngineDead, batch_rows
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
     from mlx_beam.package import describe_version, read_manifest
@@ -1308,7 +1282,7 @@ def serve(args) -> int:
     # weights take minutes to fetch and to read.
     try:
         # Only config.json: a refused flag stops the start before the download.
-        config_folder = format_file(args.model)
+        config_folder = fetch_config(args.model)
         renderer.check_flags(config_folder, template)
         check_effort_default(renderer.native_format(config_folder), args)
         check_kernels_coverage(config_folder, args)
@@ -1318,8 +1292,7 @@ def serve(args) -> int:
             ngram_table.check_family(config_folder)
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
-        commit = snapshot_commit(config_folder)
-        folder = files_without_weights(args.model, commit)
+        folder = fetch_without_weights(args.model, config_folder)
         rendering = renderer.choose(folder, template)
         if rendering.format.is_built_in and trust_remote_code:
             # The family's format and model are the engine's own code.
@@ -1419,9 +1392,11 @@ def serve(args) -> int:
         except ValueError as e:
             return _refuse(log, f"reasoning budget: {e}")
     try:
-        model_path = _download(args.model, revision=commit)
-    except OSError as e:
-        return _refuse(log, f"--model {args.model}: {e}")
+        model_path = fetch_weights(
+            args.model, folder, bare_model=bare_model, drafts=bool(args.draft_model)
+        )
+    except (OSError, ValueError) as e:
+        return _refuse(log, e)
     loaded_head = None
     if args.draft_model and bare_model is not None:
         try:
@@ -1437,8 +1412,14 @@ def serve(args) -> int:
             lazy=args.stream_ngram_table,
             trust_remote_code=trust_remote_code,
         )
-    except (OSError, RuntimeError, ValueError) as e:
-        return _refuse(log, f"--model {args.model}: the weights do not load: {e}")
+    except Exception as e:  # noqa: BLE001 - told apart by the files
+        missing = missing_shards(model_path)
+        known = isinstance(e, (OSError, RuntimeError, ValueError))
+        if not missing and not known:
+            raise
+        absent = f"{', '.join(missing)} is not there; " if missing else ""
+        reason = f"{absent}{e if known else repr(e)}"
+        return _refuse(log, f"--model {args.model}: the weights do not load: {reason}")
     streamed = {}
     if args.stream_ngram_table:
         import mlx.core as mx

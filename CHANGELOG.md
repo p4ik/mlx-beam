@@ -50,6 +50,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--allowed-origins`, `--allowed-hosts` and `--api-key` refuse a value that no
   request can match. Write an origin as `https://app.example`, without a slash at
   the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `beam serve` fetches an image part in a file of its own only with a vision package
+  that serves it, also when that is installed later
+  ([#135](https://github.com/p4ik/mlx-beam/pull/135))
+- `huggingface_hub` 1.32.0 or later is required
+  ([#135](https://github.com/p4ik/mlx-beam/pull/135))
 - A checkpoint in the B.E.A.M. package layout loads only in a layout version that
   beam reads; for any other the start stops and names both versions
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
@@ -138,6 +143,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
 - `--host` with an IPv6 address, such as `::1`, failed once the model was loaded
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- Without a network, a start waited 23 s for a missing file and did not name it;
+  it goes on without an image part or an unrequested draft head
+  ([#135](https://github.com/p4ik/mlx-beam/pull/135))
 - A vision package that does not load was reported as one that is not installed;
   `/health.vision` and the error for an image give the reason
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))

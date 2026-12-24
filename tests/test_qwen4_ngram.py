@@ -6,7 +6,6 @@ files."""
 
 import copy
 import errno
-import fnmatch
 import glob
 import json
 import os
@@ -21,7 +20,7 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
 
-from mlx_beam import cli, modalities
+from mlx_beam import cli, download, modalities
 from mlx_beam._vendor.mlx_lm import utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
@@ -30,6 +29,7 @@ from mlx_beam.engine import Engine, EngineDead, GenerationRequest
 from mlx_beam.engine import ngram_table as ngram
 from mlx_beam.engine.arrays import materialize
 from tests import test_model_classes_text as classes
+from tests.hub import FIRST, SECOND, Hub, serving
 from tests.test_model_classes import SYSTEM, A, B, collect
 from tests.test_qwen4_moe import MOE, PROMPT, TABLE, as_checkpoint, packing
 from tests.test_speculative import FixedDraftProposer
@@ -745,33 +745,19 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
 def test_the_format_weights_and_table_come_from_one_download(
     tmp_path, monkeypatch, flags, steps
 ):
-    """A remote that moves gives each resolution of a branch another commit,
-    with the files that call asked for: the renderer, the weights, the
+    """The branch moves once config.json is there: the renderer, the weights, the
     streamed table if asked for and the draft head the checkpoint names come
     from the commit of the `config.json` the start checked."""
     from mlx_beam import renderer
 
-    folder = served_checkpoint(tmp_path / "ck")
+    hub = Hub(tmp_path / "hub")
+    folder = served_checkpoint(hub.root / FIRST)
     config = json.loads((folder / "config.json").read_text())
-    config["mtp_file"] = "mtp/weights.safetensors"
-    (folder / "config.json").write_text(json.dumps(config))
-    (folder / "mtp").mkdir()
-    (folder / "mtp" / "weights.safetensors").write_bytes(b"head")
-    asked, used = {}, []
-
-    def resolve(repo, revision=None, allow_patterns=None, **k):
-        # As the Hub cache: a commit names its snapshot folder.
-        commit = revision if revision in asked else f"{len(asked):040x}"
-        snapshot = tmp_path / "snapshots" / commit
-        snapshot.mkdir(parents=True, exist_ok=True)
-        for f in folder.rglob("*"):
-            name = f.relative_to(folder).as_posix()
-            if f.is_file() and any(fnmatch.fnmatch(name, p) for p in allow_patterns):
-                if not (snapshot / name).exists():
-                    (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
-                    (snapshot / name).symlink_to(f)
-        asked.setdefault(commit, []).append(list(allow_patterns))
-        return str(snapshot)
+    hub.put("config.json", {**config, "mtp_file": "mtp/weights.safetensors"})
+    hub.put("mtp/weights.safetensors", b"head")
+    shutil.copytree(folder, hub.root / SECOND)
+    hub.moves_to = SECOND
+    used = []
 
     def noting(name, real):
         def call(first, *a, **k):
@@ -788,33 +774,24 @@ def test_the_format_weights_and_table_come_from_one_download(
         raise Past
 
     real_stream = ngram.stream_tables
-    monkeypatch.setattr(utils, "snapshot_download", resolve)
     monkeypatch.setattr(utils, "load_model", noting("load", utils.load_model))
     monkeypatch.setattr(renderer, "choose", noting("render", renderer.choose))
     monkeypatch.setattr(ngram, "stream_tables", stream)
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", "tiny-org/qwen4-ngram", "--port", free_port()]
-    # A load from a snapshot without the weights fails; the folders say which.
-    with pytest.raises((Past, FileNotFoundError)) as ended:
-        cli.main([*argv, *flags])
+    with serving(hub, monkeypatch, tmp_path / "cache"):
+        with pytest.raises(Past):
+            cli.main([*argv, *flags])
     assert [name for name, _ in used] == steps
-    loaded = used[1][1]
-    assert {path for _, path in used} == {loaded}, [(n, p.name) for n, p in used]
+    assert {path.name for _, path in used} == {FIRST}
     # `--draft-model bundled` reads the head from the folder of the weights.
-    assert (loaded / "mtp" / "weights.safetensors").is_file(), asked
+    assert (used[1][1] / "mtp" / "weights.safetensors").is_file()
     # The check of the format reads its config alone, the others every file but
-    # the weights; those come once.
-    without_weights = [p for p in utils.DEFAULT_ALLOW_PATTERNS if "model*" not in p]
-    expected = [
-        ["config.json"],
-        without_weights,
-        utils.DEFAULT_ALLOW_PATTERNS,
-        ["mtp/weights.safetensors"],
-    ]
-    assert asked[loaded.name] == expected
-    assert ended.type is Past
-    calls = [patterns for each in asked.values() for patterns in each]
-    assert calls == expected, asked
+    # the weights; those come once, the head with them.
+    weights = [name for name in hub.sent if name.endswith(".safetensors")]
+    others = [name for name in hub.sent if name not in weights]
+    assert hub.sent == [*others, *weights] and others[0] == "config.json"
+    assert sorted(hub.sent) == sorted(hub.files(FIRST))
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
@@ -854,7 +831,7 @@ def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
     )
     fetched, asked = [], []
 
-    def download(model, *a, **k):
+    def fetch(model, *a, **k):
         fetched.append(model)
         return Path(model)
 
@@ -865,7 +842,7 @@ def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
     def past(*a, **k):
         raise Past
 
-    monkeypatch.setattr(utils, "_download", download)
+    monkeypatch.setattr(download, "fetch_weights", fetch)
     monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tokenizer)
     monkeypatch.setattr(utils, "load_model", load)
     monkeypatch.setattr(modalities, "load_frontend", past)

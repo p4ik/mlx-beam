@@ -117,6 +117,22 @@ def unmet_needs(model, needs: Sequence[str]) -> list[str]:
     return [name for name in needs if not can.get(name, False)]
 
 
+def serves_images(model: Any | None, config: dict) -> bool:
+    """Whether `load_frontend` will load a tower for this checkpoint, asked before
+    its files are there. `model` needs no weights; None leaves out what the
+    provider needs of it."""
+    for provider in providers()[0]:
+        try:
+            if not provider.supports(config):
+                continue
+            stated = getattr(provider, "needs", None)
+            if model is None or not (stated and unmet_needs(model, stated(config))):
+                return True
+        except Exception:  # noqa: BLE001 - load_frontend meets it again and reports it
+            continue
+    return False
+
+
 def load_frontend(
     model, model_path, config: dict, tokenizer, *, trust_remote_code: bool = False
 ) -> tuple[Frontend | None, str | None]:
