@@ -11,7 +11,7 @@ from mlx_beam.tool_schema import (
     declared_parameters,
 )
 
-from .gemma4 import call_regex, read_arguments
+from .gemma4 import call_regex, read_arguments, tool_name
 
 _QUOTE = STRING_QUOTES["function_gemma"]
 _argument_regex = re.compile(
@@ -21,7 +21,9 @@ _argument_regex = re.compile(
     re.DOTALL,
 )
 # One call with an open brace in a text without quotes: the last brace ends it.
-_open_call_regex = re.compile(r"\A[^{}]*call:([\w-]+)(\{.*\})\s*\Z", re.DOTALL)
+_open_call_regex = re.compile(
+    r"\A(?:(?!call:)[^{}])*+call:([^{}]++)(\{.*\})\s*\Z", re.DOTALL
+)
 
 
 def _literal(text: str) -> Any:
@@ -42,17 +44,19 @@ def _read_bare_texts(body: str, name: str, tools: Any) -> dict:
 def _parse_open_call(text: str, tools: Any) -> list[dict]:
     if (call := _open_call_regex.match(text)) is None:
         return []
-    arguments = _read_bare_texts(call.group(2), call.group(1), tools)
+    name = tool_name(call.group(1), tools)
+    arguments = _read_bare_texts(call.group(2), name, tools)
     if any(str(value)[:1] in ("{", "[") for value in arguments.values()):
         raise ValueError("An object or a list without its end.")
-    return [dict(name=call.group(1), arguments=arguments)]
+    return [dict(name=name, arguments=arguments)]
 
 
 def parse_tool_call(text: str, tools: Optional[Any] = None):
     calls = []
-    for name, body in call_regex(_QUOTE).findall(text):
+    for written, body in call_regex(_QUOTE).findall(text):
+        name = tool_name(written, tools)
         try:
-            arguments = read_arguments(body, _QUOTE)
+            arguments = read_arguments(body, _QUOTE, declared_parameters(tools, name))
         except ValueError:
             arguments = _read_bare_texts(body, name, tools)
         calls.append(dict(name=name, arguments=arguments))

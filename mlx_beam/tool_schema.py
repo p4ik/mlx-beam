@@ -155,6 +155,17 @@ def schema_for(tools: Any, name: str) -> dict | None:
     return None
 
 
+def declared_names(tools: Any) -> set[str]:
+    """The names the request declared; empty when it named none (then any
+    call the model makes is passed on, there is nothing to hold it to)."""
+    names = set()
+    for tool in tools or ():
+        fn = tool.get("function", tool) if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            names.add(fn["name"])
+    return names
+
+
 def schema_type(schema) -> str | None:
     """The JSON type a parameter's schema names, inferred as Qwen4's
     serving parser infers it; None when it names none."""

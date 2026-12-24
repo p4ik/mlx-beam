@@ -2340,6 +2340,7 @@ def test_health_reports_the_native_renderer(server):
     assert health["reasoning"]["switch"] == "template"
     assert health["reasoning"]["close_tokens"] == [THINK_END]
     assert health["tools"]["parser"] == "qwen4"
+    assert health["tools"]["values_on_lines"] is True
     assert health["kv"]["quantizable_layers"] == 0
 
 

@@ -40,7 +40,6 @@ from mlx_beam.api.reasoning import (
     settle_effort_switch,
     translate_effort,
 )
-from mlx_beam.api.repair import declared_names
 from mlx_beam.api.roles import check_role, for_template
 from mlx_beam.api.text import (
     TextAssembler,
@@ -66,6 +65,7 @@ from mlx_beam.engine.thinking import (
 from mlx_beam.engine.utf8 import UTF8Table
 from mlx_beam.modalities import Image
 from mlx_beam.renderer import prompt_format
+from mlx_beam.tool_schema import declared_names
 
 logger = logging.getLogger(__name__)
 

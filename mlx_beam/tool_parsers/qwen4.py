@@ -15,6 +15,7 @@ def parse_tool_call(text: str, tools=None):
     found = parser._function_regex.findall(text)
     if not found:
         raise ValueError("No function provided.")
-    name, values = parser.parameters_of(found[0])
+    # Its reference takes any name in front of a line break.
+    name, values = parser.parameters_of(found[0], tools, keeps_any_name=True)
     arguments = typed_arguments(name, values, tools, decode_value)
     return {"name": name, "arguments": arguments}

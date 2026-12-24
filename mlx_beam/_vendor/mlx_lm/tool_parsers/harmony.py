@@ -10,19 +10,32 @@ arguments are the JSON body.
 
 import json
 import re
+from collections.abc import Iterable
 from typing import Any, Optional
 
-# The name is whole: `get_weather!` does not call `get_weather`.
-_RECIPIENT = re.compile(r"\s*functions\.([\w.\-]+)(?=\s|<\||$)")
+from mlx_beam.tool_schema import declared_names
+
+# A name the request does not declare, in the characters a name mostly has.
+_ANY_NAME = r"[\w.\-]+"
+# The format of the body, at the end of the header.
+_FORMAT = re.compile(r"(?:<\|constrain\|>|\s)json\s*$")
 
 
-def parse_tool_call(text: str, _: Optional[Any] = None):
+def _recipient(names: Iterable[str]) -> re.Pattern:
+    """The recipient of a call. The name is whole: `get_weather!` does not call
+    `get_weather`. Of two that fit, as `read` and `read file`, the longer counts."""
+    longest_first = sorted(names, key=len, reverse=True)
+    name = "|".join([*map(re.escape, longest_first), _ANY_NAME])
+    return re.compile(rf"\s*functions\.({name})(?=\s|<\||$)")
+
+
+def parse_tool_call(text: str, tools: Optional[Any] = None):
     header, sep, body = text.partition("<|message|>")
     if not sep:
         raise ValueError("no <|message|> after the tool call's header")
     # The first recipient counts; a tool named in another place is not called.
-    _, _, recipient = header.partition("to=")
-    m = _RECIPIENT.match(recipient)
+    _, _, recipient = _FORMAT.sub("", header).partition("to=")
+    m = _recipient(declared_names(tools)).match(recipient)
     if m is None:
         raise ValueError("the header names no functions.* recipient")
     body = body.strip()

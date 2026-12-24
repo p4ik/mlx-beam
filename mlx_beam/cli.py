@@ -1375,6 +1375,13 @@ def serve(args) -> int:
             "template: mistral-common renders the prompt; tool calls %s",
             f"parsed by {parser}" if parser else "not in the vocabulary",
         )
+    on_lines = getattr(tokenizer, "tool_values_on_lines", None)
+    if on_lines is not None:
+        log.info(
+            "tool calls: parsed by %s, values %s",
+            tokenizer.tool_parser_type,
+            "on lines of their own" if on_lines else "right between the tags",
+        )
     if args.use_default_chat_template and tokenizer.has_chat_template:
         log.info("no effect here: --use-default-chat-template: this model has one")
     elif args.use_default_chat_template:

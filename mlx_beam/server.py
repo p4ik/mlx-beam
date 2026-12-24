@@ -156,6 +156,9 @@ class Served:
             "start": getattr(t, "tool_call_start", None),
             "end": getattr(t, "tool_call_end", None),
             "via_label": t.think_markers.calls_via_label,
+            # As the template's own call showed it at the load, or as a built-in
+            # format has it; None: the format marks the ends of a value otherwise.
+            "values_on_lines": getattr(t, "tool_values_on_lines", None),
             # The repair ladder's counters since start: calls read as they
             # were, after the JSON was mended, after values were coerced,
             # and calls no rung made valid (returned as text).

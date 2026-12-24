@@ -765,6 +765,41 @@ Python, so their parsers take `None` too. Tests:
 `test_all_of_names_the_type_its_branches_name`,
 `test_a_schema_that_says_nothing_about_a_parameter_is_no_error`.
 
+`names as written` - the parsers of `tool_parsers/`: upstream takes the
+letters, digits and a few marks for the name of a tool or a parameter, so a
+call with `-n`, a dot or a blank in a name is text, or reaches the client under
+a part of the name. A name now ends where the format ends it: at its marker
+(`gemma4.py`, `function_gemma.py`, `mistral.py`, `pythonic.py`,
+`qwen3_coder.py`), or behind the longest name the request declares where a
+blank can follow it (`harmony.py`, `glm47.py` for a call without arguments).
+The name of a parameter with a blank counts only where the tool declares it,
+for Gemma, pythonic calls and Qwen3-Coder: it can be a part of a text without
+quotes, or the start of a value behind a tag whose bracket the model dropped.
+Qwen4's reference takes any name in front of a line break. In the bare keys of
+Gemma 4 a character of the syntax counts likewise; a nested key can have a
+blank. `atem.py` undoes what the template escapes in an attribute. Tests:
+`test_a_parameter_has_the_name_the_model_wrote`,
+`test_a_tool_has_the_name_the_model_wrote`,
+`test_gemma_does_not_take_a_part_of_a_text_for_a_name`,
+`test_gemma_calls_no_tool_by_a_part_of_its_name`,
+`test_pythonic_does_not_take_a_part_of_a_text_for_a_name`,
+`test_qwen_a_value_behind_a_dropped_bracket_is_no_part_of_the_name`,
+`test_harmony_calls_the_longest_name_the_request_declares`,
+`test_muse_reads_a_name_out_of_its_attribute`.
+
+`calls by their tags` - `tokenizer_utils.py`, `_infer_tool_parser` and `load`;
+`tool_parsers/qwen3_coder.py`, `parser_for`: upstream knows the format of
+Qwen3-Coder by `<tool_call>` and `<function=` with a line break between them. A
+template without one (MiMo V2.6) got the parser of JSON calls, which reads none
+of its calls. The three tags of the format decide now; of several named
+templates, those in the one that renders a request with tools. Such a template
+also writes a value right between its tags, so a line break there is the
+value's: `parser_for` renders a past call once at the load to see which of the
+two it is; the start log and `/health.tools` say which. Tests:
+`test_the_tags_choose_the_parser_and_the_template_says_what_is_the_value_s`,
+`test_a_named_template_chooses_the_parser_of_a_request_with_tools`,
+`test_a_start_says_how_the_template_writes_the_values_of_a_tool_call`.
+
 `calls outside the format` - `tool_parsers/glm47.py`, `tool_parsers/longcat.py`:
 a JSON list in a GLM call gives every call of it, where upstream takes the
 first. Text that is no call is an error; upstream makes an argument `raw` of
