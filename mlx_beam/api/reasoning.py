@@ -9,12 +9,18 @@ into a key the client left empty.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import re
 from dataclasses import dataclass
 from functools import lru_cache
 
+from jinja2 import Environment, TemplateSyntaxError, meta, nodes
+from jinja2.ext import Extension
+from jinja2.parser import Parser
+
 from mlx_beam.api.errors import ApiError
+from mlx_beam.renderer import prompt_format
 
 # The effort words a request may send, in order of strength; `ultra` sits
 # with `max`. What a template makes of them is measured at load, not
@@ -241,6 +247,55 @@ def server_effort_problem(args: dict) -> str | None:
         return effort_contradiction(switch, word)
     except ApiError as e:
         return e.message
+
+
+class _Generation(Extension):
+    """The tag transformers adds for training, `{% generation %}`: its body is
+    rendered as if it stood without."""
+
+    tags = {"generation"}
+
+    def parse(self, parser: Parser) -> list[nodes.Node]:
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
+# The tags a template may use under transformers.
+_JINJA = Environment(extensions=["jinja2.ext.loopcontrols", _Generation])
+# The arguments beam reads itself, whatever the template does with them.
+THINKING_ARGS = ("enable_thinking", "thinking", *EFFORT_KWARGS)
+
+
+def _names_read(template: str) -> set[str]:
+    return meta.find_undeclared_variables(_JINJA.parse(template))
+
+
+def unread_template_args(
+    tokenizer, args: dict, image_template: str | None = None
+) -> list[str]:
+    """The entries of `--chat-template-args` that neither this tokenizer's template
+    nor the one for requests with images reads. None of them where nothing tells
+    what it reads."""
+    render = getattr(
+        getattr(tokenizer, "_tokenizer", None), "apply_chat_template", None
+    )
+    template = getattr(tokenizer, "chat_template", None)
+    if render is None or callable(getattr(tokenizer, "_chat_template", None)):
+        return []
+    if isinstance(template, str):
+        try:
+            read = _names_read(template)
+        except TemplateSyntaxError:  # It renders nothing, whatever the names.
+            return []
+        if image_template is not None:
+            with contextlib.suppress(TemplateSyntaxError):
+                read |= _names_read(image_template)
+    elif prompt_format(tokenizer).is_built_in:
+        read = set()  # Its signature names all it reads.
+    else:
+        return []
+    known = {*read, *THINKING_ARGS, *inspect.signature(render).parameters}
+    return [name for name in args if name not in known]
 
 
 def _server_error(problem: str) -> ApiError:

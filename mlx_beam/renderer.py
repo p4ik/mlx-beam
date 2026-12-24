@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mlx_beam import chat_formats, families
 from mlx_beam.chat_formats import PromptFormat
+from mlx_beam.package import read_object
 from mlx_beam.tokenization.qwen4 import LOADER_KEY, Qwen4Tokenizer, load_wrapper
 
 JINJA = "jinja"
@@ -49,9 +50,28 @@ def ships_template(model_path: Path) -> bool:
         try:
             if json.loads(file.read_text()).get("chat_template"):
                 return True
-        except (OSError, ValueError):
+        except (OSError, RecursionError, ValueError):
             continue
     return False
+
+
+def image_template(model_path: Path) -> str | None:
+    """The template by which the checkpoint's processor renders a request with
+    images, where a file gives it one that the tokenizer does not read; in the
+    order of transformers. None without one."""
+    for name in ("processor_config.json", "chat_template.json"):
+        file = model_path / name
+        try:
+            template = (
+                read_object(file).get("chat_template") if file.is_file() else None
+            )
+        except (OSError, ValueError):
+            continue  # The image package says what is wrong with it.
+        if isinstance(template, dict):
+            template = template.get("default")
+        if isinstance(template, str):
+            return template
+    return None
 
 
 def native_format(model_path: Path) -> str | None:
@@ -60,11 +80,12 @@ def native_format(model_path: Path) -> str | None:
     checkpoint has the format as Python, which never runs."""
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
-    except (OSError, ValueError):
+    except (OSError, RecursionError, ValueError):
+        return None  # The loader reads it next, and names it.
+    model_type = config.get("model_type") if isinstance(config, dict) else None
+    if not isinstance(model_type, str):
         return None
-    if not isinstance(config, dict):
-        return None
-    family = families.by_model_type(config.get("model_type"))
+    family = families.by_model_type(model_type)
     return family.prompt_format if family else None
 
 

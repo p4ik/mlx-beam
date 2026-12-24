@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import json
 import logging
 import re
 from collections.abc import Callable
@@ -35,7 +34,12 @@ from mlx_beam._vendor.mlx_lm.layers.rope import (
 )
 from mlx_beam._vendor.mlx_lm.models.cache import CacheList, KVCache
 from mlx_beam.engine.layout import text_model
-from mlx_beam.package import part, read_manifest, verify_part_file
+from mlx_beam.package import (
+    part,
+    read_manifest,
+    read_object,
+    verify_part_file,
+)
 
 logger = logging.getLogger("beam.proposer")
 
@@ -430,39 +434,48 @@ def head_form(weights: dict) -> str:
 def bundled_head_files(
     model_path: Path, verify: bool = True
 ) -> tuple[list[Path], dict]:
-    """Where a checkpoint keeps its MTP head: the package manifest's
-    `parts.mtp.file` (checked against its SHA-256), else the file `mtp_file`
-    names in config.json (`mtp/weights.safetensors`, optiq's
-    `optiq/mtp.safetensors`), else the shards that hold `mtp.*` tensors
-    (a base checkpoint). Returns (files, config)."""
-    config = json.loads((model_path / "config.json").read_text())
+    """The files that hold a checkpoint's MTP head (`bundled_head_names`), each
+    of them there, and config.json. `verify`: one that a package manifest
+    names is checked against its SHA-256."""
+    names, config = bundled_head_names(model_path)
+    missing = [name for name in names if not (model_path / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"{model_path} names {missing[0]!r} for its draft head and does not have it"
+        )
+    mtp = part(read_manifest(model_path), "mtp")
+    if verify and mtp:
+        verify_part_file(model_path, "mtp", mtp)
+    return [model_path / name for name in names], config
+
+
+def bundled_head_names(model_path: Path) -> tuple[list[str], dict]:
+    """Where a checkpoint keeps its MTP head, from its JSON files alone, before
+    its weights are there: the package manifest's `parts.mtp.file`, else the
+    file `mtp_file` names in config.json (`mtp/weights.safetensors`, optiq's
+    `optiq/mtp.safetensors`), else the shards that hold `mtp.*` tensors (a
+    base checkpoint). Returns (names, config)."""
+    config = read_object(model_path / "config.json")
     mtp = part(read_manifest(model_path), "mtp")
     if mtp:
         # A part that names no file cannot be checked; falling back to
         # mtp_file here would load bytes the manifest never vouched for.
-        if not mtp.get("file"):
+        if not mtp.get("file") or not isinstance(mtp["file"], str):
             raise ValueError("manifest parts.mtp names no file")
-        if not verify:
-            # The start-up hint only names the file; loading hashes it.
-            file = model_path / mtp["file"]
-            if not file.is_file():
-                raise FileNotFoundError(
-                    f"manifest names parts.mtp.file {mtp['file']}, not found"
-                )
-            return [file], config
-        return [verify_part_file(model_path, "mtp", mtp)], config
+        return [mtp["file"]], config
     named = config.get("mtp_file")
+    if named and not isinstance(named, str):
+        raise ValueError(f"config.json: mtp_file is {named!r}, not a file name")
     if named:
-        file = model_path / named
-        if not file.is_file():
-            raise FileNotFoundError(f"config.json names mtp_file {named}, not found")
-        return [file], config
+        return [named], config
     index = model_path / "model.safetensors.index.json"
     if index.is_file():
-        weight_map = json.loads(index.read_text()).get("weight_map", {})
+        weight_map = read_object(index).get("weight_map", {})
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"{index}: weight_map is no object")
         shards = sorted({v for k, v in weight_map.items() if k.startswith("mtp.")})
         if shards:
-            return [model_path / s for s in shards], config
+            return shards, config
         # A NextN head is the layer past the trunk's last (GLM-4.7,
         # DeepSeek-V3: `num_nextn_predict_layers` of them).
         n = config.get("num_hidden_layers")
@@ -470,7 +483,7 @@ def bundled_head_files(
             prefix = f"model.layers.{n}."
             shards = sorted({v for k, v in weight_map.items() if k.startswith(prefix)})
             if shards:
-                return [model_path / s for s in shards], config
+                return shards, config
     raise FileNotFoundError(
         f"{model_path} bundles no draft head: config.json names no mtp_file and "
         "no shard holds mtp.* tensors or a NextN layer"

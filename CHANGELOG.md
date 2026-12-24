@@ -15,6 +15,24 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- `beam serve` stops before it fetches or reads the weights when the model cannot
+  carry a flag, such as `--kv-bits`, `--lookup` or `--draft-model bundled`, and
+  gives the reason
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `beam serve` stops before it fetches the weights when it cannot read their
+  quantization format, such as FP8, or AWQ with 8 bits
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- The server does not start when its own limits refuse every chat request that names
+  none, such as `--min-response-tokens 512` on gpt-oss without
+  `--max-completion-tokens` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `beam serve` refuses an empty value, a flag without the one it belongs to, such
+  as `--kv-group-size` without `--kv-bits`, and an unknown name in `--kv-config` or
+  `--chat-template-args` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `--chat-template` refuses a text or a file that is no Jinja template
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `--allowed-origins`, `--allowed-hosts` and `--api-key` refuse a value that no
+  request can match. Write an origin as `https://app.example`, without a slash at
+  the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 
 ### Fixed
 - With a stop string or a refused tool call, the log probabilities could miss
@@ -82,6 +100,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Speculative decoding went on where plain decoding was faster, and a short run
   of refused drafts could pause it for long
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- `--host` with an IPv6 address, such as `::1`, failed once the model was loaded
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- A vision package that does not load was reported as one that is not installed;
+  `/health.vision` and the error for an image give the reason
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 
 ## [0.1.0a13] - 2026-12-19
 

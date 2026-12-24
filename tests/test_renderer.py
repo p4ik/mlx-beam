@@ -35,7 +35,7 @@ from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
 from tests.test_families import FakeHF
-from tests.test_quantized_kv import tiny_llama
+from tests.test_quantized_kv import TINY_LLAMA, tiny_llama
 
 TOOLS = [
     {
@@ -239,7 +239,7 @@ def tekken_folder(tmp_path_factory):
     with importlib.resources.as_file(data) as src:
         shutil.copy(src, root / "tekken.json")
     (root / "tokenizer.json").write_text(json.dumps({"decoder": {"type": "ByteLevel"}}))
-    (root / "config.json").write_text(json.dumps({"model_type": "mistral"}))
+    (root / "config.json").write_text(json.dumps(TINY_LLAMA))
     return root
 
 
@@ -257,11 +257,11 @@ def _started(folder, monkeypatch, *flags, tokenizer=None):
     with a tiny model in place of its own and `tokenizer`, when given."""
     served = []
 
-    def load(path, tokenizer_config, **kwargs):
-        loaded = tokenizer or tokenizer_utils.load(Path(path), tokenizer_config)
-        return tiny_llama(), loaded
+    def load_tokenizer(path, tokenizer_config, **kwargs):
+        return tokenizer or tokenizer_utils.load(Path(path), tokenizer_config)
 
-    monkeypatch.setattr(utils, "load", load)
+    monkeypatch.setattr(utils, "load_tokenizer", load_tokenizer)
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: (tiny_llama(), {}))
     monkeypatch.setattr(server, "serve", lambda s, host, port: served.append(s))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -306,7 +306,7 @@ def test_a_frontend_s_renderer_names_the_image_settings():
 def test_a_start_with_a_template_names_no_other_renderer(
     flags, tmp_path, monkeypatch, caplog
 ):
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
     tok = TokenizerWrapper(FakeHF((), "{{ messages }}"))
     with caplog.at_level("INFO"):
         started = _started(tmp_path, monkeypatch, *flags, tokenizer=tok)

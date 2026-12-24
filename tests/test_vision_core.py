@@ -466,6 +466,59 @@ def test_a_frontend_the_text_model_cannot_serve_is_refused_at_load():
             httpd.shutdown()
 
 
+def test_a_broken_provider_is_not_told_as_a_missing_one(monkeypatch):
+    """The package is installed and does not import: health and the 400 of an
+    image say that, and not that the extra is missing. Text goes on."""
+
+    class Broken:
+        name = "vision"
+
+        @staticmethod
+        def load():
+            raise ImportError("no module named torchvision")
+
+    monkeypatch.setattr(modalities, "entry_points", lambda group: [Broken])
+    tok, model = StubTokenizer(), tiny_qwen35()
+    found, why = modalities.load_frontend(model, None, {"model_type": "qwen3_5"}, tok)
+    assert found is None
+    assert "vision failed to load" in why and "no module named torchvision" in why
+    with Engine(model) as engine:
+        served = Served(engine, tok, "tiny", vision_refused=why)
+        assert served.health()["vision"] == {"refused": why}
+        path, body, _ = next(iter(refused_image_posts()))
+        httpd = BeamServer(served, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            status, _, raw = call(httpd, "POST", path, body)
+        finally:
+            httpd.shutdown()
+    assert status == 400 and why in json.loads(raw)["error"]["message"]
+
+
+def test_a_provider_that_serves_the_checkpoint_beats_a_broken_one(monkeypatch):
+    class Broken:
+        name = "other"
+
+        @staticmethod
+        def load():
+            raise ImportError("broken")
+
+    class Provider:
+        @staticmethod
+        def supports(config):
+            return True
+
+        @staticmethod
+        def load(model, model_path, config, tokenizer, *, trust_remote_code=False):
+            return FakeFrontend(tokenizer)
+
+    monkeypatch.setattr(modalities, "entry_points", lambda group: [Broken])
+    monkeypatch.setattr(modalities, "_registered", [Provider])
+    model = tiny_qwen35()
+    found, why = modalities.load_frontend(model, None, {}, StubTokenizer())
+    assert found.name == "fake" and why is None
+
+
 def refused_image_posts():
     """An image on each API surface, with the code its error envelope carries
     (Anthropic's envelope has none)."""
