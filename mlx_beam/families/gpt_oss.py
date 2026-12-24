@@ -7,7 +7,6 @@ from mlx_beam.families.recipe import Family, Markers
 # recipient. The recipient may also come before the channel
 # (` to=functions.x`), so both open a label.
 GPT_OSS = Family(
-    name="gpt_oss",
     markers=Markers(
         name="harmony",
         start="<|channel|>",

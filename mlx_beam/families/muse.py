@@ -6,7 +6,6 @@ from mlx_beam.families.recipe import Family, Markers
 # `<|start|>assistant` says what follows: `self` is the reasoning, a tool's
 # name a call, none or `user` the answer.
 MUSE = Family(
-    name="muse",
     markers=Markers(
         name="muse",
         start=" to=",

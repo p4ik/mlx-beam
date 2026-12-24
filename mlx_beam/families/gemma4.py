@@ -7,7 +7,6 @@ from mlx_beam.families.recipe import Family, Markers
 # model writes the label as more than one token (`thought` after the template,
 # ` thought` when it opens the channel itself after a tool response).
 GEMMA4 = Family(
-    name="gemma4",
     markers=Markers(
         name="channel",
         start="<|channel>",
