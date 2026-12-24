@@ -222,7 +222,12 @@ class Rwkv7TimeMixing(nn.Module):
                 (B, self.num_heads, self.head_dim, self.head_dim), dtype=r.dtype
             )
 
-        if mx.default_device() == mx.gpu and mx.metal.is_available():
+        if (
+            mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            # The kernel leaves what 32 lanes cannot share evenly unwritten.
+            and self.head_dim % 32 == 0
+        ):
             return wkv7_kernel(r, w, k, v, a, b, state)
         else:
             ys = []

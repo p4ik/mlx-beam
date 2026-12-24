@@ -30,6 +30,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Gemma 4 26B-A4B and 31B read images with a wrong attention mask, and the
   answers about them could be wrong
   ([#111](https://github.com/p4ik/mlx-beam/pull/111))
+- Falcon-H1, Granite 4, Mamba-2, Nemotron-H, PLaMo-2 and RWKV-7 checkpoints with
+  a state size that 32 does not divide, such as tiny test models, gave wrong
+  answers ([#124](https://github.com/p4ik/mlx-beam/pull/124))
 - Muse went on with its reasoning in the answer, or wrote a tool call there as
   text, once the reasoning budget was spent. Give requests with tools a larger
   budget.
