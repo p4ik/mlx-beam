@@ -22,6 +22,7 @@ from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.tool_schema import (
     STRING_QUOTES,
+    declared_names,
     schema_for,
     with_resolved_references,
 )
@@ -444,7 +445,7 @@ class ToolCallParser:
                     args = decoded
                     own.append("arguments decoded")
             schema = schema_for(self._tools, tc["name"])
-            if schema is None and repair.declared_names(self._tools):
+            if schema is None and declared_names(self._tools):
                 # A tool the request never declared: the model's text, not a
                 # call the client could run.
                 logger.warning("tool call to an undeclared tool %r", tc["name"])
@@ -606,7 +607,7 @@ class TextAssembler:
         self._label_out = ""
         # The names of the tools where the label is a name, read as it is.
         by_name = tools_enabled and markers.label_names == "recipient"
-        names = repair.declared_names(tools) if by_name else ()
+        names = declared_names(tools) if by_name else ()
         self._tool_names = {name.strip() for name in names}
         # The label's opener as the model wrote it (Harmony's channel or
         # recipient), or the prompt, when the client gets the prompt's part:

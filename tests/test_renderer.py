@@ -36,6 +36,7 @@ from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
 from tests.test_families import FakeHF
 from tests.test_quantized_kv import TINY_LLAMA, tiny_llama
+from tests.test_tool_parsers import BETWEEN_THE_TAGS, ON_LINES, checkpoint
 
 TOOLS = [
     {
@@ -279,6 +280,26 @@ def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
     assert started.chat_template_source == "mistral-common"
     said = "mistral-common renders the prompt; tool calls parsed by mistral"
     assert said in caplog.text
+
+
+@pytest.mark.parametrize(
+    "template, is_on_lines, said",
+    [
+        (ON_LINES, True, "parsed by qwen3_coder, values on lines of their own"),
+        (BETWEEN_THE_TAGS, False, "parsed by qwen3_coder, values right between"),
+        ("{{ messages }}", None, None),
+    ],
+)
+def test_a_start_says_how_the_template_writes_the_values_of_a_tool_call(
+    tmp_path, monkeypatch, caplog, template, is_on_lines, said
+):
+    tokenizer = checkpoint(tmp_path, template)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
+    with caplog.at_level("INFO"):
+        started = _started(tmp_path, monkeypatch, tokenizer=tokenizer)
+    assert started.health()["tools"].get("values_on_lines") is is_on_lines
+    lines = [r.message for r in caplog.records if r.message.startswith("tool calls: ")]
+    assert [said in line for line in lines] == ([True] if said else [])
 
 
 def test_a_frontend_s_renderer_names_the_image_settings():

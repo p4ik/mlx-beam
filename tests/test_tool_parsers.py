@@ -4,10 +4,12 @@ import copy
 import json
 import sys
 import time
+from types import SimpleNamespace
 from urllib.parse import quote as percent_encoded
 
 import pytest
 
+from mlx_beam._vendor.mlx_lm import tokenizer_utils
 from mlx_beam._vendor.mlx_lm.tool_parsers import (
     atem,
     function_gemma,
@@ -27,6 +29,7 @@ from mlx_beam._vendor.mlx_lm.tool_parsers import (
     qwen3_coder,
 )
 from mlx_beam.api.text import ToolCallParser
+from mlx_beam.tool_parsers import qwen4
 
 WRITE = [
     {
@@ -73,6 +76,13 @@ def test_mistral_json_list_and_cut_call():
     # A call cut short is an error now, not a silently shorter list.
     with pytest.raises(ValueError):
         mistral.parse_tool_call('write[ARGS]{"path": "a"}[TOOL_CALLS]read[ARGS]{"pa')
+
+
+def test_qwen_a_value_behind_a_dropped_bracket_can_begin_with_one():
+    text = "<function=write><parameter=content\n> quoted</parameter></function>"
+    assert qwen3_coder.parse_tool_call(text, WRITE)["arguments"] == {
+        "content": "> quoted"
+    }
 
 
 def test_qwen_literal_end_tag_in_a_value():
@@ -610,13 +620,19 @@ MAY_BE_A_STRING = {
 
 def ladder_of(module, tools):
     return ToolCallParser(
-        module.parse_tool_call,
+        getattr(module, "tool_parser", None) or module.parse_tool_call,
         tools,
         streaming=False,
         start=module.tool_call_start,
         end=module.tool_call_end,
-        dialect=module.__name__.rsplit(".", 1)[-1],
+        dialect=dialect_of(module),
     )
+
+
+def dialect_of(module):
+    """The name of a parser module, or of the parser a tokenizer has."""
+    named = getattr(module, "tool_parser_type", None)
+    return named or module.__name__.rsplit(".", 1)[-1]
 
 
 def arguments_read(module, tools, text):
@@ -1242,8 +1258,7 @@ def test_function_gemma_takes_no_argument_for_a_part_of_a_string():
     """The comma between the two is missing."""
     tools = [function("f", x={"type": "string"}, y={"type": "string"})]
     text = "call:f{x:<escape>a<escape> y:<escape>b<escape>}"
-    want = {"x": "a", "y": "b"}
-    assert arguments_read(function_gemma, tools, text) == want
+    assert arguments_read(function_gemma, tools, text) == {"x": "a", "y": "b"}
 
 
 def test_function_gemma_mends_a_value_in_an_object():
@@ -1541,6 +1556,12 @@ def test_references_through_a_long_list_are_followed_in_no_time():
         (function_gemma, "call:f{" * 4000),
         # A string of blanks in a call to mend.
         (json_tools, '{"name": "f", "arguments": {"x": "' + " " * 150_000 + '"}'),
+        (gemma4, "call:" * 16000),
+        (function_gemma, "call:f{x:1," + " " * 2000 + ",y:2}"),
+        (gemma4, "call:f{x:1," + " " * 2000 + ",y:2}"),
+        (pythonic, "[f(x=1," + "\n" * 2000),
+        (qwen3_coder, "<function=" + " " * 2000 + "</function>"),
+        (qwen3_coder, f"<function=f><parameter={' ' * 2000}</parameter></function>"),
     ],
     ids=[
         "atem",
@@ -1551,6 +1572,12 @@ def test_references_through_a_long_list_are_followed_in_no_time():
         "gemma4",
         "function_gemma",
         "json_tools",
+        "gemma4 names",
+        "function_gemma blanks",
+        "gemma4 blanks",
+        "pythonic line breaks",
+        "qwen3_coder tool",
+        "qwen3_coder parameter",
     ],
 )
 def test_a_text_that_is_no_call_is_read_in_no_time(module, text):
@@ -1558,3 +1585,308 @@ def test_a_text_that_is_no_call_is_read_in_no_time(module, text):
     start = time.perf_counter()
     ladder_of(module, tools)([(text, True)])
     assert time.perf_counter() - start < SLOW_LIMIT_S
+
+
+# A call of `name` with the text "v w" for `key`, as each format's template writes it.
+NAMED = {
+    "atem": (
+        atem,
+        '<atem:invoke name="{name}">\n<atem:parameter name="{key}">v w'
+        "</atem:parameter>\n</atem:invoke>",
+    ),
+    "function_gemma": (function_gemma, "call:{name}{{{key}:<escape>v w<escape>}}"),
+    "gemma4": (gemma4, 'call:{name}{{{key}:<|"|>v w<|"|>}}'),
+    "glm47": (glm47, "{name}<arg_key>{key}</arg_key><arg_value>v w</arg_value>"),
+    "harmony": (
+        harmony,
+        'commentary to=functions.{name} <|constrain|>json<|message|>{{"{key}": "v w"}}',
+    ),
+    "harmony-recipient-first": (
+        harmony,
+        ' to=functions.{name}<|channel|>commentary json<|message|>{{"{key}": "v w"}}',
+    ),
+    "json_tools": (
+        json_tools,
+        '{{"name": "{name}", "arguments": {{"{key}": "v w"}}}}',
+    ),
+    "kimi_k2": (
+        kimi_k2,
+        'functions.{name}:0<|tool_call_argument_begin|>{{"{key}": "v w"}}',
+    ),
+    "kimi_k3": (
+        kimi_k3,
+        '<|open|>call tool="{name}" index="1"<|sep|><|open|>argument key="{key}" '
+        'type="string"<|sep|>v w<|close|>argument<|sep|><|close|>call<|sep|>',
+    ),
+    "longcat": (
+        longcat,
+        "{name}\n<longcat_arg_key>{key}</longcat_arg_key>\n"
+        "<longcat_arg_value>v w</longcat_arg_value>\n",
+    ),
+    "minicpm5": (minicpm5, '"{name}"><param name="{key}">v w</param>'),
+    "minimax_m2": (
+        minimax_m2,
+        '<invoke name="{name}">\n<parameter name="{key}">v w</parameter>\n</invoke>',
+    ),
+    "mistral": (mistral, '{name}[ARGS]{{"{key}": "v w"}}'),
+    "mistral-id": (mistral, '{name}[CALL_ID]abcdefghi[ARGS]{{"{key}": "v w"}}'),
+    "pythonic": (pythonic, '[{name}({key}="v w")]'),
+    "qwen3_coder": (
+        qwen3_coder,
+        "\n<function={name}>\n<parameter={key}>\nv w\n</parameter>\n</function>",
+    ),
+    "qwen4": (
+        qwen4,
+        "\n<function={name}>\n<parameter={key}>\nv w\n</parameter>\n</function>\n",
+    ),
+}
+named = pytest.mark.parametrize("written", NAMED)
+
+
+def named_call(written, tools, name, key):
+    module, form = NAMED[written]
+    module = SimpleNamespace(
+        parse_tool_call=module.parse_tool_call,
+        tool_call_start=getattr(module, "tool_call_start", "<tool_call>"),
+        tool_call_end=getattr(module, "tool_call_end", "</tool_call>"),
+        __name__=module.__name__,
+    )
+    text = form.format(name=name, key=key)
+    calls, rest = ladder_of(module, tools)([(text, True)])
+    return [
+        (c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls
+    ] or rest
+
+
+@named
+@pytest.mark.parametrize(
+    "key", ["-n", "my param", "x.y", "a:b", "größe", "$id", "@t/u", "ids[]", "class"]
+)
+def test_a_parameter_has_the_name_the_model_wrote(written, key):
+    tools = [function("f", **{key: {"type": "string"}, "other": {"type": "string"}})]
+    assert named_call(written, tools, "f", key) == [("f", {key: "v w"})]
+
+
+@named
+@pytest.mark.parametrize(
+    "name", ["read-file", "srv.read", "mcp:fs/read", "read file", "größe"]
+)
+def test_a_tool_has_the_name_the_model_wrote(written, name):
+    tools = [function(name, x={"type": "string"}), function("read")]
+    assert named_call(written, tools, name, "x") == [(name, {"x": "v w"})]
+
+
+@pytest.mark.parametrize("module", [gemma4, function_gemma])
+def test_gemma_calls_no_tool_by_a_part_of_its_name(module):
+    for name in ("recall:g", "my-call:g"):
+        text = f"call:{name}{{}}"
+        back = module.tool_call_start + text + module.tool_call_end
+        assert arguments_read(module, [function("g")], text) == back
+        assert arguments_read(module, [function("g"), function(name)], text) == {}
+    # The mark of a call with a blank before it is part of a name the tool has.
+    tools = [function("do call:g")]
+    assert arguments_read(module, tools, "call:do call:g{}") == {}
+
+
+@pytest.mark.parametrize("module", [qwen3_coder, qwen4], ids=["qwen3_coder", "qwen4"])
+def test_qwen_a_value_behind_a_dropped_bracket_is_no_part_of_the_name(module):
+    module = SimpleNamespace(
+        parse_tool_call=module.parse_tool_call,
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        __name__=module.__name__,
+    )
+    text = "\n<function=run>\n<parameter={}\n</parameter>\n</function>"
+    string = {"type": "string"}
+    tools = [function("run", command=string)]
+    dropped = text.format("command ls -l > out.txt")
+    want = {"command": " ls -l > out.txt"}
+    assert arguments_read(module, tools, dropped) == want
+    # The tool declares the whole name.
+    tools = [function("run", command=string, **{"command ls": string})]
+    whole = text.format("command ls>\nv")
+    assert arguments_read(module, tools, whole) == {"command ls": "v"}
+    # It declares no such name: Qwen4's reference takes it in front of a line break.
+    other = text.format("my param>\nv")
+    got = arguments_read(module, [function("run", command=string)], other)
+    back = "<tool_call>" + other + "</tool_call>"
+    assert got == ({"my param": "v"} if module.__name__.endswith("qwen4") else back)
+    other = text.format("my param>v")
+    back = "<tool_call>" + other + "</tool_call>"
+    assert arguments_read(module, [function("run", command=string)], other) == back
+
+
+@pytest.mark.parametrize("module", [glm47, longcat], ids=["glm47", "longcat"])
+def test_a_tool_with_a_blank_in_its_name_is_called_without_arguments(module):
+    tools = [function("list files"), function("list")]
+    assert through_the_ladder(module, tools, "list files", "") == [("list files", {})]
+
+
+@pytest.mark.parametrize(
+    "module, quote", [(gemma4, '<|"|>'), (function_gemma, "<escape>")]
+)
+def test_gemma_reads_names_beside_white_space_and_in_nested_values(module, quote):
+    tools = [function("f", **{"-n": {"type": "integer"}, "x": {}})]
+    text = f"call:f{{ -n: 3,\n x: {{k y:[1, {quote}a, b:c{quote}], b-c:{{d:null}}}}}}"
+    assert arguments_read(module, tools, text) == {
+        "-n": 3,
+        "x": {"k y": [1, "a, b:c"], "b-c": {"d": None}},
+    }
+
+
+@pytest.mark.parametrize("module", [gemma4, function_gemma])
+def test_gemma_does_not_take_a_part_of_a_text_for_a_name(module):
+    """Of a text without quotes only the names the tool declares tell the end."""
+    tools = [function("f", x={"type": "string"}, n={"type": "integer"})]
+    if module is function_gemma:
+        want = {"x": "Meet at 10", "n": 3}
+        assert arguments_read(module, tools, "call:f{x:Meet at 10, n: 3}") == want
+    for text in (
+        "call:f{x:Meet at 10, bring: pens}",
+        "call:f{x:10, bring: pens}",
+        "call:f{x:10,bring all:3}",
+        "call:f{x:{note:Meet at 10, bring: pens}}",
+        "call:f{y z:5}",
+    ):
+        back = module.tool_call_start + text + module.tool_call_end
+        assert arguments_read(module, tools, text) == back
+    tools = [function("f", **{"time:12": {"type": "integer"}})]
+    assert arguments_read(module, tools, "call:f{time:12:30}") == {"time:12": 30}
+
+
+def test_pythonic_reads_names_beside_lists_and_other_calls():
+    tools = [
+        function("read-file", **{"-n": {"type": "boolean"}, "tags": {"type": "array"}}),
+        function("list files"),
+    ]
+    text = '[read-file(-n=true, tags=["a=b", {"c, d": 1}]), list files()]'
+    assert through_the_ladder(pythonic, tools, text, "pythonic") == [
+        ("read-file", {"-n": True, "tags": ["a=b", {"c, d": 1}]}),
+        ("list files", {}),
+    ]
+
+
+def test_pythonic_does_not_take_a_part_of_a_text_for_a_name():
+    string = {"type": "string"}
+    text = "[f(x=Dear Bob, we all=3)]"
+    back = pythonic.tool_call_start + text + pythonic.tool_call_end
+    assert arguments_read(pythonic, [function("f", x=string)], text) == back
+    tools = [function("f", **{"x": string, "we all": {"type": "integer"}})]
+    assert arguments_read(pythonic, tools, text) == {"x": "Dear Bob", "we all": 3}
+    text = '[f(we all="a")]'
+    back = pythonic.tool_call_start + text + pythonic.tool_call_end
+    assert arguments_read(pythonic, [function("f", x=string)], text) == back
+
+
+def test_muse_reads_a_name_out_of_its_attribute():
+    """The template escapes the characters of markup in a name."""
+    text = (
+        '<atem:invoke name="a &amp;amp; b"><atem:parameter name="&lt;it&#39;s&gt;">1'
+        '</atem:parameter><atem:parameter name="&quot;q&quot;">2</atem:parameter>'
+        "</atem:invoke>"
+    )
+    assert atem.parse_tool_call(text) == {
+        "name": "a &amp; b",
+        "arguments": {"<it's>": 1, '"q"': 2},
+    }
+
+
+def test_harmony_calls_the_longest_name_the_request_declares():
+    tools = [function("read"), function("read file")]
+    forms = (
+        "commentary to=functions.{} json<|message|>{{}}",
+        " to=functions.{}<|channel|>commentary json<|message|>{{}}",
+    )
+    for form in forms:
+        for name in ("read", "read file"):
+            got = ladder_of(harmony, tools)([(form.format(name), True)])[0]
+            assert [call["function"]["name"] for call in got] == [name]
+        # The name is whole.
+        assert ladder_of(harmony, tools)([(form.format("read!"), True)])[0] == []
+        # The format behind it is no part of it.
+        alike = [function("read"), function("read json")]
+        for name in ("read", "read json"):
+            got = ladder_of(harmony, alike)([(form.format(name), True)])[0]
+            assert [call["function"]["name"] for call in got] == [name]
+
+
+# How a template writes a past call: with a value on lines of its own as the
+# Qwen models do it, the same out of more pieces, and right between the tags.
+CALLS = """{%- for message in messages %}{{- message.role + message.content }}
+{%- for call in message.tool_calls %}{%- set call = call.function -%}CALL
+{%- endfor %}{%- endfor %}"""
+ON_LINES = CALLS.replace(
+    "CALL",
+    """{{- '<tool_call>\\n<function=' + call.name + '>\\n' }}
+{%- for k, v in call.arguments|items %}
+{{- '<parameter=' + k + '>\\n' }}{{- v }}{{- '\\n</parameter>\\n' }}
+{%- endfor %}{{- '</function>\\n</tool_call>' }}""",
+)
+IN_PIECES = ON_LINES.replace("<tool_call>\\n<", "<tool_call>' + '\\n' + '<").replace(
+    "'>\\n' }}{{- v }}", "'>' }}{{- '\\n' + v }}"
+)
+BETWEEN_THE_TAGS = CALLS.replace(
+    "CALL",
+    """{{- '<tool_call><function=' ~ call.name ~ '>' -}}
+{%- for k, v in call.arguments | items -%}
+{{- '<parameter=' ~ k ~ '>' ~ v ~ '</parameter>' -}}
+{%- endfor -%}{{- '</function></tool_call>' -}}""",
+)
+ONLY_WITH_TOOLS = "{%- if tools %}" + BETWEEN_THE_TAGS + "{%- endif %}"
+NO_PAST_CALL = ON_LINES.replace("{%- for k", "{{- raise_exception('') }}{%- for k")
+
+
+def checkpoint(root, template, **config):
+    """A tokenizer directory with a chat template."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(WordLevel({"<unk>": 0, "</s>": 1}, "<unk>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    hf = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="<unk>", eos_token="</s>"
+    )
+    hf.chat_template = template
+    hf.save_pretrained(root)
+    path = root / "tokenizer_config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **config}))
+    return tokenizer_utils.load(root)
+
+
+@pytest.mark.parametrize(
+    "template, line",
+    [
+        (ON_LINES, "\n"),
+        (IN_PIECES, "\n"),
+        (NO_PAST_CALL, "\n"),
+        (BETWEEN_THE_TAGS, ""),
+        (ONLY_WITH_TOOLS, ""),
+    ],
+    ids=["on lines", "in pieces", "no past call", "between the tags", "with tools"],
+)
+@pytest.mark.parametrize("config", [{}, {"tool_parser_type": "qwen3_coder"}])
+def test_the_tags_choose_the_parser_and_the_template_says_what_is_the_value_s(
+    tmp_path, template, line, config
+):
+    """A line break beside a value is the format's where the template writes one
+    there, and else a part of the text."""
+    tok = checkpoint(tmp_path, template, **config)
+    assert tok.tool_parser_type == "qwen3_coder"
+    assert getattr(tok, "tool_values_on_lines", None) is bool(line)
+    tools = [function("f", x={"type": "string"}, n=INTEGER_OR_NULL)]
+    for text in ("a.txt", "x = 1\n", "\n    b()\n\n", "\n", ""):
+        block = (
+            f"{line}<function=f>{line}<parameter=x>{line}{text}{line}</parameter>{line}"
+            f"<parameter=n>{line}3{line}</parameter>{line}</function>"
+        )
+        assert arguments_read(tok, tools, block) == {"x": text, "n": 3}
+
+
+@pytest.mark.parametrize("name", ["default", "tool_use"])
+def test_a_named_template_chooses_the_parser_of_a_request_with_tools(tmp_path, name):
+    plain = "{% for message in messages %}{{ message.content }}{% endfor %}"
+    tok = checkpoint(tmp_path, {"default": plain, name: BETWEEN_THE_TAGS})
+    assert tok.tool_parser_type == "qwen3_coder"
+    assert tok.tool_values_on_lines is False

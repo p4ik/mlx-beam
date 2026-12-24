@@ -598,6 +598,7 @@ class TokenizerWrapper:
             else ()
         )
         self._tool_parser_type = None
+        self._tool_values_on_lines = None
 
         self._chat_template = chat_template
         self._thinking_kwarg, has_custom_renderer = _infer_thinking_kwarg(tokenizer)
@@ -740,6 +741,12 @@ class TokenizerWrapper:
     @property
     def tool_parser_type(self):
         return self._tool_parser_type
+
+    @property
+    def tool_values_on_lines(self):
+        """Whether each value of a call is on lines of its own; None for a format
+        that marks the ends of a value otherwise."""
+        return self._tool_values_on_lines
 
     @property
     def think_end(self):
@@ -904,6 +911,9 @@ def _is_bpe_decoder(decoder):
 def _infer_tool_parser(tokenizer):
     """Attempt to auto-infer a tool parser from the chat template or vocab."""
     chat_template = tokenizer.chat_template
+    if isinstance(chat_template, dict):
+        # The one that renders a request with tools.
+        chat_template = chat_template.get("tool_use", chat_template.get("default"))
     if isinstance(chat_template, str):
         if "<minimax:tool_call>" in chat_template:
             return "minimax_m2"
@@ -929,9 +939,9 @@ def _infer_tool_parser(tokenizer):
             or "<|tool_call_start|>" in chat_template
         ):
             return "pythonic"
-        elif (
-            "<tool_call>\\n<function=" in chat_template
-            or "<tool_call>\n<function=" in chat_template
+        elif all(
+            tag in chat_template
+            for tag in ("<tool_call>", "<function=", "<parameter=")
         ):
             return "qwen3_coder"
         elif "<|tool_calls_section_begin|>" in chat_template:
@@ -1054,9 +1064,12 @@ def load(
         if tool_parser_type == named:
             tool_parser_type = own
 
+    values_on_lines = None
     if tool_parser_type is not None:
         tool_module = importlib.import_module(f"mlx_beam._vendor.mlx_lm.tool_parsers.{tool_parser_type}")
         tool_parser = tool_module.parse_tool_call
+        if hasattr(tool_module, "parser_for"):
+            tool_parser, values_on_lines = tool_module.parser_for(tokenizer)
         tool_call_start = tool_module.tool_call_start
         tool_call_end = tool_module.tool_call_end
         tokenizer_config["tool_parser_type"] = tool_parser_type
@@ -1076,6 +1089,7 @@ def load(
         response_format=response_format,
     )
     wrapper._tool_parser_type = tool_parser_type
+    wrapper._tool_values_on_lines = values_on_lines
     return wrapper
 
 

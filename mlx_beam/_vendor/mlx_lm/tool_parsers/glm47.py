@@ -12,6 +12,7 @@ from typing import Any
 import regex as re
 
 from mlx_beam.tool_schema import (
+    declared_names,
     declared_parameters,
     read_json_first,
     tagged_values,
@@ -102,6 +103,10 @@ def _parse_key_value_pairs(text: str) -> list[tuple[str, str]] | None:
 # Parse plain text tool calls like "name a=1 b=2" or "name {json}".
 def _parse_plain_text_tool_call(text: str, tools: list[Any] | None):
     stripped = text.strip()
+
+    # A call without arguments, whose name can have a blank.
+    if stripped in declared_names(tools):
+        return dict(name=stripped, arguments={})
 
     # Handle "name\\n{...}" style payloads.
     first_line, _, rest = stripped.partition("\n")

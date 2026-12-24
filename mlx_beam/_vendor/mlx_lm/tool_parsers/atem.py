@@ -14,6 +14,7 @@ string one.
 """
 
 from typing import Any, Optional
+from xml.sax.saxutils import unescape
 
 import regex as re
 
@@ -32,17 +33,24 @@ _INVOKE_START = re.compile(rf"<atem:invoke\b{_NAME}\s*>")
 _INVOKE_END = "</atem:invoke>"
 _PARAMETER_START = re.compile(rf"<atem:parameter\b{_NAME}[^<>]*+>")
 _PARAMETER_END = "</atem:parameter>"
+# Beside &, < and >, what a template escapes in the name of an attribute.
+_QUOTES = {"&quot;": '"', "&#39;": "'"}
+
+
+def _unescaped(attribute: str) -> str:
+    return unescape(attribute, _QUOTES)
 
 
 def parse_tool_call(text: str, tools: Optional[Any] = None):
     calls = []
     for start, block in closed_blocks(text, _INVOKE_START, _INVOKE_END):
-        name = start.group(1)
+        name = _unescaped(start.group(1))
         values = tagged_values(
             block,
             _PARAMETER_START,
             _PARAMETER_END,
             declared_parameters(tools, name),
+            _unescaped,
         )
         arguments = typed_arguments(name, values, tools, read_json_first)
         calls.append(dict(name=name, arguments=arguments))

@@ -7,6 +7,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ## [Unreleased]
 
 ### Changed
+- `/health.tools` says in `values_on_lines`, and the start log too, whether the
+  template puts each value of a tool call on lines of its own
+  ([#134](https://github.com/p4ik/mlx-beam/pull/134))
+- Qwen3-Coder: a call comes back as text when a parameter has a blank in its name
+  and the tool does not declare it
+  ([#134](https://github.com/p4ik/mlx-beam/pull/134))
 - `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
   gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
 - A tool call comes back as text when a value fits no type of its parameter or,
@@ -105,6 +111,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss: a tool call with a small JSON error came back as text, where other
   models' calls are mended ([#114](https://github.com/p4ik/mlx-beam/pull/114))
+- Gemma 4, gpt-oss and Mistral: a tool call came back as text when a tool or a
+  parameter had a name such as `-n`, `fs:read` or `my file`
+  ([#134](https://github.com/p4ik/mlx-beam/pull/134))
 - gpt-oss: a tool call cut off before its arguments went out as a call without
   arguments ([#114](https://github.com/p4ik/mlx-beam/pull/114))
 - Phi-3-small with a smaller vocabulary than the released checkpoints have could
@@ -118,6 +127,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
   was written without speculative decoding
   ([#116](https://github.com/p4ik/mlx-beam/pull/116))
+- Qwen: a tool parameter with a blank in its name reached the client under the
+  first word of it ([#134](https://github.com/p4ik/mlx-beam/pull/134))
 - A conversation too large for `--prompt-cache-bytes` pushed every other one out
   of the prompt cache and was not stored itself
   ([#117](https://github.com/p4ik/mlx-beam/pull/117))
@@ -126,6 +137,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#126](https://github.com/p4ik/mlx-beam/pull/126))
 - `--prompt-cache-size 1` kept the system prompt and never a conversation
   ([#126](https://github.com/p4ik/mlx-beam/pull/126))
+- MiMo-V2.6-Distill-Qwen-9B: tool calls came back as text
+  ([#134](https://github.com/p4ik/mlx-beam/pull/134))
 - `--decode-concurrency` below `--prompt-concurrency` was raised without a word,
   and more rows than set could decode. Set `--prompt-concurrency` no higher than
   `--decode-concurrency`, or the server does not start.
