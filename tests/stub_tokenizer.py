@@ -23,6 +23,10 @@ class StubDetokenizer:
         pass
 
     @property
+    def held(self) -> tuple[str, bool]:
+        return "", False
+
+    @property
     def last_segment(self) -> str:
         segment = self.text[self._offset :]
         self._offset = len(self.text)

@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import uuid
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -325,7 +326,8 @@ class ToolCallParser:
                     head = self._parse(text[:pos], closed)
                     if head is not None:
                         calls.extend(head)
-                        unparsed.append(self._raw(text[pos:], closed, opener))
+                        # From the marker of the next call on, which it holds.
+                        unparsed.append(text[pos:] + (self._end if closed else ""))
                         break
                 else:
                     unparsed.append(self._raw(text, closed, opener))
@@ -352,8 +354,6 @@ class ToolCallParser:
         # family hands back the opener the model used (`<|channel|>` or the
         # recipient's ` to=`), not the parser's default.
         start = opener if opener is not None else self._start
-        if text.startswith(start):
-            return text + (self._end if closed else "")
         return start + text + (self._end if closed else "")
 
     def _read(self, text: str) -> list[dict]:
@@ -459,25 +459,31 @@ class ToolCallParser:
 @dataclass
 class _Part:
     """Text a stop string may begin: a token's, or a marker's (`stand_in`).
-    `owners` are booked once all of it is out, `out` counts what is, `shown`
-    whether it went to the content."""
+    `out` counts what of it is released."""
 
     text: str
     stand_in: str | None
-    owners: list[TokenEvent] = field(default_factory=list)
     out: int = 0
-    shown: bool = False
 
 
 @dataclass
 class _Unit:
-    """One automaton step: text, then one marker or stop match at most. `parts`
-    it releases (None: no stop match runs), `dropped` and `cut` what a match cut."""
+    """One automaton step: text, then one marker or stop match at most;
+    `cut` is the marker a stop match left a part of."""
 
     segment: str
-    parts: list[_Part] | None = None
-    dropped: list[_Part] = field(default_factory=list)
     cut: _Part | None = None
+
+
+# Fates of text that is in the content or not once the label ends or the call
+# is parsed; decided text has a bool.
+_LABEL, _CALL = "label", "call"
+
+
+def _dropped(fate: bool | str) -> bool | str:
+    """The fate of text a step keeps out of the content: not in it, unless a
+    call still holds it."""
+    return False if fate is True else fate
 
 
 class TextAssembler:
@@ -512,9 +518,8 @@ class TextAssembler:
         if stand_in and stop_words:
             stops = TextStateMachine({"text": [(w, None) for w in stop_words]})
             self._stops = stops.make_state("text")
-        # What the stop match holds, and tokens whose bytes are not text yet.
+        # What the stop match holds.
         self._unreleased: list[_Part] = []
-        self._waiting: list[TokenEvent] = []
         start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._prev = self._state[0]
@@ -544,29 +549,34 @@ class TextAssembler:
             getattr(tokenizer, "structural_markers", None) or ()
         )
         self._tool_text = ""
-        # (text, closed): a block still open when the stream ended was cut.
-        self._pending_tools: list[tuple[str, bool, str | None]] = []
-        # Routing off, a family that calls through the label: an unended label
-        # is held with its tokens' verdicts until its end names the target.
-        self._hold_label = (
-            not route_thinking
-            and tools_enabled
-            and bool(getattr(tokenizer, "tool_call_via_label", False))
+        # A family that calls through the label: what an unended label is
+        # shows at its end; with routing off its text is held until then.
+        self._label_may_call = tools_enabled and bool(
+            getattr(tokenizer, "tool_call_via_label", False)
         )
+        self._hold_label = self._label_may_call and not route_thinking
         self._label_out = ""
-        self._label_events: list[tuple[TokenEvent, bool]] = []
-        self._label_parts: list[tuple[_Part, bool]] = []
         # The opener of a label that turned out a tool call (Harmony's
         # channel or recipient): what an unparsable call is handed back with.
-        self._label_opener: str | None = None
+        # The label's opener, or the prompt's where the client gets the prompt's
+        # part: a refused call is handed back behind it.
+        self._label_opener = (
+            self._think_start if self._lead and start == "label" else ""
+        )
         self._tool_opener: str | None = None
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
         # alike; only an eos token is dropped unseen (feed).
         self._eos = set(getattr(tokenizer, "eos_token_ids", None) or ())
-        # Byte tokens of a character still forming: content or not is
-        # decided by the token that completes it (logprobs).
-        self._held: list[TokenEvent] = []
+        # Tokens not booked yet, each with where its text lies in the stream,
+        # and the fates of the stream's text from `_fates_from` on, each up to
+        # its end; `_read` is the detokenizer's text so far, `_ahead` what it
+        # holds back.
+        self._spans: deque[tuple[TokenEvent, int, int]] = deque()
+        self._fates: deque[list] = deque()
+        self._fates_from = 0
+        self._read = 0
+        self._ahead = self._detok.held
         self._parse_tools = ToolCallParser(
             getattr(tokenizer, "tool_parser", None),
             tools,
@@ -577,8 +587,8 @@ class TextAssembler:
             mistral_common=renderer.is_mistral_common(tokenizer),
         )
         self.tokens = 0
-        # Events since the last chunk went out, each with whether its text
-        # went to the content; the responder drains them for logprobs.
+        # Events since the last chunk went out, each with whether text of its
+        # own went to the content; the responder drains them for logprobs.
         self.pending_events: list[tuple[TokenEvent, bool]] = []
         # True once a text-level stop word ended the stream early, and
         # which word it was (the longest that fits the text's tail).
@@ -602,7 +612,6 @@ class TextAssembler:
         self.thinking_truncated |= event.thinking_truncated
         self.response_truncated |= event.response_truncated
         delta = TextDelta()
-        booked = len(self.pending_events)
 
         # An eos is no text or marker. A stop word's last token is read, else its held
         # start comes out as text; what stays held at the end is what the model said.
@@ -613,199 +622,78 @@ class TextAssembler:
         if stop or event.finish_reason == "length":
             self._detok.finalize()
         written = self._detok.last_segment
+        self._locate(event, written)
         self._tail = self._tail[-self._tail_len() :] + written
         end = event.finish_reason is not None
-        kept = ""
         units = self._units(event, written, end, unread)
         ordered = len(units) > 1
         for i, unit in enumerate(units):
-            part, unit_kept = self._assemble(event, unit, i == len(units) - 1)
-            delta.add(part, ordered)
-            kept += unit_kept
-            if self.stopped:
-                delta.finish_reason = part.finish_reason
-                return self._hide(event, delta, booked)
+            delta.add(self._assemble(event, unit, i == len(units) - 1), ordered)
 
-        if event.finish_reason is not None:
+        if self.stopped or end:
             # A label the stream ended in is the model's text, as written.
             delta.add(TextDelta(content=self._flush_label()), ordered)
             if self._prev == "tool" and self._tool_text:
-                self._pending_tools.append((self._tool_text, False, self._tool_opener))
-                self._tool_text = ""
-            delta.finish_reason = event.finish_reason
-            if self._pending_tools:
-                flushed = TextDelta()
-                self._flush_tools(flushed)
-                delta.add(flushed, ordered)
-        if stop and self._made_tool_call:
-            # Only calls that really parsed make this a tool-call turn; a
-            # cut-off one keeps the engine's reason and its text.
-            delta.finish_reason = "tool_calls"
-        return self._hide(event, delta, booked, kept)
+                # A call still open when the stream ended was cut.
+                part = TextDelta()
+                self._end_call(part, closed=False)
+                delta.add(part, ordered)
+            delta.finish_reason = "stop" if self.stopped else event.finish_reason
+            if delta.finish_reason == "stop" and self._made_tool_call:
+                # Only calls that really parsed make this a tool-call turn; a
+                # cut-off one keeps the engine's reason and its text.
+                delta.finish_reason = "tool_calls"
+        self._book(last=self.stopped or end)
+        self._suppressed = event.suppressed
+        return delta
 
-    def _assemble(
-        self, event: TokenEvent, unit: _Unit, last: bool
-    ) -> tuple[TextDelta, str]:
+    def _assemble(self, event: TokenEvent, unit: _Unit, last: bool) -> TextDelta:
         """One step of the automaton over `unit`: its text routed by the
-        state it was written in, the events it releases booked. The delta
-        of the step and the text kept before a block's opener (`_hide`)."""
+        state it was written in."""
         delta = TextDelta()
         segment = unit.segment
-        cut = unit.cut
-        if cut is not None and self._shows(cut.stand_in):
+        if unit.cut is not None and self._shows(unit.cut.stand_in):
             # The client sees this marker as text: what the stop string
             # left of it is text too.
-            segment = segment[:-1] + cut.text[: cut.out] + STOPPED
-            unit.parts.append(cut)
-        # Text the automaton held from earlier tokens: what a stop match
-        # releases past it is this token's own.
-        held_text = len(self._state[3]) if self._state is not None else 0
-        clean, before, after, markers, current = self._step(segment)
-        if event.finish_reason == "stop":
-            if last and current is not None:
-                clean, before, after = self._flush(clean, before, after, markers)
-        else:
-            if last and event.finish_reason == "length" and current is not None:
-                # A stop word already matched leaves its tail in the buffer;
-                # that tail is not output.
-                clean, before, after = self._flush(clean, before, after, markers)
-
-        # What the automaton said, and the parts of this event's text with
-        # the state each was written in - for the logprobs' verdict; the
-        # label branch splits its text by hand (the label's end is no
-        # marker of the automaton's, it is read from the text).
-        automaton = current
-        parts: list[tuple[str | None, str]] | None = None
-        # A marker this branch put back into the content by its own rule,
-        # and the text released before a block's opener (the answer's).
-        put_back = False
-        kept = ""
-        # A held label: "defer" its tokens' verdicts, or decide them (bool).
-        hold: str | bool | None = None
+            segment = segment[:-1] + unit.cut.text[: unit.cut.out] + STOPPED
+        current = self._step(segment)
         if current is None:
-            # A stop word matched in the text: what came before it is the
-            # last of the output, whatever state we were in - except a
-            # label, which is the opener's and never text.
-            # The match ended inside the last segment; the tail keeps the
-            # longest stop word's worth of text before it, so the word that
-            # matched is in there whole (the longest that is, when nested).
-            self.stopped_word = next(
-                (w for w in self._stop_words if w in self._tail), None
-            )
-            # A transition before the stop word in the same segment: the
-            # text before it is the previous state's, the rest the state
-            # the stop word was matched in (a block that closed, then text).
-            head, tail = (before, after) if markers[:-1] else (clean, "")
-            # A block that ended before the stop word shows its end marker,
-            # as when the stream ends there.
-            led_to = None
-            first = None
-            cut = None
-            if markers[:-1]:
-                kinds = [kind for _, kind, _ in self._pieces]
-                at = kinds.index("marker")
-                first, led_to = self._pieces[at][0], self._pieces[at + 1][2]
-                rest = "".join(text for text, _, _ in self._pieces[at + 1 :])
-                written = before + first + rest
-                marker_end = len(before) + len(first)
-                # The automaton starts over behind the marker: of the stop
-                # words that end at its end or behind it, the first to end
-                # (the longest there) ends the text, where it begins.
-                hits = [
-                    (found + len(w), -len(w), found, w)
-                    for w in self._stop_words
-                    if w
-                    and (found := written.find(w, max(0, marker_end - len(w)))) >= 0
-                ]
-                if hits and min(hits)[2] < marker_end:
-                    _, _, cut, self.stopped_word = min(hits)
-            # An end marker after a call closes the opener the content shows,
-            # as on the path without a stop.
-            stray_end = (
-                first == self._think_end
-                and self._prev == "normal"
-                and self._opener_shown
-                and self._stray_end
-            )
-            ends_block = (
-                led_to in ("normal", "frame")
-                and self._prev in ("reasoning", "label")
-                and not self._route
-            ) or stray_end
-            # A call whose end marker came before the stop word ended.
-            call_ended = self._prev == "tool" and led_to is not None
-            # A stop word that begins in the marker cuts it: what of it comes
-            # before the word is text where the marker would be, as for a
-            # marker with a stand-in. One that begins before it cuts the text.
-            if cut is not None:
-                if cut < len(before):
-                    head = before[:cut]
-                elif ends_block:
-                    head += first[: cut - len(before)]
-                tail = ""
-                stray_end = ends_block = call_ended = False
-            # The tokens' own text in the content: not the prompt's opener
-            # or a held label that goes out with it.
-            spoken = ""
-            if self._prev == "reasoning" and self._route:
-                delta.reasoning = head
-            elif self._prev == "label" and self._route:
-                # The segment may hold the label's end and reasoning text
-                # before the stop word; only the label is dropped.
-                delta.reasoning = self._after_label(head) or ""
-            elif self._prev != "tool":
-                # The prompt's opener goes out with text of the block or
-                # its end, not with a stop word alone.
-                lead = self._take_lead() if head else ""
-                delta.content = self._flush_label() + lead + head
-                spoken = head
-            else:
-                # The call's last text before the stop word: it goes back
-                # with the call, closed or cut off.
-                self._tool_text += head
-            released = len(head) + len(tail)
-            if tail or ends_block or call_ended:
-                if self._prev == "tool":
-                    self._pending_tools.append(
-                        (self._tool_text, True, self._tool_opener)
-                    )
-                    self._tool_text = ""
-                elif stray_end:
-                    tail = self._think_end + tail
-                elif (
-                    self._prev in ("reasoning", "label")
-                    and not self._route
-                    and led_to != "tool"
-                ):
-                    # A call ends the block as without a stop: no end marker.
-                    tail = self._take_lead() + self._think_end + tail
-                delta.content += tail
-                spoken += tail
+            # The output ends where the stop string begins, as a stream that
+            # ends there.
+            current = self._cut_at_stop()
             self.stopped = True
-            if unit.parts is None:
-                # The tokens held for the stop word are booked with it; this
-                # one is shown if its own text came out before the word.
-                own = bool(spoken) and released > held_text
-                # A block end it completed went to the content.
-                own = (own or ends_block) and event.finish_reason != "stop"
-                self._book(event, segment, bool(spoken), own=own)
-            else:
-                self._settle(unit, bool(delta.content), bool(delta.content))
-            self._prev = "normal"
-            delta.finish_reason = "stop"
-            if self._tool_text:
-                self._pending_tools.append((self._tool_text, False, self._tool_opener))
-                self._tool_text = ""
-            self._flush_tools(delta)
-            if self._made_tool_call:
-                delta.finish_reason = "tool_calls"
-            return delta, ""
+        elif last and event.finish_reason in ("stop", "length"):
+            # Text held as a marker's start is text the model wrote.
+            current = self._flush()
+        before, markers, after = self._split()
+        clean = before + after
+
+        # The fates of the step's text: before its first marker, of the
+        # markers, and behind them (all of it without one) by length.
+        # A stop string that ends the output at the opener leaves no block to hide.
+        hidden = (
+            event.suppressed and self._route and (self._suppressed or not self.stopped)
+        )
+        returned = ""
+        opens_label = bool(markers) and current == "label" and self._prev != "label"
+        # What comes before a block's opener is the answer's, hidden or not.
+        opens_block = current == "reasoning" and self._prev not in (
+            "reasoning",
+            "label",
+        )
+        answer_before = opens_label or (bool(markers) and opens_block)
+        if markers:
+            fate = answer_before or self._fate(self._prev)
+            self._decide(
+                len(before), _dropped(fate) if hidden and not answer_before else fate
+            )
+        marker_fate = self._markers_shown(markers, current)
+        rest_fates = [(len(after if markers else clean), self._fate(current))]
         if current == "label":
             # The label is the opener's, not text (routing off shows it);
             # text held back before the opener is the old state's.
-            entered = self._prev != "label" and bool(markers)
-            held = before if entered else ""
-            text = after if entered else clean
+            held = before if opens_label else ""
+            text = after if opens_label else clean
             if held and self._prev == "frame" and self._frame_window:
                 # Text stood between the frame and the opener: there the
                 # opener is none, it and the recipient are the answer's.
@@ -813,10 +701,9 @@ class TextAssembler:
                 current = "normal"
                 self._label = ""
                 delta.content = held + markers[-1] + text
-                parts = [("normal", text)]
-                put_back = True
+                marker_fate = True
+                rest_fates = [(len(text), True)]
             else:
-                kept = held
                 shown = ""
                 if not self._route:
                     # With routing off the block goes out as the model wrote
@@ -830,15 +717,17 @@ class TextAssembler:
                 delta.content = held + shown
                 if self._prev != "label":
                     self._label = ""
-                    # Which opener it was (the segment carried it): a call
-                    # that does not parse is handed back behind the same one.
+                    # Which opener it was: a call that does not parse is handed
+                    # back behind the same one. The detokenizer drops the space
+                    # a stream starts with.
                     openers = getattr(self._tokenizer, "think_openers", None) or ()
                     self._label_opener = next(
-                        (o for o in openers if o in segment), None
+                        (o for o in openers if o.strip() == markers[-1].strip()), ""
                     )
+                if opens_label:
+                    marker_fate = self._fate("label")
                 label = self._label
                 rest = self._after_label(text)
-                parts = [("label", text)]
                 if rest is not None:
                     # The label's end may arrive in one segment with the
                     # label, or with the first text behind it: that text
@@ -851,7 +740,14 @@ class TextAssembler:
                         target = "normal"  # tools off: the model's text as is
                     self._state = self._enter(target)
                     current = target
-                    parts = [("label", text[: len(text) - len(rest)]), (target, rest)]
+                    named = _CALL if target == "tool" else not self._route
+                    self._resolve(_LABEL, named)
+                    if opens_label:
+                        marker_fate = named
+                    rest_fates = [
+                        (len(text) - len(rest), named),
+                        (len(rest), self._fate(target)),
+                    ]
                     if target == "reasoning":
                         if self._route:
                             delta.reasoning = rest
@@ -866,10 +762,8 @@ class TextAssembler:
                     if rest is None:
                         self._label_out += delta.content[len(held) :]
                         delta.content = held
-                        hold = "defer"
                     else:
-                        hold = target != "tool"
-                        if hold:
+                        if target != "tool":
                             delta.content = (
                                 held + self._label_out + delta.content[len(held) :]
                             )
@@ -879,7 +773,6 @@ class TextAssembler:
             head = before if entered and markers else ""
             body = after if entered and markers else clean
             if self._route:
-                kept = head
                 delta.content = head
                 delta.reasoning = body
             else:
@@ -906,6 +799,7 @@ class TextAssembler:
                 # never shown: its opener does not come out later.
                 self._lead = ""
                 self._tool_text += after
+                marker_fate = _CALL
             else:
                 self._tool_text += clean
         else:
@@ -925,11 +819,10 @@ class TextAssembler:
                 # plain text): what the automaton released with it is the
                 # call's last text, not the answer's - and what follows the
                 # marker is the answer's, not the call's.
-                self._pending_tools.append(
-                    (self._tool_text + head, True, self._tool_opener)
-                )
-                self._tool_text = ""
+                self._tool_text += head
                 head = ""
+                marker_fate = self._end_call(delta, closed=True)
+                returned = delta.content
             elif self._prev in ("reasoning", "label"):
                 # Text held back before the end marker (a `<` that could
                 # have begun it) is the block's, released with the marker.
@@ -937,7 +830,7 @@ class TextAssembler:
                     delta.reasoning = (
                         self._after_label(head) or "" if self._prev == "label" else head
                     )
-                    head = ""
+                    head = self._flush_label()
                 else:
                     # A block the prompt opened may close on the first token.
                     head = (
@@ -952,205 +845,256 @@ class TextAssembler:
             elif self._think_end in markers and self._prev == "normal":
                 if self._opener_shown and self._stray_end:
                     head += self._think_end
-                    put_back = True
+                    marker_fate = True
                 self._opener_shown = False
             self._label = ""
-            delta.content = head + body
-        # A marker token releases no text; the stop token none either -
-        # what its arrival flushed belongs to the tokens held before it.
-        # The verdicts follow the text's: what came out before a marker
-        # was the old state's, written by earlier tokens (held by the
-        # automaton or the detokenizer, or booked already), what came
-        # after it the new one's. The marker's own token is content when
-        # the marker went back into the content - then the held tokens
-        # that spelled it (a textual marker) are too.
-        if markers:
-            shown = self._markers_shown(markers, automaton) or put_back
-            held = self._shown(self._prev, before) or (shown and not before)
-            own = parts if parts is not None else [(current, after)]
-            own_text = shown or any(self._shown(st, tx) for st, tx in own)
-        else:
-            own = parts if parts is not None else [(current, clean)]
-            held = own_text = any(self._shown(st, tx) for st, tx in own)
-        mid_label = self._prev == "label"
-        # Entering a label with no text before its opener, the held tokens
-        # spelled the opener: they go where the label goes.
-        opener_held = not mid_label and not before
-        if hold is False:
-            # The label turned out a call: none of its text is content.
-            own_text = False
-            held = held and not mid_label and not opener_held
-        if isinstance(hold, bool):
-            self._release_label(hold, unit)
-        booked = len(self.pending_events)
-        if unit.parts is None:
-            self._book(
-                event,
-                segment,
-                own_text,
-                held=held,
-                released=bool(clean),
-                own=False if event.finish_reason == "stop" else None,
-            )
-            if hold == "defer":
-                # Mid-label every token booked here is the label's; entering
-                # it, the tokens before the opener are the old state's.
-                first = (
-                    booked if mid_label or opener_held else len(self.pending_events) - 1
-                )
-                first = max(first, booked)
-                self._label_events += self.pending_events[first:]
-                del self.pending_events[first:]
-        elif hold == "defer":
-            mine = unit.parts if mid_label else [p for p in unit.parts if p.stand_in]
-            self._settle(
-                _Unit(
-                    unit.segment,
-                    [p for p in unit.parts if all(p is not m for m in mine)],
-                ),
-                held,
-                own_text,
-            )
-            # Each part with the verdict `_settle` would give it.
-            self._label_parts += [
-                (p, own_text if p.stand_in and p.out == len(p.text) else held)
-                for p in mine
-            ]
-        else:
-            self._settle(unit, held, own_text)
+            delta.content += head + body
         self._prev = current
-        if self._pending_tools and current != "tool":
-            self._flush_tools(delta)
-        return delta, kept
-
-    def _hide(
-        self, event: TokenEvent, delta: TextDelta, booked: int, kept: str = ""
-    ) -> TextDelta:
-        """With routing on, a block the budget closed at once shows nothing:
-        the event's text is dropped - its opener, label, forced close and
-        tail would be reasoning or answer text - and what this call booked
-        is no content (logprobs.content follows the message content).
-        `kept` is the answer's text released before the opener: it stays,
-        with the verdicts of the tokens that wrote it (booked before the
-        event's own). Routing off keeps the block, as the model wrote it; a
-        stop string that ends the output at the opener leaves no block."""
-        in_block, self._suppressed = self._suppressed, event.suppressed
-        if event.suppressed and self._route and (in_block or not self.stopped):
-            # The steps hold text dropped here; what stays is one text.
-            delta.content, delta.reasoning, delta.steps = kept, "", []
-            first = booked
-            if kept:
-                # A label is read behind its opener's token; without one the
-                # event is the last of the opener's tokens.
-                opener = (
-                    1 if self._label_end else len(self._tokenizer.think_start_tokens)
-                )
-                first = max(booked, len(self.pending_events) - opener)
-            self.pending_events[first:] = [
-                (e, False) for e, _ in self.pending_events[first:]
-            ]
+        if hidden:
+            # A block the budget closed at once shows nothing with routing on:
+            # only the text held from before its opener stays, and a refused
+            # call the block stood in.
+            delta.content = before if answer_before else returned
+            delta.reasoning = ""
+            if not returned:
+                marker_fate = _dropped(marker_fate)
+            rest_fates = [(length, _dropped(fate)) for length, fate in rest_fates]
+        self._decide_pieces(marker_fate, rest_fates)
         return delta
 
-    def _flush_tools(self, delta: TextDelta) -> None:
-        calls, unparsed = self._parse_tools(self._pending_tools)
-        self._pending_tools = []
+    def _end_call(self, delta: TextDelta, *, closed: bool) -> bool:
+        """Parses the call whose text is all there (`closed` by its marker, or
+        cut off): its calls into the delta, and the text of one that does not
+        parse back into the content. Returns whether text came back."""
+        block = (self._tool_text, closed, self._tool_opener)
+        self._tool_text = ""
+        calls, unparsed = self._parse_tools([block])
+        back = "".join(unparsed)
         delta.tool_calls += calls
+        delta.content += back
         self._made_tool_call |= bool(calls)
-        if unparsed:
-            delta.content += "".join(unparsed)
+        # Behind calls that parsed only the text's last part comes back.
+        self._resolve(_CALL, bool(back), self._decided - len(back) if calls else 0)
+        return bool(back)
 
-    def _shown(self, state: str | None, text: str) -> bool:
-        """Text released in `state` went to the content: the answer's and
-        the text at a message's frame always, a block's and its label when
-        the reasoning is not routed apart (the client gets the block as
-        written); a tool call's never."""
-        return bool(text) and (
-            state in ("normal", "frame")
-            or (not self._route and state in ("reasoning", "label"))
-        )
+    def _fate(self, state: str | None) -> bool | str:
+        """What becomes of text released in `state`: the answer's and the
+        text at a message's frame go to the content, a block's and its label
+        when the reasoning is not routed apart (the client gets the block as
+        written), a call's when it does not parse."""
+        if state == "tool":
+            return _CALL
+        if state == "label" and self._label_may_call:
+            return _LABEL
+        return state in ("normal", "frame") or not self._route
 
     def _markers_shown(self, markers: list[str], current: str | None) -> bool:
         """The segment's markers went back into the content: every one on
         the raw endpoint; with the reasoning not routed apart, the block's
         opener on the way in and its end on the way out - judged by the
         transition, not the text: Harmony's `<|end|>` also ends a message,
-        and there it is cut. A stop word is cut everywhere, a tool call's
-        marker stays with the call."""
-        kept = [m for m in markers if m not in self._stop_words]
+        and there it is cut. A tool call's marker stays with the call."""
         if self._raw:
-            return bool(kept)
-        if self._route or not kept:
+            return bool(markers)
+        if self._route or not markers:
             return False
         block = ("reasoning", "label")
         entering = current in block and self._prev not in block
         leaving = current == "normal" and self._prev in block
         return entering or leaving
 
-    def _book(
-        self,
-        event: TokenEvent,
-        segment: str,
-        content: bool,
-        held: bool | None = None,
-        released: bool = True,
-        own: bool | None = None,
-    ) -> None:
-        """The event into `pending_events` with whether its text went to the
-        content. A token whose text is still held back - by the detokenizer
-        (a cut UTF-8 sequence, a lone space it waits with) or by the
-        automaton (the start of what may be a marker or a stop word) - is
-        not decided yet: it is booked with the token that releases the
-        text, under `held` (the verdict for what was released before a
-        marker, the state it was written in). A marker releases its segment
-        and the automaton swallows it: decided at once, not content. `own`
-        overrides the verdict for the event itself (the stop token: never
-        content, whatever it released)."""
-        buffered = bool(self._state[3]) if self._state is not None else False
-        if event.finish_reason is None and (not segment or (not released and buffered)):
-            self._held.append(event)
-            return
-        for event_held in self._held:
-            self.pending_events.append((event_held, content if held is None else held))
-        self._held = []
-        self.pending_events.append((event, content if own is None else own))
+    def _locate(self, event: TokenEvent, written: str) -> None:
+        """Where the event's own text lies in the stream, `written` being what
+        the detokenizer gave out for it: behind the text held for earlier
+        tokens, up to what it holds back now. A character written by several
+        tokens belongs to each of them."""
+        held, unfinished = self._ahead
+        self._ahead = self._detok.held
+        ahead, still_unfinished = self._ahead
+        text = written + ahead
+        start = 0
+        while start < len(held) and held[start] == text[start : start + 1]:
+            start += 1
+        if start < len(held):
+            # The tokenizer dropped a space it held: no token's text.
+            self._drop(self._read + start, len(held) - start)
+        elif unfinished and len(text) + still_unfinished <= len(held):
+            # The character is whole and cut from the start of the output.
+            self._drop(self._read + start, 1)
+        if (
+            unfinished
+            and not self._detok.continued
+            and text[start : start + 1] == "\ufffd"
+        ):
+            start += 1  # U+FFFD stands for the character the tokens before cut
+        end = len(text) + still_unfinished
+        if unfinished and not (written or self._detok.continued or ahead != held):
+            end = start  # the token has no text of its own
+        self._spans.append((event, self._read + start, self._read + end))
+        self._read += len(written)
 
-    def _step(self, segment: str):
-        """The automaton's step, with the released text kept apart: `clean`
-        is all of it, `before` what came out while still in the state the
-        segment began in (held back before a marker), `after` the rest;
-        `markers` the control sequences cut on the way. The pieces are kept
-        for the raw endpoint, which gives structural markers back."""
+    def _drop(self, at: int, length: int) -> None:
+        """Takes `length` characters at `at` out of the booked tokens' text."""
+
+        def moved(place: int) -> int:
+            return max(at, place - length) if place > at else place
+
+        for i in range(len(self._spans) - 1, -1, -1):
+            event, start, end = self._spans[i]
+            if end <= at:
+                break
+            self._spans[i] = (event, moved(start), moved(end))
+
+    @property
+    def _decided(self) -> int:
+        """Where the stream's text without a fate begins."""
+        return self._fates[-1][0] if self._fates else self._fates_from
+
+    def _decide(self, length: int, fate: bool | str) -> None:
+        """The fate of the stream's next `length` characters."""
+        if not length:
+            return
+        end = self._decided + length
+        if self._fates and self._fates[-1][1] == fate:
+            self._fates[-1][0] = end
+        else:
+            self._fates.append([end, fate])
+
+    def _decide_pieces(
+        self, marker_fate: bool | str, rest_fates: list[tuple[int, bool | str]]
+    ) -> None:
+        """The fates of the step's pieces from its first marker on."""
+        kinds = [kind for _, kind, _ in self._pieces]
+        first = kinds.index("marker") if "marker" in kinds else 0
+        rest = list(rest_fates)
+        for text, kind, _ in self._pieces[first:]:
+            if kind == "marker":
+                self._decide(len(text), marker_fate)
+                continue
+            left = len(text)
+            while left:
+                length, fate = rest.pop(0)
+                taken = min(left, length)
+                self._decide(taken, fate)
+                left -= taken
+                if taken < length:
+                    rest.insert(0, (length - taken, fate))
+
+    def _resolve(self, open_fate: str, fate: bool | str, since: int = 0) -> None:
+        """Decides the text of an open fate; what lies before `since` is not
+        in the content."""
+        begin, fates = self._fates_from, deque()
+        for end, known in self._fates:
+            if known == open_fate:
+                if begin < since:
+                    fates.append([min(end, since), False])
+                if end > since:
+                    fates.append([end, fate])
+            else:
+                fates.append([end, known])
+            begin = end
+        self._fates = fates
+
+    def _book(self, last: bool) -> None:
+        """The tokens whose fate is known into `pending_events`, in order,
+        each with whether text of its own went to the content: known once
+        some did, or once all its text is decided. `last`: the output ended,
+        what was not released is in no text. The stop token is never content."""
+        while self._spans:
+            event, start, end = self._spans[0]
+            shown, begin = False, self._fates_from
+            is_open = False
+            for fate_end, fate in self._fates:
+                if begin >= end:
+                    break
+                if fate_end > start and start < end:
+                    shown |= fate is True
+                    is_open |= isinstance(fate, str)
+                begin = fate_end
+            if not (shown or last) and (is_open or begin < end):
+                break
+            self._spans.popleft()
+            self.pending_events.append((event, shown and event.finish_reason != "stop"))
+            while self._fates and self._fates[0][0] <= start:
+                self._fates_from = self._fates.popleft()[0]
+
+    def _step(self, segment: str) -> str | None:
+        """The automaton's step: its pieces, released text and the markers cut
+        on the way, are kept in order; returns the state it ends in."""
         self._state, pieces, current = TextStateMachine.step_pieces(
             self._state, segment
         )
         if self._marker_text:
             pieces = [(self._spelled(text), *rest) for text, *rest in pieces]
         self._pieces = pieces
-        before, after, markers = [], [], []
-        for text, kind, _ in pieces:
-            if kind == "marker":
-                markers.append(text)
-            elif markers:
-                after.append(text)
-            else:
-                before.append(text)
-        clean = "".join(before) + "".join(after)
-        return clean, "".join(before), "".join(after), markers, current
+        return current
 
-    def _flush(self, clean: str, before: str, after: str, markers: list):
+    def _flush(self) -> str | None:
         """The automaton's buffer when the stream ends is text the model
-        wrote (a marker that never completed): released in the state the
-        segment ended in - after its marker when it carried one - and kept
-        with the pieces, which the raw endpoint gives back whole."""
+        wrote (a marker that never completed), released in the state the
+        segment ended in."""
         self._state, flushed, current = TextStateMachine.flush(self._state)
         if flushed:
             self._pieces.append((flushed, "text", current))
-            clean += flushed
-            if after or markers:
-                after += flushed
+        return current
+
+    def _split(self) -> tuple[str, list[str], str]:
+        """The step's text before its first marker, its markers, and the text
+        behind that marker."""
+        before, markers, after = [], [], []
+        for text, kind, _ in self._pieces:
+            if kind == "marker":
+                markers.append(text)
             else:
-                before += flushed
-        return clean, before, after
+                (after if markers else before).append(text)
+        return "".join(before), markers, "".join(after)
+
+    def _cut_at_stop(self) -> str:
+        """Takes the stop string off the step's pieces; returns the state the
+        output ends in."""
+        # The match ended inside the last segment; the tail keeps the
+        # longest stop word's worth of text before it, so the word that
+        # matched is in there whole (the longest that is, when nested).
+        self.stopped_word = next((w for w in self._stop_words if w in self._tail), None)
+        pieces, state = self._pieces[:-1], self._pieces[-1][2]
+        kinds = [kind for _, kind, _ in pieces]
+        if "marker" in kinds:
+            at = kinds.index("marker")
+            marker, _, marker_state = pieces[at]
+            begin = sum(len(text) for text, _, _ in pieces[:at])
+            written = "".join(text for text, _, _ in self._pieces)
+            # The automaton starts over behind the marker: of the stop
+            # words that end at its end or behind it, the first to end
+            # (the longest there) ends the text, where it begins.
+            hits = [
+                (found + len(w), -len(w), found, w)
+                for w in self._stop_words
+                if w
+                and (found := written.find(w, max(0, begin + len(marker) - len(w))))
+                >= 0
+            ]
+            if hits and min(hits)[2] < begin + len(marker):
+                _, _, found, self.stopped_word = min(hits)
+                # What the stop string leaves of a marker the client sees as
+                # text is text too.
+                led_to = self._pieces[at + 1][2]
+                if found > begin and not self._marker_visible(marker, led_to):
+                    found = begin
+                state = marker_state
+                pieces = [(written[:found], "text", state)] if found else []
+        self._pieces = pieces
+        return state
+
+    def _marker_visible(self, marker: str, led_to: str | None) -> bool:
+        """Whether the marker, read where the automaton stood, goes back into
+        the content: as `_markers_shown`, or as the end of an opener the
+        content holds."""
+        return self._markers_shown([marker], led_to) or (
+            marker == self._think_end
+            and self._prev == "normal"
+            and self._opener_shown
+            and self._stray_end
+        )
 
     def _verbatim(self) -> str:
         """The segment as the model wrote it: text and markers in order."""
@@ -1175,15 +1119,7 @@ class TextAssembler:
             parts = [(written[: len(written) - len(marker)], None), (marker, stand_in)]
         if self._stops is None:
             return [_Unit("".join(char or text for text, char in parts))]
-        held = [_Part(text, char) for text, char in parts if text]
-        owners, self._waiting = [*self._waiting, event], []
-        if held:
-            # Bytes the detokenizer held for earlier tokens come first.
-            held[0].owners += owners[:-1]
-            held[-1].owners.append(event)
-            self._unreleased += held
-        else:
-            self._waiting = owners
+        self._unreleased += [_Part(text, char) for text, char in parts if text]
         self._stops, pieces, state = TextStateMachine.step_pieces(self._stops, written)
         n = sum(len(t) for t, kind, _ in pieces if kind == "text")
         if state is not None and end:
@@ -1197,58 +1133,37 @@ class TextAssembler:
                 first = self._unreleased[0] if self._unreleased else None
                 if first is not None and first.stand_in and first.out:
                     last.cut = first
-            # What a match cut, and tokens whose bytes never formed text.
-            last.dropped = [*self._unreleased, _Part("", None, self._waiting)]
-            self._unreleased, self._waiting = [], []
+            self._unreleased = []
         return units
 
     def _release(self, n: int) -> list[_Unit]:
         """The first `n` characters the stop match held, cut after each
         marker: a marker goes in as its stand-in once all its text is out."""
-        units = [_Unit("", [])]
+        units = [_Unit("")]
         while n:
             part = self._unreleased[0]
             taken = min(n, len(part.text) - part.out)
             n -= taken
             if part.stand_in is None:
                 units[-1].segment += part.text[part.out : part.out + taken]
-                units[-1].parts.append(part)
             part.out += taken
             if part.out == len(part.text):
                 self._unreleased.pop(0)
                 if part.stand_in is not None:
                     units[-1].segment += part.stand_in
-                    units[-1].parts.append(part)
-                    units.append(_Unit("", []))
+                    units.append(_Unit(""))
         return units
-
-    def _settle(self, unit: _Unit, held: bool, own: bool) -> None:
-        """The verdicts of the unit's parts - `held` for text, `own` for a
-        whole marker - and the events of each part all out, booked in
-        order; then what a stop match cut, by what of it came out."""
-        for part in unit.parts:
-            whole = part.out == len(part.text)
-            part.shown |= own if part.stand_in and whole else held
-            if whole:
-                self._book_part(part)
-        for part in unit.dropped:
-            self._book_part(part)
-
-    def _book_part(self, part: _Part) -> None:
-        for e in part.owners:
-            # The stop token is never content (`_book`).
-            self.pending_events.append((e, part.shown and e.finish_reason != "stop"))
 
     def _shows(self, stand_in: str) -> bool:
         """Whether a marker reaches the client as text where the automaton
-        stands: no transition here, or one the raw endpoint or an unrouted
-        block gives back (`_markers_shown`)."""
+        stands: no transition here, or one whose marker goes back into the
+        content (`_marker_visible`)."""
         if self._raw:
             return True
         _, pieces, current = TextStateMachine.step_pieces(self._state, stand_in)
         if all(kind == "text" for _, kind, _ in pieces):
             return True
-        return self._markers_shown([self._marker_text[stand_in]], current)
+        return self._marker_visible(self._marker_text[stand_in], current)
 
     def _spelled(self, text: str) -> str:
         """`text` with each stand-in as the marker's own text."""
@@ -1259,25 +1174,11 @@ class TextAssembler:
     def _tail_len(self) -> int:
         return max((len(w) for w in self._stop_words), default=0)
 
-    def _release_label(self, shown: bool, unit: _Unit | None = None) -> None:
-        """The held label's tokens into `pending_events`, in order, with
-        whether its text went to the content; a part the unit itself books
-        once it is out is left to it."""
-        for e, verdict in self._label_events:
-            self.pending_events.append((e, verdict and shown))
-        self._label_events = []
-        later = unit.parts if unit is not None and unit.parts else []
-        for part, verdict in self._label_parts:
-            part.shown |= verdict and shown
-            if part.out == len(part.text) and all(part is not p for p in later):
-                self._book_part(part)
-        self._label_parts = []
-
     def _flush_label(self) -> str:
-        """The held label as text, when the stream ends before its end."""
+        """The held label as text, when its block or the stream ends before it
+        names a target."""
+        self._resolve(_LABEL, not self._route)
         out, self._label_out = self._label_out, ""
-        if out or self._label_events or self._label_parts:
-            self._release_label(True)
         return out
 
     def _take_lead(self) -> str:

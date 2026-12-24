@@ -18,6 +18,7 @@ from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import effort_capability
 from mlx_beam.api.text import TextAssembler, ToolCallParser, initial_state
+from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ContextTooLong, ReasoningLimits, ThinkingBudget
 from tests.stub_tokenizer import (
     CHANNEL_OPEN,
@@ -785,6 +786,39 @@ CALL_LABEL = [
 ]  # fmt: skip
 
 
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+@pytest.mark.parametrize("finish", ["call", "length"])
+@pytest.mark.parametrize(
+    "family, frame, head, end",
+    [
+        (HARMONY, ["<|start|>", "assistant"], ["<|channel|>", *CALL_LABEL[:-2]], "<|call|>"),
+        (
+            MUSE,
+            ["<|start|>", "assistant"],
+            [" to=", "send", "<|message|>", "<atem:function_calls>"],
+            "</atem:function_calls>",
+        ),
+    ],
+    ids=["harmony", "muse"],
+)  # fmt: skip
+def test_logprobs_list_a_call_the_label_opened_that_goes_back_as_text(
+    family, frame, head, end, finish, route
+):
+    """The label names a tool, and the parser refuses the call: its opener,
+    label and text go back into the content, and their tokens with them."""
+    pieces = [*head, "no", " call"] + ([end] if finish == "call" else [])
+    tok = ScriptTokenizer(family, pieces)
+    prompt = tok.ids(frame)
+    asm = TextAssembler(tok, prompt_tokens=prompt, tools=TOOLS, route_thinking=route)
+    ids = tok.ids(pieces)
+    evs = [TokenEvent(t, -0.1) for t in ids]
+    evs[-1] = TokenEvent(ids[-1], -0.1, "length" if finish == "length" else None)
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == "".join(pieces)
+    assert not [c for d in deltas for c in d.tool_calls]
+    assert asm.pending_events == [(e, True) for e in evs]
+
+
 class MarkedScriptTokenizer(ScriptTokenizer):
     """Harmony's control tokens as markers: with a stop string the text is
     matched as written, part by part."""
@@ -946,6 +980,109 @@ def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
     assert [shown for _, shown in asm.pending_events] == (
         [True] * 4 if cut == "length" else [True, True, True, False]
     )
+
+
+@pytest.mark.parametrize(
+    "family, prompt, pieces, shown",
+    [
+        (MUSE, [" to="], ["se", "<|eom|>X"], [False, True]),
+        (HARMONY, ["<|channel|>"], ["<|message|>X"], [True]),
+        (MUSE, [], [" to", "=user<|message|>X"], [False, True]),
+    ],
+    ids=["ended-by-the-message", "ended-at-once", "opened-and-ended"],
+)
+def test_a_label_s_tokens_are_booked_in_the_step_that_ends_it(
+    family, prompt, pieces, shown
+):
+    """With the first text of the answer in the same token."""
+    frame = ["<|start|>", "assistant", *prompt]
+    tok = ScriptTokenizer(family, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    assert "".join(asm.feed(e).content for e in evs) == "X"
+    assert asm.pending_events == list(zip(evs, shown, strict=True))
+
+
+@pytest.mark.parametrize(
+    "family, pieces",
+    [
+        (HARMONY, ["<|channel|>final<|message|>hiSTOP"]),
+        (HARMONY, ["<|channel|>", "final<|message|>hiSTOP"]),
+        (MUSE, [" to=user<|message|>hiSTOP"]),
+        (MUSE, [" to=", "user<|message|>hiSTOP"]),
+    ],
+    ids=["harmony-whole", "harmony", "muse-whole", "muse"],
+)
+def test_text_between_an_answer_s_label_and_a_stop_string_is_the_answer_s(
+    family, pieces
+):
+    """Label, text and stop string in one token: the text is no reasoning."""
+    frame = ["<|start|>", "assistant"]
+    tok = ScriptTokenizer(family, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), stop_words=["STOP"])
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    deltas = [asm.feed(e) for e in evs]
+    assert "".join(d.content for d in deltas) == "hi"
+    assert "".join(d.reasoning for d in deltas) == ""
+    assert [shown for _, shown in asm.pending_events][-1] is True
+
+
+@pytest.mark.parametrize("opener", [[" to="], [" to", "="], [" to", "=get_time"]])
+@pytest.mark.parametrize("is_later", [False, True], ids=["first", "later"])
+@pytest.mark.parametrize("cls", [ScriptTokenizer, EuroScriptTokenizer])
+def test_a_refused_call_keeps_an_opener_of_several_tokens(cls, is_later, opener):
+    """Muse's vocabulary writes ` to=` as two tokens, the name in the second;
+    mlx-lm's BPE detokenizer drops the space when a stream starts with it."""
+    name = [] if opener[-1].endswith("time") else ["get_time"]
+    frame = ["<|start|>", "assistant"]
+    later = ["Hi", "<|eom|>", *frame] if is_later else []
+    pieces = [
+        *later,
+        *opener,
+        *name,
+        "<|message|>",
+        "no call",
+        "</atem:function_calls>",
+    ]
+    tok = cls(MUSE, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    content = "".join(asm.feed(e).content for e in evs)
+    assert content == "Hi" * bool(later) + "".join(pieces[len(later) :])
+    shown = [asm.pending_events[i][1] for i in range(len(later), len(evs))]
+    assert all(shown)
+
+
+@pytest.mark.parametrize(
+    "head", [[" to=", "functions.nope"], ["commentary", " to=", "functions.nope"]]
+)
+@pytest.mark.parametrize("route", [True, False], ids=["routed", "unrouted"])
+def test_a_refused_call_behind_the_prompt_s_opener_is_as_the_model_wrote_it(
+    route, head
+):
+    """Not routed, the client gets the opener the prompt wrote too."""
+    frame = ["<|start|>", "assistant", "<|channel|>"]
+    pieces = [*head, "<|message|>", "{}", "<|call|>"]
+    tok = ScriptTokenizer(HARMONY, [*frame, *pieces])
+    asm = TextAssembler(
+        tok, prompt_tokens=tok.ids(frame), tools=TOOLS, route_thinking=route
+    )
+    evs = [TokenEvent(t, -0.1) for t in tok.ids(pieces)]
+    lead = "" if route else "<|channel|>"
+    assert "".join(asm.feed(e).content for e in evs) == lead + "".join(pieces)
+    assert asm.pending_events == [(e, True) for e in evs]
+
+
+def test_a_suppressed_opener_behind_held_text_is_no_content():
+    """The block is hidden, the text before its opener is the answer's."""
+    frame, pieces = ["<|start|>", "assistant"], ["<", " to=self", "<|message|>", "X"]
+    tok = ScriptTokenizer(MUSE, [*frame, *pieces])
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(frame), tools=TOOLS)
+    evs = [
+        TokenEvent(t, -0.1, suppressed=i == 1) for i, t in enumerate(tok.ids(pieces))
+    ]
+    assert "".join(asm.feed(e).content for e in evs) == "<X"
+    assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
 
 
 def test_text_held_before_a_recipient_keeps_the_call():
@@ -2127,3 +2264,19 @@ def test_a_block_the_prompt_opened_is_closed_as_before(monkeypatch):
     assert gen.reasoning.seeded and gen.reasoning.max_tokens == 0
     out = Steps(ThinkingBudget(gen.reasoning), [10, 11, 12, 13, 14]).run(5)
     assert out[:4] == list(gen.reasoning.close)
+
+
+@pytest.mark.parametrize("stops", [None, ["|>~"], [">~"]], ids=["none", "two", "one"])
+def test_a_marker_of_a_suppressed_block_is_no_text_before_it(stops):
+    """The model ends the head the prompt began: what a stop string holds of
+    the next marker is the block's, not the answer's before one."""
+    pieces = ["<|channel|>", "analysis", "<|message|>", "<|end|>", "final", "X", "Y"]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    prompt = tok.ids(["<|start|>", "assistant", "<|channel|>", "analysis"])
+    limits = limits_for(tok, prompt, 0)
+    wishes = tok.ids(["<|end|>", "<|message|>", *["Y"] * 6, "X"])
+    ids = Steps(ThinkingBudget(limits), wishes, len(tok), prompt).run(len(wishes))
+    asm = TextAssembler(tok, prompt_tokens=prompt, stop_words=stops)
+    evs = tracked_events(limits, ids, finish="length")
+    assert "".join(asm.feed(e).content for e in evs) == "X"
+    assert [e.token for e, shown in asm.pending_events if shown] == tok.ids(["X"])
