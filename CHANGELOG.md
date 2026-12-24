@@ -12,6 +12,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- Answers are written faster: the server no longer waits for the KV cache after
+  every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
 
 ### Fixed
 - With a stop string or a refused tool call, the log probabilities could miss

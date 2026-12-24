@@ -1547,19 +1547,22 @@ class GenerationBatch:
             )
 
         # Assign the next step to member variables and start computing it
-        # asynchronously
+        # asynchronously, the state of the cache with it: a lazy per-step
+        # assignment keeps one Metal buffer per chaining layer per token alive
+        # (mlx-lm#1332, #1845; VENDORED.md, cache eval).
         self._next_tokens = sampled
         self._next_logprobs = list(logprobs)
-        mx.async_eval(self._next_tokens, self._next_logprobs, token_context)
+        mx.async_eval(
+            self._next_tokens,
+            self._next_logprobs,
+            token_context,
+            _cache_arrays(self.prompt_cache),
+        )
 
         # Eval the current tokens and current logprobs. After that also add
         # them to self.tokens so that it always represents the tokens contained
         # in the KV Cache.
         mx.eval(inputs, self._current_logprobs)
-        # Materialise the cache state each step: a lazy per-step assignment
-        # keeps one Metal buffer per chaining layer per token alive
-        # (mlx-lm#1332, #1845; VENDORED.md, cache eval).
-        mx.eval(*_cache_arrays(self.prompt_cache))
         inputs = inputs.tolist()
         for sti, ti in zip(self.tokens, inputs):
             sti.append(ti)
@@ -1598,6 +1601,10 @@ class GenerationBatch:
     def rebuilt_bytes(self) -> int:
         """The size of the caches that every step builds anew."""
         return 0
+
+    def paused(self, is_idle: bool = True):
+        """Other work came after the last step. `is_idle`: it waited for what
+        the step sent off, and sent nothing off itself."""
 
     def next(self) -> List[Response]:
         """
@@ -2154,6 +2161,7 @@ class BatchGenerator:
                     )
                 )
             self._generation_batch.extend(gen_batch)
+            self._generation_batch.paused(is_idle=False)
             if self._currently_processing or self._parked is not None:
                 # Hand the finished prompt over now; its first token comes
                 # at the top of the next call, not behind another prefill
@@ -2274,6 +2282,7 @@ class BatchGenerator:
         self._counters.prompt_tokens += sum(len(p) for p in prompts)
         tic = time.perf_counter()
         self._prompt_batch.prompt(prompts)
+        self._generation_batch.paused()
         toc = time.perf_counter()
         self._counters.prompt_time += toc - tic
         self._last_prefill_s = toc - tic
@@ -2295,6 +2304,7 @@ class BatchGenerator:
         self._starved += 1
 
     def _stalled(self, prompt_responses, generation_responses):
+        self._generation_batch.paused(is_idle=False)
         self.stalled_calls += 1
         self.stall_streak += 1
         self._last_prefill_s = 0.0

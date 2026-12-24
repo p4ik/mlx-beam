@@ -87,16 +87,23 @@ on any token without one. No token was left at top_p 1e-38 on Metal and at
 1e-46 on the CPU (measured 2026-12-05, M4 Pro). Test:
 `test_top_p_always_keeps_the_most_likely_token`.
 
-`cache eval` - `generate.py`, `GenerationBatch._step`: the cache state is
-evaluated after every step (`_cache_arrays`). The per-step cache assignments
-are lazy; each step's array references the previous one, and a live graph
-keeps one Metal buffer per chaining layer per token. Metal counts buffers,
-not bytes: a 48-layer recurrent model died after ~10k generated tokens
-(mlx-lm #1332, #1845, #1871). Synchronous on purpose - measured equal to the
-async variant at 125 ms/step (2026-09-02, M4 Pro, 6.23 vs 6.03 tok/s per
-request); on a machine with much shorter steps the sync may cost 15-25 % and
-the async variant should be measured again. Test:
-`test_a_step_evaluates_the_arrays_of_the_cache`.
+`cache eval` - `generate.py`, `GenerationBatch._step`: every step sends the
+state of the cache (`_cache_arrays`) off with its tokens. The per-step cache
+assignments are lazy; each step's array references the previous one, and a live
+graph keeps one Metal buffer per chaining layer per token. Metal counts
+buffers, not bytes: a 48-layer recurrent model died after ~10k generated tokens
+(mlx-lm #1332, #1845, #1871). In `async_eval`, not waited for: answers of 32 768
+tokens end well with a full, a sliding-window, a recurrent and a quantized cache
+(2026-12-24, M5 Ultra, MLX 0.33.0). MLX copies a cache for a write while the step
+before still reads it: 0.1 GiB more in a step at 30 000 tokens, and still no
+step slower than with the wait. Waiting only before the next step is sent off
+copies nothing, but costs 0.2 to 0.35 ms a step (gpt-oss 20B, Devstral 24B). The
+two evaluations of the speculative batch do the same. What is left of a forward
+when its step returns falls into the wall time of the next one, so
+`BatchGenerator` tells the batch when other work ran in between, and whether
+something may still be on its way, such as the first step of a prompt
+(`GenerationBatch.paused`): the regulator's prices need it. Tests:
+`tests/test_cache_eval.py`.
 
 `row limit` - `generate.py`, `BatchGenerator.__init__` and `_next`:
 `completion_batch_size` holds as it is set, and a prompt is admitted only while
@@ -130,7 +137,9 @@ current segment, so nobody is padded; (2) every call is at most
 `prefill_slice` tokens wide, so a newcomer waits at most one such call (512 ran
 at 125 tok/s against 114 for 2048); (3) while a prefill shares the worker,
 decode runs for `decode_share` times the last prefill call's wall time and
-hands its tokens back before the next prefill call; a burst also ends when
+hands its tokens back before the next prefill call, which waits for the forward
+the last step sent off (`cache eval`) and so has it in its wall time; a burst
+also ends when
 a row finishes, because its extracted cache is a lazy slice of the batch
 buffers until the caller evaluates it, and every further step would copy
 the whole batch KV instead of writing in place. (4) The width rule has a

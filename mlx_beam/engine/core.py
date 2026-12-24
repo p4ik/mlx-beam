@@ -47,6 +47,7 @@ from mlx_beam.engine.priming import (
     rotates_by_positions,
 )
 from mlx_beam.engine.proposer import check_head, trunk
+from mlx_beam.engine.regulator import PLAIN_STEPS
 from mlx_beam.engine.request import (
     GenerationRequest,
     PromptProgress,
@@ -1236,6 +1237,8 @@ class Engine:
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure
                 traceback.print_exc()
+        # The step on its way ended meanwhile: the next one is no price.
+        gen._generation_batch.paused(is_idle=False)
 
     def _on_step(self, step) -> None:
         """One decode step's responses, from inside the generator before the
@@ -1441,9 +1444,9 @@ class Engine:
         tokens = list(self.warmup_tokens)
         (uid,) = gen.insert(
             [tokens],
-            # Room for the plain step a new width takes first and a cycle
+            # Room for the plain steps a new width takes first and a cycle
             # as wide as the widest draft (how much is a placeholder).
-            max_tokens=[spec.max_width + 2],
+            max_tokens=[spec.max_width + 1 + PLAIN_STEPS],
             caches=[make_request_cache(self.model, self.kv_policy)],
             logits_processors=[[_force_zero]] if copies else None,
         )
@@ -1504,8 +1507,8 @@ class Engine:
         prefill_batch_size = gen.prefill_batch_size
         gen.prefill_batch_size = max(prefill_batch_size, 2)
         try:
-            # Room for the plain step a new width takes first and a cycle
-            # after it (how much is a placeholder).
+            # Room for the plain steps a new width takes first and a cycle
+            # after them (how much is a placeholder).
             uids = gen.insert(
                 [list(self.warmup_tokens)] * 2,
                 max_tokens=[16 * (spec.max_width + 2)] * 2,

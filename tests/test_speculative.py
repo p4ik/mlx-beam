@@ -4,9 +4,11 @@ plain greedy transcript, the caches hold exactly the committed tokens, and
 finishes inside a block cut the block short."""
 
 import copy
+import itertools
 import json
 import random
 import sys
+import time
 from functools import partial
 from pathlib import Path
 
@@ -1834,6 +1836,132 @@ def test_rows_that_cannot_cycle_keep_no_buffers_for_it(monkeypatch):
         for stream in submit_together(engine, requests):
             collect(stream)
     assert len(kept) > 40 and not any(kept)
+
+
+def test_the_regulator_hears_of_the_work_between_two_steps():
+    """A row decodes while a longer prompt is read in slices: each slice ends
+    the forward that a plain step sent off, so the plain step behind it is no
+    price. A measured plain step comes in pairs, the second is the price."""
+    model = tiny_qwen35()
+    engine = run_speculative(model, OracleProposer(lambda call: 0), prefill_slice=4)
+    heard = []
+    with engine:
+        reg = engine.speculator.regulator
+        for name in ("observe_plain", "unmeasured_plain", "observe_cycle", "paused"):
+
+            def spy(real, name, *args, **kwargs):
+                before = dict(reg.plain_cost)
+                real(*args, **kwargs)
+                if args == (False,):
+                    name = "sent"
+                heard.append((name, reg.plain_cost != before))
+
+            setattr(reg, name, partial(spy, getattr(reg, name), name))
+        prompts = ([3, 7, 11], 60), ([5 + i % 40 for i in range(40)], 30)
+        both = [GenerationRequest(p, max_tokens=n) for p, n in prompts]
+        first, second = submit_together(engine, both)
+        assert len(collect(first)) == 60 and len(collect(second)) == 30
+    kinds = [name for name, _ in heard]
+    assert {"observe_plain", "paused"} <= set(kinds)
+    assert kinds.count("sent") == 2  # the first step of each answer
+    steps = "observe_plain", "unmeasured_plain"
+    for i, (name, is_priced) in enumerate(heard):
+        assert not is_priced or name == "observe_plain" and kinds[i - 1] in steps
+    assert any(is_priced for _, is_priced in heard)
+    assert any(
+        pair == ("paused", "observe_plain") for pair in itertools.pairwise(kinds)
+    )
+
+
+def test_the_regulator_hears_of_a_prompt_that_was_cancelled():
+    """What was read of it goes into the prompt cache, and the step on its way
+    ends meanwhile: the next one is no price."""
+    model, heard = tiny_qwen35(), []
+    prompts = ([3, 7, 11], 60), ([5 + i % 40 for i in range(200)], 2)
+    both = [GenerationRequest(p, max_tokens=n) for p, n in prompts]
+    with run_speculative(model, OracleProposer(lambda call: 0), prefill_slice=4) as e:
+        reg, insert = e.speculator.regulator, e.prefix_store.insert
+        paused = reg.paused
+        first, second = submit_together(e, both)
+        reg.paused = lambda is_idle=True: heard.append(is_idle) or paused(is_idle)
+        e.prefix_store.insert = lambda *a, **k: heard.append("insert") or insert(
+            *a, **k
+        )
+        for n, _ in enumerate(first):
+            if n == 3:
+                second.cancel()
+        assert not collect(second)
+    assert heard[heard.index("insert") + 1] is False
+
+
+def test_the_regulator_hears_of_a_step_it_did_not_choose():
+    """Two rows verify nothing position by position, so nobody asks the
+    regulator. When one ends, what is left of their last step falls into the
+    first of the other: it is behind no step of one row."""
+    model, heard = tiny_qwen35(), []
+    oracle = OracleProposer(lambda call: 0)
+    with run_speculative(
+        model, oracle, exact_verify="positions", prompt_concurrency=2
+    ) as engine:
+        reg = engine.speculator.regulator
+        for name in ("observe_plain", "unmeasured_plain"):
+
+            def spy(real, name, width, *args):
+                heard.append((name, width, reg._sent_off))
+                real(width, *args)
+
+            setattr(reg, name, partial(spy, getattr(reg, name), name))
+        requests = [GenerationRequest([3 + n, 7], max_tokens=10 + n) for n in (0, 9)]
+        for stream in submit_together(engine, requests):
+            collect(stream)
+    both = [i for i, (name, width, _) in enumerate(heard) if width == 2]
+    assert len(both) > 5 and {heard[i][0] for i in both} == {"unmeasured_plain"}
+    assert heard[both[-1] + 1] == ("observe_plain", 1, 2)
+
+
+def test_a_plain_step_behind_a_search_that_found_nothing_has_its_whole_price(
+    monkeypatch,
+):
+    """The search for drafts waits for the step before, and the plain step then
+    no longer does: its price begins with the search."""
+    times = []
+
+    def search(self, k, asked):
+        time.sleep(0.02)
+
+    model = tiny_qwen35()
+    with run_speculative(model, OracleProposer(lambda call: 0)) as engine:
+        reg = engine.speculator.regulator
+        reg.fixed = 3
+        monkeypatch.setattr(SpeculativeGenerationBatch, "_cycle", search)
+        real = reg.observe_plain
+        monkeypatch.setattr(
+            reg, "observe_plain", lambda w, s: times.append(s) or real(w, s)
+        )
+        collect(engine.submit(GenerationRequest([3, 7, 11], max_tokens=6)))
+    assert len(times) >= 4 and min(times) >= 0.02
+
+
+def test_a_plain_step_hands_its_token_on_without_waiting(tmp_path):
+    """A slice of the batch's tokens is an operation behind the step just sent
+    off: to read it is to wait for that step."""
+    model, behind = tiny_qwen35(), []
+    oracle = OracleProposer(lambda call: 0)
+
+    def follow(uid, hidden, token):
+        mx.export_to_dot(str(tmp_path / "graph.dot"), token)
+        graph = (tmp_path / "graph.dot").read_text()
+        behind.append((token.shape, graph.count("shape=rectangle")))
+        real(uid, hidden, token)
+
+    real, oracle.follow = oracle.follow, follow
+    requests = [GenerationRequest(p, max_tokens=8) for p in ([3, 7, 11], [5, 9, 13])]
+    with run_speculative(model, oracle, prompt_concurrency=2) as engine:
+        engine.speculator.regulator.fixed = 0
+        behind.clear()
+        for stream in submit_together(engine, requests):
+            collect(stream)
+    assert len(behind) >= 12 and set(behind) == {((1,), 0)}
 
 
 def test_cancel_inside_a_cycle_keeps_the_worker():
