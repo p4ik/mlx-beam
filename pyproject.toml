@@ -43,6 +43,10 @@ dependencies = [
   # 1.11.7: what transformers' tekken backend requires; the validator takes
   # a user turn after a tool turn from 1.11.1 (measured 2026-10-17).
   "mistral-common>=1.11.7",
+  # Encodes text for a checkpoint with a vocabulary in tiktoken's format.
+  # 0.13.0: a word of 160,000 letters takes 0.02 s, on 0.12.0 6.3 s
+  # (measured 2026-12-24, M5 Ultra).
+  "tiktoken>=0.13.0",
 ]
 
 [project.optional-dependencies]

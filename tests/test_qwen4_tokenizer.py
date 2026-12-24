@@ -167,8 +167,9 @@ def test_chat_ids_have_control_tokens_from_the_scaffold_only(tok):
     assert (again.count(start), again.count(end)) == (5, 4)
 
 
-def test_chat_ids_are_tiktoken_s_segment_by_segment(tok):
-    reference = stub.tiktoken_encoding(stub.rank_table())
+def test_chat_ids_are_the_rank_algorithm_s_segment_by_segment(tok):
+    tokens = stub.rank_table()
+    controls = stub.controls(len(tokens))
     tools = [{"name": "get_time", "parameters": {"type": "object"}}]
     messages = MESSAGES + [
         {
@@ -183,10 +184,8 @@ def test_chat_ids_are_tiktoken_s_segment_by_segment(tok):
     ]
     expected = []
     for segment in chat.segments(messages, tools, add_generation_prompt=True):
-        if segment.allow_special:
-            expected += reference.encode(segment.text, allowed_special="all")
-        else:
-            expected += reference.encode(segment.text, disallowed_special=())
+        special = controls if segment.allow_special else {}
+        expected += stub.rank_ids(tokens, segment.text, special)
 
     assert tok.apply_chat_template(messages, tools, tokenize=True) == expected
 
