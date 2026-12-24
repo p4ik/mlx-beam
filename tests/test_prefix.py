@@ -627,6 +627,18 @@ def test_a_shorter_entry_serves_where_the_longest_match_cannot_be_cut():
     store.insert("m", tokens, hybrid(20))
     hit = store.fetch("m", [*tokens[:12], 50, 51])
     assert hit is not None and hit.covered == 5
+    assert hit.cache[0].offset == 5
+
+
+def test_a_hit_brings_the_cache_of_its_own_entry():
+    """And not that of the system block, which matches as well."""
+    store = PrefixStore()
+    tokens = list(range(1, 21))
+    store.insert("m", tokens[:5], kv_of(5), cache_type="system")
+    store.insert("m", tokens, kv_of(20))
+    hit = store.fetch("m", [*tokens[:12], 50, 51])
+    assert hit is not None and hit.covered == 12
+    assert hit.cache[0].offset == 12
 
 
 def test_a_prefix_entry_owns_only_its_own_tokens():

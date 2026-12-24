@@ -7,7 +7,9 @@ prefill chunking - and the store never holds a layer at model precision.
 start of 0 quantizes after every chunk; neither is a reference here.)"""
 
 import copy
+import functools
 import gc
+import threading
 import time
 
 import mlx.core as mx
@@ -354,14 +356,16 @@ def test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it():
     assert active[180] - active[20] < 40 * one
 
 
-# A first turn and what the second adds. Two share their first, and the last one is
-# new: it has none.
+# A first turn and what the second adds. Two share their first, another one is as
+# long as theirs, and two are new: they have none.
 CONVERSATIONS = [
     ([3, 7, 11, 13, 17] * 8, [5, 9, 13, 21] * 3),
     ([2, 6, 1, 2, 8] * 5, [33, 35, 37, 39, 41]),
     ([23, 29, 31, 37, 41, 43] * 10, [50, 52, 54] * 4),
     ([23, 29, 31, 37, 41, 43] * 10, [9, 8, 7, 6] * 3),
     ([], [44, 46, 48, 49] * 4),
+    ([43, 41, 37, 31, 29, 23] * 10, [15, 16, 18] * 4),
+    ([], [10, 12, 14, 15] * 3),
 ]
 
 
@@ -423,24 +427,34 @@ def second_turns(model, prefill, rows, order, are_together):
     return dict(zip(order, events, strict=True))
 
 
+@functools.cache
+def answers_alone(prefill):
+    order = range(len(CONVERSATIONS))
+    return second_turns(tiny_llama(), prefill, 2, order, are_together=False)
+
+
 @pytest.mark.parametrize(
     "rows, order",
     [
         (2, (0, 1, 2, 3, 4)),
         (2, (4, 1, 2, 0, 3)),
         (2, (2, 0, 3, 1, 4)),
+        (2, (2, 5, 0, 1, 3)),
+        (2, (0, 6, 1, 2, 3)),
         (3, (0, 1, 2, 3, 4)),
         (3, (1, 4, 2, 0, 3)),
+        (3, (0, 2, 4, 1, 3)),
+        (3, (0, 2, 3, 1, 4)),
     ],
 )
 @pytest.mark.parametrize("prefill", ["exact", "quantized"])
 def test_conversations_side_by_side_keep_their_own_content(prefill, rows, order):
     """Each answers as it does alone, and what the prompt cache held of it stays as
     it was, bit for bit. In these orders rows leave the batch from the front, the
-    middle, the back or together, and others join behind those that stay."""
-    model = tiny_llama()
-    alone = second_turns(model, prefill, rows, order, are_together=False)
-    together = second_turns(model, prefill, rows, order, are_together=True)
+    middle, the back or together, and others join behind those that stay, one or
+    two at once."""
+    alone = answers_alone(prefill)
+    together = second_turns(tiny_llama(), prefill, rows, order, are_together=True)
     for i in order:
         for got, want in zip(together[i], alone[i], strict=True):
             # 2e-6 apart here, up to 3e-3 where rounding moves a code by a step;
@@ -451,14 +465,21 @@ def test_conversations_side_by_side_keep_their_own_content(prefill, rows, order)
             ), f"conversation {i}"
 
 
+# 2e-6 apart at most, on the CPU and on Metal, and up to 3e-3 where rounding moves a
+# code by a step; four tokens with the keys of another row move an answer by 0.08
+# (2026-12-24, M5 Ultra).
+SAME_ANSWER = 0.01
+
+
 @pytest.mark.parametrize("cancelled", [0, 1])
 @pytest.mark.parametrize("rounds, is_writing", [(1, False), (8, True)])
 @pytest.mark.parametrize("prefill", ["exact", "quantized"])
 def test_a_cancelled_row_takes_its_own_content_and_no_other(
     prefill, rounds, is_writing, cancelled
 ):
-    """While its prompt is read and while it writes: its codes go under its tokens,
-    and the row beside it answers as it does where nobody cancels."""
+    """While its prompt is read and while it writes: a retry goes on as behind the
+    same row cancelled alone, and the row beside it answers as it does where nobody
+    cancels."""
     model, policy = tiny_llama(), KVPolicy(bits=4, prefill=prefill)
     pair = [CONVERSATIONS[0], CONVERSATIONS[2]]
     entries = []
@@ -467,37 +488,94 @@ def test_a_cancelled_row_takes_its_own_content_and_no_other(
         model(mx.array([prompt]), cache=entry)
         entries.append(for_store(entry))
 
-    def run(is_cancelled):
-        """The log probabilities of the row that stays, and what was taken out."""
+    def run(rows, is_cancelled=True):
+        """The log probabilities by row, and what the cancelled one leaves."""
         gen = BatchGenerator(
             model, max_tokens=12, stop_tokens=[], prefill_slice=4, decode_share=0
         )
         uids = gen.insert(
-            [more for _, more in pair],
-            caches=[for_prefill(copy.deepcopy(entry), policy) for entry in entries],
-            all_tokens=[list(prompt) for prompt, _ in pair],
+            [pair[row][1] for row in rows],
+            caches=[for_prefill(copy.deepcopy(entries[r]), policy) for r in rows],
+            all_tokens=[list(pair[row][0]) for row in rows],
         )
-        written, taken = [], None
+        row_of = dict(zip(uids, rows, strict=True))
+        written, taken = {row: [] for row in rows}, None
         for at in range(30):
             if is_cancelled and at == rounds:
-                [taken] = gen.remove(
-                    [uids[cancelled]], return_prompt_caches=True
-                ).values()
+                uid = uids[rows.index(cancelled)]
+                taken = gen.remove([uid], return_prompt_caches=True)[uid]
             _, generated = gen.next()
-            written += [r.logprobs for r in generated if r.uid == uids[1 - cancelled]]
+            for r in generated:
+                written[row_of[r.uid]].append(r.logprobs)
         gen.close()
         return written, taken
 
-    want, _ = run(is_cancelled=False)
-    got, (caches, tokens) = run(is_cancelled=True)
-    prompt, more = pair[cancelled]
-    whole = prompt + more
-    assert tokens[: len(whole)] == whole[: len(tokens)]
-    assert (len(tokens) > len(whole)) == is_writing
-    assert_same_codes(
-        first_codes(for_store(caches), len(prompt)),
-        first_codes(entries[cancelled], len(prompt)),
-    )
-    assert len(got) == len(want) == 12
+    def retried(caches, tokens):
+        """The log probabilities behind three more tokens."""
+        gen = BatchGenerator(model, max_tokens=1, stop_tokens=[], decode_share=0)
+        gen.insert(
+            [[7, 5, 3]],
+            caches=[for_prefill(copy.deepcopy(caches), policy)],
+            all_tokens=[list(tokens)],
+        )
+        answers = [r.logprobs for _ in range(5) for r in gen.next()[1]]
+        gen.close()
+        [answer] = answers
+        return answer
+
+    stays = 1 - cancelled
+    want = run([0, 1], is_cancelled=False)[0][stays]
+    written, (caches, tokens) = run([0, 1])
+    _, (caches_alone, tokens_alone) = run([cancelled])
+    assert tokens == tokens_alone
+    assert (len(tokens) > sum(map(len, pair[cancelled]))) == is_writing
+    caches, n = for_store(caches), len(pair[cancelled][0])
+    assert_same_codes(first_codes(caches, n), first_codes(entries[cancelled], n))
+    retries = retried(caches, tokens), retried(for_store(caches_alone), tokens_alone)
+    assert len(written[stays]) == len(want) == 12
+    for a, b in [retries, *zip(written[stays], want, strict=True)]:
+        assert mx.abs(a - b).max().item() < SAME_ANSWER
+
+
+@pytest.mark.parametrize("prefill", ["exact", "quantized"])
+def test_rows_cancelled_at_once_leave_each_its_own_content(prefill, monkeypatch):
+    """The worker waits in the middle of the prompts until all cancels are there,
+    and takes them in one round."""
+    model, policy = tiny_llama(), KVPolicy(bits=4, prefill=prefill)
+    prompts = [CONVERSATIONS[0][0], CONVERSATIONS[2][0]]
+    step = BatchGenerator.next
+
+    def retries_after_a_cancel(asked):
+        """What the retry of each prompt answers from the part that was read."""
+        are_read, are_cancelled, rounds = threading.Event(), threading.Event(), []
+
+        def step_and_wait(gen):
+            responses = step(gen)
+            rounds.append(responses)
+            if len(rounds) == 3:
+                are_read.set()
+                assert are_cancelled.wait(60)
+            return responses
+
+        with Engine(model, kv_policy=policy, prefill_slice=4) as engine:
+            monkeypatch.setattr(BatchGenerator, "next", step_and_wait)
+            requests = [GenerationRequest(p, max_tokens=4) for p in asked]
+            streams = submit_together(engine, requests)
+            assert are_read.wait(60)
+            for stream in streams:
+                stream.cancel()
+            are_cancelled.set()
+            assert [list(stream) for stream in streams] == [[] for _ in asked]
+            answers = []
+            for prompt in asked:
+                request = GenerationRequest(prompt, max_tokens=1, top_logprobs=64)
+                stream = engine.submit(request)
+                [event] = stream
+                assert stream.prompt_cached == 12
+                answers.append(dict(event.top_logprobs))
+        return answers
+
+    want = [answer for p in prompts for answer in retries_after_a_cancel([p])]
+    got = retries_after_a_cancel(prompts)
     for a, b in zip(got, want, strict=True):
-        assert mx.abs(a - b).max().item() < 0.05
+        assert a == pytest.approx(b, abs=SAME_ANSWER)

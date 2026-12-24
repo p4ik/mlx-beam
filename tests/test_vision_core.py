@@ -227,6 +227,8 @@ def test_an_image_cut_between_prefill_calls_answers_as_a_whole_one():
             answers.append([dict(e.top_logprobs) for e in engine.submit(request)])
     whole, cut = answers
     for got, want in zip(cut, whole, strict=True):
+        # 1e-6 apart at most; features from a wrong place move them by 0.1 or more
+        # (2026-12-24, M5 Ultra, on the CPU).
         assert got == pytest.approx(want, abs=1e-3)
 
 
@@ -275,8 +277,9 @@ def test_an_image_request_leaves_nothing_behind(ending):
         for _ in range(20):
             serve()
         bytes_after, samplers_after = held()
-    # Under 2 KiB as it is; the positions of twenty requests alone take 60 KiB
-    # (2026-12-24, M5 Ultra, on the CPU).
+    # Under 2 KiB and no sampler more as it is; twenty requests that stay hold a
+    # sampler each, and their positions alone 60 KiB (2026-12-24, M5 Ultra, on the
+    # CPU).
     assert bytes_after - bytes_before < 20 << 10
     assert samplers_after - samplers_before < 5
 
