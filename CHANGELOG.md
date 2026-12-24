@@ -54,6 +54,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   and more rows than set could decode. Set `--prompt-concurrency` no higher than
   `--decode-concurrency`, or the server does not start.
   ([#118](https://github.com/p4ik/mlx-beam/pull/118))
+- A long answer held several old copies of its growing KV cache in memory, most
+  of all with speculative decoding or when other answers ended beside it
+  ([#120](https://github.com/p4ik/mlx-beam/pull/120))
 
 ## [0.1.0a13] - 2026-12-19
 

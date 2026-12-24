@@ -41,6 +41,7 @@ token inside the block.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -62,7 +63,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
 from mlx_beam.engine.exact import exact_forward, kernels_gap, stock_projections
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
-from mlx_beam.engine.regulator import Regulator
+from mlx_beam.engine.regulator import PROBE_EVERY, Regulator
 
 
 class RollbackUnsupported(RuntimeError):
@@ -613,6 +614,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
         # The post-norm hidden state of every row at the position that
         # produced `_next_tokens`; what the proposer drafts from.
         self._hidden_slot: mx.array | None = None
+        # The plain steps since the last cycle; there was none yet.
+        self._plain_run = math.inf
         super().__init__(model, *args, **kwargs)
 
     # -- the plain step, with the hidden state kept ---------------------------
@@ -721,9 +724,18 @@ class SpeculativeGenerationBatch(GenerationBatch):
             and spec.held_back(len(self.uids)) is None
         )
 
+    def rebuilt_bytes(self):
+        # `rollback_window` writes a sliding window again in every cycle. A plain
+        # step does not, and a few of them are only a pause between cycles.
+        if self._plain_run > PROBE_EVERY:
+            return 0
+        windows = [c for c in self.prompt_cache if isinstance(c, BatchRotatingKVCache)]
+        return sum(c.nbytes for c in windows)
+
     def _plain(self, width: int):
         """One plain step; its wall time is the regulator's depth 0 at this
         width."""
+        self._plain_run += 1
         tic = time.perf_counter()
         out = super().next()
         self.speculator.regulator.observe_plain(width, time.perf_counter() - tic)
@@ -731,6 +743,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def next(self):
         if not self._may_cycle():
+            self._plain_run += 1
             return super().next()
         spec = self.speculator
         width = len(self.uids)
@@ -763,6 +776,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
             if k:
                 spec.regulator.skipped(width)
             return self._plain(width)
+        # Position by position a cycle is so many plain steps.
+        self._plain_run = self._plain_run + 1 if spec.mode == "positions" else 0
         responses, lengths, accepted, rejected, sources = cycle
         # The block as it ran: the longest draft, not the depth asked for.
         spec.regulator.observe_cycle(

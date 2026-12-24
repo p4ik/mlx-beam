@@ -14,6 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
 from mlx_beam._vendor.mlx_lm.models import qwen3_5, qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
@@ -34,6 +35,7 @@ from mlx_beam.engine.proposer import (
     shift_norms,
     trunk,
 )
+from mlx_beam.engine.regulator import PROBE_EVERY
 from mlx_beam.engine.request import SamplingParams
 from mlx_beam.engine.speculative import (
     RollbackUnsupported,
@@ -1782,6 +1784,56 @@ def test_budget_that_arms_inside_a_block_is_left_to_plain_steps():
         oracle.start(tokens)
         out = list(engine.submit(req))
     assert _flags(out) == _flags(truth)
+
+
+@pytest.mark.parametrize("mode", ["off", "positions"])
+def test_the_buffers_of_a_window_stay_only_while_cycles_run(mode, monkeypatch):
+    """A few plain steps after a cycle keep them, those of a park do not: they do
+    not build the window anew. Nor does a cycle that verifies position by
+    position. The warm-up ran one of each before."""
+    model, kept = quantized_gpt_oss(), []
+    prompt = [3, 7, 11, 13]
+    truth = plain_transcript(model, prompt, 100)
+    oracle = OracleProposer(lambda call: 1)
+    with run_speculative(model, oracle, exact_verify=mode) as engine:
+        regulator = engine.speculator.regulator
+        regulator.fixed = 0
+        oracle.start(truth)
+
+        def after_a_step(gen):
+            kept.append(gen._generation_batch.rebuilt_bytes() > 0)
+            regulator.fixed = int(len(kept) == 50)
+
+        monkeypatch.setattr(BatchGenerator, "_trim_pool", after_a_step)
+        cycles = engine.speculator.cycles
+        collect(engine.submit(GenerationRequest(prompt, max_tokens=100)))
+        assert engine.speculator.cycles == cycles + 1
+    kept = kept[:-1]  # the row is gone after the last
+    alone, behind_a_cycle = kept[:50], kept[50:]
+    stay = PROBE_EVERY + 1 if mode == "off" else 0
+    assert behind_a_cycle == [True] * stay + [False] * (len(behind_a_cycle) - stay)
+    assert len(behind_a_cycle) > 40 and not any(alone[stay:])
+
+
+def test_rows_that_cannot_cycle_keep_no_buffers_for_it(monkeypatch):
+    """Two rows verify nothing position by position: they take plain steps, and
+    the regulator is not asked."""
+    kept = []
+    oracle = OracleProposer(lambda call: 3)
+    with run_speculative(
+        quantized_gpt_oss(), oracle, exact_verify="positions", prompt_concurrency=2
+    ) as engine:
+
+        def after_a_step(gen):
+            batch = gen._generation_batch
+            if len(batch) == 2:
+                kept.append(batch.rebuilt_bytes() > 0)
+
+        monkeypatch.setattr(BatchGenerator, "_trim_pool", after_a_step)
+        requests = [GenerationRequest(p, max_tokens=60) for p in ([3, 7], [5, 9])]
+        for stream in submit_together(engine, requests):
+            collect(stream)
+    assert len(kept) > 40 and not any(kept)
 
 
 def test_cancel_inside_a_cycle_keeps_the_worker():

@@ -1383,6 +1383,18 @@ class PromptProcessingBatch:
         )
 
 
+# The buffers a decode step works with stay in the pool from step to step, 160 to
+# 340 MiB a row for a 35B MoE and a 27B with draft heads. With no floor one row of
+# the MoE wrote 88 tok/s instead of 103 with 1 GiB; with 1 GiB in all eight rows of
+# the 27B wrote 238 instead of 267 (short context, 2026-12-24, M5 Ultra).
+POOL_FLOOR_PER_ROW = 1 << 29
+# The buffers a step works with that builds caches anew, in sizes of those
+# caches: 4 with blocks of 5 tokens, 10 with 33. Twice as many keep a cycle of
+# four rows as fast with blocks up to 9, and 5 ms faster with 17 or 33 (the caches
+# of a 12B alone, 2026-12-24, M5 Ultra); they take 18 GiB instead of 10.
+REBUILD_BUFFERS = 6
+
+
 def _cache_arrays(caches) -> List[mx.array]:
     # Every instance attribute, read as storage (the state property slices
     # the KV arrays and would copy them); a field this walk does not know
@@ -1582,6 +1594,10 @@ class GenerationBatch:
         self._token_context = [self._token_context[idx] for idx in keep]
         self._num_tokens = [self._num_tokens[idx] for idx in keep]
         self._matchers = [self._matchers[idx] for idx in keep]
+
+    def rebuilt_bytes(self) -> int:
+        """The size of the caches that every step builds anew."""
+        return 0
 
     def next(self) -> List[Response]:
         """
@@ -2028,6 +2044,17 @@ class BatchGenerator:
             generation_batch=self.generation_batch,
         )
 
+    def _trim_pool(self):
+        """Give the buffer pool of MLX back once it holds more than the KV
+        cache of the batch, old copies of that cache, beside the buffers the
+        steps work with (VENDORED.md, buffer pool)."""
+        pool, batch = mx.get_cache_memory(), self._generation_batch
+        if pool <= POOL_FLOOR_PER_ROW * max(len(batch), 2):
+            return
+        size = sum(a.nbytes for a in _cache_arrays(batch.prompt_cache))
+        if pool > size + REBUILD_BUFFERS * batch.rebuilt_bytes():
+            mx.clear_cache()
+
     def _next(self):
         generation_responses = []
         prompt_responses = []
@@ -2048,8 +2075,7 @@ class BatchGenerator:
                 generation_responses += step
                 self._counters.generation_tokens += len(step)
                 self._counters.generation_steps += 1
-                if self._counters.generation_steps % 512 == 0:
-                    mx.clear_cache()
+                self._trim_pool()
                 if (
                     len(self._generation_batch) == 0
                     or time.perf_counter() - tic >= budget

@@ -108,6 +108,17 @@ round would answer with nothing, which `batch_generate` takes for the end. Tests
 `test_no_more_rows_than_the_decode_concurrency`,
 `test_a_full_batch_decodes_on_beside_prompts_that_wait`.
 
+`buffer pool` - `generate.py`, `BatchGenerator._trim_pool`: the pool of MLX is
+cleared by the decode step that finds more in it than the KV cache of the batch
+holds, and more than `POOL_FLOOR_PER_ROW` for each row, two at the least. The KV
+cache grows into a larger buffer after up to 256 tokens and is copied when its
+rows change, and the old buffer stays in the pool. Upstream clears every 512
+steps, which leaves several old copies, most of all when a step writes several
+tokens. Under speculative decoding a sliding window is built anew in every
+cycle; the cycles use those buffers again and again, so they stay while such
+cycles run (`GenerationBatch.rebuilt_bytes`, `REBUILD_BUFFERS`). Tests:
+`tests/test_buffer_pool.py`.
+
 `scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
 three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
 `on_step`). Upstream right-pads every
