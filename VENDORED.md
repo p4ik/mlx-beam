@@ -103,8 +103,8 @@ the async variant should be measured again. Test:
 the rows that decode and those that prefill are fewer. Upstream raises it to
 `prefill_batch_size` without a word, and admits prompts beside a batch with one
 free row: with 1 and 2, or 2 and 2, up to three rows decoded together. A full
-batch gives no turn to a prefill; upstream answers that call with nothing, which
-`batch_generate` takes for the end. Tests:
+batch gives no turn to a prefill (`scheduler`): nobody could come in, and the
+round would answer with nothing, which `batch_generate` takes for the end. Tests:
 `test_no_more_rows_than_the_decode_concurrency`,
 `test_a_full_batch_decodes_on_beside_prompts_that_wait`.
 
