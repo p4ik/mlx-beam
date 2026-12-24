@@ -3,10 +3,11 @@ recipe by what it knows about the model and asks it for a capability."""
 
 from __future__ import annotations
 
-from mlx_beam.families import gemma4, gpt_oss, muse, qwen4
-from mlx_beam.families.recipe import Family, Markers
+from mlx_beam.families import gemma4, glm4_moe_lite, gpt_oss, muse, qwen4
+from mlx_beam.families.recipe import DecodeBuffer, Family, Markers
 
 __all__ = [
+    "DecodeBuffer",
     "Family",
     "Markers",
     "by_model_type",
@@ -17,7 +18,13 @@ __all__ = [
 ]
 
 # In the order a vocabulary is searched for their markers.
-_FAMILIES = (gemma4.GEMMA4, gpt_oss.GPT_OSS, muse.MUSE, qwen4.QWEN4)
+_FAMILIES = (
+    gemma4.GEMMA4,
+    glm4_moe_lite.GLM4_MOE_LITE,
+    gpt_oss.GPT_OSS,
+    muse.MUSE,
+    qwen4.QWEN4,
+)
 
 
 def by_model_type(model_type: object) -> Family | None:

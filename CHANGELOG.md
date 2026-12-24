@@ -78,6 +78,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
+  large: a step sends more work to the GPU at once, and
+  `/health.batching.decode_buffer` names its limits
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
+  `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- Minimum mlx version raised from 0.32.4 to 0.32.5
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
 
 ### Fixed
 - A penalty window longer than the context, such as

@@ -4,7 +4,7 @@ title: Configuration
 description: Where a running server takes its values from, and which one wins.
 ---
 
-A value comes from one of three places: a flag at start, a field in the request, or the checkpoint itself. **A flag beats the checkpoint, a request beats both.** Hard caps only go down: a request may lower `--max-prompt-tokens`, never raise it, and `--max-context` never exceeds the model's own window. `/health` names every default with its source.
+A value comes from one of three places: a flag at start, a field in the request, or the checkpoint itself; MLX's own limits of a GPU command buffer (`MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER`) come from the environment, else from the model family while its KV cache is small. **A flag beats the checkpoint, a request beats both.** Hard caps only go down: a request may lower `--max-prompt-tokens`, never raise it, and `--max-context` never exceeds the model's own window. `/health` names every default with its source.
 
 ## Start: `beam serve` flags
 
