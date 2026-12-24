@@ -5,7 +5,9 @@ finishes inside a block cut the block short."""
 
 import copy
 import json
+import random
 import sys
+from functools import partial
 from pathlib import Path
 
 import mlx.core as mx
@@ -17,11 +19,12 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
     BatchKVCache,
     BatchRotatingKVCache,
+    CacheList,
     KVCache,
     make_prompt_cache,
 )
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
-from mlx_beam.engine.kv_batch import BatchQuantizedKVCache
+from mlx_beam.engine.kv_batch import BatchQuantizedKVCache, MergeableQuantizedKVCache
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.proposer import (
     BundledHeadProposer,
@@ -37,6 +40,7 @@ from mlx_beam.engine.speculative import (
     SpeculativeGenerationBatch,
     rollback_recurrent,
     rollback_window,
+    take_back,
     width_check,
 )
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
@@ -474,6 +478,81 @@ def assert_entry_holds_exactly(model, engine, prompt, out):
     step = mx.array([[out[-1]]])
     stored = model(step, cache=copy.deepcopy(entry.cache))
     assert mx.allclose(stored, model(step, cache=fresh), atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("rows", [2, 4])
+@pytest.mark.parametrize("bits", [None, 8], ids=["full", "quantized"])
+@pytest.mark.parametrize("paired", [False, True], ids=["layers", "cache_list"])
+def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, paired):
+    """1200 cycles whose rows accept different counts: the padding that every
+    row has comes off again, of every layer and of both caches of one, a growth
+    step at a time, and each row keeps its own keys and values in order."""
+    rng = random.Random(rows)
+    single = KVCache if bits is None else partial(MergeableQuantizedKVCache, 64, bits)
+    empty = [single() for _ in range(rows)]
+    first = mx.zeros((1, 1, 1, 64))
+    for cache in empty:
+        cache.update_and_fetch(first, first)
+    caches = [empty[0].merge(empty) for _ in range(2)]
+    layers = [CacheList(*caches)] if paired else caches
+    written, cuts = [[0] for _ in range(rows)], 0
+    for cycle in range(1, 1201):
+        tokens = [4 * cycle + at for at in range(4)]
+        block = mx.broadcast_to(mx.array(tokens)[None, None, :, None], (rows, 1, 4, 64))
+        block = block.astype(mx.float32)
+        # Every buffer has values of its own.
+        for at, cache in enumerate(caches, 1):
+            cache.update_and_fetch(at * block, -at * block)
+        kept = [rng.choice((1, 1, 2, 4)) for _ in range(rows)]
+        for row, n in enumerate(kept):
+            written[row] += tokens[:n]
+        before = caches[0]._idx - 4 + max(kept)
+        take_back(layers, {}, kept, 4)
+        for cache in caches:
+            assert cache._idx < max(map(len, written)) + cache.step
+            assert cache._idx in (before, caches[0]._idx)
+            assert cache.offset.tolist() == [len(w) for w in written]
+        cut = before - caches[0]._idx
+        assert cut == 0 or cut >= caches[0].step
+        cuts += cut > 0
+    assert cuts > 0
+    for row in range(rows):
+        want = mx.array(written[row], dtype=mx.float32)
+        for at, cache in enumerate(caches, 1):
+            one = cache.extract(row)
+            for sign, held in ((at, one.keys), (-at, one.values)):
+                if bits is not None:
+                    held = mx.dequantize(*held, group_size=64, bits=bits)
+                got = held[0, 0, : len(written[row]), 0]
+                assert mx.allclose(got, sign * want).item()
+
+
+def test_rows_go_on_as_before_where_their_shared_padding_comes_off(monkeypatch):
+    """Three rows that accept nothing, everything and one of three: with a cut
+    at every four tokens they share, each writes what it writes without."""
+    monkeypatch.setattr(BatchKVCache, "step", 4)
+    cuts, keep = [], BatchKVCache.filter
+
+    def counted(self, rows):
+        cuts.append(len(rows) == 3 and min(self.left_padding.tolist()) >= 4)
+        return keep(self, rows)
+
+    model = tiny_qwen35()
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
+    requests = [GenerationRequest(p, max_tokens=40) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
+    oracle = OracleProposer(lambda call: 3)
+    oracle.row_plans = {
+        13: lambda call: [0, 3][call % 2],
+        17: lambda call: [3, 0][call % 2],
+        8: lambda call: 1,
+    }
+    with run_speculative(model, oracle, prompt_concurrency=3) as engine:
+        engine.speculator.regulator.fixed = 3
+        oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        monkeypatch.setattr(BatchKVCache, "filter", counted)
+        outs = [collect(s) for s in submit_together(engine, requests)]
+    assert outs == truth and sum(cuts) >= 3
 
 
 def test_ragged_acceptance_across_rows_keeps_every_cache_exact():
