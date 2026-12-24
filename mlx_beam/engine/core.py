@@ -1203,7 +1203,7 @@ class Engine:
                     cache,
                     checkpoints=checkpoints,
                     cache_type="assistant",
-                    resume_at=max(stream.request.boundaries, default=None),
+                    resume_at=stream.request.resume_at,
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure
                 traceback.print_exc()
@@ -1255,7 +1255,7 @@ class Engine:
             stored,
             checkpoints=checkpoints,
             cache_type="assistant",
-            resume_at=max(s.request.boundaries, default=None),
+            resume_at=s.request.resume_at,
         )
 
     def _relieve_stall(self, gen: BatchGenerator) -> None:

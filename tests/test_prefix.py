@@ -220,13 +220,15 @@ def test_hybrid_second_turn_resumes_from_the_user_turn_boundary():
 def test_the_restore_point_that_stays_is_the_one_the_next_turn_goes_back_to(
     is_cancelled,
 ):
-    """With room for one: the last boundary of the request, not the end of its
-    prompt, which the next turn renders differently."""
+    """With room for one: the one the request names, not the end of its prompt,
+    which the next turn renders differently."""
     prompt = [1 + i % 60 for i in range(40)] + [61, 62, 63]
     model = tiny_hybrid()
 
     def turn(engine):
-        request = GenerationRequest(prompt, max_tokens=4, boundaries=[20, 40])
+        request = GenerationRequest(
+            prompt, max_tokens=4, boundaries=[20, 40], resume_at=40
+        )
         if is_cancelled:
             request.max_tokens = 4000
         stream = engine.submit(request)
@@ -248,6 +250,40 @@ def test_the_restore_point_that_stays_is_the_one_the_next_turn_goes_back_to(
     with Engine(model, prompt_cache_bytes=entry.nbytes - 3 * point // 2) as engine:
         assert sorted(turn(engine).checkpoints) == [40]
         assert run(engine, [*prompt[:41], 5, 6, 7], 2)[1] == 40
+
+
+@pytest.mark.parametrize("ends_with, kept", [("user", "message"), ("tool", "prompt")])
+def test_a_request_says_where_its_next_turn_goes_back_to(ends_with, kept):
+    """After a user message its end; the turns before it stay as they are. After
+    the result of a tool the end of the prompt: the next call follows on it."""
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "w9", "arguments": "{}"},
+    }
+    messages = [{"role": "user", "content": "w3"}]
+    if ends_with == "tool":
+        messages += [
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c", "content": "w4 w5 w8"},
+        ]
+    req = chat.parse_chat_request({"messages": messages, "enable_thinking": False}, "m")
+    request = chat.to_generation_request(ThinkOffStubTokenizer(), req)
+    points = {"message": request.boundaries[-1], "prompt": len(request.tokens) - 1}
+    model = tiny_hybrid()
+
+    def points_of(**kwargs):
+        with Engine(model, **kwargs) as engine:
+            list(engine.submit(request))
+            [(_, entry)] = engine.prefix_store.entries()
+            return entry
+
+    request.max_tokens = 2
+    entry = points_of()
+    assert set(entry.checkpoints) == set(points.values())
+    point = _snapshot_bytes(entry.checkpoints[points["prompt"]])
+    entry = points_of(prompt_cache_bytes=entry.nbytes - point)
+    assert set(entry.checkpoints) == {points[kept]}
 
 
 def test_system_entry_outlives_the_conversations():

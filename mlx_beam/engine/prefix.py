@@ -319,7 +319,7 @@ class PrefixStore:
         resume_at: int | None = None,
     ) -> bool:
         """Takes a finished cache in, in place of the entries it continues.
-        `resume_at` is where the next turn is expected to go back to.
+        `resume_at`: see `GenerationRequest`.
         Returns False for one that the budget has no room for even alone, which
         leaves every other entry as it is."""
         entry = Entry(
