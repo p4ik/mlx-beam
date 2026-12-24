@@ -61,12 +61,13 @@ def test_the_packed_weights_are_the_model_s(tmp_path, stated, mlx, place):
     assert all(mx.array_equal(w, others[k]).item() for k, w in weights.items())
 
 
-# The place of each of eight codes in a word of AutoAWQ and GPTQ, in fours of bits.
+# The place of each of eight codes in a word of AutoAWQ, in fours of bits. The load
+# reads what calls itself GPTQ the same way.
 PLACES = mx.array([0, 4, 1, 5, 2, 6, 3, 7], mx.uint32) * 4
 
 
 def words(codes):
-    """The codes (rows, columns) as those tools pack them, eight to a word."""
+    """The codes (rows, columns) as AutoAWQ packs them, eight to a word."""
     eights = codes.astype(mx.uint32).reshape(codes.shape[0], -1, 8)
     return (eights << PLACES).sum(axis=-1).astype(mx.uint32)
 
@@ -119,3 +120,13 @@ def test_awq_and_gptq_weights_keep_their_values(
             layer.weight, layer.scales, layer.biases, layer.group_size, layer.bits
         )
         assert mx.array_equal(read.astype(mx.float32), expected).item(), path
+
+
+def test_a_packed_tensor_without_its_scales_is_named(tmp_path):
+    name = "model.layers.0.mlp.up_proj"
+    weights = {f"{name}.qweight": mx.zeros((8, 8), mx.uint32)}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    stated = {"quantization_config": {"quant_method": "awq", "bits": 4}}
+    (tmp_path / "config.json").write_text(json.dumps({**TINY_LLAMA, **stated}))
+    with pytest.raises(ValueError, match=f"{name}.qweight has no {name}.scales"):
+        load_model(tmp_path)

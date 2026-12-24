@@ -141,6 +141,8 @@ def _transform_awq_weights(
             scales_key = f"{prefix}.scales"
             qzeros_key = f"{prefix}.qzeros"
 
+            if scales_key not in weights:
+                raise ValueError(f"{key} has no {scales_key}")
             scales = weights[scales_key]
 
             # AutoAWQ stores qweight as [in_features, out_features // pack_factor]
@@ -443,6 +445,9 @@ def quantization_for_mlx(quantization_config: dict) -> Optional[dict]:
         bits = quantization_config.get("bits", 4)
         if bits != 4:
             raise ValueError(f"{quant_method} with {bits} bits; only 4 are supported")
+        if quantization_config.get("desc_act"):
+            # Its groups are not contiguous, which the load refuses by the tensors.
+            raise ValueError(f"{quant_method} with desc_act is not supported")
         return {"group_size": quantization_config.get("group_size", 128), "bits": 4}
     return None
 

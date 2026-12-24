@@ -616,6 +616,11 @@ FP8 = {"quant_method": "compressed-tensors", "format": "float-quantized"}
             {},
             "gptq with 3 bits; only 4 are supported",
         ),
+        (
+            {"quantization_config": {"quant_method": "gptq", "desc_act": True}},
+            {},
+            "gptq with desc_act",
+        ),
         ({"quantization_config": {"bits": 4}}, {}, "names no quant_method"),
     ],
 )
@@ -669,6 +674,8 @@ INDEX = "model.safetensors.index.json"
         (INDEX, "{oops"),
         (INDEX, "[]"),
         (INDEX, '{"weight_map": []}'),
+        (INDEX, '{"weight_map": {"mtp.a": ["x"]}}'),
+        (INDEX, '{"weight_map": {"mtp.a": null}}'),
         ("config.json", '{"a":' + "[" * 100_000),
     ],
     ids=lambda value: value[:20],

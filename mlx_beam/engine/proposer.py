@@ -473,21 +473,27 @@ def bundled_head_names(model_path: Path) -> tuple[list[str], dict]:
         weight_map = read_object(index).get("weight_map", {})
         if not isinstance(weight_map, dict):
             raise ValueError(f"{index}: weight_map is no object")
-        shards = sorted({v for k, v in weight_map.items() if k.startswith("mtp.")})
+        shards = _shards_of(weight_map, "mtp.", index)
         if shards:
             return shards, config
         # A NextN head is the layer past the trunk's last (GLM-4.7,
         # DeepSeek-V3: `num_nextn_predict_layers` of them).
         n = config.get("num_hidden_layers")
         if n is not None and config.get("num_nextn_predict_layers"):
-            prefix = f"model.layers.{n}."
-            shards = sorted({v for k, v in weight_map.items() if k.startswith(prefix)})
+            shards = _shards_of(weight_map, f"model.layers.{n}.", index)
             if shards:
                 return shards, config
     raise FileNotFoundError(
         f"{model_path} bundles no draft head: config.json names no mtp_file and "
         "no shard holds mtp.* tensors or a NextN layer"
     )
+
+
+def _shards_of(weight_map: dict[str, Any], prefix: str, index: Path) -> list[str]:
+    shards = [v for k, v in weight_map.items() if k.startswith(prefix)]
+    if not all(isinstance(shard, str) for shard in shards):
+        raise ValueError(f"{index} names no file for a tensor under {prefix}")
+    return sorted(set(shards))
 
 
 def _nextn_keys(config: dict, k: str) -> bool:

@@ -44,18 +44,12 @@ def _hostname(value: str) -> str:
         value = value[1:].split("]", 1)[0]
     elif value.count(":") == 1:
         return value.split(":", 1)[0]
-    address, _, zone = value.partition("%")
-    # A client leaves out the zone of an address, as in `fe80::1%en0`: it names
-    # an interface of one machine. Behind anything else a `%` is no zone.
-    return address if zone and _is_ipv6(address) else value
-
-
-def _is_ipv6(value: str) -> bool:
     try:
-        ipaddress.IPv6Address(value)
+        # In the short form, as a browser sends it, and without a zone, as in
+        # `fe80::1%en0`: that names an interface of one machine.
+        return str(ipaddress.IPv6Address(value.split("%", 1)[0]))
     except ValueError:
-        return False
-    return True
+        return value
 
 
 def _allowed_host(entry: str) -> str:

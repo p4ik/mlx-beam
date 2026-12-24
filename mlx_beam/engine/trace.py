@@ -18,7 +18,7 @@ from mlx_beam.engine.speculative import arm, take_back
 
 logger = logging.getLogger(__name__)
 
-# Tokens of the traced prompt and of the block behind it; any few do.
+# Tokens of the traced prompt and of the block behind it (placeholder).
 TOKENS = 4
 # How MLX begins its refusal of a value in a trace.
 VALUE_NEEDED = ("[eval]", "[async_eval]")

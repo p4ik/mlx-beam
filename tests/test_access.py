@@ -55,6 +55,18 @@ def test_a_named_host_is_one_a_client_sends(entry):
     assert a.host_allowed(sent)
 
 
+def test_an_address_counts_in_every_spelling():
+    """A browser sends the short form, whatever the flag says."""
+    long = "FD00:0:0:0:0:0:0:1"
+    for access in (
+        Access.resolve(long, api_key="k"),
+        Access.resolve("::", api_key="k", allowed_hosts=[long]),
+    ):
+        assert access.host_allowed("[fd00::1]:8000")
+        assert access.host_allowed("[fd00:0::1]")
+        assert not access.host_allowed("[fd00::2]:8000")
+
+
 def test_the_zone_of_an_address_is_no_part_of_the_host():
     """It names an interface of this machine; a client leaves it out."""
     bound = Access.resolve("fe80::1%lo0", api_key="k")

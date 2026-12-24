@@ -83,10 +83,12 @@ revision as given and asks for every named file. Tests:
 settings for it, can be asked without the weights. The start refuses a format
 that is not read before it fetches them. The settings are upstream's; the errors
 are not: AWQ or GPTQ at other than 4 bits is named with its bits, where upstream
-calls them supported, and a config without `quant_method`, or of ModelOpt without
-`quant_algo`, is a `ValueError`. Upstream loads a `quant_method` of `null`
-unquantized; here it is refused. A `text_config` of `null` loads, where upstream
-raises a `TypeError`. Tests: `tests/test_foreign_quantization.py`,
+calls them supported; GPTQ with `desc_act` is refused by its config, where
+upstream refuses the tensors; and a config without `quant_method`, or of ModelOpt
+without `quant_algo`, is a `ValueError`, as is a packed tensor without its
+scales. Upstream loads a `quant_method` of `null` unquantized; here it is refused.
+A `text_config` of `null` loads, where upstream raises a `TypeError`. Tests:
+`tests/test_foreign_quantization.py`,
 `test_a_format_the_load_cannot_read_stops_the_start`.
 
 `top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped
