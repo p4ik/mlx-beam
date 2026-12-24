@@ -2782,12 +2782,13 @@ def close_after_rollback(got: mx.array, want: mx.array, dtype: mx.Dtype) -> bool
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, keep):
     """A four-token verify rolled back to `keep` tokens against a forward of
-    just those tokens from the same state. Bit for bit on the GPU where both
-    run the same kernels (bf16 everywhere; float32 from two tokens on, where the
-    projections take the GEMM path on both sides); at one token in float32
-    the projections come from GEMV and differ by ~1e-8, which the rollback
-    cannot undo - measured 2026-09-24, the contract in speculative.py. Off
-    the GPU the same layers run the ops path, close but not bit for bit."""
+    just those tokens from the same state. Bit for bit on the GPU: in float32
+    from two tokens on, where one kind of kernel takes the projections of both
+    sides; in bf16 also at one token, whose own kernel rounds to the same value
+    for these inputs. At one token in float32 the projections differ by ~1e-8,
+    which the rollback cannot undo - measured 2026-09-24, the contract in
+    speculative.py. Off the GPU the same layers run the ops path, close but not
+    bit for bit."""
     layer = gdn_layer(family, head_dim, dtype)
     x = mx.random.normal((1, 9, 32)).astype(dtype)
     spec, plain = ArraysCache(2), ArraysCache(2)
@@ -2849,15 +2850,13 @@ def verify_rows(layer, x, keep: list[int], masked: bool):
     return cache, stash, forward
 
 
-def assert_rows_rolled_back(
-    layer, x, keep, masked, cache, stash, forward, same_kernels=lambda e: False
-):
+def assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward, exact=False):
     """Every row holds the state after its own count: the padding moved back
     by the tokens taken away, the state bit-equal to the replay a batch of
     only the rows with that count runs from the same stash, a row that kept
     the block with the forward's own state, and each row equal to a forward
-    of only its kept tokens where `same_kernels(e)` says both sides run the
-    same kernels, else close to it (its projections round at another width)."""
+    of only its kept tokens where `exact` says that both sides run the same
+    kernels, else close to it."""
     if masked:
         assert cache.left_padding.tolist() == [-5 - e for e in keep]
     else:
@@ -2873,16 +2872,20 @@ def assert_rows_rolled_back(
     for i, e in enumerate(keep):
         if e == 4:
             assert mx.array_equal(cache[1][i], forward[i])
+        # 16 copies of the row, as many vectors as four rows of four tokens: MLX has
+        # other kernels for 1 and, from the M3 on, for 2 to 12 in float32, 2 to 15 in
+        # bf16 (float32: up to 7.2e-7 apart, 2026-12-24, M5 Ultra, mlx 0.33.0).
+        own = mx.repeat(x[i : i + 1], 16, axis=0)
         plain = ArraysCache(2)
-        mx.eval(layer(x[i : i + 1, :5], mask=None, cache=plain))
-        mx.eval(layer(x[i : i + 1, 5 : 5 + e], mask=None, cache=plain))
+        mx.eval(layer(own[:, :5], mask=None, cache=plain))
+        mx.eval(layer(own[:, 5 : 5 + e], mask=None, cache=plain))
         for got, want in zip(cache.cache, plain.cache, strict=True):
-            g, w = got[i : i + 1].astype(mx.float32), want.astype(mx.float32)
-            if same_kernels(e):
-                assert mx.array_equal(g, w), (i, e)
+            got, want = got[i : i + 1], want[:1]
+            if exact:
+                assert mx.array_equal(got, want), (i, e)
             else:
                 # float32: gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
-                assert close_after_rollback(got[i : i + 1], want, x.dtype), (i, e)
+                assert close_after_rollback(got, want, x.dtype), (i, e)
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -2905,20 +2908,16 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 def test_rollback_on_metal_rows_with_different_keeps(family, head_dim, dtype, masked):
     """The per-row rollback through the Metal kernel: single rows, a group
     of two and a row that kept the whole block, in both families. Bit for
-    bit against a row's own forward where both sides run the same Metal
-    kernels: bf16, and float32 from two tokens on (at one the single row's
-    projections take the GEMV path). Off the GPU the ops path, close only."""
+    bit against a row's own forward on the GPU, where both sides run the same
+    Metal kernels. Off the GPU the ops path, close only."""
     layer = gdn_layer(family, head_dim, dtype)
     keep = [1, 3, 4, 3]
     x = mx.random.normal((len(keep), 9, 32)).astype(dtype)
     cache, stash, forward = verify_rows(layer, x, keep, masked)
     assert stash["use_kernel"] and stash["k"].shape[-1] == head_dim
-
-    def same_kernels(e):
-        return mx.default_device() == mx.gpu and (e > 1 or dtype == mx.bfloat16)
-
+    on_metal = mx.default_device() == mx.gpu
     assert_rows_rolled_back(
-        layer, x, keep, masked, cache, stash, forward, same_kernels=same_kernels
+        layer, x, keep, masked, cache, stash, forward, exact=on_metal
     )
 
 
