@@ -968,6 +968,8 @@ def test_a_head_that_loses_beside_a_copying_row_parks_in_a_batch(
     cooldown, the head is asked again after it - and parks again."""
     monkeypatch.setattr(regulator, "PARK_AFTER", 4)
     monkeypatch.setattr(regulator, "COOLDOWN_MIN", 4)
+    monkeypatch.setattr(regulator, "PROBE_EVERY", 4)
+    monkeypatch.setattr(regulator, "PROBE_CYCLES", 2)
 
     def rows(context, logits):
         t = context.size
@@ -989,6 +991,7 @@ def test_a_head_that_loses_beside_a_copying_row_parks_in_a_batch(
         reg.measure = False
         reg.plain_cost = {1: 1.0, 2: 1.0}
         reg.cycle_cost = {(2, k): 1.5 for k in range(1, 17)}
+        reg.acceptance = [0.0] * reg.cap
         head.propose = asking
         requests = [
             GenerationRequest(copying, max_tokens=120),
@@ -1029,8 +1032,11 @@ def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
         def recording(width, k, accepted, seconds, rejected, *rest):
             if width == 2:
                 seen.append(tuple(rest[0]))
-            return observe(width, k, accepted, seconds, rejected, *rest)
+            # A cycle as dear as a plain step: the drafts go on.
+            return observe(width, k, accepted, 0.01, rejected, *rest)
 
+        plain = reg.observe_plain
+        reg.observe_plain = lambda width, seconds: plain(width, 0.01)
         reg.observe_cycle = recording
         requests = [
             GenerationRequest(copying, max_tokens=120),
@@ -1076,7 +1082,11 @@ def test_a_head_that_drafts_nothing_alone_does_not_hold_the_lookup_back(
         def recording(width, k, accepted, seconds, rejected, *rest):
             if width == 2:
                 seen.append(tuple(rest[0]))
-            return observe(width, k, accepted, seconds, rejected, *rest)
+            # A cycle as dear as a plain step: the drafts go on.
+            return observe(width, k, accepted, 0.01, rejected, *rest)
+
+        plain_step = reg.observe_plain
+        reg.observe_plain = lambda width, seconds: plain_step(width, 0.01)
 
         def shy(uid, hidden, token, choose=None, depth=None):
             if not chain.regulated_only:

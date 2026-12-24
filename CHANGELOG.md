@@ -9,6 +9,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Changed
 - `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
   gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
+- `/health.speculative` names in `reason` why a batch width runs plain steps,
+  also while no pause does; the depth of that width is then 0
+  ([#121](https://github.com/p4ik/mlx-beam/pull/121))
 
 ### Fixed
 - With a stop string or a refused tool call, the log probabilities could miss
@@ -57,6 +60,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A long answer held several old copies of its growing KV cache in memory, most
   of all with speculative decoding or when other answers ended beside it
   ([#120](https://github.com/p4ik/mlx-beam/pull/120))
+- Speculative decoding went on where plain decoding was faster, and a short run
+  of refused drafts could pause it for long
+  ([#121](https://github.com/p4ik/mlx-beam/pull/121))
 
 ## [0.1.0a13] - 2026-12-19
 

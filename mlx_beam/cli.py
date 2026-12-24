@@ -316,8 +316,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         help="draft from the request's own context: when its last "
         "--min-lookup-match tokens occurred before, the tokens that followed "
         "are proposed, for any model the verify path serves, no draft head "
-        "needed; beside --draft-model bundled the lookup goes first and the "
-        "head drafts where it finds nothing",
+        "needed; beside --draft-model bundled the lookup goes first, and where "
+        "it finds nothing the head drafts, as deep as pays off",
     )
     spec.add_argument(
         "--max-lookup-tokens",

@@ -10,29 +10,27 @@ batch's).
 
 rate(B, k) = B * expected committed tokens per row at depth k / cost(B, k),
 with E[committed] = 1 + p1 + p1 p2 + ... (the chain holds while every
-earlier position held). The depth with the best rate runs. A cycle that
-commits fewer tokens than its depth's smoothed cost in plain steps of the
-same width is a loss; after `PARK_AFTER` losses in a row the width parks
-for a cooldown of steps that doubles each time it parks again without
-a winning cycle in between (MTPLX's rule: 128 to 4096), then cycles again.
+earlier position held). The depth with the best rate runs, and the plain
+step is one of them: it runs where its rate is PLAIN_MARGIN times that of
+every draft. Meanwhile a few cycles go on now and then, so that the drafts
+come back as soon as they win. After `PARK_AFTER` cycles in one losing
+streak the width parks: no draft for a cooldown of steps that doubles each
+time it parks again without a depth that won in between (from 128 to 512
+steps). A park ends with no price from before it.
 A depth never measured is priced from the plain step and the head's share
 of it. The first cycle of a (width, depth) runs shapes no cycle ran before:
-its time is held apart, the second replaces it, and it is not a loss.
+its time is held apart until the second replaces it. A cycle right after a
+plain step is no price either: it can wait for work that step sent off.
 
 The regulator picks the depth of one part, `applies_to` (the draft head);
 rows another part drafted (a lookup, on its own depth, with a gate of its
 own) feed neither the acceptance table nor the head's prices: a cycle with
-such a row is booked apart, at the block that ran. In such a cycle the
-head's rows - those it drafted and those nobody drafted - are judged on
-their own, against the head's own price at its depth, and not at all
-while there is none. That price is the median of the last PRICE_SAMPLES
-cycles the head ran alone there, so one slow cycle is not the price.
-Where rows copy beside the head, a cycle is the head's alone
-(`price_due`) while that price is missing or PRICE_EVERY steps of the
+such a row is booked apart, at the block that ran. In such a width
+the head's price is the median of the last PRICE_SAMPLES cycles it ran
+alone there, so one slow cycle is not the price, and a cycle is the head's
+alone (`price_due`) while that price is missing or PRICE_EVERY steps of the
 width old, the steps of a park included; such a cycle that books nothing
-there counts as measured all the same. A park ends with the price, and
-the plain step if none was measured in it, measured anew: the next step
-is plain, and its time is the plain price, not smoothed into the old one.
+there counts as measured all the same.
 With no part to regulate (cap None) it picks no depth and only measures.
 """
 
@@ -42,11 +40,18 @@ from collections import defaultdict, deque
 
 # Acceptance and cost smoothing: 1/16 keeps ~16 cycles of memory.
 EMA = 1 / 16
-# Losses in a row before the regulator parks (MTPLX, batch_policy.py).
+# What the plain step has to be faster by than every draft to run (oMLX and
+# optiq switch at the same 3 %; placeholder).
+PLAIN_MARGIN = 1.03
+# Cycles in one losing streak before the regulator parks: 16 cycles of the
+# smoothing let the acceptance recover from a dip first (MTPLX, oMLX).
 PARK_AFTER = 16
-# Cooldown in plain steps: first park, and the cap of the doubling.
+# Cooldown in plain steps: first park, and the cap of the doubling. At 4096
+# (MTPLX) drafts that hold again after 3000 bad tokens ran at 0.84 of the best
+# speed, at 512 at 0.96; a head that never holds loses 0.007 (placeholder: from
+# scripted times, 2026-12-24).
 COOLDOWN_MIN = 128
-COOLDOWN_MAX = 4096
+COOLDOWN_MAX = 512
 # Cost of one head call as a share of a plain step, for depths not yet
 # measured: 0.056 on the 27B head (4.6 ms against an 82 ms step, 2026-09-19).
 HEAD_SHARE = 0.056
@@ -55,6 +60,9 @@ HEAD_SHARE = 0.056
 PRIOR_ACCEPTANCE = (0.87, 0.79, 0.74, 0.66)
 # Cycles between probes of a neighbouring depth, so its cost stays current.
 PROBE_EVERY = 32
+# Cycles in a row of such a probe while the plain step runs: the first is no
+# price, and oMLX allows probes 15 % of the steps (placeholder).
+PROBE_CYCLES = 4
 # Cycles between one measured plain step, so the cost the cycles are held
 # against is the plain step at the current context, not the warm-up's.
 PLAIN_EVERY = 64
@@ -64,10 +72,10 @@ PRICE_EVERY = 32
 # The head's own cycles whose median is its price beside a copy
 # (placeholder: the fewest where one outlier is not the median).
 PRICE_SAMPLES = 3
-PARKED = (
-    f"{PARK_AFTER} cycles in a row committed fewer tokens than their cost in "
-    "plain steps"
-)
+# Why a width runs plain steps, for /health.
+MEASURED = "a plain step measures the price the cycles are held against"
+FASTER = f"the plain step is faster than every draft; {PROBE_CYCLES} cycles go on every {PROBE_EVERY} steps"
+PARKED = f"{PARK_AFTER} cycles in a losing streak: no draft for a cooldown of steps"
 
 
 class Regulator:
@@ -83,8 +91,7 @@ class Regulator:
         # tests that want a known shape of every cycle.
         self.fixed: int | None = None
         self.acceptance = self._priors()
-        # Positions reached so far, per position: an unreached position keeps
-        # its prior, a reached one its EMA.
+        # How often each position was reached: what its smoothing rests on.
         self._seen = [0] * (cap or 0)
         # Per batch width: the plain step, the cycle at each depth, the park
         # state. A width appears at its first step.
@@ -107,10 +114,13 @@ class Regulator:
         # (width, depth) -> the step of the head's last cycle alone there
         # that booked no sample.
         self._missed_at: dict[tuple[int, int], int] = {}
-        # Per width: the step of the last measured plain step, and the step
-        # a park began.
-        self._plain_at: dict[int, int] = {}
-        self._parked_at: dict[int, int] = {}
+        # Whether the last step was a plain one, of any width.
+        self._after_plain = False
+        # Per width: the rows the head drafted for in its last cycle alone.
+        self._drafted: dict[int, int] = {}
+        # Per width: the cycles left of a probe, and why depth 0 was chosen.
+        self._probing: dict[int, int] = defaultdict(int)
+        self._why: dict[int, str | None] = {}
         # Widths where rows copied beside the head's.
         self._mixed: dict[int, bool] = defaultdict(bool)
         self.depth: dict[int, int] = {}
@@ -150,63 +160,87 @@ class Regulator:
         plain = self.plain_cost.get(width)
         if k == 0:
             return plain
-        key = (width, k)
-        if key in self.cycle_cost and key not in self._cold:
-            return self.cycle_cost[key]
-        if plain is None:
-            return None
+        measured = self._measured(width, k)
+        if measured is not None or plain is None:
+            return measured
         # HEAD_SHARE is a share of one row's step: too high from two rows
         # on, until the depth's second cycle replaces the guess.
         return plain * (1 + width * k * HEAD_SHARE)
 
-    def _price(self, width: int, k: int) -> float | None:
-        """The head's own price of a cycle at depth k: the median of its
-        last PRICE_SAMPLES warm cycles alone there, None before; with
-        `measure` off, the cost a test set."""
-        if not self.measure:
-            key = (width, k)
-            return None if key in self._cold else self.cycle_cost.get(key)
-        samples = self._samples.get((width, k))
-        if not samples or len(samples) < PRICE_SAMPLES:
-            return None
-        return sorted(samples)[len(samples) // 2]
+    def _measured(self, width: int, k: int) -> float | None:
+        """The head's own price of a cycle at depth k, None before it was
+        measured: its smoothed time, or where rows copied beside the head the
+        median of its last PRICE_SAMPLES cycles alone there."""
+        key = (width, k)
+        if self._mixed.get(width) and self.measure:
+            samples = self._samples.get(key, ())
+            if len(samples) < PRICE_SAMPLES:
+                return None
+            return sorted(samples)[len(samples) // 2]
+        return None if key in self._cold else self.cycle_cost.get(key)
 
     def rate(self, width: int, k: int) -> float | None:
         c = self.cost(width, k)
-        return None if not c else width * self.expected_committed(k) / c
+        # A row the head may not draft for commits one token in a cycle too.
+        rows = self._drafted.get(width, width)
+        tokens = width + rows * (self.expected_committed(k) - 1)
+        return None if not c else tokens / c
 
-    def _chosen(self, width: int, k: int) -> int:
+    def _best(self, width: int) -> int:
+        """The depth, one draft at least, with the best expected rate."""
+        return max(range(1, self.cap + 1), key=lambda k: self.rate(width, k))
+
+    def _loses(self, width: int) -> bool:
+        """Whether the plain step beats every draft. An estimate is no
+        verdict: the best depth runs until it was measured."""
+        best = self._best(width)
+        if self._measured(width, best) is None:
+            return False
+        return self.rate(width, 0) >= PLAIN_MARGIN * self.rate(width, best)
+
+    def _chosen(self, width: int, k: int, why: str | None = None) -> int:
         self.depth[width] = self.depth_last = k
+        self._why[width] = why
         return k
 
     def choose(self, width: int) -> tuple[int, bool]:
         """(depth, plain) for the next step of `width` rows. `plain`: a
         measured plain step is due - the first at a width, the price every
         cycle is held against, and one now and then so that price follows
-        the context the cycles run in. Depth 0 without it: the width is
-        parked, or nothing takes a depth; a part that drafts on its own
-        depth may still be asked. Else the depth with the best expected
-        rate, with a probe of a neighbour now and then so its cost does not
-        go stale."""
+        the context the cycles run in. Depth 0 without it: the plain step is
+        the fastest choice, the width is parked, or nothing takes a depth; a
+        part that drafts on its own depth may still be asked. Else the depth
+        with the best expected rate, with a probe of a neighbour now and then
+        so its cost does not go stale."""
         self._steps[width] += 1
         if self.fixed is not None:
             return self._chosen(width, self.fixed), self.fixed == 0
         if self.parked[width]:
-            return self._chosen(width, 0), False
+            return self._chosen(width, 0, PARKED), False
         if width not in self.plain_cost:
-            return self._chosen(width, 0), True
+            return self._chosen(width, 0, MEASURED), True
         if self.applies_to is None:
             return self._chosen(width, 0), False
         self._cycles[width] += 1
         cycles = self._cycles[width]
+        if self._probing[width]:
+            self._probing[width] -= 1
+            return self._chosen(width, self._best(width)), False
+        if self._loses(width):
+            if cycles % PROBE_EVERY == 0:
+                self._probing[width] = PROBE_CYCLES - 1
+                return self._chosen(width, self._best(width)), False
+            # Where a lookup drafts at depth 0, the price comes from here.
+            due = cycles % PROBE_EVERY == PROBE_EVERY // 2
+            return self._chosen(width, 0, FASTER), due
         if cycles % PLAIN_EVERY == 0:
-            return self._chosen(width, 0), True
-        rates = {k: self.rate(width, k) for k in range(1, self.cap + 1)}
-        best = max(rates, key=lambda k: rates[k])
+            return self._chosen(width, 0, MEASURED), True
+        best = self._best(width)
         if cycles % PROBE_EVERY == 0:
             neighbours = [k for k in (best - 1, best + 1) if 1 <= k <= self.cap]
             if neighbours:
-                best = neighbours[(cycles // PROBE_EVERY) % len(neighbours)]
+                # Every second probe is due at a plain step, so count by those.
+                best = neighbours[(cycles // PLAIN_EVERY) % len(neighbours)]
         return self._chosen(width, best), False
 
     def price_due(self, width: int, k: int) -> bool:
@@ -220,7 +254,7 @@ class Regulator:
         missed = self._missed_at.get((width, k))
         if missed is not None and self._steps[width] - missed < PRICE_EVERY:
             return False
-        if self._price(width, k) is None:
+        if self._measured(width, k) is None:
             return True
         return self._steps[width] - self._sampled_at[(width, k)] >= PRICE_EVERY
 
@@ -231,20 +265,20 @@ class Regulator:
         self._missed_at[(width, k)] = self._steps[width]
 
     def tick(self, width: int) -> None:
-        """A step of `width` rows went by: one step of a park's cooldown.
-        As the park ends, the head's prices from before it are dropped, and
-        the plain step too when the park measured none: neither is evidence
-        for the context after it, and `choose` takes the plain step first."""
+        """A step of `width` rows went by: one step of a park's cooldown. A
+        park ends without a price: none from before it is evidence for the
+        context after it, and `choose` takes the plain step first."""
         if self.parked[width]:
             self.cooldown[width] -= 1
             if self.cooldown[width] <= 0:
                 self.parked[width] = False
                 self.losses[width] = 0
-                for key in [key for key in self._samples if key[0] == width]:
-                    del self._samples[key]
-                plain_at = self._plain_at.get(width, -1)
-                if self.measure and plain_at < self._parked_at.get(width, 0):
+                self._why[width] = MEASURED  # what the next step is for
+                if self.measure:
                     self.plain_cost.pop(width, None)
+                    for table in (self.cycle_cost, self._samples):
+                        for key in [key for key in table if key[0] == width]:
+                            del table[key]
 
     def skipped(self, width: int) -> None:
         """The chosen cycle did not run (no row was eligible, or nobody
@@ -252,6 +286,10 @@ class Regulator:
         plain cadence, and stays the depth chosen last."""
         if self._cycles[width] > 0:
             self._cycles[width] -= 1
+
+    def unmeasured_step(self) -> None:
+        """A plain step ran that this regulator did not see."""
+        self._after_plain = True
 
     def reset(self) -> None:
         """Forget what the warm-up measured, at every width: its cycles ran
@@ -269,8 +307,9 @@ class Regulator:
         self._samples = {}
         self._sampled_at = {}
         self._missed_at = {}
-        self._plain_at = {}
-        self._parked_at = {}
+        self._after_plain = False
+        self._drafted = {}
+        self._why = {}
         self.depth = {}
         # Without a part to regulate no depth is chosen: 0, not the cap.
         self.depth_last = (self.cap or 0) if self.applies_to is not None else 0
@@ -284,6 +323,7 @@ class Regulator:
             self._steps,
             self.sources,
             self._mixed,
+            self._probing,
         ):
             per_width.clear()
         self.tokens_saved = 0
@@ -319,10 +359,7 @@ class Regulator:
                 if i >= m and not refused:
                     break  # never compared: no verdict for this position
                 held = 1.0 if i < m else 0.0
-                if self._seen[i] == 0:
-                    self.acceptance[i] = held
-                else:
-                    self.acceptance[i] += EMA * (held - self.acceptance[i])
+                self.acceptance[i] += EMA * (held - self.acceptance[i])
                 self._seen[i] += 1
                 if i >= m:
                     break  # the chain ended here: deeper positions were not tried
@@ -330,46 +367,48 @@ class Regulator:
         shared = any(kind not in (None, self.applies_to) for kind in sources)
         if shared and self.applies_to is not None and self.applies_to in sources:
             self._mixed[width] = True
+        after_plain, self._after_plain = self._after_plain, False
         cold = False
+        key = (width, k)
         if self.measure and k > 0:
             if shared:
-                self._book(self.copy_cost, self._copy_cold, (width, k), seconds)
-            else:
-                cold = self._book(self.cycle_cost, self._cold, (width, k), seconds)
+                self._book(self.copy_cost, self._copy_cold, key, seconds)
+            elif not after_plain or key not in self.cycle_cost:
+                cold = self._book(self.cycle_cost, self._cold, key, seconds)
                 if not cold:
-                    samples = self._samples.setdefault(
-                        (width, k), deque(maxlen=PRICE_SAMPLES)
-                    )
+                    samples = self._samples.setdefault(key, deque(maxlen=PRICE_SAMPLES))
                     samples.append(seconds)
-                    self._sampled_at[(width, k)] = self._steps[width]
-        plain = self.plain_cost.get(width)
-        if plain is None or cold or self.fixed is not None or self.applies_to is None:
+                    self._sampled_at[key] = self._steps[width]
+        if cold or self.fixed is not None or width not in self.plain_cost:
             return
-        # The head's rows: those it drafted and those nobody drafted; another
-        # part's rows are its gate's to judge.
-        mine = [i for i, kind in enumerate(sources) if kind in (None, self.applies_to)]
-        if not any(sources[i] == self.applies_to for i in mine):
-            return
+        # The head's rows are those it drafted: another part has its own gate.
         drafted = lengths or [k] * len(sources)
-        # Beside copies, only the head's own price at its depth: the block is not
-        # the head's, an estimate is no verdict, a cost smoothed over rare cycles lags.
-        cost = (
-            self._price(width, max(drafted[i] for i in mine))
-            if self._mixed[width]
-            else self.cost(width, k)
-        )
-        if not cost:
+        own = [
+            (n, m)
+            for n, m, kind in zip(drafted, accepted, sources, strict=True)
+            if kind == self.applies_to
+        ]
+        if self.applies_to is None or not own:
             return
-        # Against the depth's smoothed cost, not this one sample: a loss is
-        # a cycle whose rows committed fewer tokens than their price in
-        # plain steps of the same width, each of which commits one per row.
-        if sum(1 + accepted[i] for i in mine) / cost < len(mine) / plain:
-            self.losses[width] += 1
+        if not shared:
+            self._drafted[width] = len(own)
+        depth = max(n for n, _ in own)
+        if self._loses(width):
+            # A cycle that paid for itself is no loss: the acceptance may lag
+            # behind drafts that hold again. Rows of another part do not count.
+            rows = sum(kind in (None, self.applies_to) for kind in sources)
+            tokens = 1 + sum(m for _, m in own) / rows
+            price = self.cost(width, min(depth, self.cap))
+            if tokens * self.plain_cost[width] < price:
+                self.losses[width] += 1
             if self.losses[width] >= PARK_AFTER:
                 self._park(width)
-        else:
-            self.losses[width] = 0
-            self._next_cooldown[width] = COOLDOWN_MIN
+            return
+        self.losses[width] = 0
+        # A part on its own depth can draft past the cap: no rate there.
+        if depth <= self.cap and self._measured(width, depth) is not None:
+            if self.rate(width, depth) > self.rate(width, 0):
+                self._next_cooldown[width] = COOLDOWN_MIN
 
     @staticmethod
     def _book(table: dict, cold: set, key: tuple[int, int], seconds: float) -> bool:
@@ -395,17 +434,17 @@ class Regulator:
             self.plain_cost[width] = (
                 seconds if old is None else old + EMA * (seconds - old)
             )
-            self._plain_at[width] = self._steps[width]
+        self._after_plain = True
         self.tick(width)
 
     def _park(self, width: int) -> None:
         self.parked[width] = True
-        self._parked_at[width] = self._steps[width]
         self.parks[width] += 1
         self.cooldown[width] = self._next_cooldown[width]
         self._next_cooldown[width] = min(self._next_cooldown[width] * 2, COOLDOWN_MAX)
         self.losses[width] = 0
-        self._chosen(width, 0)
+        self._probing[width] = 0
+        self._chosen(width, 0, PARKED)
 
     def describe(self) -> dict:
         """Costs, rates and the park state per batch width (the widths that
@@ -418,7 +457,7 @@ class Regulator:
             dict(self.depth),
         )
         parked, cooldown = dict(self.parked), dict(self.cooldown)
-        parks, losses = dict(self.parks), dict(self.losses)
+        parks, losses, why = dict(self.parks), dict(self.losses), dict(self._why)
         sources = {w: dict(c) for w, c in sorted(dict(self.sources).items())}
         widths = sorted(set(plain) | set(depth))
         regulated = self.applies_to is not None
@@ -458,7 +497,7 @@ class Regulator:
             },
             "parks": {w: parks.get(w, 0) for w in widths},
             "losses": {w: losses.get(w, 0) for w in widths},
-            "reason": {w: PARKED if parked.get(w) else None for w in widths},
+            "reason": {w: why.get(w) for w in widths},
         }
 
 

@@ -616,6 +616,7 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
     rows = [tokens_of(e) for e in plain_rows(model, requests)]
     proposer = proposer_of(model)
     with Engine(model, proposer=proposer, exact_verify=MODES[mode]) as engine:
+        engine.speculator.regulator.fixed = 3
         out = collect(engine.submit(GenerationRequest(alone, max_tokens=20)))
         both = [collect(s) for s in submit_together(engine, requests)]
         h = engine.health()["speculative"]
@@ -829,6 +830,7 @@ def test_chained_drafts_that_hold_keep_their_entries_through_the_engine(
     engine = Engine(model, proposer=proposer, exact_verify=MODES[mode])
     engine.warmup_tokens = [0] * 4
     with engine:
+        engine.speculator.regulator.fixed = 3
         out = [collect(s) for s in submit_together(engine, requests)]
         spec = engine.speculator.describe()
     assert out == truth and spec["mode"] == mode and spec["accepted"] > 0
@@ -882,6 +884,7 @@ def test_an_image_row_gets_no_draft_inside_a_text_row_s_verify_block(kind, monke
         GenerationRequest(text, max_tokens=12),
     ]
     with engine:
+        engine.speculator.regulator.fixed = 3
         cycles = cycles_at(engine.speculator.describe(), 2)
         asked.clear()
         image, plain = (collect(st) for st in submit_together(engine, requests))

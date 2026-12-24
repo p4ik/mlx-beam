@@ -2085,6 +2085,7 @@ def test_random_head_keeps_plain_greedy_output(tmp_path):
     truth = plain_transcript(model, prompt, 32)
     engine = Engine(model, proposer=BundledHeadProposer(model, head, 3, info))
     with engine:
+        engine.speculator.regulator.fixed = 3
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=32)))
         h = engine.health()["speculative"]
     assert_plain(engine, out, truth)
@@ -2296,6 +2297,7 @@ def test_head_histories_stay_whole_beside_a_row_that_may_not_draft(tmp_path):
     requests = [GenerationRequest(a, max_tokens=24), budget_that_arms(model, b, 24)]
     engine, proposer = head_engine(tmp_path, model)
     with engine:
+        engine.speculator.regulator.fixed = 3
         before = engine.speculator.describe()
         asked, propose = [], proposer.propose
         proposer.propose = lambda uid, *a, **k: asked.append(uid) or propose(
@@ -2698,6 +2700,7 @@ def test_nextn_head_loads_from_the_checkpoint_names_and_drafts(tmp_path):
     assert proposer._lm_head is head.head
     engine = Engine(model, proposer=proposer)
     with engine:
+        engine.speculator.regulator.fixed = 3
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=24)))
         h = engine.health()["speculative"]
     assert_plain(engine, out, truth)
@@ -3802,7 +3805,9 @@ def test_positions_verify_stops_feeding_at_the_length_limit():
     engine.speculator.regulator.fixed = 3
     with engine:
         oracle.start(truth)
+        before = engine.speculator.describe()["accepted"]
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=2)))
+        assert engine.speculator.describe()["accepted"] == before + 1
     assert out == truth[:2]
     entry = engine.prefix_store._trie.get(engine.model_key, prompt + out)
     assert entry is not None
