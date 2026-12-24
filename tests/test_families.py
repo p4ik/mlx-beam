@@ -136,15 +136,15 @@ def wrapper(specials, template_name, cls=FakeHF):
 
 def test_harmony_is_inferred_from_vocab_and_template():
     t = wrapper(HARMONY_SPECIALS, "gpt-oss-20b")
-    assert t.think_family == "harmony" and t.tool_parser_type == "harmony"
+    assert t.think_markers.name == "harmony" and t.tool_parser_type == "harmony"
     assert t.think_start == "<|channel|>" and t.think_end == "<|end|>"
-    assert t.think_openers == ("<|channel|>", " to=")
-    assert t.think_label_end == "<|message|>"
-    assert t.tool_call_via_label and t.tool_call_end == "<|call|>"
+    assert t.think_markers.openers == ("<|channel|>", " to=")
+    assert t.think_markers.label_end == "<|message|>"
+    assert t.think_markers.calls_via_label and t.tool_call_end == "<|call|>"
     assert t.structural_markers == ("<|start|>assistant", "<|end|>")
     close = t._tokenizer.encode("<|end|><|start|>assistant<|channel|>final<|message|>")
     assert t.think_close_tokens == tuple(close)
-    assert t.frame_start == "<|start|>assistant"
+    assert t.think_markers.frame == "<|start|>assistant"
     assert t.has_thinking and t.thinking_switch is None
     assert t.reasoning_label_tokens == tuple(t._tokenizer.encode("analysis"))
     assert t.think_label_end_tokens == tuple(t._tokenizer.encode("<|message|>"))
@@ -152,12 +152,18 @@ def test_harmony_is_inferred_from_vocab_and_template():
 
 def test_muse_is_inferred_from_vocab_and_template():
     t = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
-    assert t.think_family == "muse" and t.tool_parser_type == "atem"
+    assert t.think_markers.name == "muse" and t.tool_parser_type == "atem"
     assert t.think_start == " to=" and t.think_end == "<|eom|>"
-    assert t.think_label_end == "<|message|>" and t.think_openers == (" to=",)
-    assert t.tool_call_via_label and t.tool_call_end == "</atem:function_calls>"
+    assert t.think_markers.label_end == "<|message|>" and t.think_markers.openers == (
+        " to=",
+    )
+    assert (
+        t.think_markers.calls_via_label and t.tool_call_end == "</atem:function_calls>"
+    )
     assert t.has_thinking and t.thinking_switch is None
-    assert t.frame_start == "<|start|>assistant"
+    assert t.think_markers.frame == "<|start|>assistant"
+    close = t._tokenizer.encode("<|eom|><|start|>assistant<|message|>")
+    assert t.think_close_tokens == tuple(close)
     # This vocabulary keeps `to=self` in one token: the opener's token form
     # is the whole pair, no label follows (see MergingHF below).
     assert t.think_start_tokens == tuple(t._tokenizer.encode(" to=self"))
@@ -181,7 +187,7 @@ def test_only_harmony_and_muse_think_by_their_vocabulary(specials, family, think
     """Behind a template without a switch the markers prove nothing for the
     others."""
     tok = tu.TokenizerWrapper(FakeHF(specials, NO_SWITCH))
-    assert tok.think_family == family and tok.thinking_switch is None
+    assert tok.think_markers.name == family and tok.thinking_switch is None
     assert tok.has_thinking is thinks
 
 
@@ -202,8 +208,52 @@ def test_structural_markers_are_read_apart_from_the_block(
 ):
     """A vocabulary can hold the block of one family and the frame of another."""
     tok = tu.TokenizerWrapper(FakeHF([*block, *frame], NO_SWITCH))
-    assert tok.think_family == family
+    assert tok.think_markers.name == family
     assert tok.structural_markers == markers
+
+
+XTML_SPECIALS = ("<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>")
+
+
+@pytest.mark.parametrize(
+    "specials, family",
+    [
+        (("<think>", "</think>", *GEMMA_SPECIALS), "think"),
+        ((*GEMMA_SPECIALS, *XTML_SPECIALS), "channel"),
+        ((*XTML_SPECIALS, *HARMONY_SPECIALS), "xtml"),
+        ((*XTML_SPECIALS, *MUSE_SPECIALS), "xtml"),
+        # Harmony's channel marker without its frame: neither family's.
+        ((*MUSE_SPECIALS, "<|channel|>"), None),
+    ],
+    ids=["think", "channel", "xtml-harmony", "xtml-muse", "none"],
+)
+def test_a_vocabulary_with_two_kinds_of_markers_has_the_first(specials, family):
+    tok = tu.TokenizerWrapper(FakeHF(specials, NO_SWITCH))
+    assert tok.think_markers.name == family
+    xtml = "<|open|>response<|sep|>" in tok.structural_markers
+    assert xtml is (XTML_SPECIALS[0] in specials)
+
+
+@pytest.mark.parametrize(
+    "specials, lacking",
+    [(GEMMA_SPECIALS, t) for t in ("<|channel>", "<channel|>")]
+    + [
+        (HARMONY_SPECIALS, t)
+        for t in ("<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|constrain|>")
+    ]
+    + [(MUSE_SPECIALS, t) for t in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>")],
+)
+def test_a_vocabulary_without_one_of_the_tokens_is_not_the_family_s(specials, lacking):
+    assert lacking in specials
+    left = [t for t in specials if t != lacking]
+    tok = tu.TokenizerWrapper(FakeHF(left, NO_SWITCH))
+    assert tok.think_markers.name is None and not tok.has_thinking
+    assert tok.structural_markers == ()
+
+
+def test_a_channel_closes_the_way_a_plain_pair_does():
+    tok = tu.TokenizerWrapper(FakeHF(GEMMA_SPECIALS, NO_SWITCH))
+    assert tok.think_close_tokens is None
 
 
 class MergingHF(FakeHF):
@@ -261,25 +311,21 @@ class ScriptTokenizer:
 
     def __init__(self, wrapped, pieces):
         for name in (
-            "think_family",
+            "think_markers",
             "think_start",
             "think_end",
-            "think_openers",
-            "think_label_end",
             "tool_call_start",
             "tool_call_end",
-            "tool_call_via_label",
             "tool_parser",
             "tool_parser_type",
             "structural_markers",
-            "frame_start",
         ):
             setattr(self, name, getattr(wrapped, name))
-        family = tu.FAMILY_MARKERS.get(self.think_family, {})
-        label = family.get("reasoning_label", "")
+        markers = self.think_markers
+        label, label_end = markers.reasoning_label or "", markers.label_end or ""
         # The frame as the scripts write it: the marker, then the role.
-        frame = re.findall(r"<\|[^|]*\|>|[^<]+", self.frame_start or "")
-        extras = [w for w in (label, self.think_label_end or "", *frame) if w]
+        frame = re.findall(r"<\|[^|]*\|>|[^<]+", markers.frame or "")
+        extras = [w for w in (label, label_end, *frame) if w]
         self._pieces = list(dict.fromkeys([*pieces, "", *extras]))
         self._ids = {w: i for i, w in enumerate(self._pieces)}
         self.eos = self._ids[""]
@@ -288,9 +334,9 @@ class ScriptTokenizer:
         self.think_end_tokens = self.encode(self.think_end)
         self.tool_call_start_tokens = self.encode(self.tool_call_start or "")
         self.tool_call_end_tokens = self.encode(self.tool_call_end or "")
-        self.think_label_end_tokens = self.encode(self.think_label_end or "")
+        self.think_label_end_tokens = self.encode(label_end)
         self.reasoning_label_tokens = self.encode(label)
-        self.think_close_tokens = self.encode(family.get("close", "")) or None
+        self.think_close_tokens = self.encode(markers.forced_close or "") or None
 
     @property
     def detokenizer(self):
@@ -1860,7 +1906,7 @@ def test_a_muse_vocabulary_parses_its_calls_with_atem(tmp_path, named_by):
         tok = tu.load(muse_checkpoint(tmp_path), defaults=TOKENIZER_DEFAULTS)
     else:
         tok = tu.load(muse_checkpoint(tmp_path))
-    assert tok.think_family == "muse" and tok.tool_call_via_label
+    assert tok.think_markers.name == "muse" and tok.think_markers.calls_via_label
     tools = [
         {
             "type": "function",

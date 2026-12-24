@@ -856,10 +856,10 @@ def _assistant_start(tokenizer, render, tokens: list[int], extra: dict) -> int:
     except Exception:  # noqa: BLE001 - the template's business
         return 0
     start = _common_prefix(without, tokens)
-    frame_start = getattr(tokenizer, "frame_start", None)
-    if start < len(tokens) or not frame_start:
+    marker = tokenizer.think_markers.frame
+    if start < len(tokens) or not marker:
         return start
-    frame = list(tokenizer.encode(frame_start, add_special_tokens=False))
+    frame = list(tokenizer.encode(marker, add_special_tokens=False))
     places = range(len(tokens) - len(frame), -1, -1)
     return next((i for i in places if tokens[i : i + len(frame)] == frame), start)
 
@@ -1083,22 +1083,21 @@ def reasoning_limits(
     frame: tuple[int, ...] = ()
     at_frame = False
     opener_counted = True
-    think_start = getattr(tokenizer, "think_start", None) or ""
-    frame_start = getattr(tokenizer, "frame_start", None)
-    if frame_start and not think_start.startswith("<"):
+    markers = tokenizer.think_markers
+    if markers.frame and markers.start == markers.recipient_opener:
         # A textual opener (Muse's ` to=`) is the frame's only right after
         # it, and the assembler holds it as a prefix: not counted. The
         # vocabulary may merge its tail into the label (` to`, `=self`), so
         # the budget's opener is what the two forms share; the rest is read
         # from the head with the recipient, judged as the assembler judges.
-        frame = tuple(tokenizer.encode(frame_start, add_special_tokens=False))
+        frame = tuple(tokenizer.encode(markers.frame, add_special_tokens=False))
         at_frame = bool(frame) and tuple(prompt[-len(frame) :]) == frame
         opener_counted = False
-        plain = tuple(tokenizer.encode(think_start, add_special_tokens=False))
+        plain = tuple(tokenizer.encode(markers.start, add_special_tokens=False))
         head = start[: _common_prefix(list(plain), list(start))]
         if head:
             start = head
-            rest = think_start[len(tokenizer.decode(list(head))) :].strip()
+            rest = markers.start[len(tokenizer.decode(list(head))) :].strip()
 
             def head_text(ids: tuple[int, ...]) -> str:
                 return tokenizer.decode(list(ids)).lstrip()
@@ -1144,7 +1143,7 @@ def reasoning_limits(
     if (
         tools
         and getattr(tokenizer, "has_tool_calling", False)
-        and not getattr(tokenizer, "tool_call_via_label", False)
+        and not markers.calls_via_label
         and getattr(tokenizer, "calls_end_reasoning", True)
     ):
         # The condition under which the text automaton leaves a block at
@@ -1160,10 +1159,8 @@ def reasoning_limits(
         labels=labels,
         label_end=label_end,
         label_means_reasoning=verdict,
-        # Gemma 4's model writes the channel's head without a masked opener,
-        # Muse's recipient says only at the head's end whether it reasons:
-        # the block is let in and closed at once instead (ThinkingBudget).
-        mask_opener=getattr(tokenizer, "think_family", None) not in ("channel", "muse"),
+        # Otherwise the block is let in and closed at once (ThinkingBudget).
+        mask_opener=markers.can_mask_opener,
         frame=frame,
         at_frame=at_frame,
         head_to_come=bool(frame) or state == "frame",

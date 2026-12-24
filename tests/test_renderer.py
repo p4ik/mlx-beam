@@ -209,7 +209,7 @@ def test_a_think_pair_in_the_vocabulary_is_no_capability_on_ids_alone():
         SPECIAL = {**MistralCommonBackend.SPECIAL, "[THINK]": 14, "[/THINK]": 15}
 
     tok = TokenizerWrapper(WithThinkPair())
-    assert (tok.think_start, tok.think_family) == ("[THINK]", "think")
+    assert (tok.think_start, tok.think_markers.name) == ("[THINK]", "think")
     assert tok.think_start_tokens == (14,) and tok.think_end_tokens == (15,)
     assert not tok.has_thinking and tok.thinking_switch is None
     body = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": False}

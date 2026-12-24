@@ -3,22 +3,47 @@ recipe by what it knows about the model and asks it for a capability."""
 
 from __future__ import annotations
 
-from mlx_beam.families import qwen4
-from mlx_beam.families.recipe import Family
+from mlx_beam.families import gemma4, gpt_oss, muse, qwen4
+from mlx_beam.families.recipe import Family, Markers
 
 __all__ = [
     "Family",
+    "Markers",
     "by_model_type",
+    "frame_markers",
     "has_ngram_table",
     "ngram_table_paths",
+    "think_markers",
 ]
 
-_FAMILIES = (qwen4.QWEN4,)
+# In the order a vocabulary is searched for their markers.
+_FAMILIES = (gemma4.GEMMA4, gpt_oss.GPT_OSS, muse.MUSE, qwen4.QWEN4)
 
 
 def by_model_type(model_type: object) -> Family | None:
     """The recipe for a checkpoint's `model_type`; None for a model without."""
     return {t: f for f in _FAMILIES for t in f.model_types}.get(model_type)
+
+
+def _in_vocabulary(vocabulary) -> list[Markers]:
+    return [
+        family.markers
+        for family in _FAMILIES
+        if family.markers is not None
+        and all(t in vocabulary for t in family.markers.vocabulary)
+        and not any(t in vocabulary for t in family.markers.vocabulary_without)
+    ]
+
+
+def think_markers(vocabulary) -> Markers | None:
+    """The markers of the reasoning that the vocabulary's control tokens show."""
+    return next(iter(_in_vocabulary(vocabulary)), None)
+
+
+def frame_markers(vocabulary) -> Markers | None:
+    """The markers of the family whose message frame the vocabulary shows. A
+    vocabulary can hold the block of one family and the frame of another."""
+    return next((m for m in _in_vocabulary(vocabulary) if m.frame), None)
 
 
 def has_ngram_table(package: str) -> bool:

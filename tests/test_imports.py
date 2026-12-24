@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from mlx_beam import families
+
 ROOT = Path(__file__).parent.parent
 PACKAGES = {
     "mlx_beam": ROOT / "mlx_beam",
@@ -184,3 +186,17 @@ def test_a_folder_that_only_a_cache_is_left_in_is_no_module(tmp_path, monkeypatc
     assert _file_of("mlx_beam.old") is None
     (tmp_path / "old" / "a.py").touch()
     assert _file_of("mlx_beam.old") == tmp_path / "old"
+
+
+def test_shared_code_uses_only_the_lookups_of_the_families():
+    """The contract of import-linter sees an import of a recipe, not a recipe
+    read from the package as an attribute."""
+    used = {
+        (path.relative_to(ROOT).as_posix(), node.attr)
+        for path in (ROOT / "mlx_beam").rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "families"
+    }
+    assert used and {name for _, name in used} <= set(families.__all__), used

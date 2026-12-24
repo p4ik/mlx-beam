@@ -6,6 +6,56 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, kw_only=True)
+class Markers:
+    """How a model marks its reasoning in the text it writes. A field left out
+    says what holds for a plain pair of markers, `Markers()` that the model
+    marks none."""
+
+    # As /health shows it.
+    name: str | None = None
+    # What opens the block, or the label before it, and what ends it.
+    start: str | None = None
+    end: str | None = None
+    # Every text that opens the block or its label, `start` first.
+    openers: tuple[str, ...] = ()
+    # The control tokens that show these markers in a vocabulary, and those
+    # that show another family's.
+    vocabulary: tuple[str, ...] = ()
+    vocabulary_without: tuple[str, ...] = ()
+    # The vocabulary alone shows that the model thinks. Without it, the
+    # template has to switch the block or open it.
+    vocabulary_proves_thinking: bool = False
+    # What ends the label behind an opener; None: no label.
+    label_end: str | None = None
+    # What the label says: "channel" (a recipient can stand before it or in
+    # it), "recipient", or None: nothing, every block is reasoning.
+    label_names: str | None = None
+    # The label that means reasoning, and the channel of the answer.
+    reasoning_label: str | None = None
+    answer_label: str | None = None
+    # The opener that is plain text and names the recipient. It counts only
+    # behind `frame`, up to the next marker; elsewhere it is the answer's text.
+    recipient_opener: str | None = None
+    # A tool call is opened by the label too, by no marker of its own.
+    calls_via_label: bool = False
+    # The namespace that shows a tool in a label without a recipient.
+    tool_namespace: str | None = None
+    # A spent budget can forbid the opener. Where it cannot, the block is let
+    # in and closed at once.
+    can_mask_opener: bool = True
+    # What the budget writes to end the block and open the answer; None: a
+    # line break, `end` and a blank line.
+    forced_close: str | None = None
+    # The marker that begins an assistant message.
+    frame: str | None = None
+    # The markers of a message, cut from the answer.
+    structural: tuple[str, ...] = ()
+    # Tool-call parsers a checkpoint may name, each with the one that reads
+    # the family's calls in its place; read for a family with a `frame`.
+    parser_instead_of: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
 class Family:
     """What is special about one model family, as data. A field left out says
     that the family has nothing special there."""
@@ -22,3 +72,5 @@ class Family:
     # layer has the table in the names of the checkpoint's tensors.
     ngram_table_packages: tuple[str, ...] = ()
     ngram_table_path: str = ""
+    # How the model marks its reasoning, when no plain pair does.
+    markers: Markers | None = None

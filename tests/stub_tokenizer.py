@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+from mlx_beam.families import Markers
+from mlx_beam.families.gemma4 import GEMMA4
+from mlx_beam.families.muse import MUSE
+
 EOS = 63
 THINK_START, THINK_END = 60, 61
 TOOL_START, TOOL_END = 58, 59
+
+
+def pair(name: str, start: str, end: str) -> Markers:
+    """A plain pair of markers, as the wrapper describes one."""
+    return Markers(name=name, start=start, end=end, openers=(start,))
 
 
 class StubDetokenizer:
@@ -41,6 +50,7 @@ class StubTokenizer:
     has_chat_template = True
     has_thinking = True
     has_tool_calling = True
+    think_markers = pair("think", "<think>", "</think>")
     think_start = "<think>"
     think_end = "</think>"
     think_start_tokens = (THINK_START,)
@@ -107,6 +117,7 @@ XTML_OPEN, XTML_THINK, XTML_SEP, XTML_CLOSE = 44, 45, 46, 47
 class XtmlStubTokenizer(StubTokenizer):
     """An opener of three tokens without a label, as XTML writes it."""
 
+    think_markers = pair("xtml", "<|open|>think<|sep|>", "<|close|>")
     think_start = "<|open|>think<|sep|>"
     think_end = "<|close|>"
     think_start_tokens = (XTML_OPEN, XTML_THINK, XTML_SEP)
@@ -137,10 +148,9 @@ class ChannelStubTokenizer(StubTokenizer):
     """Gemma 4's family: the marker opens a channel, a label up to the line
     end names it, and the label may come as either of two tokens."""
 
-    think_family = "channel"
+    think_markers = GEMMA4.markers
     think_start = "<|channel>"
     think_end = "<channel|>"
-    think_label_end = "\n"
     think_start_tokens = (CHANNEL_OPEN,)
     think_end_tokens = (CHANNEL_CLOSE,)
 
@@ -190,19 +200,15 @@ class MuseStubTokenizer(StubTokenizer):
     one token and also writes it as `=` and `self`, with or without a
     space, or as `=`, `s`, `elf`."""
 
-    think_family = "muse"
+    think_markers = MUSE.markers
     think_start = " to="
     think_end = "<|eom|>"
-    think_label_end = "<|message|>"
     think_start_tokens = (TO, SELF)
     think_end_tokens = (EOM,)
     think_label_end_tokens = (MSG,)
     reasoning_label_tokens = ()
     think_close_tokens = tuple(MUSE_CLOSE)
-    think_openers = (" to=",)
-    frame_start = "<|start|>assistant"
-    structural_markers = ("<|start|>assistant", "<|message|>", "<|eom|>")
-    tool_call_via_label = True
+    structural_markers = MUSE.markers.structural
     tool_call_start = "<atem:function_calls>"
     tool_call_end = "</atem:function_calls>"
     tool_parser_type = "atem"

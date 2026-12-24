@@ -152,6 +152,22 @@ containers = ["mlx_beam._vendor"]
 layers = ["mlx_vlm", "mlx_lm"]
 exhaustive = true
 
+# A recipe comes from the lookups of `mlx_beam.families`, not from its file.
+[[tool.importlinter.contracts]]
+name = "shared code asks for a capability, not for a family"
+type = "forbidden"
+source_modules = [
+  "mlx_beam.cli",
+  "mlx_beam.server",
+  "mlx_beam.api",
+  "mlx_beam.renderer",
+  "mlx_beam.modalities",
+  "mlx_beam.engine",
+  "mlx_beam._vendor",
+]
+forbidden_modules = ["mlx_beam.families.*"]
+allow_indirect_imports = true
+
 [[tool.importlinter.contracts]]
 name = "the core never imports the vision package"
 type = "forbidden"

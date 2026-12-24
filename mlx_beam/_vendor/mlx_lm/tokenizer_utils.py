@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
+from mlx_beam import families
+
 
 class StreamingDetokenizer(abc.ABC):
     """The streaming detokenizer interface so that we can detokenize one token at a time.
@@ -390,126 +392,46 @@ def _infer_thinking(tokenizer):
     for think_start, think_end in THINK_TOKENS:
         if think_start in vocab and think_end in vocab:
             return (
-                think_start,
-                think_end,
+                _pair("think", think_start, think_end),
                 (vocab[think_start],),
                 (vocab[think_end],),
             )
 
-    # Labelled channels (Gemma 4): the marker opens a channel, the label up
-    # to the line end names it. The template's own strip_thinking cuts every
-    # channel whatever its label, and the model writes the label as more
-    # than one token (`thought` after the template, ` thought` when it
-    # opens the channel itself after a tool response) - so the marker is
-    # the family, the label is read at runtime (THINK_LABEL_END).
-    if "<|channel>" in vocab and "<channel|>" in vocab:
+    markers = families.think_markers(vocab)
+    # A family's own pair goes before xtml, a family's message frame after it.
+    if _is_xtml_vocab(vocab) and (markers is None or markers.frame):
+        markers = _pair("xtml", "<|open|>think<|sep|>", "<|close|>think<|sep|>")
         return (
-            "<|channel>",
-            "<channel|>",
-            (vocab["<|channel>"],),
-            (vocab["<channel|>"],),
+            markers,
+            tuple(tokenizer.encode(markers.start, add_special_tokens=False)),
+            tuple(tokenizer.encode(markers.end, add_special_tokens=False)),
         )
-
-    if _is_xtml_vocab(vocab):
-        think_start = "<|open|>think<|sep|>"
-        think_end = "<|close|>think<|sep|>"
+    if markers is not None:
+        textual = markers.start == markers.recipient_opener
         return (
-            think_start,
-            think_end,
-            tuple(tokenizer.encode(think_start, add_special_tokens=False)),
-            tuple(tokenizer.encode(think_end, add_special_tokens=False)),
-        )
-
-    # Harmony (gpt-oss): every assistant message names a channel after the
-    # marker, `analysis` is the reasoning, `final` the answer, `commentary`
-    # a tool call when it names a recipient. The label runs to <|message|>
-    # and the recipient may also precede the channel (` to=functions.x`),
-    # so both open a label; the assembler routes by what the label says.
-    if _is_harmony_vocab(vocab):
-        return (
-            "<|channel|>",
-            "<|end|>",
-            (vocab["<|channel|>"],),
-            (vocab["<|end|>"],),
-        )
-
-    # Muse (ATEM): the same message frame without channels; the recipient
-    # after `<|start|>assistant` says what follows - `self` is the
-    # reasoning, a tool's name a call, none or `user` the answer.
-    if _is_muse_vocab(vocab):
-        return (
-            " to=",
-            "<|eom|>",
-            tuple(tokenizer.encode(" to=", add_special_tokens=False)),
-            (vocab["<|eom|>"],),
+            markers,
+            (
+                tuple(tokenizer.encode(markers.start, add_special_tokens=False))
+                if textual
+                else (vocab[markers.start],)
+            ),
+            (vocab[markers.end],),
         )
 
     # Text markers, for chat templates that write them without a vocab token.
     if "<think>" in _chat_template_text(tokenizer):
-        think_start = "<think>"
-        think_end = "</think>"
+        markers = _pair("think", "<think>", "</think>")
         return (
-            think_start,
-            think_end,
-            tuple(tokenizer.encode(think_start, add_special_tokens=False)),
-            tuple(tokenizer.encode(think_end, add_special_tokens=False)),
+            markers,
+            tuple(tokenizer.encode(markers.start, add_special_tokens=False)),
+            tuple(tokenizer.encode(markers.end, add_special_tokens=False)),
         )
 
-    return (None, None, None, None)
+    return families.Markers(), None, None
 
 
-# Openers whose block begins after a label: the text that ends the label.
-THINK_LABEL_END = {"<|channel>": "\n", "<|channel|>": "<|message|>", " to=": "<|message|>"}
-
-# Marker families by their opener: what /health reports and what the text
-# assembler routes by.
-THINK_FAMILIES = {
-    "<think>": "think",
-    "<longcat_think>": "think",
-    "<|think:start|>": "think",
-    "[THINK]": "think",
-    "<|channel>": "channel",
-    "<|open|>think<|sep|>": "xtml",
-    "<|channel|>": "harmony",
-    " to=": "muse",
-}
-
-# Per family: the openers that start a label (all route through the label),
-# the sequence the budget forces to close the block and open the answer, and
-# the text the automaton strips as frame in the answer.
-FAMILY_MARKERS = {
-    "harmony": {
-        "openers": ("<|channel|>", " to="),
-        "close": "<|end|><|start|>assistant<|channel|>final<|message|>",
-        "structural": ("<|start|>assistant", "<|end|>"),
-        # The marker that begins a message: only right after it is a
-        # textual opener (` to=`) the frame's, not the answer's text.
-        "frame": "<|start|>assistant",
-        # The label after the opener that means reasoning; any other label
-        # (the answer's channel, a tool's name) opens no block.
-        "reasoning_label": "analysis",
-    },
-    "muse": {
-        "openers": (" to=",),
-        "close": "<|eom|><|start|>assistant<|message|>",
-        "structural": ("<|start|>assistant", "<|message|>", "<|eom|>"),
-        "frame": "<|start|>assistant",
-        "reasoning_label": "self",
-    },
-}
-
-
-def _is_harmony_vocab(vocab):
-    return all(
-        t in vocab
-        for t in ("<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|constrain|>")
-    )
-
-
-def _is_muse_vocab(vocab):
-    return "<|channel|>" not in vocab and all(
-        t in vocab for t in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>")
-    )
+def _pair(name, start, end):
+    return families.Markers(name=name, start=start, end=end, openers=(start,))
 
 
 def _is_xtml_vocab(vocab):
@@ -534,11 +456,8 @@ def _infer_structural_markers(tokenizer):
             "<|close|>response<|sep|>",
             "<|close|>message<|sep|>",
         )
-    if _is_harmony_vocab(vocab):
-        return FAMILY_MARKERS["harmony"]["structural"]
-    if _is_muse_vocab(vocab):
-        return FAMILY_MARKERS["muse"]["structural"]
-    return ()
+    markers = families.frame_markers(vocab)
+    return markers.structural if markers else ()
 
 
 def _infer_thinking_switch(tokenizer, chat_template, kwarg):
@@ -645,26 +564,20 @@ class TokenizerWrapper:
         if tokenizer.eos_token_id is not None:
             self._eos_token_ids.add(tokenizer.eos_token_id)
         (
-            self._think_start,
-            self._think_end,
+            self._think_markers,
             self._think_start_tokens,
             self._think_end_tokens,
         ) = _infer_thinking(tokenizer)
+        markers = self._think_markers
+        self._think_start, self._think_end = markers.start, markers.end
         self._structural_markers = _infer_structural_markers(tokenizer)
         self._response_format = response_format or {}
-        self._think_family = THINK_FAMILIES.get(self._think_start)
-        family = FAMILY_MARKERS.get(self._think_family, {})
-        self._think_openers = family.get("openers") or (
-            (self._think_start,) if self._think_start else ()
-        )
         self._think_close_tokens = (
-            tuple(tokenizer.encode(family["close"], add_special_tokens=False))
-            if "close" in family
+            tuple(tokenizer.encode(markers.forced_close, add_special_tokens=False))
+            if markers.forced_close
             else None
         )
-        self._frame_start = family.get("frame")
-        label = family.get("reasoning_label")
-        label_end = THINK_LABEL_END.get(self._think_start) if self._think_start else None
+        label, label_end = markers.reasoning_label, markers.label_end
         self._reasoning_label_tokens = ()
         if label:
             # The label as the model writes it after the opener. A vocabulary
@@ -697,7 +610,7 @@ class TokenizerWrapper:
         # never thinks).
         self._has_thinking = self._think_start is not None and (
             self._thinking_switch is not None
-            or self._think_family in FAMILY_MARKERS
+            or markers.vocabulary_proves_thinking
             or _template_opens_thinking(
                 tokenizer, chat_template, self._think_start, self._think_end
             )
@@ -803,21 +716,9 @@ class TokenizerWrapper:
         return self._think_start_tokens
 
     @property
-    def think_label_end(self):
-        """What ends the label after the opener, or None for an opener
-        without one."""
-        return THINK_LABEL_END.get(self._think_start)
-
-    @property
-    def think_family(self):
-        """think, channel, xtml, harmony, muse - or None without thinking."""
-        return self._think_family
-
-    @property
-    def think_openers(self):
-        """Every text that opens the block (or its label); the first is
-        `think_start`."""
-        return self._think_openers
+    def think_markers(self):
+        """How the model marks its reasoning (`mlx_beam.families.Markers`)."""
+        return self._think_markers
 
     @property
     def think_close_tokens(self):
@@ -835,19 +736,6 @@ class TokenizerWrapper:
     def think_label_end_tokens(self):
         """The ids that end a label, for the budget; empty without labels."""
         return self._think_label_end_tokens
-
-    @property
-    def frame_start(self):
-        """The structural marker that begins an assistant message in a family
-        whose opener is plain text (` to=`): the opener counts only right
-        after it. None for the others."""
-        return self._frame_start
-
-    @property
-    def tool_call_via_label(self):
-        """The tool call is opened by the same label the reasoning is (its
-        recipient names the tool); no marker of its own."""
-        return self._think_family in ("harmony", "muse")
 
     @property
     def tool_parser_type(self):
@@ -1159,10 +1047,12 @@ def load(
     )
     if tool_parser_type is None:
         tool_parser_type = _infer_tool_parser(tokenizer)
-    # A checkpoint or a model package can name upstream's ATEM parser, which
-    # reads a string argument as JSON (VENDORED.md, marker families).
-    if tool_parser_type == "muse_spark" and _is_muse_vocab(tokenizer.get_vocab()):
-        tool_parser_type = "atem"
+    # A checkpoint or a model package can name a parser that a family's own
+    # replaces (VENDORED.md, marker families).
+    markers = families.frame_markers(tokenizer.get_vocab())
+    for named, own in markers.parser_instead_of if markers else ():
+        if tool_parser_type == named:
+            tool_parser_type = own
 
     if tool_parser_type is not None:
         tool_module = importlib.import_module(f"mlx_beam._vendor.mlx_lm.tool_parsers.{tool_parser_type}")

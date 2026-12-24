@@ -54,29 +54,32 @@ _READERS = ("", "user", "assistant")
 
 def route_label(tokenizer, label: str, opener: str = "") -> str:
     """Where the text after a label goes: reasoning, normal (the answer) or
-    tool. Gemma's channels are all reasoning; Harmony's `analysis` is,
-    `final` is the answer, a `commentary` with a recipient a tool call -
-    also when the recipient comes first, behind the opener ` to=`, and not
-    when it is a reader's (`user`, `assistant`); Muse's
-    `self` is the reasoning, `user` the answer, any other recipient a tool."""
-    family = getattr(tokenizer, "think_family", None)
+    tool. Behind a label that names nothing all is reasoning. A label that
+    names the channel (Harmony) is the reasoning's or the answer's, and a
+    tool call's when it has a recipient - also when the recipient comes
+    first, behind its own opener, and not when it is a reader's (`user`,
+    `assistant`). A label that names the recipient (Muse) is the
+    reasoning's, a reader's for the answer, or a tool's."""
+    markers = tokenizer.think_markers
     label = label.strip()
-    if family == "harmony":
-        if opener.strip() != "to=":
-            channel, _, recipient = label.partition("to=")
+    if markers.label_names == "channel":
+        to = markers.recipient_opener.strip()
+        if opener.strip() != to:
+            channel, _, recipient = label.partition(to)
             if re.match(r"\s*(user|assistant)(\s|<\||$)", recipient):
                 label = channel
-        if "to=" in label or label.startswith("functions."):
+        if to in label or label.startswith(markers.tool_namespace):
             return "tool"
-        if opener.strip() == "to=":
-            recipient, _, channel = label.partition(tokenizer.think_start)
+        if opener.strip() == to:
+            recipient, _, channel = label.partition(markers.start)
             channel = channel.strip()
-            if recipient.strip() not in _READERS and not channel.startswith("final"):
+            is_answer = channel.startswith(markers.answer_label)
+            if recipient.strip() not in _READERS and not is_answer:
                 return "tool"
             label = channel
-        return "reasoning" if label.startswith("analysis") else "normal"
-    if family == "muse":
-        if label == "self":
+        return "reasoning" if label.startswith(markers.reasoning_label) else "normal"
+    if markers.label_names == "recipient":
+        if label == markers.reasoning_label:
             return "reasoning"
         return "normal" if label in _READERS else "tool"
     return "reasoning"
@@ -100,7 +103,7 @@ def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
         start = tokenizer.rfind_think_start(prompt_tokens)
         if start > tokenizer.rfind_think_end(prompt_tokens):
             opened = tokenizer.decode(prompt_tokens[start:])
-            label_end = getattr(tokenizer, "think_label_end", None)
+            label_end = tokenizer.think_markers.label_end
             if label_end and label_end not in opened:
                 return "label", opened
             if label_end:
@@ -108,8 +111,7 @@ def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
                 if route_label(tokenizer, label) != "reasoning":
                     return "normal", ""
             return "reasoning", opened
-    frame = getattr(tokenizer, "frame_start", None)
-    if frame:
+    if tokenizer.think_markers.frame:
         # The generation prompt of these families ends with the message's
         # frame: what comes first is the recipient or the channel, not text.
         return "frame", ""
@@ -201,13 +203,14 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
     ``tools`` off the tool markers are ordinary text."""
     transitions: dict = {}
     thinking = getattr(tokenizer, "has_thinking", False)
-    label_end = getattr(tokenizer, "think_label_end", None)
-    via_label = getattr(tokenizer, "tool_call_via_label", False)
+    markers = tokenizer.think_markers
+    label_end = markers.label_end
+    via_label = markers.calls_via_label
     # A family whose opener is plain text (` to=`) gets a `frame` state:
     # entered by the marker that begins a message, left by the first
     # structural marker after it. The textual opener counts there only -
     # in the answer, `send(msg, to=addr)` is text.
-    frame = getattr(tokenizer, "frame_start", None)
+    frame = markers.frame
     if thinking and label_end:
         # A labelled opener (Gemma 4's channel, Harmony's channel, Muse's
         # recipient): the label runs to its end and is part of the marker,
@@ -215,9 +218,8 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
         # - the automaton reports one text per segment and only the state
         # after it, so an end it matched could not be told apart from the
         # reasoning text behind it - and routes by what the label says.
-        openers = getattr(tokenizer, "think_openers", None) or (tokenizer.think_start,)
-        for opener in openers:
-            textual = not opener.startswith("<")
+        for opener in markers.openers:
+            textual = opener == markers.recipient_opener
             if frame:
                 transitions.setdefault("frame", []).append((opener, "label"))
                 if textual and opener != opener.lstrip():
@@ -230,7 +232,7 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
         transitions["reasoning"] = [(tokenizer.think_end, "normal")]
         structural = getattr(tokenizer, "structural_markers", None) or ()
         if (
-            tokenizer.think_start.startswith("<")
+            markers.start != markers.recipient_opener
             and tokenizer.think_end not in structural
         ):
             # A stray end marker in the answer (a channel the budget left
@@ -551,13 +553,12 @@ class TextAssembler:
         self._route = route_thinking
         self._think_start = getattr(tokenizer, "think_start", None) or ""
         self._think_end = getattr(tokenizer, "think_end", None) or ""
-        self._label_end = getattr(tokenizer, "think_label_end", None) or ""
+        self._markers = markers = tokenizer.think_markers
+        self._label_end = markers.label_end or ""
         # A family whose opener is plain text at the frame (` to=`): text
         # there shuts the opener's window, as the budget reads it.
-        self._frame_window = bool(
-            getattr(tokenizer, "frame_start", None)
-            and self._think_start
-            and not self._think_start.startswith("<")
+        self._frame_window = bool(markers.start) and (
+            markers.start == markers.recipient_opener
         )
         # The opener's label so far, until its line end shows up.
         self._label = seeded[len(self._think_start) :] if start == "label" else ""
@@ -575,7 +576,7 @@ class TextAssembler:
         # A family that calls through the label: whether an unended label is
         # in the content shows at its end. With routing off it is, unless the
         # call goes out as one: its text is held until then.
-        via_label = bool(getattr(tokenizer, "tool_call_via_label", False))
+        via_label = markers.calls_via_label
         self._label_may_call = via_label and (tools_enabled or route_thinking)
         self._hold_label = via_label and tools_enabled and not route_thinking
         self._label_out = ""
@@ -1267,13 +1268,17 @@ class TextAssembler:
         become."""
         head, recipient = "", name.strip()
         # Without an opener of the model's the prompt wrote the family's.
-        if (self._label_opener or self._think_start).strip() != "to=":
-            # Harmony's recipient behind the channel; none begun is a call's.
-            channel, to, recipient = name.partition("to=")
+        opener = self._markers.recipient_opener.strip()
+        if (self._label_opener or self._think_start).strip() != opener:
+            # A recipient behind the channel; none begun is a call's.
+            channel, to, recipient = name.partition(opener)
             head, recipient = channel + to, recipient.strip()
             if not recipient:
                 return set()
-        return {head + r for r in ("self", *_READERS) if r.startswith(recipient)}
+        labels = set(_READERS)
+        if self._markers.label_names == "recipient":
+            labels.add(self._markers.reasoning_label)
+        return {head + r for r in labels if r.startswith(recipient)}
 
     def _flush_label(self, *, is_whole: bool = False) -> str:
         """The label as text, when its block or the stream ends before the
@@ -1305,7 +1310,7 @@ class TextAssembler:
         if self._decided:
             return marker
         written = self._tokenizer.decode(self._detok.tokens)
-        openers = getattr(self._tokenizer, "think_openers", None) or ()
+        openers = self._markers.openers
         whole = (o for o in openers if o.lstrip() == marker.lstrip())
         return next((o for o in whole if written.startswith(o)), marker)
 
