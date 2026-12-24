@@ -1742,6 +1742,7 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
     tok = TokenizerWrapper(Gemmaish())
     assert tok.think_start == "<|channel>" and tok.think_start_tokens == (5,)
     assert tok.think_end == "<channel|>" and tok.think_end_tokens == (6,)
+    assert tok.think_markers.openers == ("<|channel>",)
     assert tok.think_markers.label_end == "\n"
     # The engine's budget matches the opener on that one token too.
     limits = chat.reasoning_limits(tok, [9], 100)
