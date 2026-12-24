@@ -22,7 +22,6 @@ from mlx_beam._vendor import mlx_lm as vendored
 from mlx_beam._vendor.mlx_lm.generate import (
     BatchGenerator,
     PromptProcessingBatch,
-    _cache_arrays,
 )
 from mlx_beam._vendor.mlx_lm.models import (
     gemma4,
@@ -832,6 +831,28 @@ def until_called(gen, uid):
     raise AssertionError("the row never got its call")
 
 
+def test_the_decoding_rows_hear_whether_the_step_before_is_over():
+    """A prefill call waited for it. A round that the valve holds back waited
+    for nothing, and the first step of a prompt was only just sent off."""
+    gate, heard = Gate(), []
+    gen = scheduler(2, prefill_valve=gate)
+    gen.insert([list(SHORT)], max_tokens=[50])
+    while not len(gen._generation_batch):
+        gen.next()
+    gen._generation_batch.paused = lambda is_idle=True: heard.append(is_idle)
+    gen.insert([LONG[:200]], max_tokens=[2])
+    gen.next(), gen.next()  # the tokens go out before the prefill call
+    assert heard == [True]
+    gate.closed = True
+    gen.next(), gen.next()
+    assert heard == [True, False]
+    gate.closed = False
+    while gen._currently_processing:
+        gen.next()
+    gen.close()
+    assert heard[-1] is False and heard.count(False) == 2
+
+
 def test_a_guarded_call_the_valve_holds_back_is_not_counted():
     """starved_calls counts the guarded calls that ran. While the valve
     holds every round back, the guard stays armed and nothing is counted;
@@ -918,26 +939,6 @@ def test_an_emptied_batch_keeps_no_current_tokens():
 
 
 WINDOW = 8
-
-
-def test_a_step_evaluates_the_arrays_of_the_cache(monkeypatch):
-    # Left lazy, the cache array of a step holds the one of the step before it.
-    gen = BatchGenerator(tiny_hybrid(), max_tokens=8, stop_tokens=[])
-    gen.insert([[1, 2, 3]])
-    while not gen.next()[1]:
-        pass
-    calls, real = [], mx.eval
-
-    def spy(*args):
-        calls.append({id(a) for a in args})
-        return real(*args)
-
-    monkeypatch.setattr(mx, "eval", spy)
-    gen.next()
-    monkeypatch.undo()
-    arrays = _cache_arrays(gen._generation_batch.prompt_cache)
-    gen.close()
-    assert arrays and any({id(a) for a in arrays} <= call for call in calls)
 
 
 def _window_keys(rows, positions):

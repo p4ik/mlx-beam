@@ -36,6 +36,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- Answers are written faster: the server no longer waits for the KV cache after
+  every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
   ([#130](https://github.com/p4ik/mlx-beam/pull/130))
 - `beam serve` stops before it fetches or reads the weights when the model cannot
