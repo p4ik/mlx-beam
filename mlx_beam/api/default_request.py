@@ -13,10 +13,11 @@ USER = {"role": "user", "content": "hi"}
 CHAT = {"messages": [USER]}
 # A template can write a long system prompt of its own where the client sends none.
 WITH_SYSTEM = {"messages": [{"role": "system", "content": "hi"}, USER]}
-# Thinking asked for lifts a default that switches it off. The reason given is the
-# last one's: the plainest chat, whatever the default says about thinking.
-THINKING = {"enable_thinking": True}
-CHATS = (WITH_SYSTEM, {**WITH_SYSTEM, **THINKING}, CHAT, {**CHAT, **THINKING})
+# A client may switch thinking on or off, whatever the default says, and a template
+# can write much more for one of them. The reason given is the last one's: the
+# plainest chat.
+SWITCHED = ({"enable_thinking": False}, {}, {"enable_thinking": True})
+CHATS = tuple({**body, **said} for body in (WITH_SYSTEM, CHAT) for said in SWITCHED)
 RAW = {"prompt": "hi"}
 
 # The defaults a request can be refused for; the values stand in the message.

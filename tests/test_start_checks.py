@@ -186,6 +186,20 @@ def test_a_long_system_prompt_of_the_template_is_not_every_chat(start):
     assert "391 tokens" in start("--max-prompt-tokens", "2", tokenizer=Prompting())
 
 
+def test_a_long_prompt_for_thinking_is_not_every_chat(start):
+    """A client may switch thinking off, and with it what the template writes for
+    it."""
+
+    class Explains(StubTokenizer):
+        thinking_switch = "enable_thinking"
+
+        def apply_chat_template(self, messages, enable_thinking=True, **kwargs):
+            return [1] * ((40 if enable_thinking else 1) + len(messages))
+
+    assert start("--max-prompt-tokens", "30", tokenizer=Explains()) == "weights"
+    assert "exceeds" in start("--max-prompt-tokens", "1", tokenizer=Explains())
+
+
 def test_a_model_without_a_template_is_asked_for_a_raw_completion(start):
     class Raw(PlainTokenizer):
         has_chat_template = False
