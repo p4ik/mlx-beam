@@ -17,6 +17,8 @@ import json
 import re
 from typing import Any
 
+from mlx_beam.tool_schema import HeldTexts, allowed_types, read_number
+
 # Counters since start, for /health.tools.repairs.
 STATS = {"strict": 0, "repaired": 0, "coerced": 0, "failed": 0}
 
@@ -29,13 +31,6 @@ _TYPES = {
     "array": list,
     "null": type(None),
 }
-
-
-def _spec(props: Any, key: str) -> dict:
-    """A property's schema as a dict: JSON Schema allows `true`/`false` as
-    a schema too, and a schema that is not a dict says nothing here."""
-    spec = props.get(key) if isinstance(props, dict) else None
-    return spec if isinstance(spec, dict) else {}
 
 
 def declared_names(tools: Any) -> set[str]:
@@ -75,12 +70,8 @@ def validate(args: Any, schema: dict) -> list[str]:
             if schema.get("additionalProperties") is False:
                 problems.append(f"unknown key {key!r}")
             continue
-        spec = _spec(props, key)
-        kinds = spec.get("type")
-        if kinds is None:
-            continue
-        kinds = kinds if isinstance(kinds, list) else [kinds]
-        if not any(_matches(value, k) for k in kinds):
+        kinds = allowed_types(props[key])
+        if kinds and not any(_matches(value, k) for k in kinds):
             problems.append(f"{key!r} is not {' or '.join(kinds)}")
     return problems
 
@@ -89,20 +80,19 @@ def coerce(args: dict, schema: dict) -> tuple[dict, list[str]]:
     """Values that are the declared type written another way, converted;
     the actions taken, one per key. A value that is not plainly the type
     stays as it is (and fails validation afterwards)."""
-    props = schema.get("properties") or {}
+    props = schema.get("properties")
+    props = props if isinstance(props, dict) else {}
     out, actions = dict(args), []
     for key, value in args.items():
-        spec = _spec(props, key)
-        kinds = spec.get("type")
-        if kinds is None:
-            continue
-        kinds = kinds if isinstance(kinds, list) else [kinds]
+        kinds = allowed_types(props.get(key))
         if any(_matches(value, k) for k in kinds):
             continue
-        new = _coerce_one(value, kinds)
-        if new is not value and any(_matches(new, k) for k in kinds):
+        # A list of one value only where the value fits nothing else.
+        new = _coerce_one(value, sorted(kinds, key="array".__eq__))
+        kind = next((k for k in kinds if _matches(new, k)), None)
+        if kind is not None:
             out[key] = new
-            actions.append(f"{key}: {type(value).__name__} -> {kinds[0]}")
+            actions.append(f"{key}: {type(value).__name__} -> {kind}")
     return out, actions
 
 
@@ -115,7 +105,7 @@ def _coerce_one(value: Any, kinds: list[str]) -> Any:
             if kind == "number" and re.fullmatch(
                 r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?", text
             ):
-                return float(text)
+                return read_number(text)
             if kind == "boolean" and text.lower() in ("true", "false"):
                 return text.lower() == "true"
             if kind == "null" and text.lower() in ("null", "none"):
@@ -141,13 +131,16 @@ def _coerce_one(value: Any, kinds: list[str]) -> Any:
     return value
 
 
-_FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*|\s*```\s*$")
+_FENCE_START = re.compile(r"\A\s*```[a-zA-Z]*\s*")
 _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 _PY_LITERAL = re.compile(r"(?<![\w\"'])(True|False|None)(?![\w\"'])")
 _UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
+# Python's string as a whole value or key: in a format with bare keys an apostrophe
+# can stand anywhere else.
+_PLACED_STRING = re.compile(r"([{:\[,]\s*)('(?:[^'\\]|\\.)*')(?=\s*[,:}\]])", re.DOTALL)
 
 
-def _segments(text: str) -> list[tuple[str, bool]]:
+def _json_segments(text: str) -> list[tuple[str, bool]]:
     """The text cut into (segment, inside a string) pieces by JSON's own
     string rules - quotes and backslash escapes - so a repair can touch the
     syntax and leave every string's content as it came."""
@@ -212,16 +205,41 @@ def _requote(text: str) -> str:
     return "".join(out)
 
 
-def repair_json_text(text: str) -> str:
+def _without_fence(text: str) -> str:
+    """The text without a code fence around it."""
+    text = _FENCE_START.sub("", text)
+    # No pattern for the end: one that begins with white space tries each blank.
+    bare = text.rstrip()
+    return bare[:-3].rstrip() if bare.endswith("```") else text
+
+
+def repair_json_text(text: str, quote: str = '"') -> str:
     """The usual defects of model JSON mended, in the syntax only - the
     dialect's markers stay where they are and a string's content is never
     touched: a code fence, Python's literals, single-quoted strings and
-    keys, a trailing comma, braces or brackets left open at the end."""
-    out = _FENCE.sub("", text)
+    keys, a trailing comma, braces or brackets left open at the end. `quote`
+    is what the dialect writes on both sides of a string."""
+    out = _without_fence(text)
+    if quote != '"':
+        # The format's own strings are out of the way of the rules for the syntax.
+        held = HeldTexts()
+        q = re.escape(quote)
+        out = re.sub(
+            f"{q}.*?{q}|\x00", lambda own: held.hold(own[0]), out, flags=re.DOTALL
+        )
+        if quote in out:
+            return text  # a string left open: nothing says where it ends
+        out = _PLACED_STRING.sub(lambda placed: placed[1] + _requote(placed[2]), out)
+        return held.restore(_mended_syntax(out))
     if "'" in out and not _UNESCAPED_QUOTE.search(out):
         # No JSON string in the text: the quoting is Python's.
         out = _requote(out)
-    pieces = _segments(out)
+    return _mended_syntax(out)
+
+
+def _mended_syntax(text: str) -> str:
+    """The text with the syntax around its JSON strings mended."""
+    pieces = _json_segments(text)
     mended = []
     for segment, in_string in pieces:
         if not in_string:

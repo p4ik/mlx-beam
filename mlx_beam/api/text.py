@@ -20,7 +20,7 @@ from mlx_beam.api import repair
 from mlx_beam.api.text_state_machine import TextStateMachine
 from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent
-from mlx_beam.tool_schema import schema_for
+from mlx_beam.tool_schema import STRING_QUOTES, schema_for
 
 logger = logging.getLogger(__name__)
 
@@ -287,8 +287,8 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
 
 
 # Tool-call dialects whose call text is JSON throughout (what the text
-# repair may mend); the XML-like and Python-literal dialects keep their
-# values outside JSON quotes.
+# repair may mend), some with quotes of their own; the XML-like and
+# Python-literal dialects keep their values outside JSON quotes.
 JSON_DIALECTS = frozenset(
     {"json_tools", "mistral", "harmony", "gemma4", "function_gemma", "kimi_k3"}
 )
@@ -326,6 +326,7 @@ class ToolCallParser:
         # Python (values not in JSON quotes) would have its values changed
         # by it, so the rung runs for the JSON dialects only.
         self._json = dialect in JSON_DIALECTS
+        self._quote = STRING_QUOTES.get(dialect, '"')
         # On the mistral-common renderer a fresh id takes the form its
         # validator accepts on the next turn.
         self._nine_character_ids = nine_character_ids
@@ -389,9 +390,9 @@ class ToolCallParser:
         """The text with its JSON mended; the head of a label family's call
         holds the tool's name and stays."""
         if not self._label_end:
-            return repair.repair_json_text(text)
+            return repair.repair_json_text(text, self._quote)
         head, end, body = text.partition(self._label_end)
-        return head + end + repair.repair_json_text(body)
+        return head + end + repair.repair_json_text(body, self._quote)
 
     def _parse(self, text: str, closed: bool = True) -> list[dict] | None:
         """The repair ladder: the parser's own reading, validated against

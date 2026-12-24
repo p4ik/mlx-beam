@@ -9,6 +9,21 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Changed
 - `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
   gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
+- A tool call comes back as text when a value fits no type of its parameter, a
+  parameter is there twice or cut, or some text is no argument
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- A JSON list or object for a tool parameter that also takes text always arrives as
+  one; Qwen gave text, as did Muse, MiniMax and MiniCPM in some schemas
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- GLM, Muse, MiniMax, LongCat, MiniCPM and Qwen4: a number or a boolean for a tool
+  parameter that also takes any text stays the text the model wrote
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- Muse: a value for a tool parameter without a type is read as JSON, so `5` is a
+  number and no text
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- Muse: `null` for a tool parameter of the types `string` and `null` arrives as null,
+  not as the text
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - Muse: a tool with a name under which the model writes its own messages (`user`,
   `self`, an empty name, on Muse 1.5 also `commentary`) is a 400. Rename it.
   ([#123](https://github.com/p4ik/mlx-beam/pull/123))
@@ -20,6 +35,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With a stop string or a refused tool call, the log probabilities could miss
   tokens of the answer or list tokens that are not in it
   ([#102](https://github.com/p4ik/mlx-beam/pull/102))
+- GLM, Muse, MiniMax, LongCat and MiniCPM: a text in a tool call could lose the
+  spaces and line breaks at its ends, or all behind the format's end tag
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - A tool call that was refused could be missing from the answer or stand behind
   the text that followed it ([#102](https://github.com/p4ik/mlx-beam/pull/102))
 - gpt-oss and Muse: a tool call that could not go out as one was missing from
@@ -27,6 +45,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- A tool parameter with the schema `true` ended a request with a 500 when the
+  model called the tool, as did a LongCat call without arguments
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss gave its reasoning as the answer with thinking off or without room for
   it; such a request is now a 400. Send `reasoning_effort: low` or raise
   `max_tokens`. ([#104](https://github.com/p4ik/mlx-beam/pull/104))
@@ -40,6 +61,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   text, once the reasoning budget was spent. Give requests with tools a larger
   budget.
   ([#112](https://github.com/p4ik/mlx-beam/pull/112))
+- Muse and Qwen3-Coder: a number for a tool parameter that takes numbers and fixed
+  texts, such as `int | "auto"`, reached the client as text
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss and Muse: when `max_tokens` cut the output right behind a spent
   reasoning budget, a marker such as `<|start|>` could be the answer
   ([#112](https://github.com/p4ik/mlx-beam/pull/112))
@@ -51,6 +75,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Qwen3.5, Qwen3.8 and other models with the same call format: large integers in
   a tool call lost digits, and `null` and wrong booleans went out changed
   ([#113](https://github.com/p4ik/mlx-beam/pull/113))
+- A text for a tool parameter that is optional or a `$ref` could reach the client
+  as a number, a boolean or an object, for GLM and Muse among others
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss: a tool call with a small JSON error came back as text, where other
   models' calls are mended ([#114](https://github.com/p4ik/mlx-beam/pull/114))
 - gpt-oss: a tool call cut off before its arguments went out as a call without
@@ -58,6 +85,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With speculative decoding and several requests at once, the shared KV cache grew
   longer than the longest of them
   ([#115](https://github.com/p4ik/mlx-beam/pull/115))
+- GLM: of several tool calls in one JSON list only the first reached the client
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
   was written without speculative decoding
   ([#116](https://github.com/p4ik/mlx-beam/pull/116))
