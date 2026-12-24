@@ -7,6 +7,7 @@ import threading
 
 import pytest
 
+from mlx_beam.api.access import Access
 from mlx_beam.engine import Engine
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
@@ -587,6 +588,54 @@ def test_preflight_allows_the_headers_the_browser_asks_for():
     assert resp.getheader("Access-Control-Max-Age") == "600"
     server.shutdown()
     engine.stop()
+
+
+@pytest.fixture
+def resolver(monkeypatch):
+    """`localhost` with both addresses, the IPv6 one first, as some hosts have
+    it; every other name as it is."""
+    real = socket.getaddrinfo
+
+    def both(host, port, *args, **kwargs):
+        if host != "localhost":
+            return real(host, port, *args, **kwargs)
+        return [
+            entry
+            for address in ("::1", "127.0.0.1")
+            for entry in real(address, port, *args, **kwargs)
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", both)
+
+
+@pytest.mark.parametrize("host, address", [("::1", "::1"), ("localhost", "127.0.0.1")])
+def test_the_check_of_the_port_asks_for_the_address_the_server_takes(
+    resolver, host, address
+):
+    from mlx_beam.cli import StartupError, probe_port
+
+    with BeamServer(None, host, 0) as httpd:
+        port = httpd.server_port
+        assert httpd.server_address[0] == address
+        with pytest.raises(StartupError, match="cannot listen on"):
+            probe_port(host, port)
+    probe_port(host, port)
+
+
+def test_a_server_on_an_ipv6_address_answers():
+    engine = Engine(tiny_llama()).start()
+    served = Served(engine, StubTokenizer(), "tiny", access=Access.resolve("::1"))
+    httpd = BeamServer(served, "::1", 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("::1", httpd.server_port, timeout=10)
+        conn.request("GET", "/health")
+        assert conn.getresponse().status == 200
+        conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        engine.stop()
 
 
 def test_an_allowed_origin_with_whitespace_is_refused_at_start():

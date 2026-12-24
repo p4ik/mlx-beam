@@ -3,11 +3,13 @@
 import argparse
 import hashlib
 import json
+import math
 import platform
 import re
 import stat
 import sys
 from pathlib import Path
+from typing import Any
 
 from mlx_beam import __version__
 
@@ -73,8 +75,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def add_serve_arguments(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--model", required=True, help="local path or Hugging Face repo id")
-    p.add_argument("--model-alias", help="model id shown to clients (default: --model)")
+    p.add_argument(
+        "--model", type=_text, required=True, help="local path or Hugging Face repo id"
+    )
+    p.add_argument(
+        "--model-alias",
+        type=_text,
+        help="model id shown to clients (default: --model)",
+    )
     p.add_argument(
         "--reasoning-field",
         default="reasoning",
@@ -82,10 +90,13 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         help="where a chat completion carries the model's thinking: the field "
         "name(s), or none to leave the think markers in the content",
     )
-    p.add_argument("--host", default="127.0.0.1", help="address to listen on")
     p.add_argument(
-        "--port", type=_positive_int, default=8000, help="TCP port to listen on"
+        "--host",
+        type=_text,
+        default="127.0.0.1",
+        help="address to listen on, IPv4 or IPv6; a name with both listens on IPv4",
     )
+    p.add_argument("--port", type=_port, default=8000, help="TCP port to listen on")
     p.add_argument(
         "--allowed-origins",
         nargs="+",
@@ -93,12 +104,14 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         metavar="ORIGIN",
         help="pages a browser may call the server from and read the answers of; "
         "any other page's Origin gets 403, requests without an Origin header "
-        "(CLI, SDKs, curl) are not affected; null and empty entries are refused; "
-        "by default none",
+        "(CLI, SDKs, curl) are not affected; each one as a browser sends it, "
+        "https://app.example without a slash at the end, or * for every page; "
+        "null and an entry that no browser sends stop the start; by default none",
     )
     access = p.add_argument_group("access")
     access.add_argument(
         "--api-key",
+        type=_text,
         metavar="KEY",
         help="the key every request must carry (Authorization: Bearer or "
         "x-api-key); required off loopback unless --skip-api-key",
@@ -110,6 +123,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     access.add_argument(
         "--allowed-hosts",
+        type=_text,
         nargs="+",
         default=[],
         metavar="HOST",
@@ -120,6 +134,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     template = p.add_argument_group("chat template")
     template.add_argument(
         "--chat-template",
+        type=_text,
         help="Jinja text, or the path of a .jinja file, used instead of the "
         "model's own template",
     )
@@ -189,7 +204,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "them, and a request whose context cannot hold them is a 400 - as is "
         "one in which they leave no room for the smallest reasoning block, on "
         "a model that opens its reasoning as a message of its own and has no "
-        "switch in its template (gpt-oss, Muse)",
+        "switch in its template (gpt-oss, Muse); limits that refuse every "
+        "chat request without limits of its own stop the start",
     )
     sampling = p.add_argument_group(
         "sampling defaults",
@@ -216,6 +232,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     kv.add_argument(
         "--kv-config",
+        type=_text,
         help='JSON file, bits per layer: {"bits": 4, "group_size": 64, "layers": '
         '{"3": 8}}, or the list a quantized package ships '
         '([{"layer_idx": 3, "bits": 4, "group_size": 64}, ...]): listed layers '
@@ -278,6 +295,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     spec.add_argument(
         "--draft-model",
+        type=_text,
         help="the proposer that drafts tokens for the verify pass: 'bundled' takes "
         "the draft head the checkpoint ships (the package manifest's parts.mtp, "
         "config.json mtp_file, or mtp.* tensors in the shards); a repo or path "
@@ -353,6 +371,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     cache.add_argument(
         "--prompt-cache-dir",
+        type=_text,
         metavar="DIR",
         help="directory the store is written to on a clean stop and read back "
         "from after start, one folder per model revision and KV layout; "
@@ -424,6 +443,15 @@ DEFAULT_CHAT_TEMPLATE = (
 )
 
 
+def _text(value: str) -> str:
+    """An empty value is a variable that was not set in the caller's shell."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError(
+            "must not be empty; leave the flag out instead"
+        )
+    return value
+
+
 def _unit_interval(value: str, flag: str) -> float:
     x = float(value)
     if not 0.0 <= x <= 1.0:
@@ -444,6 +472,13 @@ def _positive_int(value: str) -> int:
     return x
 
 
+def _port(value: str) -> int:
+    x = _positive_int(value)
+    if x > 65535:
+        raise argparse.ArgumentTypeError("must be at most 65535")
+    return x
+
+
 def _non_negative_float(value: str) -> float:
     try:
         x = float(value)
@@ -451,6 +486,8 @@ def _non_negative_float(value: str) -> float:
         raise argparse.ArgumentTypeError(f"{value!r} is not a number") from None
     if x < 0:
         raise argparse.ArgumentTypeError("must not be negative")
+    if not math.isfinite(x):
+        raise argparse.ArgumentTypeError("must be a finite number")
     return x
 
 
@@ -467,34 +504,49 @@ def _count(value: str) -> int:
 
 def chat_template_from_args(args) -> str | None:
     """The --chat-template text: read from the file when the value names one.
-    A value that looks like a file name but is none (a typo in the path)
-    is refused - rendering the path's text as the template would be a
-    silent fallback."""
-    if not args.chat_template:
-        return None
+    A text that is no template is refused, such as a typo in the path or the
+    name of a format: it would be every prompt, whatever the messages are."""
     value = args.chat_template
+    if value is None:
+        return None
     path = Path(value)
     try:
         is_file = path.is_file()
     except OSError:
         # A template's text is longer than a file name may be.
         is_file = False
+    try:
+        text = path.read_text(encoding="utf-8") if is_file else value
+    except (OSError, UnicodeDecodeError) as e:
+        raise StartupError(f"--chat-template {value}: {e}") from None
+    if "{{" in text or "{%" in text:
+        return text
+    # Without either, every prompt would be this text, and no message in it.
     if is_file:
-        return path.read_text(encoding="utf-8")
-    looks_like_path = (
-        "{{" not in value
-        and "{%" not in value
-        and (value.endswith((".jinja", ".j2", ".txt")) or "/" in value)
-    )
-    if looks_like_path:
-        raise StartupError(f"--chat-template {value}: no such file")
-    return value
+        problem = "the file is no Jinja template, it has no {{ and no {%"
+    elif value.endswith((".jinja", ".j2", ".txt")) or "/" in value:
+        problem = "no such file"
+    else:
+        problem = (
+            "no file has this name, and as a Jinja template it has no {{ and no {%; "
+            "give the path of a .jinja file or the text of a template"
+        )
+    raise StartupError(f"--chat-template {value}: {problem}")
 
 
 class StartupError(ValueError):
     """A flag, file or environment the server cannot start with; `serve`
     logs it and exits with 3, whether it surfaces before or after the
     load. argparse's own refusals keep exit code 2."""
+
+
+def _known_keys(what: str, entry: dict, known: tuple[str, ...]) -> None:
+    unknown = [k for k in entry if k not in known]
+    if unknown:
+        raise ValueError(
+            f"{what} has {', '.join(known)}, and no {unknown[0]!r}; it would change "
+            "nothing"
+        )
 
 
 def kv_policy_from_args(args):
@@ -522,6 +574,8 @@ def kv_policy_from_args(args):
                     raise ValueError(
                         f"every list entry needs layer_idx and integer bits, got {bad[0]!r}"
                     )
+                for e in cfg:
+                    _known_keys("a list entry", e, ("layer_idx", "bits", "group_size"))
                 layers = {int(e["layer_idx"]): e["bits"] for e in cfg}
                 sizes = {e["group_size"] for e in cfg if "group_size" in e}
                 if len(sizes) > 1:
@@ -537,6 +591,8 @@ def kv_policy_from_args(args):
             ):
                 raise ValueError("expected an object with bits, group_size, layers")
             else:
+                known = ("bits", "group_size", "layers", "prefill")
+                _known_keys("the object", cfg, known)
                 if bits is None:
                     bits = cfg.get("bits")
                 if args.kv_group_size is None:
@@ -560,6 +616,48 @@ def kv_policy_from_args(args):
         )
     except ValueError as e:
         raise StartupError(f"kv policy: {e}") from None
+
+
+def check_idle_flags(args, policy) -> None:
+    """Refuses a flag that was set and can change nothing, since what it belongs
+    to is off or another limit comes first. A flag set to its default is not
+    told from one left out."""
+    parser = argparse.ArgumentParser()
+    add_serve_arguments(parser)
+    quantized = policy.bits or any(policy.layers.values())
+    drafts = args.draft_model or args.lookup
+    needs = {
+        "kv_group_size": (quantized, "--kv-bits or a --kv-config with bits"),
+        # Without bits the prompt is written exactly in any case.
+        "kv_prefill": (
+            quantized or args.kv_prefill == "exact",
+            "--kv-bits or a --kv-config with bits",
+        ),
+        "max_draft_tokens": (args.draft_model, "--draft-model bundled"),
+        "max_lookup_tokens": (args.lookup, "--lookup"),
+        "min_lookup_match": (args.lookup, "--lookup"),
+        "prompt_cache_save_seconds": (args.prompt_cache_dir, "--prompt-cache-dir"),
+        "prompt_cache_disk_bytes": (args.prompt_cache_dir, "--prompt-cache-dir"),
+        # The other two choices ask for nothing that is not so without a draft.
+        "exact_verify": (
+            drafts or args.exact_verify != "kernels",
+            "--draft-model bundled or --lookup",
+        ),
+        "prefill_step_size": (
+            args.prefill_step_size <= args.prefill_slice,
+            f"a --prefill-slice as large (it is {args.prefill_slice})",
+        ),
+    }
+    for name, (active, partner) in needs.items():
+        value = getattr(args, name)
+        if active or value == parser.get_default(name):
+            continue
+        flag = f"--{name.replace('_', '-')}"
+        shown = f"{value:g}" if isinstance(value, float) else value
+        raise StartupError(
+            f"{flag} {shown} has no effect without {partner}: add that, or leave "
+            f"{flag} out"
+        )
 
 
 def policy_with_package_prefill(policy, args, model_path: Path, log):
@@ -588,14 +686,14 @@ def policy_with_package_prefill(policy, args, model_path: Path, log):
     if not same:
         log.info(
             "kv prefill stays %r: %s is not the profile the package measured "
-            "(%s); pass --kv-prefill to choose",
+            "(%r); pass --kv-prefill to choose",
             policy.prefill,
             ours,
             entry["file"],
         )
         return policy
     log.info(
-        "kv prefill %r from the package manifest (measured for %s)", mode, entry["file"]
+        "kv prefill %r from the package manifest (measured for %r)", mode, entry["file"]
     )
     return replace(policy, prefill=mode, prefill_source="manifest")
 
@@ -791,17 +889,19 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def proposer_from_args(args, model, model_path: Path, log):
+def proposer_from_args(args, model, model_path: Path, log, loaded_head=None):
     """The proposer the flags name, or None: the bundled head
     (`--draft-model bundled`), the lookup (`--lookup`), or both chained,
     the lookup first. A checkpoint that ships a head but was started
-    without the flag gets a hint, not a default."""
+    without the flag gets a hint, not a default. `loaded_head`: what
+    `load_bundled_head` gave, when it was called before."""
     from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
     from mlx_beam.engine.proposer import (
         BundledHeadProposer,
         bundled_head_files,
         load_bundled_head,
     )
+    from mlx_beam.foreign_text import one_line
 
     check_speculative_flags(args)
     head = None
@@ -811,21 +911,14 @@ def proposer_from_args(args, model, model_path: Path, log):
             log.info(
                 "%s bundles a draft head (%s); pass --draft-model bundled to use it",
                 args.model,
-                ", ".join(str(f.relative_to(model_path)) for f in files),
+                one_line(", ".join(str(f.relative_to(model_path)) for f in files)),
             )
         except (OSError, ValueError):
             pass
-        if args.max_draft_tokens != 3:
-            log.info("--max-draft-tokens has no effect without --draft-model")
     else:
-        module, info = load_bundled_head(model, model_path)
+        module, info = loaded_head or load_bundled_head(model, model_path)
         head = BundledHeadProposer(model, module, args.max_draft_tokens, info)
     if not args.lookup:
-        if args.max_lookup_tokens != 16 or args.min_lookup_match != 3:
-            log.info(
-                "--max-lookup-tokens and --min-lookup-match have no effect "
-                "without --lookup"
-            )
         return head
     lookup = LookupProposer(args.min_lookup_match, args.max_lookup_tokens)
     return lookup if head is None else ChainedProposer(lookup, head)
@@ -873,11 +966,11 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
     proposing = getattr(args, "lookup", False) or args.draft_model
     if not proposing or args.exact_verify != "kernels":
         return
-    from mlx_beam._vendor.mlx_lm.utils import _get_classes, load_config
+    from mlx_beam._vendor.mlx_lm.utils import _get_classes
     from mlx_beam.engine.exact import kernels_gap
 
+    config = read_config(config_dir)
     try:
-        config = load_config(config_dir)
         if config.get("model_file") is not None:
             # Its own class comes with the download; the engine checks it.
             return
@@ -895,6 +988,188 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
         raise StartupError(
             f"--exact-verify kernels cannot serve {config['model_type']}: {gap}"
         )
+
+
+# What the loader reads of a folder, each a JSON object.
+CONFIG_FILES = ("config.json", "generation_config.json")
+TOKENIZER_FILES = (
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "tokenizer.json",
+)
+
+
+def reason_of(error: Exception, folder: Path, files: tuple[str, ...]) -> str:
+    """Why the files could not be read: the first one that holds no JSON object,
+    which the errors of the libraries do not name, else the error itself."""
+    from mlx_beam.package import read_object
+
+    for name in files:
+        if not (folder / name).is_file():
+            continue
+        try:
+            read_object(folder / name)
+        except (OSError, ValueError) as e:
+            return str(e)
+    # The text of a KeyError or an AttributeError says nothing alone.
+    return str(error) if isinstance(error, (OSError, ValueError)) else repr(error)
+
+
+def read_config(folder: Path) -> dict:
+    """config.json as the loader reads it, with the end token of
+    generation_config.json."""
+    from mlx_beam._vendor.mlx_lm.utils import load_config
+
+    try:
+        config = load_config(folder)
+    except Exception as e:  # noqa: BLE001 - a file of any shape
+        raise StartupError(reason_of(e, folder, CONFIG_FILES)) from e
+    if not isinstance(config, dict):
+        raise StartupError(f"{folder / 'config.json'} holds no JSON object")
+    return config
+
+
+def check_quantization(folder: Path) -> None:
+    """Stops the start for weights in a format of another tool that the load
+    refuses: the settings are there without the weights."""
+    from mlx_beam._vendor.mlx_lm.utils import (
+        quantization_for_mlx,
+        stated_quantization,
+    )
+
+    config = read_config(folder)
+    own = config.get("quantization")
+    if own is not None:
+        sizes = own if isinstance(own, dict) else {}
+        missing = [name for name in ("group_size", "bits") if name not in sizes]
+        if missing:
+            raise StartupError(
+                f"{folder / 'config.json'}: quantization has no "
+                f"{' and no '.join(missing)}"
+            )
+        return
+    try:
+        stated = stated_quantization(config, folder)
+        if stated:
+            quantization_for_mlx(stated)
+    except Exception as e:  # noqa: BLE001 - settings of any shape
+        reason = reason_of(e, folder, ("hf_quant_config.json",))
+        raise StartupError(
+            f"beam cannot read the weights of this checkpoint: {reason}; use a "
+            "conversion of the model for MLX"
+        ) from e
+
+
+def model_without_weights(config_dir: Path, trust_remote_code: bool) -> Any | None:
+    """The model as config.json alone builds it, for the checks that need its
+    layers, caches and sizes: its arrays are lazy, and nothing reads them. None
+    for a checkpoint that builds it with code of its own, which stops the start
+    when that code may not run."""
+    from mlx_beam._vendor.mlx_lm.utils import _get_classes
+
+    config = read_config(config_dir)
+    own_code = config.get("model_file")
+    try:
+        if own_code is None:
+            model_class, args_class = _get_classes(config)
+            # As the load leaves it: some forwards take another path in training.
+            return model_class(args_class.from_dict(config)).eval()
+    # A class may refuse a value in any way; the load would meet the same.
+    except Exception as e:  # noqa: BLE001
+        reason = e if isinstance(e, ValueError) else repr(e)
+        raise StartupError(
+            f"no model can be built from {config_dir / 'config.json'}: {reason}"
+        ) from e
+    if trust_remote_code:
+        return None
+    raise StartupError(
+        f"config.json builds the model with the checkpoint's own code, {own_code!r}, "
+        "and it does not run without --trust-remote-code; pass the flag if you trust "
+        "the checkpoint"
+    )
+
+
+def check_model_flags(args, model, policy) -> None:
+    """Stops the start for a flag this model cannot carry. The engine's warm-up
+    asks the same of the loaded model."""
+    from mlx_beam.engine import persist
+    from mlx_beam.engine.kv import for_store, make_request_cache
+    from mlx_beam.engine.trace import check_caches
+
+    caches = make_request_cache(model, policy)
+    check_caches(model, policy, drafts=False)
+    if args.prompt_cache_dir:
+        _named_version("mlx-beam", __version__)
+        classes = persist.unsupported(for_store(caches))
+        if classes:
+            raise StartupError(
+                "prompt cache: the store on disk does not carry the cache classes of "
+                f"this model ({', '.join(classes)}); leave --prompt-cache-dir unset"
+            )
+    if args.draft_model or args.lookup:
+        flag = f"--draft-model {args.draft_model}" if args.draft_model else "--lookup"
+        try:
+            check_caches(model, policy, drafts=True)
+        except ValueError as e:
+            raise StartupError(f"{flag}: {e}; leave the flag out") from None
+
+
+def check_template_flags(args, tokenizer, image_template: str | None) -> None:
+    """Stops the start for a template flag that no request could be served with,
+    or that the template never reads."""
+    import logging
+
+    from jinja2 import TemplateSyntaxError
+
+    from mlx_beam.api.reasoning import unread_template_args
+
+    if args.chat_template is not None:
+        try:
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": "hi"}],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+        except TemplateSyntaxError as e:
+            raise StartupError(
+                f"--chat-template: line {e.lineno} is no Jinja: {e.message}"
+            ) from None
+        except Exception as e:  # noqa: BLE001 - it may take other conversations
+            logging.getLogger("beam").warning(
+                "--chat-template refuses a single user message: %s", e
+            )
+    unread = unread_template_args(tokenizer, args.chat_template_args, image_template)
+    if unread:
+        raise StartupError(
+            f"--chat-template-args: the chat template of this model reads no "
+            f"{unread[0]!r}; check the name"
+        )
+
+
+def idle_on_this_model(args, tokenizer) -> list[str]:
+    """What was set and changes nothing because of the model. No reason to stop:
+    a launcher sets such flags for every model alike."""
+    from mlx_beam.api.reasoning import THINKING_ARGS
+
+    idle = []
+    if not getattr(tokenizer, "has_thinking", False):
+        if args.max_reasoning_tokens is not None:
+            idle.append("--max-reasoning-tokens: this model does not think")
+        idle += [
+            f"--chat-template-args {name}: this model does not think"
+            for name in THINKING_ARGS
+            if name in args.chat_template_args
+        ]
+    return idle
+
+
+def _refuse(log, problem: object) -> int:
+    """The reason in the log, which may quote the checkpoint, and the exit code."""
+    from mlx_beam.foreign_text import one_line
+
+    log.error("%s", one_line(problem))
+    return 3
 
 
 def default_flags(args) -> dict:
@@ -917,9 +1192,25 @@ def format_file(model: str) -> Path:
     path = Path(model)
     if path.exists():
         return path
+    if model.startswith(("/", ".", "~")):
+        raise StartupError(f"--model {model}: no such folder")
     from mlx_beam._vendor.mlx_lm import utils
 
     return Path(utils.snapshot_download(model, allow_patterns=["config.json"]))
+
+
+def files_without_weights(model: str, revision: str | None) -> Path:
+    """The folder with everything of the model but its weights: enough for the
+    checks, and fetched in seconds where the weights take minutes."""
+    path = Path(model)
+    if path.exists():
+        return path
+    from mlx_beam._vendor.mlx_lm import utils
+
+    patterns = [p for p in utils.DEFAULT_ALLOW_PATTERNS if "safetensors" not in p]
+    return Path(
+        utils.snapshot_download(model, revision=revision, allow_patterns=patterns)
+    )
 
 
 def snapshot_commit(folder: Path) -> str | None:
@@ -934,13 +1225,13 @@ def probe_port(host: str, port: int) -> None:
     occupied port or a bad host fails in a second, not after the weights."""
     import socket
 
+    from mlx_beam.server import listen_address
+
     try:
-        family, kind, _, _, address = socket.getaddrinfo(
-            host, port, type=socket.SOCK_STREAM
-        )[0]
-    except (OSError, IndexError) as e:
+        family, address = listen_address(host, port)
+    except (OSError, ValueError) as e:
         raise StartupError(f"cannot listen on {host}:{port}: {e}") from None
-    with socket.socket(family, kind) as sock:
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(address)
@@ -952,11 +1243,17 @@ def serve(args) -> int:
     import logging
 
     from mlx_beam import modalities, renderer
-    from mlx_beam._vendor.mlx_lm.utils import _download, load
+    from mlx_beam._vendor.mlx_lm.utils import (
+        _download,
+        load_model,
+        load_tokenizer,
+    )
     from mlx_beam.api.access import Access, check_allowed_origins
-    from mlx_beam.api.chat import check_default_budget, utf8_table
+    from mlx_beam.api.chat import utf8_table
+    from mlx_beam.api.default_request import check_default_request
     from mlx_beam.api.defaults import RequestDefaults
     from mlx_beam.engine import Engine, EngineDead, batch_rows
+    from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
     from mlx_beam.server import Served
     from mlx_beam.server import serve as run_server
 
@@ -972,6 +1269,7 @@ def serve(args) -> int:
         rows = batch_rows(args.decode_concurrency, args.prompt_concurrency)
         template = chat_template_from_args(args)
         check_speculative_flags(args)
+        check_idle_flags(args, policy)
         RequestDefaults.resolve(None, flags=default_flags(args))
         access = Access.resolve(
             args.host, args.api_key, args.skip_api_key, args.allowed_hosts
@@ -981,8 +1279,7 @@ def serve(args) -> int:
         if args.prompt_cache_dir:
             prepare_prompt_cache_dir(args.prompt_cache_dir)
     except (StartupError, ValueError, OSError) as e:
-        log.error("%s", e)
-        return 3
+        return _refuse(log, e)
     if rows != (defaults := batch_rows(None, None)):
         log.info(
             "batching: decode concurrency %d (default %d), prompt concurrency %d "
@@ -1005,6 +1302,9 @@ def serve(args) -> int:
                 "in the Host header; name the machine with --allowed-hosts"
             )
     log.info("loading %s", args.model)
+    trust_remote_code = args.trust_remote_code
+    # What the files without the weights can refuse, they refuse here: the
+    # weights take minutes to fetch and to read.
     try:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = format_file(args.model)
@@ -1017,21 +1317,30 @@ def serve(args) -> int:
             ngram_table.check_family(config_folder)
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
-        model_path = _download(args.model, revision=snapshot_commit(config_folder))
-        rendering = renderer.choose(model_path, template)
-    except ValueError as e:
-        log.error("%s", e)
-        return 3
+        commit = snapshot_commit(config_folder)
+        folder = files_without_weights(args.model, commit)
+        rendering = renderer.choose(folder, template)
+        if rendering.format.is_built_in and trust_remote_code:
+            # The family's format and model are the engine's own code.
+            log.info(
+                "--trust-remote-code has no effect on this checkpoint: its "
+                "format is built in and none of its code runs"
+            )
+            trust_remote_code = False
+        check_quantization(folder)
+        bare_model = model_without_weights(folder, trust_remote_code)
+        policy = policy_with_package_prefill(policy, args, folder, log)
+        if bare_model is not None:
+            check_model_flags(args, bare_model, policy)
+        if args.draft_model:
+            try:
+                bundled_head_names(folder)
+            except (OSError, ValueError) as e:
+                raise StartupError(f"--draft-model {args.draft_model}: {e}") from e
+    except (OSError, ValueError, RecursionError) as e:
+        return _refuse(log, e)
     if rendering.note:
         log.info("template: %s", rendering.note)
-    trust_remote_code = args.trust_remote_code
-    if rendering.format.is_built_in and trust_remote_code:
-        # The family's format and model are the engine's own code.
-        log.info(
-            "--trust-remote-code has no effect on this checkpoint: its "
-            "format is built in and none of its code runs"
-        )
-        trust_remote_code = False
     # Handed to the tokenizer at load: the tool markers, the reasoning
     # switch and a `<think>` the vocabulary lacks are read from the template
     # that will actually render. Custom tokenizer code needs the same
@@ -1040,34 +1349,15 @@ def serve(args) -> int:
     tokenizer_config.update(rendering.tokenizer_kwargs)
     if trust_remote_code:
         tokenizer_config["trust_remote_code"] = True
-    # Lazy, so the table is replaced before anything of it is read.
-    model, tokenizer = load(
-        str(model_path),
-        tokenizer_config=tokenizer_config,
-        trust_remote_code=trust_remote_code,
-        lazy=args.stream_ngram_table,
-    )
-    streamed = {}
-    if args.stream_ngram_table:
-        import mlx.core as mx
-
-        from mlx_beam.engine.records import ReadError
-
-        try:
-            streamed["ngram_table"] = ngram_table.stream_tables(model, model_path)
-        except (OSError, ValueError, ReadError) as e:
-            log.error("--stream-ngram-table: %s", e)
-            return 3
-        mx.eval(model.parameters())
-        table = streamed["ngram_table"].describe()
-        log.info(
-            "n-gram table on disk: %d rows, %.2f GB in %d %s over %d files",
-            table["rows"],
-            table["bytes"] / 1e9,
-            table["groups"],
-            table["layout"],
-            table["files"],
+    try:
+        tokenizer = load_tokenizer(
+            folder,
+            tokenizer_config,
+            eos_token_ids=read_config(folder).get("eos_token_id"),
         )
+    # The libraries raise anything on a file of another shape.
+    except Exception as e:  # noqa: BLE001
+        return _refuse(log, f"tokenizer: {reason_of(e, folder, TOKENIZER_FILES)}")
     template_source = "flag" if template else "model"
     if rendering.format.is_built_in:
         log.info(
@@ -1085,35 +1375,90 @@ def serve(args) -> int:
             "template: mistral-common renders the prompt; tool calls %s",
             f"parsed by {parser}" if parser else "not in the vocabulary",
         )
-    if args.use_default_chat_template and not tokenizer.has_chat_template:
+    if args.use_default_chat_template and tokenizer.has_chat_template:
+        log.info("no effect here: --use-default-chat-template: this model has one")
+    elif args.use_default_chat_template:
         tokenizer.chat_template = DEFAULT_CHAT_TEMPLATE
         tokenizer.has_chat_template = True
         template_source = "default"
+    max_context = args.max_context
     try:
-        policy = policy_with_package_prefill(policy, args, model_path, log)
-    except (OSError, ValueError) as e:
-        log.error("package manifest: %s", e)
-        return 3
-    try:
-        proposer = proposer_from_args(args, model, model_path, log)
-    except (OSError, KeyError, ValueError) as e:
-        log.error("--draft-model %s: %s", args.draft_model, e)
-        return 3
-    try:
-        defaults = RequestDefaults.resolve(model_path, flags=default_flags(args))
-        check_default_budget(tokenizer, defaults)
+        # A template of the flag or the default one renders the images too.
+        image_template = (
+            renderer.image_template(folder) if template_source == "model" else None
+        )
+        check_template_flags(args, tokenizer, image_template)
+        defaults = RequestDefaults.resolve(folder, flags=default_flags(args))
+        limits = unlimited = None
+        if bare_model is not None:
+            limits = Engine(
+                bare_model,
+                max_context=max_context,
+                max_prompt_tokens=args.max_prompt_tokens,
+            )
+            unlimited = Engine(bare_model)
+            # Cut to the model's own here, with the warning.
+            max_context = limits.max_context
+        check_default_request(tokenizer, defaults, limits, unlimited)
+    except StartupError as e:
+        return _refuse(log, e)
     except ValueError as e:
-        # A value out of range in the model's generation_config.json, or a
-        # reasoning budget this model refuses on every request.
-        log.error("request defaults: %s", e)
-        return 3
+        # A value out of range in the model's generation_config.json, or one
+        # that this model refuses on every request.
+        return _refuse(log, f"request defaults: {e}")
+    for idle in idle_on_this_model(args, tokenizer):
+        log.info("no effect here: %s", idle)
     if getattr(tokenizer, "has_thinking", False):
         try:
             # Read once here, not at the first request with a budget.
             utf8_table(tokenizer)
         except ValueError as e:
-            log.error("reasoning budget: %s", e)
-            return 3
+            return _refuse(log, f"reasoning budget: {e}")
+    try:
+        model_path = _download(args.model, revision=commit)
+    except OSError as e:
+        return _refuse(log, f"--model {args.model}: {e}")
+    loaded_head = None
+    if args.draft_model and bare_model is not None:
+        try:
+            # The head is small, and whatever is wrong with it shows here.
+            loaded_head = load_bundled_head(bare_model, model_path)
+        # RuntimeError: a file that is no safetensors, or not all of it.
+        except (OSError, KeyError, RuntimeError, ValueError) as e:
+            return _refuse(log, f"--draft-model {args.draft_model}: {e}")
+    try:
+        # Lazy, so the table is replaced before anything of it is read.
+        model, _ = load_model(
+            model_path,
+            lazy=args.stream_ngram_table,
+            trust_remote_code=trust_remote_code,
+        )
+    except (OSError, RuntimeError, ValueError) as e:
+        return _refuse(log, f"--model {args.model}: the weights do not load: {e}")
+    streamed = {}
+    if args.stream_ngram_table:
+        import mlx.core as mx
+
+        from mlx_beam.engine.records import ReadError
+
+        try:
+            streamed["ngram_table"] = ngram_table.stream_tables(model, model_path)
+        except (OSError, ValueError, ReadError) as e:
+            return _refuse(log, f"--stream-ngram-table: {e}")
+        mx.eval(model.parameters())
+        table = streamed["ngram_table"].describe()
+        log.info(
+            "n-gram table on disk: %d rows, %.2f GB in %d %s over %d files",
+            table["rows"],
+            table["bytes"] / 1e9,
+            table["groups"],
+            table["layout"],
+            table["files"],
+        )
+    try:
+        proposer = proposer_from_args(args, model, model_path, log, loaded_head)
+    except (OSError, KeyError, RuntimeError, ValueError) as e:
+        return _refuse(log, f"--draft-model {args.draft_model}: {e}")
     # A separate package may serve this checkpoint's images (entry point
     # group mlx_beam.modalities); without one the core is text only. Loaded
     # before the engine: the store's identity names the frontend.
@@ -1132,8 +1477,7 @@ def serve(args) -> int:
         try:
             identity = cache_identity(model_path, frontend, proposer)
         except (StartupError, OSError) as e:
-            log.error("--prompt-cache-dir %s: %s", args.prompt_cache_dir, e)
-            return 3
+            return _refuse(log, f"--prompt-cache-dir {args.prompt_cache_dir}: {e}")
     engine = Engine(
         model,
         model_key=args.model,
@@ -1145,7 +1489,7 @@ def serve(args) -> int:
         decode_share=args.decode_share,
         prompt_cache_size=args.prompt_cache_size,
         prompt_cache_bytes=args.prompt_cache_bytes or None,
-        max_context=args.max_context,
+        max_context=max_context,
         max_prompt_tokens=args.max_prompt_tokens,
         max_queued=args.max_queued,
         proposer=proposer,
@@ -1163,8 +1507,7 @@ def serve(args) -> int:
     try:
         engine.start()
     except EngineDead as e:
-        log.error("%s", e)
-        return 3
+        return _refuse(log, e)
     if engine.speculator is not None:
         log.info("speculative: %s", engine.speculator.describe()["proposer"])
     served = Served(

@@ -2406,7 +2406,7 @@ def test_a_template_flag_stops_the_start_before_anything_loads(
     folder, monkeypatch, caplog
 ):
     loaded = []
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     with caplog.at_level("ERROR"):
         assert (
             cli.main(serve_arguments(folder, "--chat-template", "{{ messages }}")) == 3
@@ -2419,7 +2419,7 @@ def test_the_template_flag_is_refused_before_a_wrong_template_argument(
     folder, monkeypatch, caplog
 ):
     loaded = []
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     wrong = json.dumps({"reasoning_effort": "bogus"})
     flags = ("--chat-template", "{{ messages }}", "--chat-template-args", wrong)
     with caplog.at_level("ERROR"):
@@ -2506,6 +2506,7 @@ def test_the_weights_come_from_the_commit_whose_config_was_checked(
             "unknown reasoning_effort 'bogus'",
         ),
         ({"enable_thinking": "false"}, "enable_thinking must be true or false"),
+        ({"enable_thinkng": False}, "reads no 'enable_thinkng'"),
     ],
     ids=[
         "off-and-level",
@@ -2514,6 +2515,7 @@ def test_the_weights_come_from_the_commit_whose_config_was_checked(
         "word-of-another-type",
         "unknown-word-beside-a-switch",
         "switch-of-another-type",
+        "unknown-name",
     ],
 )
 def test_server_arguments_the_format_cannot_take_stop_the_start(
@@ -2522,9 +2524,9 @@ def test_server_arguments_the_format_cannot_take_stop_the_start(
     import mlx_beam.server as server_module
 
     loaded, served = [], []
-    load = utils.load
+    load = utils.load_model
     monkeypatch.setattr(
-        utils, "load", lambda *a, **k: loaded.append(1) or load(*a, **k)
+        utils, "load_model", lambda *a, **k: loaded.append(1) or load(*a, **k)
     )
     monkeypatch.setattr(server_module, "serve", lambda s, host, port: served.append(s))
     arguments = serve_arguments(folder, "--chat-template-args", json.dumps(args))

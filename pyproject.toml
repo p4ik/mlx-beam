@@ -145,6 +145,7 @@ layers = [
   "engine",
   "_vendor",
   "mlx_kernels : families : tool_schema : package",
+  "foreign_text",
 ]
 exhaustive = true
 exhaustive_ignores = ["_version"]

@@ -67,6 +67,7 @@ def value_column(action: argparse.Action) -> str:
         "int": "integer",
         "_positive_int": "integer ≥ 1",
         "_count": "integer ≥ 0",
+        "_port": "integer 1-65535",
         "float": "number",
         "str": "text",
         None: "text",

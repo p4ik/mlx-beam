@@ -837,40 +837,6 @@ def no_room(
     )
 
 
-def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
-    """Raises ValueError for a default budget of 1 up to the smallest block
-    on a model that keeps its block in the generation prompt a request
-    renders: no switch lifts it, so every request that names no budget
-    would be refused (no_room). 0 passes: it is thinking off by default,
-    which a request lifts by asking for thinking."""
-    value = defaults.max_reasoning_tokens
-    if (
-        not value
-        or not getattr(tokenizer, "has_chat_template", True)
-        or getattr(tokenizer, "thinking_switch", "template") is not None
-    ):
-        return
-    # Thinking asked for, which this template ignores: a default that
-    # switches it off is refused per request (no_switch), not here.
-    probe = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": True}
-    try:
-        req = parse_chat_request(probe, "", defaults)
-        prompt = build_prompt(tokenizer, req)
-    except ApiError:
-        return  # each request is refused with the template's own reason
-    limits = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
-    if not keeps_its_block(tokenizer, limits):
-        return
-    needed = min_block(limits)
-    if value < needed:
-        raise ValueError(
-            f"max_reasoning_tokens from {defaults.sources.get('max_reasoning_tokens')} "
-            f"is {value}; this model cannot switch its reasoning off and refuses a "
-            f"budget below {needed}, its smallest reasoning block, so every request "
-            "that names none would fail"
-        )
-
-
 def _assistant_start(tokenizer, render, tokens: list[int], extra: dict) -> int:
     """Where the generation prompt begins: the prompt rendered without it is
     a prefix of the one with it, and what follows that prefix is the

@@ -13,6 +13,8 @@ import pytest
 
 from mlx_beam import __version__
 from mlx_beam.cli import doctor, main
+from tests.stub_tokenizer import StubTokenizer
+from tests.test_quantized_kv import TINY_LLAMA
 
 PEP440 = re.compile(
     r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?(\+[0-9A-Za-z.]+)?$"
@@ -514,7 +516,7 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
     loaded = []
     import mlx_beam._vendor.mlx_lm.utils as utils
 
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     # A file that is not there, named like one.
     args = serve_args("--chat-template", str(tmp_path / "missing.jinja"))
     with pytest.raises(Exception, match="no such file"):
@@ -568,8 +570,9 @@ def test_the_start_logs_a_concurrency_other_than_the_default(
     def load(*args, **kwargs):
         raise Loading
 
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(utils, "load", load)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: StubTokenizer())
+    monkeypatch.setattr(utils, "load_model", load)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
@@ -588,12 +591,11 @@ def test_the_start_logs_a_concurrency_other_than_the_default(
 def test_a_default_budget_without_room_for_a_block_stops_the_start(
     tmp_path, monkeypatch, caplog
 ):
-    """After the load, serve checks the default budget against the model:
-    on Muse 2 is exit 3 with the reason in the log, 0 and 3 go on."""
+    """Before the weights, serve checks the default budget against the
+    tokenizer: on Muse 2 is exit 3 with the reason in the log, 0 and 3 go on."""
     import socket
 
     import mlx_beam._vendor.mlx_lm.utils as utils
-    from mlx_beam import modalities
     from tests.test_families import MUSE
 
     class Past(Exception):
@@ -602,9 +604,10 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     def past(*a, **k):
         raise Past
 
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(utils, "load", lambda *a, **k: (None, MUSE))
-    monkeypatch.setattr(modalities, "load_frontend", past)
+    config = {**TINY_LLAMA, "vocab_size": 4096}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: MUSE)
+    monkeypatch.setattr(utils, "load_model", past)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
@@ -617,7 +620,8 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
             return "past"
 
     assert start("2") == 3
-    assert "request defaults: max_reasoning_tokens from flag is 2" in caplog.text
+    assert "the server's default budget of 2 holds none" in caplog.text
+    assert "max_reasoning_tokens=2 (flag)" in caplog.text
     assert start("0") == "past" and start("3") == "past"
 
 
@@ -630,7 +634,6 @@ def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
     import socket
 
     import mlx_beam._vendor.mlx_lm.utils as utils
-    from mlx_beam import modalities
     from tests.test_api import EuroTokenizer
 
     class Past(Exception):
@@ -642,14 +645,14 @@ def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
     whole = EuroTokenizer("bpe")
     cut = EuroTokenizer("bpe")
     cut.raw[43] = cut.raw[44] = b"\x82\xac"
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(modalities, "load_frontend", past)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
+    monkeypatch.setattr(utils, "load_model", past)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
 
     def start(tok):
-        monkeypatch.setattr(utils, "load", lambda *a, **k: (None, tok))
+        monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tok)
         try:
             return main(["serve", "--model", str(tmp_path), "--port", port])
         except Past:
@@ -660,11 +663,10 @@ def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
     assert start(whole) == "past"
 
 
-def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
+def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch):
     """--lookup alone drafts copies, beside --draft-model bundled it goes
     first; a match under two tokens or over sixteen and a cap over 32 are
-    refused before the load, a cap of 0 by argparse, and a lookup flag
-    without --lookup is a hint."""
+    refused before the load, and a cap of 0 by argparse."""
     import logging
 
     import mlx_beam._vendor.mlx_lm.utils as utils
@@ -696,17 +698,13 @@ def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
         log,
     )
     assert (widest.min_match, widest.depth) == (16, 32)
-    with caplog.at_level(logging.INFO, logger="beam-test"):
-        quiet = proposer_from_args(
-            serve_args("--max-lookup-tokens", "8"), model, path, log
-        )
-    assert quiet is None and "no effect without --lookup" in caplog.text
+    assert proposer_from_args(serve_args(), model, path, log) is None
 
     def no_load(*args, **kwargs):
         raise AssertionError("the model was loaded")
 
     monkeypatch.setattr(utils, "_download", no_load)
-    monkeypatch.setattr(utils, "load", no_load)
+    monkeypatch.setattr(utils, "load_model", no_load)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = str(s.getsockname()[1])

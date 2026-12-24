@@ -16,6 +16,7 @@ from mlx_beam import families
 from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
 from mlx_beam._vendor.mlx_lm.tool_parsers import atem, gemma4, harmony
 from mlx_beam.api import chat, messages, responses
+from mlx_beam.api.default_request import check_default_request
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import effort_capability
@@ -3334,9 +3335,9 @@ def test_a_default_budget_that_holds_no_block_is_refused_at_start():
     def refused(tok, value):
         flags = {"max_reasoning_tokens": value}
         try:
-            chat.check_default_budget(tok, RequestDefaults.resolve(flags=flags))
+            check_default_request(tok, RequestDefaults.resolve(flags=flags))
         except ValueError as e:
-            assert f"max_reasoning_tokens from flag is {value}" in str(e)
+            assert f"max_reasoning_tokens={value} (flag)" in str(e)
             return True
         return False
 

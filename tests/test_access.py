@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from mlx_beam.api.access import Access, AccessError
+from mlx_beam.api.access import Access, AccessError, check_allowed_origins
 from mlx_beam.engine import Engine
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
@@ -44,6 +44,105 @@ def test_hosts_are_localhost_the_bind_and_the_named_ones():
         "mode": "key",
         "allowed_hosts": ["127.0.0.1", "192.168.1.10", "::1", "localhost"],
     }
+
+
+@pytest.mark.parametrize(
+    "entry", ["Mac.LAN", "mac.lan:8000", "192.168.1.10", "fd00::1", "[fd00::1]:8000"]
+)
+def test_a_named_host_is_one_a_client_sends(entry):
+    a = Access.resolve("0.0.0.0", skip_api_key=True, allowed_hosts=[entry])
+    sent = entry if entry != "fd00::1" else "[fd00::1]:8000"
+    assert a.host_allowed(sent)
+
+
+def test_an_address_counts_in_every_spelling():
+    """A browser sends the short form, whatever the flag says."""
+    long = "FD00:0:0:0:0:0:0:1"
+    for access in (
+        Access.resolve(long, api_key="k"),
+        Access.resolve("::", api_key="k", allowed_hosts=[long]),
+    ):
+        assert access.host_allowed("[fd00::1]:8000")
+        assert access.host_allowed("[fd00:0::1]")
+        assert not access.host_allowed("[fd00::2]:8000")
+
+
+def test_the_zone_of_an_address_is_no_part_of_the_host():
+    """It names an interface of this machine; a client leaves it out."""
+    bound = Access.resolve("fe80::1%lo0", api_key="k")
+    named = Access.resolve("::", api_key="k", allowed_hosts=["fe80::1%en0"])
+    for access in (bound, named):
+        assert access.host_allowed("[fe80::1]:8000")
+        assert not access.host_allowed("[fe80::2]:8000")
+        # What stands before the `%` is no address there, so nothing is a zone.
+        for name in ("localhost%evil.test", "localhost%evil.test:8000:1"):
+            assert not access.host_allowed(name)
+            assert not access.host_allowed(f"[{name}]:8000")
+        assert not access.host_allowed("127.0.0.1%evil.test:8000:1")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["http://mac.lan", "mac.lan/", "*", "*.lan", "mac lan", "", "m\u00fcller.lan"],
+)
+def test_a_host_no_client_sends_stops_the_start(entry):
+    """Each would be on the list and never let anyone in."""
+    with pytest.raises(AccessError, match="--allowed-hosts.*no Host header"):
+        Access.resolve("0.0.0.0", skip_api_key=True, allowed_hosts=[entry])
+
+
+@pytest.mark.parametrize("key", ["", "  ", " s3cret", "s3cret\n", "s3cret\u20ac"])
+def test_a_key_no_request_can_carry_stops_the_start(key):
+    """An empty one opened a loopback server without a word. The message goes
+    to the log, so the key is not in it."""
+    with pytest.raises(AccessError, match="--api-key") as refused:
+        Access.resolve("127.0.0.1", api_key=key)
+    assert "s3cret" not in str(refused.value)
+
+
+def test_a_key_a_header_can_carry_is_taken():
+    for key in ("s3 cret", "s3cr\u00e9t"):
+        assert Access.resolve("127.0.0.1", api_key=key).authorized({"x-api-key": key})
+
+
+@pytest.mark.parametrize(
+    "entry, sent",
+    [
+        ("https://app.example/", "https://app.example"),
+        ("https://app.example/chat", "https://app.example"),
+        ("https://App.Example", "https://app.example"),
+        ("https://app.example:443", "https://app.example"),
+        ("http://[::1]:80", "http://[::1]"),
+        ("chrome-extension://abc/", "chrome-extension://abc"),
+    ],
+)
+def test_an_origin_in_another_spelling_stops_the_start(entry, sent):
+    """It is compared as a whole, so the browser's own spelling is the only
+    one that matches; the message gives it."""
+    with pytest.raises(ValueError, match="--allowed-origins") as refused:
+        check_allowed_origins([entry])
+    assert str(refused.value).endswith(f"list {sent}")
+    assert check_allowed_origins([sent]) == (sent,)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "app.example",
+        "localhost:3000",
+        "https://*.example",
+        "https://",
+        "http://\u00fc.de",
+    ],
+)
+def test_a_text_that_is_no_origin_stops_the_start(entry):
+    with pytest.raises(ValueError, match="no browser sends this as an origin"):
+        check_allowed_origins([entry])
+
+
+def test_every_origin_a_browser_sends_is_taken():
+    sent = ("*", "http://localhost:3000", "app://obsidian.md", "file://")
+    assert check_allowed_origins(sent) == sent
 
 
 def test_the_key_is_read_from_either_header_and_compared_whole():
@@ -152,7 +251,7 @@ def test_a_public_bind_without_a_policy_fails_before_the_load(monkeypatch, caplo
     from mlx_beam.cli import main
 
     loaded = []
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     with caplog.at_level(logging.ERROR, logger="beam"):
         assert main(["serve", "--model", "x", "--host", "0.0.0.0"]) == 3
     assert "--skip-api-key" in caplog.text and not loaded
@@ -310,7 +409,7 @@ def test_null_and_empty_origins_are_refused_at_start(
         raise RuntimeError("loaded")
 
     monkeypatch.setattr(utils, "_download", load)
-    monkeypatch.setattr(utils, "load", load)
+    monkeypatch.setattr(utils, "load_model", load)
     monkeypatch.setattr(cli, "probe_port", lambda host, port: None)
     with caplog.at_level(logging.ERROR, logger="beam"):
         try:
