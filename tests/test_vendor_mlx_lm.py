@@ -10,6 +10,7 @@ from pathlib import Path
 import mlx.core as mx
 import pytest
 
+import mlx_beam
 from mlx_beam._vendor import mlx_lm as vendored
 from mlx_beam._vendor.mlx_lm.generate import (
     BatchGenerator,
@@ -142,7 +143,7 @@ def load_time_imports(root: Path) -> dict[str, str]:
     return found
 
 
-def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
+def test_the_core_loads_on_what_it_declares(tmp_path):
     # An import the core does not declare fails on a clean install and passes
     # in a development environment, which has the package for another reason.
     import re
@@ -154,8 +155,8 @@ def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
         for line in tomllib.loads(project.read_text())["project"]["dependencies"]
     }
     own = declared | sys.stdlib_module_names | {"mlx_beam"}
-    imports = load_time_imports(Path(vendored.__file__).parent)
-    assert {"mlx", "transformers", "huggingface_hub"} <= set(imports)
+    imports = load_time_imports(Path(mlx_beam.__file__).parent)
+    assert {"mlx", "tiktoken", "transformers", "huggingface_hub"} <= set(imports)
     assert {n: place for n, place in imports.items() if n not in own} == {}
     (tmp_path / "x.py").write_text(
         "import os\n"
