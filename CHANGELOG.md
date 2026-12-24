@@ -37,6 +37,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Qwen3.5, Qwen3.8 and other models with the same call format: large integers in
   a tool call lost digits, and `null` and wrong booleans went out changed
   ([#113](https://github.com/p4ik/mlx-beam/pull/113))
+- gpt-oss: a tool call with a small JSON error came back as text, where other
+  models' calls are mended ([#114](https://github.com/p4ik/mlx-beam/pull/114))
+- gpt-oss: a tool call cut off before its arguments went out as a call without
+  arguments ([#114](https://github.com/p4ik/mlx-beam/pull/114))
 
 ## [0.1.0a13] - 2026-12-19
 
