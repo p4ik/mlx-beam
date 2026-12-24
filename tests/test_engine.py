@@ -259,11 +259,11 @@ def test_store_budget_ignores_the_caches_of_running_requests():
         time.sleep(0.05)
         other = engine.submit(GenerationRequest([7, 8, 9], max_tokens=2))
         seen = [engine.health()["prompt_cache"]["entries"] for _ in long]
-        # The last token commits the long request's own entry, which does
-        # not fit and takes the store with it (an oversized entry evicts
-        # everything before itself) - a store rule, not a budget one.
-        assert len(seen) > 100 and min(seen[:-1]) >= 1
+        # The last token brings the long request's own entry, which does not
+        # fit and is not taken in.
+        assert len(seen) > 100 and min(seen) >= 1
         collect(other)
+        assert engine.health()["prompt_cache"]["refused_for_size"] == 1
 
 
 def test_short_request_is_not_stuck_behind_a_long_prefill():
@@ -1028,6 +1028,40 @@ def test_the_loader_reads_only_what_the_caps_keep(tmp_path, monkeypatch):
         assert len(reads) == 2
         assert not b.prefix_store.has(b.model_key, keys[0])
         assert all(b.prefix_store.has(b.model_key, k) for k in keys[1:])
+
+
+def test_the_loader_leaves_out_what_is_larger_than_the_budget(tmp_path):
+    """The newest conversation is larger than the store of the restart: the
+    older ones come back, as if it had been refused when it ended."""
+    model = tiny_hybrid_q()
+    with persistent_engine(model, tmp_path) as a:
+        wait_loaded(a)
+        for n in range(3):
+            run(a, list(range(1 + 8 * n, 9 + 8 * n)))
+        small = a.prefix_store.nbytes
+        run(a, [1 + i % 60 for i in range(400)])
+        assert a.prefix_store.nbytes > 2 * small
+    with persistent_engine(model, tmp_path, prompt_cache_bytes=small) as b:
+        wait_loaded(b)
+        h = persistent(b)
+        assert h["skipped"]["over_budget"] == 1 and h["loaded_entries"] == 3
+
+
+def test_health_counts_an_entry_the_store_refuses_as_left_out(tmp_path, monkeypatch):
+    """What `/health` calls loaded is in the store, also where the manifest let
+    an entry through that the store has no room for."""
+    model = tiny_hybrid_q()
+    with persistent_engine(model, tmp_path) as a:
+        wait_loaded(a)
+        run(a, list(range(1, 9)))
+        small = a.prefix_store.nbytes
+        run(a, [1 + i % 60 for i in range(400)])
+    monkeypatch.setattr(persist, "_within_caps", lambda records, store: records)
+    with persistent_engine(model, tmp_path, prompt_cache_bytes=small) as b:
+        wait_loaded(b)
+        h = persistent(b)
+        assert h["skipped"]["over_budget"] == 1 and h["loaded_entries"] == 1
+        assert h["loaded_bytes"] == b.prefix_store.nbytes == small
 
 
 def own_namespace(model, policy=None, identity=IDENTITY):

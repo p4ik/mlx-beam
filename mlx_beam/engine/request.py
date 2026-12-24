@@ -86,6 +86,9 @@ class GenerationRequest:
     # Prompt positions worth a recurrent-state checkpoint (system end, user
     # ends); the prompt end always gets one.
     boundaries: Sequence[int] = ()
+    # Where the next turn is expected to go back to, for an entry with room for
+    # one checkpoint only. None: to the end of the prompt.
+    resume_at: int | None = None
     # Where the system block ends; the store keeps that prefix as its own
     # entry, evicted after every conversation entry.
     system_end: int | None = None

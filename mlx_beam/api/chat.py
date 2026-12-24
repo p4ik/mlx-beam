@@ -1027,12 +1027,16 @@ def to_generation_request(
         system_end = None
     else:
         bounds, system_end = boundaries_and_system_end(tokenizer, req, prompt)
+    is_after_user = req.messages[-1]["role"] == "user"
     return GenerationRequest(
         tokens=prompt,
         max_tokens=req.max_tokens,
         sampling=with_xtc_specials(tokenizer, req.sampling),
         stop_sequences=stop_sequence_ids(tokenizer, req.stop),
         boundaries=bounds,
+        # A template may write the turn after a user message another way than its
+        # prompt asked for; most write the next call of a tool loop as it did.
+        resume_at=req.assistant_start if is_after_user else None,
         system_end=system_end,
         spans=tuple(req.spans),
         positions=req.positions,
