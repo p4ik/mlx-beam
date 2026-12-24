@@ -372,6 +372,20 @@ def test_a_shard_that_only_the_index_knows_is_missed_in_the_log(
     assert never in start("--draft-model", "bundled")
 
 
+def test_the_way_out_of_a_broken_generation_config_holds_in_the_cache(hub, start):
+    """What is removed there comes back with the next start, so the message names
+    another way."""
+    name = "generation_config.json"
+    hub.put(name, '{"temperature": 0.15,}')
+    folder = download.fetch_config("org/model")
+    assert "write {} into it" in start()
+    (folder / name).unlink()
+    assert name in start()
+    (folder / name).write_text("{}")
+    assert at_the_weights(start) == folder
+    assert at_the_weights(start) == folder and (folder / name).read_text() == "{}"
+
+
 def test_a_checkpoint_gone_from_the_hub_starts_with_what_is_here(
     hub, start, monkeypatch, caplog
 ):

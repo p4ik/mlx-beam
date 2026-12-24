@@ -7,10 +7,11 @@ which of the four each value came from, for the start banner and /health.
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+
+from mlx_beam.package import read_generation_config
 
 # mlx-lm's defaults (sample_utils.make_sampler, server.py at the pin).
 MLX_LM_DEFAULTS = {
@@ -98,7 +99,7 @@ class RequestDefaults:
         sources = {k: "mlx-lm" for k in values}
         values.update(BEAM_DEFAULTS)
         sources.update({k: "mlx-beam" for k in BEAM_DEFAULTS})
-        cfg = read_generation_config(model_path) if model_path else {}
+        cfg = read_generation_config(Path(model_path)) if model_path else {}
         for key, ours in GENERATION_CONFIG_KEYS.items():
             if key in cfg and cfg[key] is not None:
                 values[ours] = cfg[key]
@@ -142,15 +143,3 @@ class RequestDefaults:
             for f in fields(self)
             if f.name != "sources"
         }
-
-
-def read_generation_config(model_path: str | Path) -> dict:
-    path = Path(model_path) / "generation_config.json"
-    if not path.is_file():
-        return {}
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}

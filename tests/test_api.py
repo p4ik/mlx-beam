@@ -2143,6 +2143,10 @@ def test_request_defaults_precedence(tmp_path):
         "value": 0,
         "source": "mlx-lm",
     }
+    # A file that cannot be read is not the same as none.
+    (tmp_path / "generation_config.json").write_text('{"temperature": 0.7')
+    with pytest.raises(ValueError, match="generation_config.json is not JSON"):
+        RequestDefaults.resolve(tmp_path)
     # A default a request could not ask for is refused at start, not later
     # on every request that leaves the field to the server.
     (tmp_path / "generation_config.json").write_text('{"temperature": 3.0}')

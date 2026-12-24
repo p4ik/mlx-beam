@@ -45,6 +45,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `beam serve` stops before it fetches the weights when it cannot read their
   quantization format, such as FP8, or AWQ with 8 bits
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `beam serve` stops when it cannot read the model's `generation_config.json`,
+  instead of starting without its end token and sampling values
+  ([#138](https://github.com/p4ik/mlx-beam/pull/138))
 - The server does not start when its own limits refuse every chat request that names
   none, such as `--min-response-tokens 512` on gpt-oss without
   `--max-completion-tokens` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
@@ -177,6 +180,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
 - `--host` with an IPv6 address, such as `::1`, failed once the model was loaded
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- An end token 0 in the model's `generation_config.json` was ignored, and an answer
+  could run on past its end ([#138](https://github.com/p4ik/mlx-beam/pull/138))
 - Without a network, a start waited 23 s for a missing file and did not name it;
   it goes on without an image part or an unrequested draft head
   ([#135](https://github.com/p4ik/mlx-beam/pull/135))

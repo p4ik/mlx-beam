@@ -75,6 +75,14 @@ A `text_config` of `null` loads, where upstream raises a `TypeError`. Tests:
 `tests/test_foreign_quantization.py`,
 `test_a_format_the_load_cannot_read_stops_the_start`.
 
+`generation config` - `utils.py`, `load_config`: `generation_config.json` is read
+by `mlx_beam.package.read_generation_config`, as the request defaults read it.
+Upstream goes on without a file that is no JSON, and so without its end token,
+and takes the end token 0 for none. Tests:
+`test_a_broken_generation_config_is_not_blamed_on_config_json`,
+`test_a_value_without_a_clear_meaning_stops_the_start`,
+`test_the_end_token_of_the_generation_config_comes_first`.
+
 `top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped
 tokens is held under the vocabulary size, so the most likely token always
 stays. Upstream compares each token's mass above it with

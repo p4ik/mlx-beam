@@ -555,10 +555,64 @@ def test_json_of_another_shape_stops_the_start_with_a_reason(start):
     assert "no model can be built" in start(config={"model_type": ["llama"]})
 
 
-@pytest.mark.parametrize("content", [[1], b'{"a": "\xff"}'], ids=["list", "latin-1"])
+GENERATION = "generation_config.json"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["{oops", "", [1], b'{"a": "\xff"}'],
+    ids=["broken", "empty", "list", "latin-1"],
+)
 def test_a_broken_generation_config_is_not_blamed_on_config_json(start, content):
-    said = start(files={"generation_config.json": content})
-    assert "/generation_config.json " in said and "/config.json" not in said
+    said = start(files={GENERATION: content})
+    assert f"/{GENERATION} " in said and "/config.json" not in said
+    assert "correct the file, or write {} into it" in said
+    assert start(files={GENERATION: "{}"}) == "weights"
+
+
+@pytest.mark.parametrize("target", ["gone.json", GENERATION], ids=["gone", "itself"])
+def test_a_link_to_nothing_is_not_the_same_as_no_file(start, tmp_path, target):
+    assert start() == "weights"
+    link = tmp_path / "model" / GENERATION
+    link.symlink_to(target)
+    said = start()
+    assert f"/{GENERATION} is a link to nothing; " in said and "remove the link" in said
+    link.unlink()
+    assert start() == "weights"
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("eos_token_id", "</s>"),
+        ("eos_token_id", ""),
+        ("eos_token_id", ["</s>"]),
+        ("eos_token_id", [2, None]),
+        ("eos_token_id", {"id": 2}),
+        ("eos_token_id", True),
+        ("eos_token_id", False),
+        ("do_sample", "false"),
+        ("do_sample", 0),
+    ],
+)
+def test_a_value_without_a_clear_meaning_stops_the_start(start, key, value):
+    said = start(files={GENERATION: {key: value}})
+    assert f"/{GENERATION}: {key} is {value!r}, not " in said
+    assert "correct the file, or write {} into it" in said
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {},
+        {"eos_token_id": None, "do_sample": None},
+        {"eos_token_id": 2, "do_sample": True, "temperature": 0.7},
+        {"eos_token_id": [2, 3], "do_sample": False},
+        {"eos_token_id": [], "max_length": "a key that nobody reads"},
+    ],
+)
+def test_a_generation_config_that_can_be_read_starts(start, content):
+    assert start(files={GENERATION: content}) == "weights"
 
 
 @pytest.mark.parametrize(
@@ -580,6 +634,28 @@ def test_a_broken_file_of_the_tokenizer_stops_the_start(start, name, content):
     said = start(files={**files, name: content}, real="load_tokenizer")
     assert said.startswith("tokenizer: ")
     assert name in said or content == "{}"
+
+
+@pytest.mark.parametrize(
+    "stated, ends",
+    [(0, {0}), ([0, 3], {0, 3}), (None, {2}), ([], {2})],
+    ids=["zero", "list", "null", "empty"],
+)
+def test_the_end_token_of_the_generation_config_comes_first(tmp_path, stated, ends):
+    """Zero is an id like any other; without one, config.json has the word."""
+    contents = {
+        "config.json": {**LLAMA, "eos_token_id": 2},
+        GENERATION: {"eos_token_id": stated},
+        "tokenizer_config.json": {"tokenizer_class": "PreTrainedTokenizerFast"},
+        "tokenizer.json": json.loads(
+            Tokenizer(WordLevel({"a": 0}, unk_token="a")).to_str()
+        ),
+    }
+    for name, content in contents.items():
+        (tmp_path / name).write_text(json.dumps(content))
+    config = cli.read_config(tmp_path)
+    tokenizer = utils.load_tokenizer(tmp_path, eos_token_ids=config["eos_token_id"])
+    assert tokenizer.eos_token_ids == ends
 
 
 FP8 = {"quant_method": "compressed-tensors", "format": "float-quantized"}

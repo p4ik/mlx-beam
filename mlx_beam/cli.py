@@ -993,8 +993,7 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
         )
 
 
-# What the loader reads of a folder, each a JSON object.
-CONFIG_FILES = ("config.json", "generation_config.json")
+# What the tokenizer's libraries read of a folder, each a JSON object.
 TOKENIZER_FILES = (
     "tokenizer_config.json",
     "special_tokens_map.json",
@@ -1027,7 +1026,7 @@ def read_config(folder: Path) -> dict:
     try:
         config = load_config(folder)
     except Exception as e:  # noqa: BLE001 - a file of any shape
-        raise StartupError(reason_of(e, folder, CONFIG_FILES)) from e
+        raise StartupError(reason_of(e, folder, ("config.json",))) from e
     if not isinstance(config, dict):
         raise StartupError(f"{folder / 'config.json'} holds no JSON object")
     return config

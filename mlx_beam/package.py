@@ -165,3 +165,41 @@ def verify_part_file(model_path: Path, name: str, entry: dict[str, Any]) -> Path
                 f"manifest says {expected[:12]}…"
             )
     return file
+
+
+def read_generation_config(model_path: Path) -> dict[str, Any]:
+    """generation_config.json, empty for a checkpoint without one. ValueError
+    names the file and the way out when it holds no JSON object, or an end token
+    or `do_sample` without a clear meaning."""
+    file = model_path / "generation_config.json"
+    if not file.exists():
+        if file.is_symlink():
+            raise ValueError(
+                f"{file} is a link to nothing; restore the file, or remove the link to "
+                "start with beam's defaults"
+            )
+        return {}
+    try:
+        values = read_object(file)
+        _check_generation_types(values, file)
+    except ValueError as e:
+        # Not to remove it: from the Hub it would come back with the next start.
+        raise ValueError(
+            f"{e}; correct the file, or write {{}} into it to start with beam's "
+            "defaults"
+        ) from None
+    return values
+
+
+def _check_generation_types(values: dict[str, Any], file: Path) -> None:
+    ends = values.get("eos_token_id")
+    # `type`, since True is an int as well.
+    if ends is not None and any(
+        type(end) is not int for end in (ends if isinstance(ends, list) else [ends])
+    ):
+        raise ValueError(
+            f"{file}: eos_token_id is {ends!r}, not a token id or a list of them"
+        )
+    sampled = values.get("do_sample")
+    if sampled is not None and not isinstance(sampled, bool):
+        raise ValueError(f"{file}: do_sample is {sampled!r}, not true or false")
