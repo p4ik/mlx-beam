@@ -1080,11 +1080,23 @@ class TextAssembler:
     def _flush(self) -> str | None:
         """The automaton's buffer when the stream ends is text the model
         wrote (a marker that never completed), released in the state the
-        segment ended in."""
+        segment ended in. What beam wrote at its end, the start of the close
+        of a spent budget, goes with routing on."""
         self._state, flushed, current = TextStateMachine.flush(self._state)
+        if self._route:
+            flushed = flushed[: max(0, len(flushed) - self._forced_length())]
         if flushed:
             self._pieces.append((flushed, "text", current))
         return current
+
+    def _forced_length(self) -> int:
+        """How much text the forced tokens at the end of the stream wrote."""
+        begin = self._read
+        for event, start, _end in reversed(self._spans):
+            if not event.forced:
+                break
+            begin = start
+        return self._read - begin
 
     def _split(self) -> tuple[str, list[str], str]:
         """The step's text before its first marker, its markers, and the text

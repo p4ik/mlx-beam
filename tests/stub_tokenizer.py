@@ -189,8 +189,9 @@ TO, SELF, EQ, SP, SELF2, SELFSP, S, ELF, USER, CHECK = (
     48,
     49,
 )
-# The close the family was trained to write: end marker, frame, message.
-MUSE_CLOSE = [EOM, FS, ASST, MSG]
+# The close the family was trained to write: end marker, frame, recipient,
+# message.
+MUSE_CLOSE = [EOM, FS, ASST, TO, USER, MSG]
 
 
 class MuseStubTokenizer(StubTokenizer):

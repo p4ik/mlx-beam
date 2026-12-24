@@ -162,7 +162,7 @@ def test_muse_is_inferred_from_vocab_and_template():
     )
     assert t.has_thinking and t.thinking_switch is None
     assert t.think_markers.frame == "<|start|>assistant"
-    close = t._tokenizer.encode("<|eom|><|start|>assistant<|message|>")
+    close = t._tokenizer.encode("<|eom|><|start|>assistant to=user<|message|>")
     assert t.think_close_tokens == tuple(close)
     # This vocabulary keeps `to=self` in one token: the opener's token form
     # is the whole pair, no label follows (see MergingHF below).
@@ -251,6 +251,33 @@ def test_a_vocabulary_without_one_of_the_tokens_is_not_the_family_s(specials, la
     assert tok.structural_markers == ()
 
 
+def test_muse_s_forced_close_is_what_its_template_writes_there():
+    """Between the reasoning and the answer, the answer's recipient included."""
+    tok = wrapper(MUSE_SPECIALS, "muse-glimmer-30b")
+    answer = {"role": "assistant", "reasoning_content": "PLAN", "content": "BYE"}
+    messages = [{"role": "user", "content": "hi"}, answer]
+    text = tok._tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=False
+    )
+    between = text.split("PLAN")[1].split("BYE")[0]
+    assert tok.think_markers.forced_close == between
+    assert tok.think_close_tokens == tuple(tok._tokenizer.encode(between))
+
+
+def test_the_recipient_of_muse_s_forced_close_is_not_in_the_answer():
+    close = MUSE.think_markers.forced_close
+    pieces = [
+        " to=",
+        "self",
+        "<|message|>",
+        "plan",
+        *_split_specials(close, MUSE_SPECIALS),
+        "Bye",
+    ]
+    content, reasoning, calls, _ = run(ScriptTokenizer(MUSE, pieces), pieces)
+    assert (content, reasoning, calls) == ("Bye", "plan", [])
+
+
 def test_a_channel_closes_the_way_a_plain_pair_does():
     tok = tu.TokenizerWrapper(FakeHF(GEMMA_SPECIALS, NO_SWITCH))
     assert tok.think_close_tokens is None
@@ -331,6 +358,9 @@ class ScriptTokenizer:
         self.eos = self._ids[""]
         self.eos_token_ids = {self.eos}
         self.think_start_tokens = self.encode(self.think_start)
+        joined = self.encode(self.think_start + label)
+        if joined[: len(self.think_start_tokens)] != self.think_start_tokens:
+            self.think_start_tokens = joined  # ` to`, `=self`: as the wrapper has it
         self.think_end_tokens = self.encode(self.think_end)
         self.tool_call_start_tokens = self.encode(self.tool_call_start or "")
         self.tool_call_end_tokens = self.encode(self.tool_call_end or "")
@@ -638,7 +668,7 @@ def test_a_stop_string_in_the_close_of_a_suppressed_block_shows_none_of_it(
     else:
         prompt, wrapped = ["<|start|>", "assistant"], MUSE
         pieces = [" to=", "self", "<|message|>", "<|eom|>", "<|start|>", "assistant"]
-    tok = ScriptTokenizer(wrapped, [*prompt, *pieces, "<|message|>"])
+    tok = ScriptTokenizer(wrapped, [*prompt, *pieces, "user", "<|message|>"])
     limits = replace(limits_for(tok, tok.ids(prompt)), max_tokens=0)
     evs = tracked_events(limits, tok.ids(pieces), finish=None)
     assert evs[pieces.index("assistant")].suppressed
@@ -2171,6 +2201,66 @@ def test_budget_forces_the_whole_close_sequence():
     assert not any(steps.forced[10:]) and not tracker.in_reasoning
 
 
+THINKING = tu.TokenizerWrapper(FakeHF(("<think>", "</think>"), NO_SWITCH))
+
+
+@pytest.mark.parametrize(
+    "wrapped, opening, close, stop",
+    [
+        (
+            HARMONY,
+            ["<|channel|>", "analysis", "<|message|>"],
+            [
+                "<|end|>",
+                "<|start|>",
+                "assistant",
+                "<|channel|>",
+                "final",
+                "<|message|>",
+            ],
+            None,
+        ),
+        (
+            MUSE,
+            [" to", "=self", "<|message|>"],
+            ["<|eom|>", "<|start|>", "assistant", " to", "=user", "<|message|>"],
+            None,
+        ),
+        # The start of the stop string holds the model's `<` with the close.
+        (THINKING, ["<think>"], ["\n", "</think>", "\n\n"], "<\n\nUser:"),
+    ],
+    ids=["harmony", "muse", "pair"],
+)
+def test_an_output_that_ends_within_the_forced_close_shows_none_of_it(
+    wrapped, opening, close, stop
+):
+    """The budget runs out and `max_tokens` cuts the close after each of its
+    tokens: no marker of it is in the answer or its log probabilities, and the
+    model's own text before it is whole."""
+    words = [f"w{i} <" for i in range(20, 26)]
+    pieces = [*opening, *words, *close, "Hi"]
+    # Muse's vocabulary has ` to`, `=` and both words behind the `=`.
+    tok = ScriptTokenizer(wrapped, ["<|start|>", "assistant", *pieces, "="])
+    prompt = tok.ids(["<|start|>", "assistant"])
+    limits = replace(limits_for(tok, prompt), max_tokens=5, close=tuple(tok.ids(close)))
+    _tracker, steps = steps_over(tok, limits, pieces, prompt[-1:])
+    begin = steps.out.index(limits.close[0])
+    assert steps.out[begin : begin + len(limits.close)] == list(limits.close)
+    for cut in range(1, len(limits.close) + 1):
+        asm = TextAssembler(
+            tok, prompt_tokens=prompt, stop_words=[stop] if stop else None
+        )
+        content = reasoning = ""
+        for event in tracked_events(limits, steps.out[: begin + cut], finish="length"):
+            delta = asm.feed(event)
+            content, reasoning = content + delta.content, reasoning + delta.reasoning
+        assert not content.strip(), cut
+        written = tok.decode(steps.out[:begin]).removeprefix("".join(opening))
+        assert reasoning.rstrip("\n") == written, cut
+        if close[-1].startswith("<"):
+            assert not any(shown for _, shown in asm.pending_events), cut
+
+
 @pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
 @pytest.mark.parametrize(
     "stop", ["\u20ac", "\u20ac<", None], ids=["character", "into-the-close", "token"]
@@ -2388,8 +2478,8 @@ HI = [{"role": "user", "content": "hi"}]
 DEFAULTS = chat.DEFAULTS
 RESERVE = RequestDefaults.resolve(flags={"min_response_tokens": 512})
 # The first limit a reserve of 512 leaves a block on Muse: the reserve, the
-# opener and the close's four tokens beside the budget, the block's three.
-ROOM = 512 + 1 + 4 + 3
+# opener and the close's five tokens beside the budget, the block's three.
+ROOM = 512 + 1 + 5 + 3
 # The answer's limit under the name each surface reads first.
 ANSWER = {
     "chat": "max_completion_tokens",
@@ -2549,7 +2639,7 @@ def test_a_reserve_that_leaves_no_block_is_refused_without_a_switch():
             "no room for one" in str(err)
         )
         assert f"give max_completion_tokens at least {ROOM}" in str(err)
-        assert "(or give min_response_tokens at most 56)" in str(err)
+        assert "(or give min_response_tokens at most 55)" in str(err)
         assert _served("chat", fields, err, RESERVE) == [3, 3], fields
     for max_tokens in (516, 517, 518, ROOM - 1):
         _no_block(MUSE, "chat", {"max_completion_tokens": max_tokens}, RESERVE)
@@ -2562,9 +2652,9 @@ def test_a_reserve_that_leaves_no_block_is_refused_without_a_switch():
     assert _served("chat", fields, err, RESERVE) == [3, None]
     # The request's own reserve, and one that beats the server's.
     err = _no_block(MUSE, "chat", {"max_tokens": 64, "min_response_tokens": 60})
-    assert "reserve of 60 tokens" in str(err) and "at least 68" in str(err)
+    assert "reserve of 60 tokens" in str(err) and "at least 69" in str(err)
     fields = {"max_tokens": 600, "min_response_tokens": 64}
-    assert _generation(MUSE, "chat", fields, RESERVE).reasoning.max_tokens == 531
+    assert _generation(MUSE, "chat", fields, RESERVE).reasoning.max_tokens == 530
 
 
 def test_a_bound_and_a_reserve_that_hold_no_block_are_named_together():
@@ -2586,7 +2676,7 @@ def test_the_reserve_refusal_names_the_fields_of_the_surface():
     assert "leaves max_output_tokens 64 no room" in str(err)
     assert (
         f"give max_output_tokens at least {ROOM} "
-        "(or give min_response_tokens at most 56)" in str(err)
+        "(or give min_response_tokens at most 55)" in str(err)
     )
     assert _served("responses", fields, err, RESERVE) == [3, 3]
     fields = {"max_tokens": 64}
@@ -2686,7 +2776,7 @@ def test_a_server_context_that_cannot_hold_the_room_names_its_flags():
     fields = {"max_completion_tokens": 64}
     err = _no_block(MUSE, "chat", fields, RESERVE, 512)
     assert "--max-context" in str(err)
-    assert "(or give min_response_tokens at most 56)" in str(err)
+    assert "(or give min_response_tokens at most 55)" in str(err)
     assert _served("chat", fields, err, RESERVE, 512) == [3, 3]
     own = {"max_completion_tokens": 64, "min_response_tokens": 512}
     err = _no_block(MUSE, "chat", own, DEFAULTS, 512)
@@ -2866,8 +2956,9 @@ def test_a_block_the_prompt_opened_is_closed_as_before(monkeypatch):
     )
     gen = _generation(MUSE, "chat", {"max_reasoning_tokens": 0})
     assert gen.reasoning.seeded and gen.reasoning.max_tokens == 0
-    out = Steps(ThinkingBudget(gen.reasoning), [10, 11, 12, 13, 14]).run(5)
-    assert out[:4] == list(gen.reasoning.close)
+    close = list(gen.reasoning.close)
+    out = Steps(ThinkingBudget(gen.reasoning), [10] * 7).run(7)
+    assert out[: len(close)] == close
 
 
 @pytest.mark.parametrize("stops", [None, ["|>~"], [">~"]], ids=["none", "two", "one"])

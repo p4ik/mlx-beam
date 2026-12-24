@@ -21,7 +21,7 @@ MUSE = Family(
         calls_via_label=True,
         # Only the end of the head says whether the recipient reasons.
         can_mask_opener=False,
-        forced_close="<|eom|><|start|>assistant<|message|>",
+        forced_close="<|eom|><|start|>assistant to=user<|message|>",
         frame="<|start|>assistant",
         structural=("<|start|>assistant", "<|message|>", "<|eom|>"),
         # Upstream's parser reads a string argument as JSON (VENDORED.md,

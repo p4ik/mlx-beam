@@ -2925,9 +2925,9 @@ def test_a_stop_token_after_the_close_keeps_the_character_it_waited_for(family, 
     stub, prompt, opener, budget = EURO_FAMILIES[family]
     tok = with_euro_bytes(stub)
     limits = replace(limits_for(tok, prompt), max_tokens=budget)
-    wishes = [*opener, 20, 21, 24, 25, 26, 22, 23, 10, 11, 12, 13]
+    wishes = [*opener, 20, 21, 24, 25, 26, 22, 23, 10, 11, 12, 13, 14, 15]
     tracker = ThinkingBudget(limits)
-    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(12)
+    ids = Steps(tracker, wishes, prompt=prompt[-1:]).run(14)
     # The two bytes after the first went over the budget.
     assert tracker.reasoning_tokens == budget + 2
     end = len(opener) + 5 + len(limits.close)
