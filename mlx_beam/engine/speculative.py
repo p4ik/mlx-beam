@@ -53,7 +53,11 @@ from mlx_beam._vendor.mlx_lm.generate import (
     _merge_caches,
 )
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, ssm_update
-from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
+from mlx_beam._vendor.mlx_lm.models.cache import (
+    ArraysCache,
+    BatchKVCache,
+    BatchRotatingKVCache,
+)
 from mlx_beam.engine.exact import exact_forward, kernels_gap, stock_projections
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
@@ -437,6 +441,7 @@ def take_back(caches: list, windows: dict, keep: list[int], total: int) -> None:
     if min(keep) == total:
         return
     ragged = min(keep) < top
+    shared = None
     for i, c in enumerate(caches):
         if isinstance(c, ArraysCache):
             rollback_recurrent(c, keep if ragged else top, total)
@@ -454,6 +459,16 @@ def take_back(caches: list, windows: dict, keep: list[int], total: int) -> None:
                 # (1.36 GB over active at once, 0.27 GB a layer; 4 rows,
                 # 32768 tokens, 27B at 5 bit, M4 Pro 64 GB, 2026-12-06).
                 mx.eval(*_cache_arrays([c]))
+                # Padding that every row has by now comes off, a growth step
+                # at a time: each time copies the buffer (10 ms; 16 layers, 4
+                # rows, 8192 tokens, M5 Ultra, 2026-12-24). It is the same in
+                # every layer.
+                if shared is None:
+                    parts = getattr(c, "caches", (c,))
+                    shared = min(min(p.left_padding.tolist()) for p in parts)
+                if shared >= BatchKVCache.step:
+                    c.filter(list(range(len(keep))))
+                    mx.eval(*_cache_arrays([c]))
 
 
 def rollback_check(
