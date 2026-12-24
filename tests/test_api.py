@@ -38,6 +38,7 @@ from tests.stub_tokenizer import (
     StubDetokenizer,
     StubTokenizer,
     XtmlStubTokenizer,
+    pair,
 )
 from tests.test_thinking import Steps
 from tests.tracked import limits_for, tracked_events
@@ -1394,6 +1395,7 @@ def test_an_answer_that_ends_on_its_first_token_shows_no_opener(
 class _BracketThinkTokenizer(StubTokenizer):
     """A marker pair that does not begin with `<`."""
 
+    think_markers = pair("think", "[THINK]", "[/THINK]")
     think_start = "[THINK]"
     think_end = "[/THINK]"
 

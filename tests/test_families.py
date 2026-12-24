@@ -162,6 +162,8 @@ def test_muse_is_inferred_from_vocab_and_template():
     )
     assert t.has_thinking and t.thinking_switch is None
     assert t.think_markers.frame == "<|start|>assistant"
+    close = t._tokenizer.encode("<|eom|><|start|>assistant<|message|>")
+    assert t.think_close_tokens == tuple(close)
     # This vocabulary keeps `to=self` in one token: the opener's token form
     # is the whole pair, no label follows (see MergingHF below).
     assert t.think_start_tokens == tuple(t._tokenizer.encode(" to=self"))

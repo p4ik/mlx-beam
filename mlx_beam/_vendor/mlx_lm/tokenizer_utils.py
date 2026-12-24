@@ -1050,9 +1050,9 @@ def load(
     # A checkpoint or a model package can name a parser that a family's own
     # replaces (VENDORED.md, marker families).
     markers = families.frame_markers(tokenizer.get_vocab())
-    if markers is not None:
-        replaced = dict(markers.parser_instead_of)
-        tool_parser_type = replaced.get(tool_parser_type, tool_parser_type)
+    for named, own in markers.parser_instead_of if markers else ():
+        if tool_parser_type == named:
+            tool_parser_type = own
 
     if tool_parser_type is not None:
         tool_module = importlib.import_module(f"mlx_beam._vendor.mlx_lm.tool_parsers.{tool_parser_type}")

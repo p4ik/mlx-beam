@@ -34,7 +34,7 @@ class Markers:
     reasoning_label: str | None = None
     answer_label: str | None = None
     # The opener that is plain text and names the recipient. It counts only
-    # right behind `frame`, elsewhere it is the answer's text.
+    # behind `frame`, up to the next marker; elsewhere it is the answer's text.
     recipient_opener: str | None = None
     # A tool call is opened by the label too, by no marker of its own.
     calls_via_label: bool = False
@@ -51,7 +51,7 @@ class Markers:
     # The markers of a message, cut from the answer.
     structural: tuple[str, ...] = ()
     # Tool-call parsers a checkpoint may name, each with the one that reads
-    # the family's calls in its place.
+    # the family's calls in its place; read for a family with a `frame`.
     parser_instead_of: tuple[tuple[str, str], ...] = ()
 
 
