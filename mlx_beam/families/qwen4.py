@@ -3,7 +3,6 @@
 from mlx_beam.families.recipe import Family
 
 QWEN4 = Family(
-    name="qwen4",
     model_types=("qwen4_moe",),
     prompt_format="qwen4",
     control_slots=276,

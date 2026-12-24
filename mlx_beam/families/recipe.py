@@ -10,7 +10,6 @@ class Family:
     """What is special about one model family, as data. A field left out says
     that the family has nothing special there."""
 
-    name: str
     # `model_type` in config.json of the checkpoints the recipe is for.
     model_types: tuple[str, ...] = ()
     # The built-in prompt format they are served with (chat_formats/).
