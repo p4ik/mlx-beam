@@ -695,26 +695,36 @@ class ThinkingBudget:
     def stable_for(self, tokens: int) -> bool:
         """The processor's state cannot change over the next `tokens`
         logits: no force in progress or closing, and `tokens` more counted
-        tokens cannot arm one. A speculative cycle may then verify that
-        many positions, calling the processor per position like a plain
-        step would - the opener mask it may hold is a function of the
-        context alone. Whether the tokens turn out counted or not does not
-        matter: the bound assumes every one of them counts."""
+        tokens cannot arm one, up to an opener (`may_open`). A speculative
+        cycle may then verify that many positions, calling the processor per
+        position like a plain step would - the opener mask it may hold is a
+        function of the context alone. Whether the tokens turn out counted or
+        not does not matter: the bound assumes every one of them counts."""
         if self._pos < len(self._queue) or self._closing:
             return False
         if self._state == "label":
             return False  # the label decides whether counting starts
         limit = self.limits.max_tokens
-        if limit is None:
-            return True
-        if self._block and self._state != "reasoning":
-            # Outside a block with the opener masked nothing counts any
-            # more: the rest of the answer is stable.
+        if limit is None or self._state != "reasoning":
+            # Outside a block nothing counts until an opener comes through,
+            # and the run ends there (`may_open`).
             return True
         # The force arms at `limit - 1 - close` (_maybe_arm) and the opener
         # mask at `limit - 2 - close` from the other side (_gate_opener):
         # the same bound, written once.
         return self.reasoning_tokens + tokens < limit - 1 - self._close_counted
+
+    def may_open(self, token: int) -> bool:
+        """Whether a block with a budget can begin at `token`, or right behind
+        it: the processor has to see it before the token after the next, so a
+        run of accepted drafts ends with it. Where a frame opens the message,
+        the opener counts only behind it; elsewhere it is text."""
+        limits = self.limits
+        if limits.max_tokens is None or self._state == "reasoning" or self._block:
+            return False
+        if token in limits.frame[-1:]:
+            return True
+        return (self._window or not limits.frame) and token in limits.start[-1:]
 
     def _is_forced(self, token: int) -> bool:
         """Once armed, the tokens after the free one are the queue's - unless

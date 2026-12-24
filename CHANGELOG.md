@@ -44,6 +44,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With speculative decoding and several requests at once, the shared KV cache grew
   longer than the longest of them
   ([#115](https://github.com/p4ik/mlx-beam/pull/115))
+- Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
+  was written without speculative decoding
+  ([#116](https://github.com/p4ik/mlx-beam/pull/116))
 
 ## [0.1.0a13] - 2026-12-19
 

@@ -33,8 +33,9 @@ width that loses. `positions` verifies one row at a time: a batch decodes
 plainly under it. No block runs wider than `max_width`. Logits
 processors run per row and verify
 position over the context that position would have seen in a plain step; a
-thinking budget only while its state cannot change within the cycle
-(`ThinkingBudget.stable_for`) - such a row gets no drafts and commits its one
+thinking budget only while its state cannot change within the cycle, up to a
+token that can open a block, which ends it (`ThinkingBudget.stable_for`,
+`may_open`) - such a row gets no drafts and commits its one
 token inside the block.
 """
 
@@ -78,6 +79,7 @@ class Speculator:
         cap: int,
         eligible: Callable[[int, int], bool],
         coupling: Callable[[int], Any] = lambda uid: None,
+        ends_run: Callable[[int, int], bool] = lambda uid, token: False,
     ):
         # The regulator picks each cycle's depth for the draft head up to it.
         self._draft_cap = cap
@@ -89,6 +91,9 @@ class Speculator:
         # eligible(uid, tokens_this_cycle): no logits processor whose state
         # could change within the cycle.
         self.eligible = eligible
+        # ends_run(uid, token): the token changes the state of a processor, so
+        # no draft behind it is accepted in this cycle.
+        self.ends_run = ends_run
         # coupling(uid): the row's SeededSampler when it samples - the verify
         # draws every position through it and the proposer drafts through
         # it - or None for a greedy row (argmax on both sides).
@@ -846,8 +851,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
             chosen.append(nxt)
             finish = self._limit(0, token)
             responses.append((token, lp_y if j == 0 else logprob_rows[j - 1], finish))
-            if finish is not None:
-                # Ended by the row's limit: draft j was never compared.
+            if finish is not None or self.speculator.ends_run(uid, token):
+                # Ended by the row's limit or an opener: draft j was never
+                # compared.
                 compared = j >= k
                 break
             if j < k and int(nxt.item()) == drafts[j]:
@@ -972,8 +978,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
             accepted, rejected, responses, finishes = [], [], [], []
             for i in rows:
                 sampled_l = sampled[i].tolist()
-                m = 0
-                while m < len(drafts[i]) and sampled_l[m] == drafts[i][m]:
+                m, is_open = 0, not spec.ends_run(uids[i], y_l[i])
+                while is_open and m < len(drafts[i]) and sampled_l[m] == drafts[i][m]:
+                    is_open = not spec.ends_run(uids[i], drafts[i][m])
                     m += 1
                 # Tokens the caller sees this cycle: y and the accepted
                 # drafts, in order, each cut short by the row's own limits.
@@ -986,7 +993,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 # draft after its last token is no refusal, the row never
                 # got there.
                 accepted.append(len(out) - 1)
-                rejected.append(finish is None and m < len(drafts[i]))
+                rejected.append(finish is None and is_open and m < len(drafts[i]))
             spec.count_cycle(len(uids), sum(map(len, drafts)), sum(accepted))
             self._rollback([len(r) for r in responses], total)
         finally:
