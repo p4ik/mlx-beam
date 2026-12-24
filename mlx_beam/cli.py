@@ -1226,7 +1226,7 @@ def probe_port(host: str, port: int) -> None:
 def serve(args) -> int:
     import logging
 
-    from mlx_beam import modalities, renderer
+    from mlx_beam import families, modalities, renderer
     from mlx_beam._vendor.mlx_lm.utils import (
         load_model,
         load_tokenizer,
@@ -1242,6 +1242,7 @@ def serve(args) -> int:
         missing_shards,
     )
     from mlx_beam.engine import Engine, EngineDead, batch_rows
+    from mlx_beam.engine.decode_buffer import limits_of_the_environment
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
     from mlx_beam.package import describe_version, read_manifest
     from mlx_beam.server import Served
@@ -1257,6 +1258,7 @@ def serve(args) -> int:
     try:
         policy = kv_policy_from_args(args)
         rows = batch_rows(args.decode_concurrency, args.prompt_concurrency)
+        limits_of_the_environment()
         template = chat_template_from_args(args)
         check_speculative_flags(args)
         check_idle_flags(args, policy)
@@ -1470,10 +1472,11 @@ def serve(args) -> int:
     # A separate package may serve this checkpoint's images (entry point
     # group mlx_beam.modalities); without one the core is text only. Loaded
     # before the engine: the store's identity names the frontend.
+    config = json.loads((model_path / "config.json").read_text())
     frontend, vision_refused = modalities.load_frontend(
         model,
         model_path,
-        json.loads((model_path / "config.json").read_text()),
+        config,
         tokenizer,
         trust_remote_code=trust_remote_code,
     )
@@ -1486,6 +1489,7 @@ def serve(args) -> int:
             identity = cache_identity(model_path, frontend, proposer)
         except (StartupError, OSError) as e:
             return _refuse(log, f"--prompt-cache-dir {args.prompt_cache_dir}: {e}")
+    family = families.by_model_type(config.get("model_type"))
     engine = Engine(
         model,
         model_key=args.model,
@@ -1495,6 +1499,7 @@ def serve(args) -> int:
         prefill_step_size=args.prefill_step_size,
         prefill_slice=args.prefill_slice,
         decode_share=args.decode_share,
+        decode_buffer=family.decode_buffer if family else None,
         prompt_cache_size=args.prompt_cache_size,
         prompt_cache_bytes=args.prompt_cache_bytes or None,
         max_context=max_context,

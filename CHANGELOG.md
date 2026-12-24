@@ -40,6 +40,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- Answers are written faster: the server no longer waits for the KV cache after
+  every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
   ([#130](https://github.com/p4ik/mlx-beam/pull/130))
 - `beam serve` stops before it fetches or reads the weights when the model cannot
@@ -77,6 +79,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
+  large: a step sends more work to the GPU at once, and
+  `/health.batching.decode_buffer` names its limits
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
+  `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- Minimum mlx version raised from 0.32.4 to 0.32.5
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
 - A known field that the server cannot serve, such as `store: true`,
   `verbosity: low` or `echo` with `logprobs`, is now a 400 with the reason on
   every API

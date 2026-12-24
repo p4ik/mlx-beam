@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, StopSequences
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
 from mlx_beam.engine import exact, persist
 from mlx_beam.engine.arrays import materialize
+from mlx_beam.engine.decode_buffer import DecodeBuffers
 from mlx_beam.engine.kv import (
     KVPolicy,
     describe_caches,
@@ -48,6 +49,7 @@ from mlx_beam.engine.priming import (
     rotates_by_positions,
 )
 from mlx_beam.engine.proposer import check_head, trunk
+from mlx_beam.engine.regulator import PLAIN_STEPS
 from mlx_beam.engine.request import (
     GenerationRequest,
     PromptProgress,
@@ -72,6 +74,7 @@ from mlx_beam.engine.thinking import (
     outside_budget,
 )
 from mlx_beam.engine.valve import PrefillValve
+from mlx_beam.families import DecodeBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +224,7 @@ class Engine:
         prefill_step_size: int = 2048,
         prefill_slice: int = 512,
         decode_share: float = 0.5,
+        decode_buffer: DecodeBuffer | None = None,
         prompt_cache_size: int = 16,
         prompt_cache_bytes: int | None = None,
         checkpoint_stride: int = 2048,
@@ -341,12 +345,16 @@ class Engine:
             prefill_slice=prefill_slice,
             decode_share=decode_share,
         )
+        self.decode_buffers = DecodeBuffers(decode_buffer)
         self._gen_args = dict(
             completion_batch_size=decode_concurrency,
             prefill_batch_size=prompt_concurrency,
             prefill_step_size=prefill_step_size,
             prefill_slice=prefill_slice,
             decode_share=decode_share,
+            # In decode steps only: one buffer of a wide prefill call could run
+            # into the driver's timeout.
+            decode_config=(None if self.decode_buffers.is_mlx else self.decode_buffers),
         )
         self.prefix_store = PrefixStore(
             max_entries=prompt_cache_size,
@@ -753,7 +761,10 @@ class Engine:
                 "parked_rows": gen.parked_rows if gen is not None else 0,
                 "parked": 0 if lot is None else len(lot),
             },
-            "batching": dict(self.batching),
+            "batching": {
+                **self.batching,
+                "decode_buffer": self.decode_buffers.describe(),
+            },
             # What the generator wired at start (None on a device without a
             # recommended working set) and what it found before.
             "wired_limit": {
@@ -1259,6 +1270,8 @@ class Engine:
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure
                 traceback.print_exc()
+        # The step on its way ended meanwhile: the next one is no price.
+        gen._generation_batch.paused(is_idle=False)
 
     def _on_step(self, step) -> None:
         """One decode step's responses, from inside the generator before the
@@ -1464,9 +1477,9 @@ class Engine:
         tokens = list(self.warmup_tokens)
         (uid,) = gen.insert(
             [tokens],
-            # Room for the plain step a new width takes first and a cycle
+            # Room for the plain steps a new width takes first and a cycle
             # as wide as the widest draft (how much is a placeholder).
-            max_tokens=[spec.max_width + 2],
+            max_tokens=[spec.max_width + 1 + PLAIN_STEPS],
             caches=[make_request_cache(self.model, self.kv_policy)],
             logits_processors=[[_force_zero]] if copies else None,
         )
@@ -1527,8 +1540,8 @@ class Engine:
         prefill_batch_size = gen.prefill_batch_size
         gen.prefill_batch_size = max(prefill_batch_size, 2)
         try:
-            # Room for the plain step a new width takes first and a cycle
-            # after it (how much is a placeholder).
+            # Room for the plain steps a new width takes first and a cycle
+            # after them (how much is a placeholder).
             uids = gen.insert(
                 [list(self.warmup_tokens)] * 2,
                 max_tokens=[16 * (spec.max_width + 2)] * 2,

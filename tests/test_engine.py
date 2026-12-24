@@ -1776,6 +1776,7 @@ def test_a_repeated_prompt_leaves_active_memory_flat(make, no_buffer_pool):
         # The whole prompt but its last token comes from the prompt cache.
         assert stream.prompt_cached == 19
     assert all(turn == turns[0] for turn in turns)
-    # Equal requests differ by 0 bytes (3,056 readings, GPU and CPU), with the pool by up
-    # to 9,856 (2026-12-24, M5 Ultra, mlx 0.33.0).
-    assert active[39] <= active[9]
+    # Equal requests differ by 0 bytes (4,238 readings, GPU and CPU), with the pool by up
+    # to 9,856 (2026-12-24, M5 Ultra, mlx 0.33.0). On a virtual GPU a single reading was
+    # 12 bytes higher; what stays after a request lifts the lowest of ten.
+    assert min(active[30:]) <= min(active[9:19])
