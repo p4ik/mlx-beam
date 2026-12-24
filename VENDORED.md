@@ -219,6 +219,12 @@ take a quantized cache like every other model's. Tests:
 `test_quantized_kv_on_kv_sharing_and_direct_sdpa_models` (Gemma 4 with and
 without shared layers, PLaMo-2; 8-bit within 0.1 logprob of the plain run).
 
+`unused ids` - `models/phi3small/model.py`, `Model`: the ids that stand for no
+token are a mask over the vocabulary, as in the authors' code. Upstream writes
+`-inf` by id. MLX checks no bounds, so with a vocabulary that ends before the
+last of the ids the write goes into the next row or behind the buffer, which can
+end the process. Test: `test_unused_ids_take_no_logit_but_their_own`.
+
 `handover` - `generate.py`, `PromptProcessingBatch.generate`: before the
 generation batch is built, a cache that offers `quantized()` is replaced by
 what it returns. That is how the engine keeps a quantized layer at model

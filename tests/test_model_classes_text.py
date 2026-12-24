@@ -18,6 +18,7 @@ from mlx_beam._vendor.mlx_lm.models import (
     mistral4,
     muse_spark,
     olmo_hybrid,
+    phi3small,
     qwen4_exp,
     spark2_5,
 )
@@ -375,3 +376,30 @@ def test_the_positions_verify_serves_a_lookup_on_these_layers(name, monkeypatch)
         out = collect(engine.submit(request))
     assert out == truth and 9 in out
     assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
+
+
+# What the authors' tokenizer lists as `dummy_token_indices`.
+UNUSED = {100256, 100258, 100259, 100260, 100264, 100265, *range(100267, 100352)}
+
+
+@pytest.mark.parametrize("size", [100_352, 100_300])
+def test_unused_ids_take_no_logit_but_their_own(size):
+    """MLX checks no bounds: with a vocabulary that ends before the last of the
+    ids, a write by id goes into the next row, or behind the buffer."""
+    args = phi3small.ModelArgs(
+        model_type="phi3small",
+        vocab_size=size,
+        hidden_size=64,
+        dense_attention_every_n_layers=2,
+        ff_intermediate_size=64,
+        gegelu_limit=20.0,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        layer_norm_epsilon=1e-5,
+    )
+    logits = phi3small.Model(args)(mx.array([[1, 2, 3]]))[0]
+    for row in mx.isinf(logits).tolist():
+        assert {i for i, out in enumerate(row) if out} == {
+            i for i in UNUSED if i < size
+        }
