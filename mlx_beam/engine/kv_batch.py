@@ -98,9 +98,10 @@ class BatchQuantizedKVCache(BatchKVCache):
         # dynamic_roll along the token axis is per token, so rolling the three
         # component arrays by the same amount keeps a token's packed weights
         # with its own scale and bias.
-        if self._right_padding is None:
+        padding, self._right_padding = self._right_padding, None
+        # A layer that wrote nothing has no padding to move.
+        if padding is None or self.keys is None:
             return
-        padding = self._right_padding
         self.keys = tree_map(
             lambda x: dynamic_roll(x, padding[:, None], axis=2), self.keys
         )
@@ -109,7 +110,6 @@ class BatchQuantizedKVCache(BatchKVCache):
         )
         self.offset = self.offset - padding
         self.left_padding += padding
-        self._right_padding = None
 
     def filter(self, batch_indices):
         if self.keys is not None:
@@ -177,6 +177,8 @@ class BatchQuantizedKVCache(BatchKVCache):
         # A sequence that leaves the batch keeps a cache that can join the
         # next one (prompt reuse across turns needs merge on it).
         cache = MergeableQuantizedKVCache(group_size=self.group_size, bits=self.bits)
+        if self.keys is None:
+            return cache
         mx.eval(self.left_padding)
         padding = self.left_padding.tolist()[idx]
         cache.keys = tuple(

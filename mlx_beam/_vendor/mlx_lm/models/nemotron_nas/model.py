@@ -9,7 +9,10 @@ from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
 from mlx_beam._vendor.mlx_lm.models.cache import KVCache
 from mlx_beam._vendor.mlx_lm.models.nemotron_nas import checkpoint
 from mlx_beam._vendor.mlx_lm.models.nemotron_nas.config import ModelArgs
-from mlx_beam._vendor.mlx_lm.models.nemotron_nas.layers import TransformerBlock
+from mlx_beam._vendor.mlx_lm.models.nemotron_nas.layers import (
+    Attention,
+    TransformerBlock,
+)
 
 __all__ = [
     "Model",
@@ -31,8 +34,11 @@ class NemotronNASModel(nn.Module):
             for i in range(args.num_hidden_layers)
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self.num_attn_layers = sum(
-            1 for layer in self.layers if layer.self_attn is not None
+        cached = [l.self_attn for l in self.layers if l.self_attn is not None]
+        self.num_attn_layers = len(cached)
+        # The mask needs a cache that is filled; a linear layer leaves its own empty.
+        self.fa_idx = next(
+            (i for i, attn in enumerate(cached) if isinstance(attn, Attention)), 0
         )
 
     def __call__(
@@ -45,7 +51,7 @@ class NemotronNASModel(nn.Module):
         if cache is None:
             cache = [None] * self.num_attn_layers
 
-        mask = create_attention_mask(h, cache[0])
+        mask = create_attention_mask(h, cache[self.fa_idx])
 
         cache_idx = 0
         for layer in self.layers:

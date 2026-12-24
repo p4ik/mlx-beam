@@ -7,7 +7,7 @@ first request.
 The classes mirror the test-model list: attention sinks (gpt-oss), sliding
 window with NoPE full layers and logit softcapping (Muse), MLA (GLM-4.7),
 Mamba-2 + attention (Granite 4), plain attention behind a vision wrapper
-(Mistral 3). Qwen3.5 (gated delta net), Gemma 4 (KV sharing) and Llama have
+(Mistral 3), layers without attention (Nemotron NAS). Qwen3.5 (gated delta net), Gemma 4 (KV sharing) and Llama have
 their own tests elsewhere.
 """
 
@@ -20,9 +20,12 @@ from mlx_beam._vendor.mlx_lm.models import (
     granitemoehybrid,
     mistral3,
     muse_glimmer,
+    nemotron_nas,
 )
+from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
 from mlx_beam.engine.speculative import SpeculativeGenerationBatch
+from tests.test_engine import persistent_engine, run, wait_loaded
 from tests.test_speculative import (
     OracleProposer,
     assert_entry_holds_exactly,
@@ -35,6 +38,31 @@ from tests.test_speculative import (
 )
 
 WINDOW = 8
+
+
+def nas(*attention):
+    """A block has attention, or a linear layer in its place that leaves its
+    cache empty, or neither and no cache."""
+    ffn = {"ffn_mult": 1.0}
+    return dict(
+        module=nemotron_nas,
+        cfg=dict(
+            model_type="nemotron-nas",
+            hidden_size=64,
+            num_hidden_layers=len(attention),
+            num_attention_heads=2,
+            vocab_size=64,
+            rope_theta=10000.0,
+            max_position_embeddings=512,
+            block_configs=[{"attention": a, "ffn": ffn} for a in attention],
+        ),
+        window=False,
+        recurrent=False,
+        unquantizable=None,
+    )
+
+
+ATTENTION, LINEAR = {"n_heads_in_group": 1}, {"replace_with_linear": True}
 
 CLASSES = {
     "gpt_oss": dict(
@@ -153,7 +181,10 @@ CLASSES = {
         recurrent=False,
         unquantizable=None,
     ),
+    "nemotron_nas": nas(ATTENTION, LINEAR, {"no_op": True}, ATTENTION),
+    "nemotron_nas_linear_first": nas(LINEAR, ATTENTION, ATTENTION),
 }
+LEAVES_EMPTY = ["nemotron_nas", "nemotron_nas_linear_first"]
 
 
 def tiny(name, seed=0):
@@ -215,6 +246,60 @@ def test_two_rows_decode_like_solo_runs(name):
         sa = both.submit(GenerationRequest(a, max_tokens=6))
         sb = both.submit(GenerationRequest(b, max_tokens=6))
         assert collect(sa) == ra and collect(sb) == rb
+
+
+def own_forward(model, prompt, n):
+    """Tokens and log probabilities of the model alone, no batch."""
+    cache = make_prompt_cache(model)
+    logits = model(mx.array([prompt]), cache=cache)[0, -1]
+    out = []
+    for _ in range(n):
+        logprobs = logits - mx.logsumexp(logits)
+        token = mx.argmax(logits).item()
+        out.append((token, logprobs[token].item()))
+        logits = model(mx.array([[token]]), cache=cache)[0, -1]
+    return out
+
+
+@pytest.mark.parametrize("name", LEAVES_EMPTY)
+def test_a_layer_that_fills_no_cache_leaves_every_row_its_own(name):
+    """Rows of unlike lengths come and go while others decode; each has the
+    tokens and log probabilities of the model alone, and so has its entry."""
+    model = tiny(name)
+    asked = [(SYSTEM + A, 3), (SYSTEM[:10] + B, 14), (SYSTEM[:5], 9), (A + SYSTEM, 6)]
+    with Engine(model, decode_concurrency=3, prompt_concurrency=2) as engine:
+        requests = [GenerationRequest(p, max_tokens=n) for p, n in asked]
+        rows = [list(s) for s in submit_together(engine, requests)]
+        for (prompt, n), events in zip(asked, rows, strict=True):
+            tokens, logprobs = zip(*own_forward(model, prompt, n), strict=True)
+            assert tuple(tokens_of(events)) == tokens
+            assert [e.logprob for e in events] == pytest.approx(logprobs, abs=1e-4)
+            assert_entry_holds_exactly(model, engine, prompt, list(tokens))
+
+
+@pytest.mark.parametrize("bits", [None, 8])
+@pytest.mark.parametrize("name", LEAVES_EMPTY)
+def test_a_layer_that_fills_no_cache_comes_back_from_disk(name, bits, tmp_path):
+    """The next turn after a restart takes the whole conversation from the file
+    and answers as the engine that never stopped, beside a second row too."""
+    model = tiny(name)
+    policy = KVPolicy(bits=bits, group_size=32)
+    first, other = SYSTEM + A, SYSTEM[:7] + B
+    with Engine(model, kv_policy=policy) as warm:
+        answer, _ = run(warm, first)
+        turn = first + answer + B
+        want, want_cached = run(warm, turn)
+        want_other, _ = run(warm, other)
+    with persistent_engine(model, tmp_path, kv_policy=policy) as engine:
+        assert run(engine, first)[0] == answer
+    with persistent_engine(model, tmp_path, kv_policy=policy) as engine:
+        wait_loaded(engine)
+        requests = [GenerationRequest(p, max_tokens=4) for p in (turn, other)]
+        streams = submit_together(engine, requests)
+        assert [collect(s) for s in streams] == [want, want_other]
+        assert streams[0].prompt_cached == want_cached == len(first + answer)
+    if bits is None:
+        assert want == [token for token, _ in own_forward(model, turn, 4)]
 
 
 @pytest.mark.parametrize("name", list(CLASSES))

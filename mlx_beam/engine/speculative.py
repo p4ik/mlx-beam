@@ -459,7 +459,7 @@ def take_back(caches: list, windows: dict, keep: list[int], total: int) -> None:
             rollback_recurrent(c, keep if ragged else top, total)
         elif i in windows:
             rollback_window(c, windows[i], keep if ragged else top, total)
-        else:
+        elif not c.empty():
             # Trim to the longest row, then move the shorter rows right
             # so every row ends at the write position: the cache grows
             # by the longest count, not by the block.

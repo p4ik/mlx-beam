@@ -668,7 +668,7 @@ class ArraysCache(_BaseCache):
 
     def extract(self, idx):
         cache = ArraysCache(len(self.cache))
-        cache.cache = [c[idx : idx + 1] for c in self.cache]
+        cache.cache = [None if c is None else c[idx : idx + 1] for c in self.cache]
         return cache
 
     def prepare(self, lengths=None, **kwargs):
@@ -949,13 +949,14 @@ class BatchKVCache(_BaseCache):
             self._right_padding = mx.array(right_padding)
 
     def finalize(self):
-        if self._right_padding is not None:
+        # A layer that wrote nothing has no padding to move.
+        if self._right_padding is not None and self.keys is not None:
             padding = self._right_padding
             self.keys = dynamic_roll(self.keys, padding[:, None], axis=2)
             self.values = dynamic_roll(self.values, padding[:, None], axis=2)
             self.offset = self.offset - padding
             self.left_padding += padding
-            self._right_padding = None
+        self._right_padding = None
 
     @property
     def state(self):
@@ -1046,6 +1047,8 @@ class BatchKVCache(_BaseCache):
 
     def extract(self, idx):
         cache = KVCache()
+        if self.keys is None:
+            return cache
         mx.eval(self.left_padding)
         padding = self.left_padding.tolist()[idx]
         cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
@@ -1259,13 +1262,13 @@ class BatchRotatingKVCache(_BaseCache):
             self._lengths = mx.array(lengths) + self.offset
 
     def finalize(self):
-        if self._lengths is not None:
+        if self._lengths is not None and self.keys is not None:
             roll = mx.maximum(0, self.offset - self._lengths)
             self.keys = dynamic_roll(self.keys, roll[:, None], axis=2)
             self.values = dynamic_roll(self.values, roll[:, None], axis=2)
             self.left_padding += roll
             self.offset = self.offset - roll
-            self._lengths = None
+        self._lengths = None
 
     @property
     def state(self):
@@ -1396,8 +1399,10 @@ class BatchRotatingKVCache(_BaseCache):
         self._offset = max(self._offset, other._offset)
 
     def extract(self, idx):
-        mx.eval(self.left_padding, self.offset)
         cache = RotatingKVCache(self.max_size)
+        if self.keys is None:
+            return cache
+        mx.eval(self.left_padding, self.offset)
         padding = max(0, self.left_padding.tolist()[idx])
         offset = self.offset.tolist()[idx]
         cache.keys = self.keys[idx : idx + 1]

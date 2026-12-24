@@ -596,6 +596,17 @@ sliding-window model reusing a cached prefix across turns. Guarded with
 `or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache` (a
 window that wrapped, then trimmed to 0).
 
+`empty layer` - `models/cache.py`, `extract` of `BatchKVCache`,
+`BatchRotatingKVCache` and `ArraysCache`, `finalize` of the first two: a layer
+that wrote nothing gives back a row as empty as a new cache, and has no padding
+to move. Upstream slices the missing arrays, which raises as soon as a row
+leaves the batch. `models/nemotron_nas/model.py`, `NemotronNASModel`: such a
+layer has a linear layer in place of attention, and the mask comes from the
+first cache that attention fills. Tests:
+`test_a_batch_no_layer_wrote_to_gives_back_empty_rows`,
+`test_a_layer_that_fills_no_cache_leaves_every_row_its_own`,
+`test_a_layer_that_fills_no_cache_comes_back_from_disk`.
+
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in
 temporal order and keeps at most `max_size - 1` of its entries, trimming
@@ -878,7 +889,7 @@ caches itself and hands them to `BatchGenerator.insert`.
 defaults from the first populated cache silently turned a 4-bit configuration
 into 8-bit batches (measured: greedy output under 4, 8 and mixed bits
 byte-identical); `MergeableQuantizedKVCache.keys_and_values` tolerates an
-empty cache; `merge` refuses caches quantized differently instead of
+empty cache, as do `extract` and `finalize` of the batch; `merge` refuses caches quantized differently instead of
 writing packed rows of one width into another. Dropped: the per-layer
 `mx.eval` in `update_and_fetch` (the generator evaluates every cache's
 full state after each prefill call, before it clears the buffer pool - the

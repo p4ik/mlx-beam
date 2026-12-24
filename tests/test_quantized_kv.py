@@ -1,6 +1,8 @@
 """Quantized batch KV cache and tiled quantized SDPA (adapted from mlx-optiq),
 and the rotating-merge guard in the vendored mlx-lm."""
 
+from functools import partial
+
 import mlx.core as mx
 import pytest
 
@@ -10,9 +12,13 @@ from mlx_beam._vendor.mlx_lm.layers.attention import (
 )
 from mlx_beam._vendor.mlx_lm.models import llama
 from mlx_beam._vendor.mlx_lm.models.cache import (
+    ArraysCache,
     BatchRotatingKVCache,
+    CacheList,
+    KVCache,
     RotatingKVCache,
 )
+from mlx_beam.engine.kv import DeferredQuantizedKVCache
 from mlx_beam.engine.kv_batch import (
     BatchQuantizedKVCache,
     MergeableQuantizedKVCache,
@@ -205,3 +211,29 @@ def test_merge_refuses_mixed_bits():
     b = MergeableQuantizedKVCache(group_size=64, bits=8)
     with pytest.raises(ValueError, match="quantized differently"):
         BatchQuantizedKVCache.merge([a, b])
+
+
+@pytest.mark.parametrize(
+    "fresh",
+    [
+        KVCache,
+        partial(RotatingKVCache, 8),
+        partial(MergeableQuantizedKVCache, group_size=64, bits=4),
+        partial(DeferredQuantizedKVCache, 4, 64),
+        partial(ArraysCache, 2),
+        lambda: CacheList(KVCache(), KVCache()),
+    ],
+    ids=["plain", "rotating", "quantized", "deferred", "arrays", "list"],
+)
+def test_a_batch_no_layer_wrote_to_gives_back_empty_rows(fresh):
+    """What a layer without attention leaves: padding that ends, rows that go,
+    come and leave with a cache as empty as a new one."""
+    batch = fresh().merge([fresh() for _ in range(3)])
+    batch.prepare(lengths=[3, 2, 1], right_padding=[0, 1, 2])
+    batch.finalize()
+    batch.filter([0, 2])
+    batch.extend(fresh().merge([fresh()]))
+    rows = [batch.extract(i) for i in range(3)]
+    assert all(type(row) is type(fresh()) and row.empty() for row in rows)
+    assert all(row.size() == 0 and row.nbytes == 0 for row in rows)
+    assert fresh().merge(rows).empty()

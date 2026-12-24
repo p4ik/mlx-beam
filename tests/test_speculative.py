@@ -462,15 +462,16 @@ def entry_of(engine, prompt, out):
 
 def assert_entry_holds_exactly(model, engine, prompt, out):
     """The stored caches of a finished row cover prompt + emitted tokens and
-    nothing else: every layer with an offset at that length, a recurrent
-    state the one a fresh prefill of the same tokens builds, and the step
-    after them the logits that prefill gives (which reads a sliding
-    window's content too)."""
+    nothing else: every layer with an offset at that length, or empty where a
+    fresh prefill of the same tokens leaves it empty, a recurrent state the one
+    that prefill builds, and the step after them the logits it gives (which
+    reads a sliding window's content too)."""
     entry = entry_of(engine, prompt, out)
-    attention = [c for c in entry.cache if hasattr(c, "offset")]
-    assert attention and all(c.offset == entry.length for c in attention)
     fresh = make_prompt_cache(model)
     mx.eval(model(mx.array([prompt + out]), cache=fresh))
+    offsets = [c.offset for c in entry.cache if hasattr(c, "offset")]
+    assert entry.length in offsets
+    assert offsets == [c.offset for c in fresh if hasattr(c, "offset")]
     # One prefill against steps and blocks rounds apart: gaps up to 1.2e-6,
     # Metal and CPU (2026-12-06, M4 Pro 64 GB).
     for got, want in zip(entry.cache, fresh, strict=True):
@@ -484,11 +485,12 @@ def assert_entry_holds_exactly(model, engine, prompt, out):
 
 @pytest.mark.parametrize("rows", [2, 4])
 @pytest.mark.parametrize("bits", [None, 8], ids=["full", "quantized"])
-@pytest.mark.parametrize("paired", [False, True], ids=["layers", "cache_list"])
-def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, paired):
+@pytest.mark.parametrize("form", ["layers", "cache_list", "unfilled_first"])
+def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, form):
     """1200 cycles whose rows accept different counts: the padding that every
-    row has comes off again, of every layer and of both caches of one, a growth
-    step at a time, and each row keeps its own keys and values in order."""
+    row has comes off again, of every layer and of both caches of one, also
+    behind a layer that fills no cache, a growth step at a time, and each row
+    keeps its own keys and values in order."""
     rng = random.Random(rows)
     single = KVCache if bits is None else partial(MergeableQuantizedKVCache, 64, bits)
     empty = [single() for _ in range(rows)]
@@ -496,7 +498,12 @@ def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, paired):
     for cache in empty:
         cache.update_and_fetch(first, first)
     caches = [empty[0].merge(empty) for _ in range(2)]
-    layers = [CacheList(*caches)] if paired else caches
+    unfilled = single().merge([single() for _ in range(rows)])
+    layers = {
+        "layers": caches,
+        "cache_list": [CacheList(*caches)],
+        "unfilled_first": [unfilled, *caches],
+    }[form]
     written, cuts = [[0] for _ in range(rows)], 0
     for cycle in range(1, 1201):
         tokens = [4 * cycle + at for at in range(4)]
