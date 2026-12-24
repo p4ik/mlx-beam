@@ -121,6 +121,19 @@ def counted(proposer, name):
     return calls
 
 
+def test_an_engine_starts_where_the_model_alone_fills_the_device():
+    """The verify cycles of the warm-up run after its first call gave a guess, and
+    nobody would make room for one that the prefill valve holds back."""
+    engine = Engine(tiny_qwen35(), proposer=LookupProposer(3, 16), max_draft_tokens=3)
+    engine.prefill_valve.recommended = 1
+    try:
+        engine.start(timeout=60)
+        assert engine._gen.stalled_calls == 0
+        assert engine._gen.prefill_valve is engine.prefill_valve
+    finally:
+        engine.stop()
+
+
 def test_index_finds_the_longest_recent_match():
     # Two earlier [1, 2, 3], both matched over 3: the newer one's sequel.
     assert drafted([1, 2, 3, 4, 5, 6, 1, 2, 3, 7, 8, 1, 2, 3])[0] == [7, 8, 1, 2, 3]

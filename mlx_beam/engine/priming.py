@@ -175,44 +175,39 @@ class PrimingPromptBatch(PromptProcessingBatch):
                 rows.append(mx.pad(row, [(0, 0), (max(-lo, 0), 0)]))
         return mx.stack(rows, axis=1)
 
-    def block_widths(self, width: int, rows=None) -> tuple[int, int, dict[int, int]]:
-        """For the scheduler, from the width the valve allowed: that width
+    def block_widths(self, width: int, coming=()) -> tuple[int, int, dict[int, int]]:
+        """For the scheduler, from the width a call may have: that width
         cut back to the first block start a row would reach into, the cut
         width grown to the end of every block a row then stands in (the
         fixpoint over all rows), and for each row standing at a block start
         the tokens to that block's end - what a call must hold whole for
-        the row. `rows`: batch indices to consider, all by default."""
-        if rows is None:
-            rows = range(len(self.uids))
+        the row. `coming`: rows as if they were in, (uid, tokens read) each."""
         starts = [len(t) for t in self.tokens]
         cut = width
         needs = {}
-        for i in rows:
-            lo = starts[i]
-            for span in self.spans_of(self.uids[i]):
+        for uid, lo in (*zip(self.uids, starts, strict=True), *coming):
+            for span in self.spans_of(uid):
                 if not span.block:
                     continue
                 if lo < span.start < lo + cut:
                     cut = span.start - lo
                 if span.start == lo:
-                    needs[self.uids[i]] = span.end - lo
-        return cut, self._whole_blocks(starts, 0, cut, rows), needs
+                    needs[uid] = span.end - lo
+        return cut, self._whole_blocks(starts, 0, cut, coming), needs
 
-    def _whole_blocks(self, starts: list[int], done: int, n: int, rows=None) -> int:
+    def _whole_blocks(self, starts: list[int], done: int, n: int, coming=()) -> int:
         """The chunk length that cuts no block span: a span whose tokens
         attend to each other both ways has to be prefilled in one call
         (its keys must all be there for its queries), so a chunk reaching
         into one grows to the span's end. Grown until no span of any row
         is cut: one row's growth can reach into a span of a row visited
         before it."""
-        if rows is None:
-            rows = range(len(self.uids))
         grown = n
         while True:
             before = grown
-            for i in rows:
-                lo = starts[i] + done
-                for span in self.spans_of(self.uids[i]):
+            for uid, start in (*zip(self.uids, starts, strict=True), *coming):
+                lo = start + done
+                for span in self.spans_of(uid):
                     if span.block and span.start < lo + grown < span.end:
                         grown = span.end - lo
             if grown == before:

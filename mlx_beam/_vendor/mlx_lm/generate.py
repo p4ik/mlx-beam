@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import copy
 import functools
+import itertools
 import json
 import sys
 import time
@@ -25,11 +26,12 @@ from typing import (
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten, tree_reduce
+from mlx.utils import tree_flatten, tree_map, tree_reduce
 from transformers import PreTrainedTokenizer
 
 from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
+    BatchKVCache,
     QuantizedKVCache,
     TokenBuffer,
     can_trim_prompt_cache,
@@ -850,6 +852,32 @@ def _merge_caches(caches):
     return batch_cache
 
 
+def _is_read(segments):
+    """Whether all of a row but its last token is read: it may decode."""
+    return len(segments) == 1 and len(segments[0]) == 1
+
+
+def _own_buffers(cache, tokens):
+    """The keys and values of a batch cache in new buffers with room for `tokens`
+    more, so that the next call writes into them: it would copy them all into
+    larger ones, or where somebody else holds them too."""
+    for leaf in getattr(cache, "caches", None) or (cache,):
+        kv = getattr(leaf, "keys", None), getattr(leaf, "values", None)
+        if kv[0] is None:
+            continue
+        if isinstance(leaf, BatchKVCache):
+            end = leaf._idx
+            room = -(end + tokens) // leaf.step * -leaf.step - end
+            pads = [(0, 0), (0, 0), (0, room), (0, 0)]
+            leaf.keys, leaf.values = tree_map(
+                lambda a: mx.pad(a[..., :end, :], pads), kv
+            )
+        else:
+            # A sliding window. MLX writes a product into the buffer of its
+            # input where nobody else holds that.
+            leaf.keys, leaf.values = tree_map(lambda a: a * 1, kv)
+
+
 def _extend_cache(cache_a, cache_b):
     if not cache_a:
         return cache_b
@@ -1395,6 +1423,11 @@ POOL_FLOOR_PER_ROW = 1 << 29
 REBUILD_BUFFERS = 6
 
 
+# A layer that is padded, joined and then cut to the rows that stay takes up to so
+# many times its joined size at once (2 to 3; 2026-12-24, M5 Ultra).
+JOINED_AND_CUT = 3
+
+
 def _cache_arrays(caches) -> List[mx.array]:
     # Every instance attribute, read as storage (the state property slices
     # the KV arrays and would copy them); a field this walk does not know
@@ -1743,7 +1776,8 @@ class BatchGenerator:
         # not when this call returns after several (VENDORED.md, scheduler).
         self.on_step = on_step
         # Asked before every prefill call for the width it may have (None:
-        # not this round), told the width afterwards; VENDORED.md, prefill valve.
+        # not this round), told the width before and afterwards; VENDORED.md,
+        # prefill valve.
         self.prefill_valve = prefill_valve
         self.sampler = sampler or greedy_sampler
         self.logits_processors = logits_processors or []
@@ -1789,6 +1823,14 @@ class BatchGenerator:
         # about the rows of its first call and ends with them.
         self._starved = 0
         self._starved_rows = set()
+        # The layers of the prompt batch whose rows are not in buffers of the
+        # batch alone yet, each with the bytes its copy takes, and the rows that
+        # came in last.
+        self._apart = []
+        self._newcomers = set()
+        # No prompt comes in while those that are here are read: one of them had
+        # to go for want of room (set by the caller).
+        self.is_closed = False
         # The guarded calls that ran, for /health.
         self.starved_calls = 0
         # Rounds the prefill valve held back for memory.
@@ -1798,8 +1840,9 @@ class BatchGenerator:
         self.stall_streak = 0
         # Rows whose image block does not fit beside the others wait here,
         # a queue in arrival order, with their _currently_processing
-        # entries beside them (VENDORED.md, parking). None while empty.
-        self._parked = None
+        # entries beside them (VENDORED.md, parking). A batch each: in one
+        # buffer every row would take what the longest takes.
+        self._parked = []
         self._parked_processing = []
         # Last round's block stall, or None; every round that reaches the
         # width decision sets it anew. Nobody is admitted while it stands.
@@ -1943,10 +1986,9 @@ class BatchGenerator:
         for i, seq in enumerate(self._unprocessed_sequences):
             if seq[0] in uids:
                 results[seq[0]] = (0, i)
-        if self._parked is not None:
-            for i, uid_i in enumerate(self._parked.uids):
-                if uid_i in uids:
-                    results[uid_i] = (3, i)
+        for i, batch in enumerate(self._parked):
+            if batch.uids[0] in uids:
+                results[batch.uids[0]] = (3, i)
         return results
 
     def extract_cache(self, uids):
@@ -1961,8 +2003,8 @@ class BatchGenerator:
                 )
             elif stage == 3:
                 results[uid] = (
-                    self._parked.extract_cache(idx),
-                    self._parked.tokens[idx],
+                    self._parked[idx].extract_cache(0),
+                    self._parked[idx].tokens[0],
                 )
             else:
                 results[uid] = (
@@ -1974,16 +2016,19 @@ class BatchGenerator:
     def remove(self, uids, return_prompt_caches=False):
         caches = {}
         if return_prompt_caches:
-            caches = self.extract_cache(uids)
+            # While the caches of rows that came in wait for their copy, to give one
+            # of the batch back would make it.
+            kept = self._prompt_batch.uids if self.rows_waiting else ()
+            caches = self.extract_cache([uid for uid in uids if uid not in kept])
 
-        parked = 0 if self._parked is None else len(self._parked)
+        found = self._find_uids(uids)
         keep = (
             set(range(len(self._unprocessed_sequences))),
             set(range(len(self._prompt_batch))),
             set(range(len(self._generation_batch))),
-            set(range(parked)),
+            set(range(len(self._parked))),
         )
-        for stage, idx in self._find_uids(uids).values():
+        for stage, idx in found.values():
             keep[stage].remove(idx)
 
         if len(keep[0]) < len(self._unprocessed_sequences):
@@ -1997,13 +2042,14 @@ class BatchGenerator:
             ]
         if len(keep[2]) < len(self._generation_batch):
             self._generation_batch.filter(sorted(keep[2]))
-        if len(keep[3]) < parked:
-            self._parked.filter(sorted(keep[3]))
+        if len(keep[3]) < len(self._parked):
+            self._parked = [x for i, x in enumerate(self._parked) if i in keep[3]]
             self._parked_processing = [
                 x for i, x in enumerate(self._parked_processing) if i in keep[3]
             ]
-            if not self._parked.uids:
-                self._parked = None
+        prefilled = [uid for uid, (stage, _) in found.items() if stage in (1, 3)]
+        if prefilled:
+            self._part([caches[uid][0] for uid in prefilled if uid in caches])
         if self.block_stall is not None and self.block_stall.uid in set(uids):
             # The stall row is gone; a stall that no longer stands would
             # hold the admission for ever.
@@ -2016,8 +2062,7 @@ class BatchGenerator:
         total = sum(c.nbytes for p in self._unprocessed_sequences for c in p[3])
         total += sum(c.nbytes for c in self._prompt_batch.prompt_cache)
         total += sum(c.nbytes for c in self._generation_batch.prompt_cache)
-        if self._parked is not None:
-            total += sum(c.nbytes for c in self._parked.prompt_cache)
+        total += sum(c.nbytes for batch in self._parked for c in batch.prompt_cache)
         return total
 
     def _make_batch(self, n: int):
@@ -2119,8 +2164,7 @@ class BatchGenerator:
             return prompt_responses, generation_responses
 
         here = set(self._prompt_batch.uids)
-        if self._parked is not None:
-            here.update(self._parked.uids)
+        here.update(batch.uids[0] for batch in self._parked)
         if self._starved_rows.isdisjoint(here):
             # The rows the streak was about are gone, finished or cancelled.
             self._starved = 0
@@ -2139,20 +2183,35 @@ class BatchGenerator:
         if guarded:
             # Starvation guard: the rows already here get this call alone.
             n = 0
-        if n > 0 and (self._parked is not None or self.block_stall is not None):
+        if n > 0 and (self._parked or self.block_stall is not None):
             # Rows wait for an image block to fit: a newcomer would push
             # them behind itself again, for as long as newcomers arrive.
             n = 0
         waiting = len(self._currently_processing)
+        self.is_closed = self.is_closed and (waiting > 0 or bool(self._parked))
+        if self.is_closed:
+            n = 0
+        if not self._put_together():
+            return self._stalled(prompt_responses, generation_responses)
+        n = self._room_to_join(n)
         if n > 0:
+            here = len(self._prompt_batch)
             self._prompt_batch.extend(self._make_batch(n))
+            width = self._next_width()
+            for layer in self._prompt_batch.prompt_cache:
+                _own_buffers(layer, width)
+            if not self._apart:
+                self._newcomers = set()
+            self._newcomers.update(self._prompt_batch.uids[here:])
+            self._apart = self._not_copied()
+            if not self._put_together():
+                return self._stalled(prompt_responses, generation_responses)
 
         # Split the prompt sequences to the ones moving to generation and the rest
         keep = []
         split = []
         for i, seq in enumerate(self._currently_processing):
-            segments = seq[0]
-            if len(segments) == 1 and len(segments[0]) == 1:
+            if _is_read(seq[0]):
                 split.append(i)
             else:
                 keep.append(i)
@@ -2174,7 +2233,10 @@ class BatchGenerator:
                 )
             self._generation_batch.extend(gen_batch)
             self._generation_batch.paused(is_idle=False)
-            if self._currently_processing or self._parked is not None:
+            if not self._apart:
+                self._newcomers = set()
+            self._apart = self._not_copied()
+            if self._currently_processing or self._parked:
                 # Hand the finished prompt over now; its first token comes
                 # at the top of the next call, not behind another prefill
                 # step of the others or of a row brought back from waiting.
@@ -2195,7 +2257,7 @@ class BatchGenerator:
         # Rows waiting for their image block to fit come back once nothing
         # else prefills: the prompt batch is empty, or holds only the row
         # the last round's block stall left there (VENDORED.md, parking).
-        lot_was_empty = self._parked is None
+        lot_was_empty = not self._parked
         head, by_query = False, False
         stall = self.block_stall
         if not lot_was_empty and (
@@ -2220,7 +2282,9 @@ class BatchGenerator:
         self.block_stall = None
         front = lot_was_empty or head
         if self.prefill_valve is not None:
-            allowed = self.prefill_valve.width(width * rows)
+            # A call that stops at a block anyway is not one the valve cuts.
+            asked = width if widths is None else widths(width)[0]
+            allowed = self.prefill_valve.width(asked * rows)
             if allowed is None:
                 # Not even the narrowest call fits under the memory ceiling
                 # now: nobody is prefilled this round, decoding goes on.
@@ -2238,7 +2302,8 @@ class BatchGenerator:
                             uid, needs.get(uid, width), front, by_query, at_block
                         )
                 return self._stalled(prompt_responses, generation_responses)
-            width = min(width, max(1, allowed // rows))
+            if allowed < asked * rows:
+                width = max(1, allowed // rows)
         full = min(self.prefill_step_size, self.prefill_slice)
         if max(remaining) >= full and width < full // 4:
             uids = self._prompt_batch.uids
@@ -2252,7 +2317,7 @@ class BatchGenerator:
             # growth wait, and the rest run at the cut width.
             cut, grown, needs = widths(width)
             width = cut
-            if grown > cut and not self._room_for(grown * rows):
+            if grown > cut and not self._room_for(grown, rows):
                 uids = self._prompt_batch.uids
                 forcing = [i for i, uid in enumerate(uids) if needs.get(uid, 0) > cut]
                 if len(forcing) < rows:
@@ -2290,6 +2355,11 @@ class BatchGenerator:
             response.progress = (seq[1], seq[2])
             prompt_responses.append(response)
 
+        # The padded width is what the call costs.
+        tokens = width * len(prompts)
+        if self.prefill_valve is not None:
+            self.prefill_valve.begin(tokens)
+
         # Process the prompts
         self._counters.prompt_tokens += sum(len(p) for p in prompts)
         tic = time.perf_counter()
@@ -2302,9 +2372,10 @@ class BatchGenerator:
         if guarded:
             # Counted when the guarded call ran, for /health.
             self.starved_calls += 1
-        if self.prefill_valve is not None:
-            # The padded width is what the call cost.
-            self.prefill_valve.observe(width * len(prompts))
+        if self.prefill_valve is not None and not self._apart:
+            # What a copy takes says nothing about a token.
+            self.prefill_valve.observe(tokens)
+        self._apart = []
 
         return prompt_responses, generation_responses
 
@@ -2327,24 +2398,140 @@ class BatchGenerator:
         if at_block:
             self.block_stalls += 1
 
-    def _room_for(self, tokens):
-        """Whether the valve would let a call of `tokens` through whole;
-        asked without counting, for a call that may not be made."""
+    @property
+    def _widest_call(self):
+        return min(self.prefill_step_size, self.prefill_slice)
+
+    @property
+    def rows_waiting(self):
+        """The rows that came in and whose caches are not copied yet, in their
+        order. Until then all rows hold the buffers of all, also of one that left."""
+        came_in = self._newcomers if self._apart else ()
+        return [uid for uid in self._prompt_batch.uids if uid in came_in]
+
+    def _not_copied(self):
+        """The layers of the prompt batch and their bytes. That is what a copy takes
+        also when a row leaves before it: the buffers of all are computed first."""
+        return [(c, c.nbytes) for c in self._prompt_batch.prompt_cache if c.nbytes]
+
+    def _next_width(self, coming=()):
+        """The widest the next call may be, with the prompts `coming` of the queue
+        in: the shortest segment that is read, whole image blocks. A row whose last
+        token is left decodes that."""
+        rows = [seq[0] for seq in self._currently_processing]
+        rows += [seq[1] for seq in coming]
+        left = [len(segments[0]) for segments in rows if not _is_read(segments)]
+        widest = min(self._widest_call, *left) if left else 1
+        widths = getattr(self._prompt_batch, "block_widths", None)
+        if widths is None:
+            return widest
+        return max(widest, widths(widest, [(seq[0], len(seq[4])) for seq in coming])[1])
+
+    def _room_to_join(self, n):
+        """How many of the next `n` prompts may come in: all rows then lie in one
+        buffer a layer, each as long as the longest. The others wait, and the
+        rows here go on. A prompt with nobody before it comes in, so that room
+        is made for it or it is refused."""
+        if self.prefill_valve is None:
+            return n
+        here = self._prompt_batch.prompt_cache
+        old, layer = sum(c.nbytes for c in here), max((c.nbytes for c in here), default=0)
+        rows, waiting = len(self._prompt_batch), self._unprocessed_sequences
+        with self.prefill_valve.round():
+            while n > (0 if rows else 1):
+                # The batch as it would be: its shapes, nothing is computed.
+                come = _merge_caches([waiting[i][3] for i in range(n)])
+                call = self._next_width([waiting[i] for i in range(n)])
+                together = _extend_cache(copy.deepcopy(here), come)
+                for cache in together:
+                    _own_buffers(cache, call)
+                size = sum(c.nbytes for c in together)
+                beside = max(size - old, 0) + layer
+                if self.prefill_valve.peek(call * (rows + n), beside) is not None:
+                    break
+                n -= 1
+        return n
+
+    def _put_together(self):
+        """The rows that are here go into one buffer a layer. The next call copies
+        them on its way where all have room beside it. Else they are copied now,
+        as many layers at a time as have room: their old buffers go before the
+        next are copied, unless the prompt cache or a row that waits holds those
+        of a row that came in. False: not one layer has room now. Rows that only
+        parted take no more than before, and one layer goes at any rate."""
+        valve = self.prefill_valve
+        if valve is None or not self._apart:
+            return True
+        call = valve.takes(self._next_width() * len(self._prompt_batch))
+        sizes = [size for _, size in self._apart]
+        if valve.make_room([*sizes, call]) > len(sizes):
+            return True
+        with valve.round():
+            while self._apart:
+                n = valve.make_room([size for _, size in self._apart])
+                n = n or int(not self.rows_waiting)
+                if not n:
+                    return False
+                mx.eval(_cache_arrays(c for c, _ in self._apart[:n]))
+                mx.synchronize()  # the old buffers go when the GPU is done
+                del self._apart[:n]
+        return True
+
+    def _part(self, left=()):
+        """Rows parted, `left` are the caches of those that left: each gets
+        buffers of its own now, for until then every one holds the buffers of
+        all. As many layers at a time as have room, one at the least, since
+        together they take no more than before."""
+        stay, together = self._prompt_batch.prompt_cache, {}
+        waited = {id(c): size for c, size in self._apart}
+        if self.rows_waiting:
+            # Beside a row that came in they wait for room (`_put_together`), also
+            # the layers that were copied and are cut now.
+            self._apart = [(c, waited.get(id(c), n)) for c, n in self._not_copied()]
+            stay = []
+        else:
+            together = {c: JOINED_AND_CUT * size for c, size in waited.items()}
+            self._apart = []
+        layers = [
+            [c for c in layer if c is not None]
+            for layer in itertools.zip_longest(stay, *left)
+        ]
+        valve = self.prefill_valve
+        with contextlib.nullcontext() if valve is None else valve.round():
+            while layers:
+                n = len(layers)
+                if valve is not None:
+                    sizes = [
+                        sum(together.get(id(c), c.nbytes) for c in layer)
+                        for layer in layers
+                    ]
+                    n = max(valve.make_room(sizes), 1)
+                with mx.stream(self._stream):
+                    mx.eval(_cache_arrays(itertools.chain(*layers[:n])))
+                    mx.synchronize()
+                del layers[:n]
+
+    def _room_for(self, width, rows=1):
+        """Whether the valve would let a call of `width` through whole; asked
+        without counting, for a call that may not be made. Of several rows some
+        can wait instead, one alone cannot."""
         if self.prefill_valve is None:
             return True
-        allowed = self.prefill_valve.peek(tokens)
-        return allowed is not None and allowed >= tokens
+        if rows == 1:
+            return self.prefill_valve.fits(width)
+        allowed = self.prefill_valve.peek(width * rows)
+        return allowed is not None and allowed >= width * rows
 
-    def _fits_alone(self, batch, seq, idx):
-        """Whether row `idx` of `batch` (its _currently_processing entry
+    def _fits_alone(self, batch, seq):
+        """Whether the row of `batch` (its _currently_processing entry
         `seq`) could run alone now, asked as the round would ask: the
         valve's width for the row's own call, and room for its block whole
         when it stands at one."""
         width = min(len(seq[0][0]), self.prefill_step_size, self.prefill_slice)
-        if self.prefill_valve is not None and self.prefill_valve.peek(width) is None:
+        asked, _, needs = batch.block_widths(width)
+        if self.prefill_valve is not None and self.prefill_valve.peek(asked) is None:
             return False
-        _, _, needs = batch.block_widths(width, [idx])
-        need = needs.get(batch.uids[idx])
+        need = needs.get(batch.uids[0])
         return need is None or self._room_for(need)
 
     def _park(self, indices):
@@ -2352,27 +2539,23 @@ class BatchGenerator:
         the rows waiting there (VENDORED.md, parking)."""
         if not indices:
             return
-        indices = sorted(indices)
-        moved = self._prompt_batch.split(indices)
-        gone = set(indices)
-        procs = [self._currently_processing[i] for i in indices]
-        self._currently_processing = [
-            x for i, x in enumerate(self._currently_processing) if i not in gone
-        ]
-        if self._parked is None:
-            self._parked = moved
-        else:
-            self._parked.extend(moved)
-        self._parked_processing.extend(procs)
-        self.parked_rows += len(indices)
+        moved = []
+        for i in sorted(indices):
+            moved.append(self._prompt_batch._copy())
+            moved[-1].filter([i])
+            self._parked_processing.append(self._currently_processing[i])
+        stay = [i for i in range(len(self._prompt_batch)) if i not in indices]
+        self._prompt_batch.filter(stay)
+        self._currently_processing = [self._currently_processing[i] for i in stay]
+        self._parked += moved
+        self.parked_rows += len(moved)
+        self._part([batch.prompt_cache for batch in moved])
 
     def _take(self, idx):
-        """Row `idx` of the lot joins the prompt batch, at its end."""
-        taken = self._parked.split([idx])
-        self._prompt_batch.extend(taken)
+        """Row `idx` of the lot joins the prompt batch, which is empty: its caches
+        are its own already."""
+        self._prompt_batch.extend(self._parked.pop(idx))
         self._currently_processing.append(self._parked_processing.pop(idx))
-        if not self._parked.uids:
-            self._parked = None
 
     def _unpark(self):
         """Bring a waiting row back (VENDORED.md, parking): the queue's head
@@ -2384,20 +2567,20 @@ class BatchGenerator:
             self._park([0])
         head = bool(self._currently_processing)
         if head and self._fits_alone(
-            self._prompt_batch, self._currently_processing[0], 0
+            self._prompt_batch, self._currently_processing[0]
         ):
             return True, True
         for j in range(len(self._parked)):
-            if not self._fits_alone(self._parked, self._parked_processing[j], j):
+            if not self._fits_alone(self._parked[j], self._parked_processing[j]):
                 continue
             if head:
                 # The head yields for this round and keeps its place: it
                 # parks in front of the lot.
                 lot, procs = self._parked, self._parked_processing
-                self._parked, self._parked_processing = None, []
+                self._parked, self._parked_processing = [], []
                 self._park([0])
-                self._parked.extend(lot)
-                self._parked_processing.extend(procs)
+                self._parked += lot
+                self._parked_processing += procs
                 j += 1
             self._take(j)
             return j == 0, True
