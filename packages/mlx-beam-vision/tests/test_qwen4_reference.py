@@ -5,6 +5,7 @@ in chunks whose borders fall inside a key block, and decode steps after
 the prompt. Skipped without torch or a transformers that has the family."""
 
 import json
+from contextlib import nullcontext
 
 import mlx.core as mx
 import numpy as np
@@ -76,8 +77,19 @@ GRID = (1, 4, 6)
 PROMPT = [5, 6, 7, 8, 9, START] + [IMAGE] * 6 + [END] + list(range(10, 31))
 FIRST, LAST = 6, 12
 DECODED = [40, 41, 42]
-# float32 on both sides; 2026-12-06, Mac mini M4 Pro: at most 9.6e-7.
-ATOL = 1e-4
+# MLX_ENABLE_TF32 and the gap allowed. Full products: at most 9.6e-7 (2026-12-06,
+# M4 Pro). MLX's default: 1.5e-3 (2026-12-24, M5 Ultra); without Neural Accelerators
+# it is the same as full.
+PRODUCTS = [
+    pytest.param((0, 1e-4), id="full products"),
+    pytest.param(
+        (1, 5e-3),
+        id="default products",
+        marks=pytest.mark.skipif(
+            not hasattr(mx, "config"), reason="mlx 0.32.4 has no mx.config"
+        ),
+    ),
+]
 CHUNKS = {
     "whole": (len(PROMPT),),
     "inside the image, then two after it": (9, 14, len(PROMPT)),
@@ -118,6 +130,15 @@ def pair(tmp_path_factory):
     return ref, model.eval(), tower
 
 
+@pytest.fixture(params=PRODUCTS)
+def atol(request):
+    switch, gap = request.param
+    # mlx 0.32.4 keeps what conftest.py sets.
+    config = getattr(mx, "config", None)
+    with config.scoped_update(MLX_ENABLE_TF32=switch) if config else nullcontext():
+        yield gap
+
+
 def reference(ref, ids, pixels) -> np.ndarray:
     with torch.no_grad():
         out = ref(
@@ -130,7 +151,7 @@ def reference(ref, ids, pixels) -> np.ndarray:
 
 
 @pytest.mark.parametrize("borders", CHUNKS.values(), ids=list(CHUNKS))
-def test_the_logits_at_and_after_an_image_are_transformers(pair, borders):
+def test_the_logits_at_and_after_an_image_are_transformers(pair, borders, atol):
     ref, model, tower = pair
     pixels = np.random.RandomState(1).randn(24, 3 * 2 * 16 * 16).astype(np.float32)
     want = reference(ref, PROMPT + DECODED, pixels)
@@ -157,7 +178,7 @@ def test_the_logits_at_and_after_an_image_are_transformers(pair, borders):
         outs.append(model(mx.array([[t]]), cache=cache, rope_offset=mx.array([delta])))
     got = np.array(mx.concatenate(outs, axis=1)[0])
     assert got.shape == want.shape
-    np.testing.assert_allclose(got[:FIRST], want[:FIRST], atol=ATOL)
-    np.testing.assert_allclose(got[FIRST:LAST], want[FIRST:LAST], atol=ATOL)
-    np.testing.assert_allclose(got[LAST:], want[LAST:], atol=ATOL)
+    np.testing.assert_allclose(got[:FIRST], want[:FIRST], atol=atol)
+    np.testing.assert_allclose(got[FIRST:LAST], want[FIRST:LAST], atol=atol)
+    np.testing.assert_allclose(got[LAST:], want[LAST:], atol=atol)
     assert (got.argmax(-1) == want.argmax(-1)).all()

@@ -65,6 +65,12 @@ def test_mended_json_is_read_and_reported():
     }
 
 
+def test_a_code_fence_goes_with_its_white_space_and_an_open_string_keeps_its_own():
+    fenced = ' ```json\n{"a": 1,}\n ``` \n'
+    assert repair.repair_json_text(fenced) == '{"a": 1}'
+    assert repair.repair_json_text('{"a": "x \n') == '{"a": "x \n"}'
+
+
 def test_values_are_coerced_to_the_declared_type_and_reported():
     text = '{"name": "weather", "arguments": {"city": 7, "days": "3", "flag": "false", "opts": "{\\"a\\": 1}"}}'
     calls, unparsed = parse(text)
@@ -179,6 +185,13 @@ def test_boolean_subschemas_and_null_for_an_array():
     assert args["y"] is None and not actions
     args, actions = repair.coerce({"y": 5}, schema)
     assert args["y"] == [5] and actions
+
+
+def test_a_number_is_a_text_before_it_is_a_list_of_one():
+    schema = {"properties": {"x": {"anyOf": [{"type": "array"}, {"type": "string"}]}}}
+    assert repair.coerce({"x": 5}, schema) == ({"x": "5"}, ["x: int -> string"])
+    schema = {"properties": {"x": {"type": ["array", "null"]}}}
+    assert repair.coerce({"x": 5}, schema) == ({"x": [5]}, ["x: int -> array"])
 
 
 def test_a_call_to_an_undeclared_tool_is_text():

@@ -5,60 +5,52 @@ from typing import Any, Optional
 
 import regex as re
 
-# Matches <|"|>...<|"|> string literals (Gemma 4's string delimiter).
-_GEMMA4_STR = r'<\|"\|>(?:(?!<\|"\|>)[\s\S])*?<\|"\|>'
+from mlx_beam.tool_schema import STRING_QUOTES, HeldTexts
 
-# Matches call:name{...} with balanced braces via the regex module's
-# recursive (?R)-style support.  The inner alternatives handle:
-#   [^{}<]          – any char that is not a brace or start of <|"|>
-#   <(?!\|"\|>)     – a lone '<' that is NOT the start of <|"|>
-#   <|"|>...<|"|>   – a complete string literal (braces inside are ignored)
-#   (?2)            – recursively balanced nested brace group
-_tool_call_regex = re.compile(
-    r"call:([\w-]+)(\{(?:[^{}<]|<(?!\|\"\|>)|" + _GEMMA4_STR + r"|(?2))*\})",
-    re.DOTALL,
-)
+# A text in JSON's quotes, as a whole value or key.
+_JSON_STRING = r'(?<=[{:\[,])\s*+"(?:[^"\\\x00]|\\.)*+"(?=\s*+[,:}\]])'
+_json_string_regex = re.compile(_JSON_STRING, re.DOTALL)
+_key_regex = re.compile(r"(?<=[{,])(\w+):")
 
 
-def _gemma4_args_to_json(text: str) -> str:
-    """Convert Gemma 4 tool call args to valid JSON.
-
-    Gemma 4 uses unquoted keys and <|"|> as string delimiters
-    instead of standard double quotes.
-    """
-    strings = []
-
-    def _capture(m):
-        strings.append(m.group(1))
-        return f"\x00{len(strings) - 1}\x00"
-
-    # Extract <|"|>-delimited strings and replace with placeholders
-    text = re.sub(r'<\|"\|>(.*?)<\|"\|>', _capture, text, flags=re.DOTALL)
-    # Quote bare keys
-    text = re.sub(r"(?<=[{,])(\w+):", r'"\1":', text)
-    # Restore captured strings as properly escaped JSON strings
-    for i, s in enumerate(strings):
-        text = text.replace(f"\x00{i}\x00", json.dumps(s))
-
-    return text
+def call_regex(quote: str) -> re.Pattern:
+    """call:name{...} with balanced braces; those in a string do not count. Each
+    call begins where the last one ended: a string of a broken call can hold one."""
+    q = re.escape(quote)
+    return re.compile(
+        r"\G[^{}]*call:([\w-]++)"
+        rf"(\{{(?:{q}(?:(?!{q}).)*+{q}|{_JSON_STRING}|(?!{q})[^{{}}]|(?2))*+\}})",
+        re.DOTALL,
+    )
 
 
-def _parse_single(match: re.Match) -> dict:
-    """Parse a single call:name{args} regex match into a tool call dict."""
-    func_name = match.group(1)
-    args_str = match.group(2)
-    json_str = _gemma4_args_to_json(args_str)
-    arguments = json.loads(json_str)
-    return dict(name=func_name, arguments=arguments)
+def read_arguments(text: str, quote: str) -> dict:
+    """The arguments of a call. The format has bare keys and its own quotes, all
+    else is JSON; `ValueError` where it is not."""
+    q = re.escape(quote)
+    held = HeldTexts()
+
+    def hold_string(match: re.Match) -> str:
+        own = match.group("own")
+        return held.hold("\x00" if own is None else json.dumps(own))
+
+    # The strings are out of the way of the rule for the keys, and so is the
+    # character that stands for one.
+    text = re.sub(rf"{q}(?P<own>.*?){q}|\x00", hold_string, text, flags=re.DOTALL)
+    text = _json_string_regex.sub(lambda string: held.hold(string.group()), text)
+    text = _key_regex.sub(lambda key: held.hold(json.dumps(key.group(1))) + ":", text)
+    return json.loads(held.restore(text))
 
 
-def parse_tool_call(text: str, _: Optional[Any] = None):
-    matches = list(_tool_call_regex.finditer(text))
-    if not matches:
+def parse_tool_call(text: str, tools: Optional[Any] = None):
+    quote = STRING_QUOTES["gemma4"]
+    calls = [
+        dict(name=name, arguments=read_arguments(arguments, quote))
+        for name, arguments in call_regex(quote).findall(text)
+    ]
+    if not calls:
         raise ValueError("No function provided.")
-    if len(matches) == 1:
-        return _parse_single(matches[0])
-    return [_parse_single(m) for m in matches]
+    return calls[0] if len(calls) == 1 else calls
 
 
 tool_call_start = "<|tool_call>"

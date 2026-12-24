@@ -58,10 +58,11 @@ class Model(nn.Module):
         self.model = Phi3Model(args)
         self.args = args
         self.mup_width_multiplier = args.mup_width_multiplier
-        self._dummy_tokenizer_ids = mx.array(
-            [100256, 100258, 100259, 100260, 100264, 100265]
-            + list(range(100267, 100352))
-        )
+        # A mask over the vocabulary, not the ids: MLX checks no bounds, and a
+        # write by an id behind the vocabulary goes into other memory.
+        unused = {100256, 100258, 100259, 100260, 100264, 100265}
+        unused.update(range(100267, 100352))
+        self._unused_ids = mx.array([i in unused for i in range(args.vocab_size)])
 
     def __call__(
         self,
@@ -72,8 +73,7 @@ class Model(nn.Module):
         out = self.model.embed_tokens.as_linear(out)
         if self.mup_width_multiplier:
             out = out / self.mup_width_multiplier
-        out[..., self._dummy_tokenizer_ids] = -float("inf")
-        return out
+        return mx.where(self._unused_ids, -float("inf"), out)
 
     def sanitize(self, weights):
         return checkpoint.sanitize(self, weights)

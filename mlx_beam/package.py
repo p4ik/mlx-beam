@@ -12,6 +12,18 @@ from pathlib import Path
 from typing import Any
 
 
+def read_object(file: Path) -> dict[str, Any]:
+    """The JSON object in a file of a checkpoint; ValueError names the file when
+    it holds none."""
+    try:
+        value = json.loads(file.read_text())
+    except (ValueError, RecursionError) as e:
+        raise ValueError(f"{file} is not JSON: {e}") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"{file} holds no JSON object")
+    return value
+
+
 def read_manifest(model_path: Path) -> dict[str, Any] | None:
     """The manifest config.json points at, or None for a plain checkpoint.
     A key that points nowhere is an error: the package claims a layout it
@@ -19,7 +31,7 @@ def read_manifest(model_path: Path) -> dict[str, Any] | None:
     config_file = model_path / "config.json"
     if not config_file.is_file():
         return None
-    extras = json.loads(config_file.read_text()).get("extras")
+    extras = read_object(config_file).get("extras")
     if not isinstance(extras, dict) or not extras.get("manifest"):
         return None
     file = model_path / extras["manifest"]
@@ -27,8 +39,8 @@ def read_manifest(model_path: Path) -> dict[str, Any] | None:
         raise FileNotFoundError(
             f"config.json names extras.manifest {extras['manifest']}, not found"
         )
-    manifest = json.loads(file.read_text())
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("parts"), dict):
+    manifest = read_object(file)
+    if not isinstance(manifest.get("parts"), dict):
         raise ValueError(f"{file} is not a package manifest (no parts object)")
     return manifest
 

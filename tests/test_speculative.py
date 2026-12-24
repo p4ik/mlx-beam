@@ -376,6 +376,30 @@ def test_length_limit_inside_a_block():
     assert [e.token for e in events] == truth and events[-1].finish_reason == "length"
 
 
+def test_a_stop_token_as_the_last_one_allowed_is_a_stop_among_drafts_too():
+    """`length` would tell the client that the answer was cut."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13, 5]
+    truth = plain_transcript(model, prompt, 8)
+    # Inside the second block: a cycle starts on every fourth token.
+    end = next(i for i in range(5, 8) if truth[i] not in truth[:i])
+    request = GenerationRequest(
+        prompt, max_tokens=end + 1, stop_sequences=[[truth[end]]]
+    )
+    with Engine(model) as plain:
+        want = list(plain.submit(request))
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        accepted = engine.speculator.accepted
+        oracle.start(truth)
+        got = list(engine.submit(request))
+        assert engine.speculator.accepted - accepted >= 3
+    assert want[-1].finish_reason == got[-1].finish_reason == "stop"
+    assert tokens_of(got) == tokens_of(want) == truth[: end + 1]
+
+
 @pytest.mark.parametrize("right", [3, 0])
 @pytest.mark.parametrize("limit", ["stop", "length"])
 def test_a_row_its_limit_ends_counts_the_drafts_it_committed(limit, right):
@@ -1370,6 +1394,49 @@ def test_sampled_row_speculates_and_matches_its_plain_seeded_transcript(mode):
     assert spec["cycles"] > 0 and spec["accepted"] > 0
 
 
+def test_a_drafter_that_knows_the_targets_logits_is_never_refused():
+    """It draws through the row's chooser, which stands at the position each draft
+    is for: without one, or with the noise of another position, the drafts would
+    miss, and the text would be right all the same, only slower."""
+
+    class Mirror(OracleProposer):
+        """Hands out what it draws from the target's own logits, not the script."""
+
+        def propose(self, uid, hidden, token, choose=None, depth=None):
+            at = len(prompt) + self._pos.get(uid, 0)
+            script = super().propose(uid, hidden, token, choose, depth)
+            if not script.size:
+                return script
+            draw = choose or (lambda row, i: mx.argmax(row, axis=-1))
+            return mx.concatenate(
+                [draw(logits[:, at + i], i) for i in range(script.size)]
+            )
+
+    model = tiny_qwen35()
+    # No filter that could cut a token by rounding, and with the noise every draw
+    # leads the next best one by 0.46 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13], 12
+    request = GenerationRequest(
+        prompt, max_tokens=n, sampling=SamplingParams(temperature=0.9, seed=21)
+    )
+    with Engine(model) as plain:
+        truth = collect(plain.submit(request))
+    logits = model(mx.array([prompt + truth]))
+    mx.eval(logits)
+    mirror = Mirror(lambda call: 3)
+    engine = run_speculative(model, mirror)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        mirror.start(truth)
+        assert collect(engine.submit(request)) == truth
+        after = engine.speculator.describe()
+    drafted = after["drafted"] - before["drafted"]
+    # Only drafts past the length limit stay behind, in the last cycle.
+    assert drafted >= 6
+    assert drafted - (after["accepted"] - before["accepted"]) <= 3
+
+
 def test_unseeded_sampled_row_speculates():
     model = tiny_qwen35()
     # Drafts whatever the row: an oracle without a script drafts nothing.
@@ -1688,6 +1755,45 @@ def test_an_opener_behind_a_frame_ends_the_run_only_there():
     for token in (FS, ASST):
         budget.observe(token, None)
     assert budget.may_open(TO)
+
+
+def test_a_budget_holds_where_the_drafts_run_across_the_end_of_a_head():
+    """The prompt ends inside the head of a block. What the model writes of it is
+    counted at once, at its end: a cycle across that end would see the budget
+    only after its last token, and the block would go over it."""
+    model = tiny_qwen35()
+    # Every choice up to the last token leads by 0.04 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13, 5], 12
+    with Engine(model) as plain:
+        free = collect(plain.submit(GenerationRequest(prompt, max_tokens=24)))
+        # The head ends on a token the model writes by itself, behind more than
+        # a cycle can hold.
+        at = next(i for i in range(5, 20) if free[i] not in free[:i])
+        start, end, label = [t for t in range(62, 0, -1) if t not in free][:3]
+        limits = ReasoningLimits(
+            (start,),
+            (end,),
+            (end,),
+            seeded=True,
+            max_tokens=at + 3,
+            labels=((label,),),
+            label_end=(free[at],),
+            label_means_reasoning=lambda ids: True,
+            head=(label,),
+        )
+        request = GenerationRequest(prompt, max_tokens=n, reasoning=limits)
+        truth = list(plain.submit(request))
+    tokens = tokens_of(truth)
+    assert truth[tokens.index(end)].forced and truth[-1].thinking_truncated
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        accepted = engine.speculator.accepted
+        oracle.start(tokens)
+        out = list(engine.submit(request))
+        assert engine.speculator.accepted > accepted
+    assert _flags(out) == _flags(truth)
 
 
 @pytest.mark.parametrize("mode", ["off", "positions"])
@@ -2912,12 +3018,13 @@ def close_after_rollback(got: mx.array, want: mx.array, dtype: mx.Dtype) -> bool
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_rollback_on_metal_matches_a_shorter_forward(family, head_dim, dtype, keep):
     """A four-token verify rolled back to `keep` tokens against a forward of
-    just those tokens from the same state. Bit for bit on the GPU where both
-    run the same kernels (bf16 everywhere; float32 from two tokens on, where the
-    projections take the GEMM path on both sides); at one token in float32
-    the projections come from GEMV and differ by ~1e-8, which the rollback
-    cannot undo - measured 2026-09-24, the contract in speculative.py. Off
-    the GPU the same layers run the ops path, close but not bit for bit."""
+    just those tokens from the same state. Bit for bit on the GPU: in float32
+    from two tokens on, where one kind of kernel takes the projections of both
+    sides; in bf16 also at one token, whose own kernel rounds to the same value
+    for these inputs. At one token in float32 the projections differ by ~1e-8,
+    which the rollback cannot undo - measured 2026-09-24, the contract in
+    speculative.py. Off the GPU the same layers run the ops path, close but not
+    bit for bit."""
     layer = gdn_layer(family, head_dim, dtype)
     x = mx.random.normal((1, 9, 32)).astype(dtype)
     spec, plain = ArraysCache(2), ArraysCache(2)
@@ -2979,15 +3086,13 @@ def verify_rows(layer, x, keep: list[int], masked: bool):
     return cache, stash, forward
 
 
-def assert_rows_rolled_back(
-    layer, x, keep, masked, cache, stash, forward, same_kernels=lambda e: False
-):
+def assert_rows_rolled_back(layer, x, keep, masked, cache, stash, forward, exact=False):
     """Every row holds the state after its own count: the padding moved back
     by the tokens taken away, the state bit-equal to the replay a batch of
     only the rows with that count runs from the same stash, a row that kept
     the block with the forward's own state, and each row equal to a forward
-    of only its kept tokens where `same_kernels(e)` says both sides run the
-    same kernels, else close to it (its projections round at another width)."""
+    of only its kept tokens where `exact` says that both sides run the same
+    kernels, else close to it."""
     if masked:
         assert cache.left_padding.tolist() == [-5 - e for e in keep]
     else:
@@ -3003,16 +3108,20 @@ def assert_rows_rolled_back(
     for i, e in enumerate(keep):
         if e == 4:
             assert mx.array_equal(cache[1][i], forward[i])
+        # 16 copies of the row, as many vectors as four rows of four tokens: MLX has
+        # other kernels for 1 and, from the M3 on, for 2 to 12 in float32, 2 to 15 in
+        # bf16 (float32: up to 7.2e-7 apart, 2026-12-24, M5 Ultra, mlx 0.33.0).
+        own = mx.repeat(x[i : i + 1], 16, axis=0)
         plain = ArraysCache(2)
-        mx.eval(layer(x[i : i + 1, :5], mask=None, cache=plain))
-        mx.eval(layer(x[i : i + 1, 5 : 5 + e], mask=None, cache=plain))
+        mx.eval(layer(own[:, :5], mask=None, cache=plain))
+        mx.eval(layer(own[:, 5 : 5 + e], mask=None, cache=plain))
         for got, want in zip(cache.cache, plain.cache, strict=True):
-            g, w = got[i : i + 1].astype(mx.float32), want.astype(mx.float32)
-            if same_kernels(e):
-                assert mx.array_equal(g, w), (i, e)
+            got, want = got[i : i + 1], want[:1]
+            if exact:
+                assert mx.array_equal(got, want), (i, e)
             else:
                 # float32: gaps up to 4.8e-7, Metal and CPU (2026-12-06, M4 Pro 64 GB).
-                assert close_after_rollback(got[i : i + 1], want, x.dtype), (i, e)
+                assert close_after_rollback(got, want, x.dtype), (i, e)
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -3035,20 +3144,16 @@ def test_recurrent_rollback_rows_with_different_keeps(keep, masked):
 def test_rollback_on_metal_rows_with_different_keeps(family, head_dim, dtype, masked):
     """The per-row rollback through the Metal kernel: single rows, a group
     of two and a row that kept the whole block, in both families. Bit for
-    bit against a row's own forward where both sides run the same Metal
-    kernels: bf16, and float32 from two tokens on (at one the single row's
-    projections take the GEMV path). Off the GPU the ops path, close only."""
+    bit against a row's own forward on the GPU, where both sides run the same
+    Metal kernels. Off the GPU the ops path, close only."""
     layer = gdn_layer(family, head_dim, dtype)
     keep = [1, 3, 4, 3]
     x = mx.random.normal((len(keep), 9, 32)).astype(dtype)
     cache, stash, forward = verify_rows(layer, x, keep, masked)
     assert stash["use_kernel"] and stash["k"].shape[-1] == head_dim
-
-    def same_kernels(e):
-        return mx.default_device() == mx.gpu and (e > 1 or dtype == mx.bfloat16)
-
+    on_metal = mx.default_device() == mx.gpu
     assert_rows_rolled_back(
-        layer, x, keep, masked, cache, stash, forward, same_kernels=same_kernels
+        layer, x, keep, masked, cache, stash, forward, exact=on_metal
     )
 
 

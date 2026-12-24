@@ -695,7 +695,11 @@ def test_the_start_hands_the_engine_the_streamed_table(tmp_path, monkeypatch):
         swapped.append(real_stream(model, path))
         return swapped[-1]
 
+    real_engine = mlx_beam.engine.Engine
+
     def engine(*a, **k):
+        if "streamed" not in k:
+            return real_engine(*a, **k)  # The checks before the load ask one.
         built.update(k)
         raise Past
 
@@ -798,19 +802,19 @@ def test_the_format_weights_and_table_come_from_one_download(
     assert {path for _, path in used} == {loaded}, [(n, p.name) for n, p in used]
     # `--draft-model bundled` reads the head from the folder of the weights.
     assert (loaded / "mtp" / "weights.safetensors").is_file(), asked
-    assert asked[loaded.name] == [
+    # The check of the format reads its config alone, the others every file but
+    # the weights; those come once.
+    without_weights = [p for p in utils.DEFAULT_ALLOW_PATTERNS if "model*" not in p]
+    expected = [
         ["config.json"],
+        without_weights,
         utils.DEFAULT_ALLOW_PATTERNS,
         ["mtp/weights.safetensors"],
     ]
+    assert asked[loaded.name] == expected
     assert ended.type is Past
-    # The check of the format reads its config alone; the weights come once.
     calls = [patterns for each in asked.values() for patterns in each]
-    assert calls == [
-        ["config.json"],
-        utils.DEFAULT_ALLOW_PATTERNS,
-        ["mtp/weights.safetensors"],
-    ], asked
+    assert calls == expected, asked
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
@@ -845,8 +849,9 @@ def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
 def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
     """(exit code, folders fetched, `lazy` of each load) of a start whose
     load gives a model without the table."""
-    from tests.test_families import MUSE
-
+    tokenizer = SimpleNamespace(
+        has_chat_template=True, vocabulary_source="test", tool_parser_type=None
+    )
     fetched, asked = [], []
 
     def download(model, *a, **k):
@@ -855,13 +860,14 @@ def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
 
     def load(*a, **k):
         asked.append(k.get("lazy"))
-        return classes.tiny("flint"), MUSE
+        return classes.tiny("flint"), {}
 
     def past(*a, **k):
         raise Past
 
     monkeypatch.setattr(utils, "_download", download)
-    monkeypatch.setattr(utils, "load", load)
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(utils, "load_model", load)
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", str(folder), "--port", free_port()]
     return cli.main([*argv, "--stream-ngram-table"]), fetched, asked
@@ -879,7 +885,7 @@ def test_the_flag_for_another_family_stops_the_start_before_the_weights(
 def test_the_flag_on_a_model_without_the_table_stops_the_start(
     tmp_path, monkeypatch, caplog
 ):
-    (tmp_path / "config.json").write_text('{"model_type": "qwen4_moe"}')
+    (tmp_path / "config.json").write_text(json.dumps(MOE))
     code, fetched, asked = start_with_the_flag(tmp_path, monkeypatch)
     assert (code, asked) == (3, [True])
     assert "--stream-ngram-table: the model has no n-gram table" in caplog.text

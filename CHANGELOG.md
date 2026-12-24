@@ -9,16 +9,57 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Changed
 - `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
   gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
+- A tool call comes back as text when a value fits no type of its parameter or,
+  outside JSON, a parameter is repeated or cut or text is left over
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- A JSON list or object for a tool parameter that also takes text always arrives as
+  one; Qwen gave text, as did Muse, MiniMax and MiniCPM in some schemas
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- GLM, Muse, MiniMax, LongCat, MiniCPM and Qwen4: a number or a boolean for a tool
+  parameter that also takes any text stays the text the model wrote
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- Muse: a value for a tool parameter without a type is read as JSON, so `5` is a
+  number and no text
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- Muse: `null` for a tool parameter of the types `string` and `null` arrives as null,
+  not as the text
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- Muse: a tool with a name under which the model writes its own messages (`user`,
+  `self`, an empty name, on Muse 1.5 also `commentary`) is a 400. Rename it.
+  ([#123](https://github.com/p4ik/mlx-beam/pull/123))
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
 - Answers are written faster: the server no longer waits for the KV cache after
   every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
+- Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
+  ([#130](https://github.com/p4ik/mlx-beam/pull/130))
+- `beam serve` stops before it fetches or reads the weights when the model cannot
+  carry a flag, such as `--kv-bits`, `--lookup` or `--draft-model bundled`, and
+  gives the reason
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `beam serve` stops before it fetches the weights when it cannot read their
+  quantization format, such as FP8, or AWQ with 8 bits
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- The server does not start when its own limits refuse every chat request that names
+  none, such as `--min-response-tokens 512` on gpt-oss without
+  `--max-completion-tokens` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `beam serve` refuses an empty value, a flag without the one it belongs to, such
+  as `--kv-group-size` without `--kv-bits`, and an unknown name in `--kv-config` or
+  `--chat-template-args` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `--chat-template` refuses a text or a file that is no Jinja template
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- `--allowed-origins`, `--allowed-hosts` and `--api-key` refuse a value that no
+  request can match. Write an origin as `https://app.example`, without a slash at
+  the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 
 ### Fixed
 - With a stop string or a refused tool call, the log probabilities could miss
   tokens of the answer or list tokens that are not in it
   ([#102](https://github.com/p4ik/mlx-beam/pull/102))
+- GLM, Muse, MiniMax, LongCat and MiniCPM: a text in a tool call could lose the
+  spaces and line breaks at its ends, or all behind the format's end tag
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - A tool call that was refused could be missing from the answer or stand behind
   the text that followed it ([#102](https://github.com/p4ik/mlx-beam/pull/102))
 - gpt-oss and Muse: a tool call that could not go out as one was missing from
@@ -26,35 +67,62 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- A tool parameter with the schema `true` ended a request with a 500 when the
+  model called the tool, as did a LongCat call without arguments
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss gave its reasoning as the answer with thinking off or without room for
   it; such a request is now a 400. Send `reasoning_effort: low` or raise
   `max_tokens`. ([#104](https://github.com/p4ik/mlx-beam/pull/104))
 - Gemma 4 26B-A4B and 31B read images with a wrong attention mask, and the
   answers about them could be wrong
   ([#111](https://github.com/p4ik/mlx-beam/pull/111))
+- Falcon-H1, Granite 4, Mamba-2, Nemotron-H, PLaMo-2 and RWKV-7 checkpoints with
+  a state size that 32 does not divide, such as tiny test models, gave wrong
+  answers ([#124](https://github.com/p4ik/mlx-beam/pull/124))
 - Muse went on with its reasoning in the answer, or wrote a tool call there as
   text, once the reasoning budget was spent. Give requests with tools a larger
   budget.
   ([#112](https://github.com/p4ik/mlx-beam/pull/112))
+- Muse and Qwen3-Coder: a number for a tool parameter that takes numbers and fixed
+  texts, such as `int | "auto"`, reached the client as text
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss and Muse: when `max_tokens` cut the output right behind a spent
   reasoning budget, a marker such as `<|start|>` could be the answer
   ([#112](https://github.com/p4ik/mlx-beam/pull/112))
+- gpt-oss and Muse: when `max_tokens` cut the output in the head of the next
+  message, the answer ended in `<|start|>` or ` to`
+  ([#123](https://github.com/p4ik/mlx-beam/pull/123))
+- Muse: a note to the user before or between tool calls stood in the answer with
+  its markers ([#123](https://github.com/p4ik/mlx-beam/pull/123))
 - Qwen3.5, Qwen3.8 and other models with the same call format: large integers in
   a tool call lost digits, and `null` and wrong booleans went out changed
   ([#113](https://github.com/p4ik/mlx-beam/pull/113))
+- A text for a tool parameter that is optional or a `$ref` could reach the client
+  as a number, a boolean or an object, for GLM and Muse among others
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - gpt-oss: a tool call with a small JSON error came back as text, where other
   models' calls are mended ([#114](https://github.com/p4ik/mlx-beam/pull/114))
 - gpt-oss: a tool call cut off before its arguments went out as a call without
   arguments ([#114](https://github.com/p4ik/mlx-beam/pull/114))
+- Phi-3-small with a smaller vocabulary than the released checkpoints have could
+  lose logits or fail to start
+  ([#125](https://github.com/p4ik/mlx-beam/pull/125))
 - With speculative decoding and several requests at once, the shared KV cache grew
   longer than the longest of them
   ([#115](https://github.com/p4ik/mlx-beam/pull/115))
+- GLM: of several tool calls in one JSON list only the first reached the client
+  ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
   was written without speculative decoding
   ([#116](https://github.com/p4ik/mlx-beam/pull/116))
 - A conversation too large for `--prompt-cache-bytes` pushed every other one out
   of the prompt cache and was not stored itself
   ([#117](https://github.com/p4ik/mlx-beam/pull/117))
+- The first new chat after a long conversation could stop all other answers for
+  seconds, up to 16 after 128,000 tokens
+  ([#126](https://github.com/p4ik/mlx-beam/pull/126))
+- `--prompt-cache-size 1` kept the system prompt and never a conversation
+  ([#126](https://github.com/p4ik/mlx-beam/pull/126))
 - `--decode-concurrency` below `--prompt-concurrency` was raised without a word,
   and more rows than set could decode. Set `--prompt-concurrency` no higher than
   `--decode-concurrency`, or the server does not start.
@@ -65,6 +133,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Speculative decoding went on where plain decoding was faster, and a short run
   of refused drafts could pause it for long
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- `--host` with an IPv6 address, such as `::1`, failed once the model was loaded
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- A vision package that does not load was reported as one that is not installed;
+  `/health.vision` and the error for an image give the reason
+  ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 
 ## [0.1.0a13] - 2026-12-19
 

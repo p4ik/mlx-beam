@@ -58,12 +58,13 @@ class KVPolicy:
     prefill_source: str = "default"
 
     def __post_init__(self):
+        # `type`: 8.0 equals 8, and mx.quantize takes no float.
         for b in (self.bits, *self.layers.values()):
-            if b is not None and b not in VALID_BITS:
-                raise ValueError(f"kv bits must be one of {VALID_BITS}, got {b}")
-        if self.group_size not in VALID_GROUP_SIZES:
+            if b is not None and (type(b) is not int or b not in VALID_BITS):
+                raise ValueError(f"kv bits must be one of {VALID_BITS}, got {b!r}")
+        if type(self.group_size) is not int or self.group_size not in VALID_GROUP_SIZES:
             raise ValueError(
-                f"kv group size must be one of {VALID_GROUP_SIZES}, got {self.group_size}"
+                f"kv group size must be one of {VALID_GROUP_SIZES}, got {self.group_size!r}"
             )
         if self.prefill not in PREFILL_MODES:
             raise ValueError(
@@ -275,9 +276,18 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     ``make_cache``) and swaps only plain ``KVCache`` entries the model can
     serve quantized (``kv_exceptions``); bits on an excepted layer are an
     error here, at start, not a dead worker at the first decode step, and
-    so are bits that no layer of the model takes.
+    so are bits that no layer of the model takes or for a layer it does not
+    have.
     """
     caches = make_prompt_cache(model)
+    # A layer that reads another one's cache has none of its own.
+    layers = max(len(caches), len(getattr(model, "layers", [])))
+    unknown = sorted(i for i in policy.layers if not 0 <= i < layers)
+    if unknown:
+        raise ValueError(
+            f"kv policy names layer {unknown[0]}, and the model has the layers 0 to "
+            f"{layers - 1}; take it out of the kv_config"
+        )
     excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
     quantized = [
         i

@@ -482,7 +482,8 @@ def serve_until_started(monkeypatch, folder, model, *flags):
     tokenizer = SimpleNamespace(
         has_chat_template=True, vocabulary_source="test", tool_parser_type=None
     )
-    monkeypatch.setattr(utils, "load", lambda *a, **k: (model, tokenizer))
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: (model, {}))
     monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
     start = Engine.start
 

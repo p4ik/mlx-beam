@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from jinja2 import Environment
 from jinja2.exceptions import TemplateError
 
 from mlx_beam.api.defaults import RequestDefaults
@@ -39,6 +40,7 @@ from mlx_beam.api.reasoning import (
     settle_effort_switch,
     translate_effort,
 )
+from mlx_beam.api.repair import declared_names
 from mlx_beam.api.roles import check_role, for_template
 from mlx_beam.api.text import (
     TextAssembler,
@@ -511,6 +513,30 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     return ApiError(f"{rejected}: {e}", param="messages")
 
 
+@functools.lru_cache(maxsize=16)
+def _written_by(template: str) -> str:
+    """The text a Jinja template has for the prompt: no code and no comment."""
+    parts = Environment().lex(template)
+    return "\n".join(text for _, kind, text in parts if kind in ("data", "string"))
+
+
+def _refuse_taken_names(tokenizer, tools: list[dict]) -> None:
+    """The 400 for a tool with a name the model addresses its reasoning or its
+    text to: a call would not be told from them, and never go out."""
+    markers = tokenizer.think_markers
+    if markers.label_names != "recipient":
+        return
+    written = _written_by(tokenizer.get_chat_template(tools=tools))
+    for name in declared_names(tools):
+        taken = name.strip() in (*markers.readers, markers.reasoning_label)
+        if taken and name.strip() in written:
+            raise ApiError(
+                f"a tool cannot have the name {name!r}: this model writes its own "
+                "messages under it; give the tool another name",
+                param="tools",
+            )
+
+
 def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     """The prompt's token ids; with images, rendered and expanded by the
     modality frontend (which also fills `req.spans`) - through the same
@@ -544,6 +570,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         req.reasoning_effort = req.template_kwargs.get("reasoning_effort")
     kwargs = dict(req.template_kwargs)
     if req.tools:
+        _refuse_taken_names(tokenizer, req.tools)
         kwargs["tools"] = req.tools
     cap = effort_capability(tokenizer)
     effort_kwarg = cap.kwarg or "reasoning_effort"
@@ -808,40 +835,6 @@ def no_room(
         param=param,
         code=code,
     )
-
-
-def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
-    """Raises ValueError for a default budget of 1 up to the smallest block
-    on a model that keeps its block in the generation prompt a request
-    renders: no switch lifts it, so every request that names no budget
-    would be refused (no_room). 0 passes: it is thinking off by default,
-    which a request lifts by asking for thinking."""
-    value = defaults.max_reasoning_tokens
-    if (
-        not value
-        or not getattr(tokenizer, "has_chat_template", True)
-        or getattr(tokenizer, "thinking_switch", "template") is not None
-    ):
-        return
-    # Thinking asked for, which this template ignores: a default that
-    # switches it off is refused per request (no_switch), not here.
-    probe = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": True}
-    try:
-        req = parse_chat_request(probe, "", defaults)
-        prompt = build_prompt(tokenizer, req)
-    except ApiError:
-        return  # each request is refused with the template's own reason
-    limits = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
-    if not keeps_its_block(tokenizer, limits):
-        return
-    needed = min_block(limits)
-    if value < needed:
-        raise ValueError(
-            f"max_reasoning_tokens from {defaults.sources.get('max_reasoning_tokens')} "
-            f"is {value}; this model cannot switch its reasoning off and refuses a "
-            f"budget below {needed}, its smallest reasoning block, so every request "
-            "that names none would fail"
-        )
 
 
 def _assistant_start(tokenizer, render, tokens: list[int], extra: dict) -> int:

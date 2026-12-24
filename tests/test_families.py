@@ -16,10 +16,16 @@ from mlx_beam import families
 from mlx_beam._vendor.mlx_lm import tokenizer_utils as tu
 from mlx_beam._vendor.mlx_lm.tool_parsers import atem, gemma4, harmony
 from mlx_beam.api import chat, messages, responses
+from mlx_beam.api.default_request import check_default_request
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import effort_capability
-from mlx_beam.api.text import TextAssembler, ToolCallParser, initial_state
+from mlx_beam.api.text import (
+    TextAssembler,
+    ToolCallParser,
+    initial_state,
+    route_label,
+)
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ContextTooLong, ReasoningLimits, ThinkingBudget
 from tests.stub_tokenizer import (
@@ -67,6 +73,9 @@ class FakeHF:
 
     def __len__(self):
         return len(self._vocab) + 1
+
+    def get_chat_template(self, chat_template=None, tools=None):
+        return self.chat_template
 
     def decode(self, ids, **kw):
         back = {i: t for t, i in self._vocab.items()}
@@ -550,6 +559,352 @@ def test_muse_stream_routes_self_user_and_a_tool_recipient():
         ScriptTokenizer(MUSE, pieces), pieces, TOOLS, tools_enabled=False
     )
     assert not calls and content == "".join(pieces)
+
+
+class JinjaHF(FakeHF):
+    """Renders with transformers, which knows the tag `{% generation %}`."""
+
+    def apply_chat_template(
+        self, messages, add_generation_prompt=True, tokenize=True, **kw
+    ):
+        from transformers.utils.chat_template_utils import render_jinja_template
+
+        rendered, _ = render_jinja_template(
+            [messages],
+            chat_template=self.chat_template,
+            add_generation_prompt=add_generation_prompt,
+            **kw,
+        )
+        return self.encode(rendered[0]) if tokenize else rendered[0]
+
+
+MUSE_1_5 = wrapper(MUSE_SPECIALS, "muse-glimmer-1.5-30b", JinjaHF)
+
+MUSE_CALL = (
+    '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+    '<atem:parameter name="city">Oslo</atem:parameter>\n'
+    "</atem:invoke>\n</atem:function_calls>"
+)
+MUSE_NEXT = ["<|eom|>", "<|start|>", "assistant"]
+MUSE_NOTE = [" to=", "commentary", "<|message|>", "Let me", " look."]
+MUSE_TURN = [
+    *(" to=", "self", "<|message|>", "Plan."), *MUSE_NEXT, *MUSE_NOTE, *MUSE_NEXT,
+    *(" to=", "get_weather", "<|message|>", MUSE_CALL), *MUSE_NEXT,
+    *(" to=", "commentary", "<|message|>", " And again."), *MUSE_NEXT,
+    *(" to=", "get_weather", "<|message|>", MUSE_CALL),
+]  # fmt: skip
+
+
+def written_turn(tok, turn, **kw):
+    """The prompt, and the assistant turn `turn` as the model's own template
+    writes it behind that prompt."""
+    render = tok._tokenizer.apply_chat_template
+    user = {"role": "user", "content": "hi"}
+    prompt = render([user], tokenize=False, **kw)
+    whole = render([user, turn], tokenize=False, add_generation_prompt=False, **kw)
+    assert whole.startswith(prompt)
+    return prompt, whole[len(prompt) :]
+
+
+def test_a_message_to_each_recipient_muse_may_name_goes_where_the_name_says():
+    """The recipients are the template's own list for the model."""
+    answer = {"role": "assistant", "content": "x"}
+    prompt, _ = written_turn(MUSE_1_5, answer, tools=TOOLS)
+    (listed,) = re.findall(r"# Valid recipients: (.*)\.<\|eot\|>", prompt)
+    names = re.findall(r'"([^"]+)"', listed)
+    assert names == ["self", "commentary", "[func_name] (e.g., get_weather)", "user"]
+    routes = {n: route_label(MUSE, n) for n in ("self", "commentary", "user")}
+    assert routes == {"self": "reasoning", "commentary": "normal", "user": "normal"}
+    assert route_label(MUSE, "get_weather") == "tool"
+
+
+def test_a_turn_with_a_note_comes_back_as_its_template_wrote_it():
+    turn = {
+        "role": "assistant",
+        "reasoning_content": "Plan.",
+        "content": "Let me look.",
+        "tool_calls": [
+            {"function": {"name": "get_weather", "arguments": {"city": "Oslo"}}}
+        ],
+    }
+    _, written = written_turn(MUSE_1_5, turn, tools=TOOLS)
+    pieces = _split_specials(written.removesuffix("<|eot|>"), MUSE_SPECIALS)
+    assert " to=commentary" in pieces[3 + 2]
+    content, reasoning, calls, _ = run(
+        ScriptTokenizer(MUSE, [*pieces, *FRAME]), pieces, TOOLS
+    )
+    assert (content, reasoning) == ("Let me look.", "Plan.")
+    assert [c["function"] for c in calls] == [
+        {"name": "get_weather", "arguments": '{"city": "Oslo"}'}
+    ]
+
+
+@pytest.mark.parametrize("api", ["chat", "messages", "responses"])
+def test_notes_beside_calls_are_text_on_every_api(api):
+    """Muse writes a note to the user before or between its calls."""
+    tok = ScriptTokenizer(MUSE, MUSE_TURN)
+    user = [{"role": "user", "content": "hi"}]
+    function = TOOLS[0]["function"]
+    if api == "chat":
+        req = chat.parse_chat_request({"messages": user, "tools": TOOLS}, "m")
+        responder = chat.ChatResponder
+    elif api == "messages":
+        tool = {"name": function["name"], "input_schema": function["parameters"]}
+        body = {"max_tokens": 99, "messages": user, "tools": [tool]}
+        req = messages.parse_messages_request(body, "m")
+        responder = messages.MessagesResponder
+    else:
+        body = {"input": "hi", "tools": [{"type": "function", **function}]}
+        req = responses.parse_responses_request(body, "m")
+        responder = responses.ResponsesResponder
+
+    def events():
+        return tracked_events(None, tok.ids(MUSE_TURN), eos=tok.eos)
+
+    out = responder(tok, req, tok.ids(FRAME)).complete(events(), 0)
+    chunks = list(responder(tok, req, tok.ids(FRAME)).stream(events(), 0))
+    if api == "chat":
+        choice = out["choices"][0]
+        said = choice["message"]
+        assert said["content"] == "Let me look. And again."
+        assert said["reasoning"] == "Plan." and len(said["tool_calls"]) == 2
+        assert choice["finish_reason"] == "tool_calls"
+        deltas = [c["choices"][0]["delta"] for c in chunks]
+        streamed = [d["content"] for d in deltas if d.get("content")]
+        assert streamed == ["Let me", " look.", " And again."]
+    elif api == "messages":
+        blocks = [b.get("text", b["type"]) for b in out["content"]]
+        want = ["thinking", "Let me look.", "tool_use", " And again.", "tool_use"]
+        assert blocks == want and out["stop_reason"] == "tool_use"
+        kinds = [c["delta"] for c in chunks if c["type"] == "content_block_delta"]
+        streamed = [d["text"] for d in kinds if d["type"] == "text_delta"]
+        assert streamed == ["Let me", " look.", " And again."]
+    else:
+        kinds = [i["type"] for i in out["output"]]
+        assert kinds == ["reasoning", *["message", "function_call"] * 2]
+        said = [
+            i["content"][0]["text"] for i in out["output"] if i["type"] == "message"
+        ]
+        assert said == ["Let me look.", " And again."]
+        streamed = [c["delta"] for c in chunks if c["type"].endswith("text.delta")]
+        assert streamed == ["Plan.", "Let me", " look.", " And again."]
+
+
+@pytest.mark.parametrize("tools", [True, False], ids=["tools", "plain"])
+def test_notes_and_the_answer_of_muse_are_the_content(tools):
+    pieces = [
+        *MUSE_NOTE, *MUSE_NEXT, *MUSE_NOTE[:3], " One moment.", *MUSE_NEXT,
+        *(" to=", "user", "<|message|>", " Sunny."),
+    ]  # fmt: skip
+    tok = ScriptTokenizer(MUSE, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, tools_enabled=tools)
+    assert (content, reasoning, calls) == (
+        "Let me look. One moment. Sunny.",
+        "",
+        [],
+    )
+    said = {"Let me", " look.", " One moment.", " Sunny."}
+    assert shown == [p in said for p in pieces]
+
+
+@pytest.mark.parametrize("way", ["unrouted", "raw"])
+def test_a_note_goes_out_as_written_where_the_client_gets_the_blocks_as_written(way):
+    """As a message to the user does; the raw endpoint keeps every marker."""
+    pieces = [*MUSE_NOTE, "<|eom|>"]
+    tok = ScriptTokenizer(MUSE, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
+    kept = len(pieces) - (way == "unrouted")
+    assert (content, reasoning, calls) == ("".join(pieces[:kept]), "", [])
+    assert shown == [i < kept for i in range(len(pieces))]
+
+
+def named(surface, name):
+    """One tool of that name, as the API declares it."""
+    schema = {"type": "object", "properties": {}}
+    if surface == "messages":
+        return {"tools": [{"name": name, "input_schema": schema}]}
+    tool = {"name": name, "description": "d", "parameters": schema}
+    if surface == "chat":
+        return {"tools": [{"type": "function", "function": tool}]}
+    return {"tools": [{"type": "function", **tool}]}
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    "tok, name, is_taken",
+    [
+        (MUSE_1_5, "commentary", True),
+        # The model writes a name as the router reads it: without the blanks.
+        (MUSE_1_5, "commentary ", True),
+        (MUSE_1_5, "\tuser", True),
+        (MUSE_1_5, "", True),
+        (MUSE_1_5, "user", True),
+        (MUSE_1_5, "self", True),
+        (MUSE_1_5, "commentary.post", False),
+        (MUSE_1_5, "assistant", False),
+        (MUSE, "self", True),
+        (MUSE, "user", True),
+        # Its template names no such recipient.
+        (MUSE, "commentary", False),
+        # A tool's recipient has a namespace of its own there.
+        (HARMONY, "commentary", False),
+        (HARMONY, "user", False),
+    ],
+)
+def test_a_tool_cannot_have_the_name_of_another_recipient(tok, name, is_taken, surface):
+    """The model could never call it."""
+    if not is_taken:
+        assert _generation(tok, surface, named(surface, name)).tokens
+        return
+    with pytest.raises(ApiError) as e:
+        _generation(tok, surface, named(surface, name))
+    assert e.value.status == 400 and e.value.param == "tools"
+    if name or surface != "messages":  # which asks for a name itself
+        assert repr(name) in str(e.value) and "another name" in str(e.value)
+
+
+@pytest.mark.parametrize("is_written", [True, False], ids=["written", "comment"])
+def test_the_taken_names_are_those_the_chosen_template_writes(tmp_path, is_written):
+    """Not one a comment has, nor one of the template for chats without tools."""
+    hf = tu.load(muse_checkpoint(tmp_path))._tokenizer
+    theirs = chat_template("muse-glimmer-30b")
+    hf.chat_template = '{#- no "commentary" here -#}' + theirs
+    if is_written:
+        listed = "{{- 'Recipients: \"commentary\".' -}}" + theirs
+        hf.chat_template = {"default": theirs, "tool_use": listed}
+    tok = tu.TokenizerWrapper(
+        hf,
+        tool_parser=atem.parse_tool_call,
+        tool_call_start=atem.tool_call_start,
+        tool_call_end=atem.tool_call_end,
+    )
+    tools = named("chat", "commentary")
+    if not is_written:
+        assert _generation(tok, "chat", tools).tokens
+        return
+    with pytest.raises(ApiError, match="'commentary'"):
+        _generation(tok, "chat", tools)
+
+
+@pytest.mark.parametrize("name", ["commentary", "assistant"])
+def test_a_tool_the_template_leaves_the_name_to_is_called(name):
+    call = MUSE_CALL.replace("get_weather", name)
+    pieces = [" to=", name, "<|message|>", call]
+    tools = named("chat", name)["tools"]
+    content, _, calls, _ = run(ScriptTokenizer(MUSE, pieces), pieces, tools)
+    assert content == "" and [c["function"]["name"] for c in calls] == [name]
+
+
+@pytest.mark.parametrize(
+    "written, finish, stops",
+    [
+        ([" to=", "commentary"], "length", None),
+        ([" to=", "comm"], "length", None),
+        ([" to=", "commentary", "<|eom|>"], None, None),
+        ([" to=", "commentary", "<|message|>"], None, ["ssage|>"]),
+    ],
+    ids=["limit", "limit in the name", "end of the message", "stop string"],
+)
+def test_the_cut_head_of_a_call_to_a_tool_of_that_name_is_text(written, finish, stops):
+    """As the head of every other call."""
+    tok = ScriptTokenizer(MUSE, written)
+    tools = named("chat", "commentary")["tools"]
+    asm = TextAssembler(
+        tok, prompt_tokens=tok.ids(FRAME), tools=tools, stop_words=stops
+    )
+    ids = tok.ids(written)
+    ends = [*[None] * (len(ids) - 1), finish]
+    events = [TokenEvent(t, -0.1, end) for t, end in zip(ids, ends, strict=True)]
+    text = "".join(asm.feed(e).content for e in events)
+    assert text == "".join(written).removesuffix("ssage|>" if stops else "")
+    assert all(shown for _, shown in asm.pending_events)
+
+
+CUT_HEADS = {
+    "frame": (MUSE, [" to=", "user", "<|message|>", "One.", "<|eom|>", "<|start|>"]),
+    "opener": (MUSE, [*(" to=", "user", "<|message|>", "One."), *MUSE_NEXT, " to"]),
+    "first opener": (MUSE, [" to"]),
+    "harmony frame": (
+        HARMONY,
+        ["<|channel|>", "final", "<|message|>", "One.", "<|end|>", "<|start|>"],
+    ),
+    "harmony opener": (
+        HARMONY,
+        [
+            *("<|channel|>", "final", "<|message|>", "One.", "<|end|>"),
+            *("<|start|>", "assistant", " to"),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("cut", CUT_HEADS)
+def test_the_start_of_a_head_the_limit_cut_is_no_text(cut):
+    family, pieces = CUT_HEADS[cut]
+    tok = ScriptTokenizer(family, pieces)
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length")
+    said = "One." if "One." in pieces else ""
+    assert (content, reasoning, calls) == (said, "", [])
+    assert shown == [p == "One." for p in pieces]
+    # The raw endpoint gives what the model wrote.
+    raw, *_ = fed(tok, pieces, FRAME, "length", **WAYS["raw"])
+    assert raw == "".join(pieces)
+    # Where the client gets the heads as written, it gets the start of one.
+    unrouted, *_ = fed(tok, pieces, FRAME, "length", **WAYS["unrouted"])
+    assert unrouted.endswith(" to") is cut.endswith("opener")
+    assert "<|start|>" not in unrouted
+
+
+@pytest.mark.parametrize(
+    "end, stops",
+    [
+        (["<|start|>", "<", "|"], None),
+        (["<|start|>", " so"], None),
+        (["<|message|>"], ["<|message|>HALT"]),
+    ],
+    ids=["text behind a stray marker", "a stray marker", "start of a stop string"],
+)
+def test_text_that_starts_no_marker_of_the_family_is_kept_at_the_limit(end, stops):
+    pieces = ["<|channel|>", "final", "<|message|>", "One.", *end]
+    tok = ScriptTokenizer(HARMONY, pieces)
+    content, *_ = fed(tok, pieces, FRAME, "length", stop_words=stops)
+    assert content == "One." + "".join(end)
+
+
+@pytest.mark.parametrize(
+    "end",
+    [[" to"], ["<", "|"], ["<", "|", "start", "|", ">"], [" <|sta"]],
+    ids="".join,
+)
+@pytest.mark.parametrize(
+    "family, head",
+    [
+        (MUSE, [" to=", "user", "<|message|>"]),
+        (MUSE, ["<|message|>"]),
+        (MUSE, []),
+        (HARMONY, ["<|channel|>", "final", "<|message|>"]),
+        (HARMONY, []),
+    ],
+    ids=["muse", "muse-no-name", "muse-frame", "harmony", "harmony-frame"],
+)
+def test_an_answer_that_ends_like_the_start_of_a_marker_keeps_its_end(
+    family, head, end
+):
+    """Ordinary tokens wrote it behind the answer's text."""
+    pieces = [*head, "I go", *end]
+    tok = ScriptTokenizer(family, pieces)
+    content, _, _, shown = fed(tok, pieces, FRAME, "length")
+    assert content == "I go" + "".join(end)
+    assert shown == [i >= len(head) for i in range(len(pieces))]
+
+
+def test_a_stop_string_ends_a_note_as_it_ends_the_answer():
+    pieces = [*MUSE_NOTE, *MUSE_NEXT]
+    tok = ScriptTokenizer(MUSE, pieces)
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(FRAME), stop_words=["look"])
+    evs = tracked_events(None, tok.ids(pieces), eos=tok.eos)
+    assert "".join(asm.feed(e).content for e in evs) == "Let me "
+    assert asm.stopped and asm.stopped_word == "look"
 
 
 def steps_over(tok, limits, pieces, prompt):
@@ -1166,7 +1521,7 @@ def test_a_recipient_cut_before_its_channel_names_a_call(recipient, way):
     assert all(shown)
 
 
-@pytest.mark.parametrize("recipient", ["se", "self", "use"])
+@pytest.mark.parametrize("recipient", ["se", "self", "use", "comm", "commentary"])
 def test_a_recipient_of_muse_cut_where_it_could_be_a_reader_is_no_text(recipient):
     pieces = [" to=", recipient]
     tok = ScriptTokenizer(MUSE, pieces)
@@ -1179,6 +1534,7 @@ def test_a_recipient_of_muse_cut_where_it_could_be_a_reader_is_no_text(recipient
     [
         (MUSE, "self", "<|message|>", False),
         (MUSE, "user", "<|message|>", False),
+        (MUSE, "commentary", "<|message|>", False),
         (MUSE, "get_weather", "<|message|>", True),
         (MUSE, "use", "<|message|>", True),
         (HARMONY, "assistant", "<|channel|>", False),
@@ -2979,9 +3335,9 @@ def test_a_default_budget_that_holds_no_block_is_refused_at_start():
     def refused(tok, value):
         flags = {"max_reasoning_tokens": value}
         try:
-            chat.check_default_budget(tok, RequestDefaults.resolve(flags=flags))
+            check_default_request(tok, RequestDefaults.resolve(flags=flags))
         except ValueError as e:
-            assert f"max_reasoning_tokens from flag is {value}" in str(e)
+            assert f"max_reasoning_tokens={value} (flag)" in str(e)
             return True
         return False
 

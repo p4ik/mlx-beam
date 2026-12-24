@@ -773,18 +773,29 @@ def make_handler(served: Served):
     return type("BeamHandler", (Handler,), {"served": served})
 
 
+def listen_address(host: str, port: int) -> tuple[socket.AddressFamily, tuple]:
+    """The one address a server on `host` listens on: the IPv4 one where the
+    name has several, as clients of `localhost` expect. The check of the port
+    before the load asks here too."""
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    family, _, _, _, address = min(found, key=lambda a: a[0] != socket.AF_INET)
+    return family, address
+
+
 class BeamServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, served: Served, host: str = "127.0.0.1", port: int = 8000):
-        super().__init__((host, port), make_handler(served))
+        self.address_family, address = listen_address(host, port)
+        super().__init__(address, make_handler(served))
         self.served = served
 
 
 def serve(served: Served, host: str, port: int) -> None:
     with BeamServer(served, host, port) as httpd:
-        logger.info("listening on http://%s:%d", host, httpd.server_port)
+        shown = f"[{host}]" if ":" in host else host
+        logger.info("listening on http://%s:%d", shown, httpd.server_port)
 
         def stop(signum, frame):
             # shutdown() blocks until serve_forever returns; not from its thread.

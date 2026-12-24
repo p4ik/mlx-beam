@@ -6,6 +6,7 @@ for."""
 
 import json
 import logging
+import sys
 import time
 
 import mlx.core as mx
@@ -320,7 +321,7 @@ def test_system_entry_outlives_the_conversations():
 def test_hybrid_system_entry_needs_its_checkpoint():
     model = tiny_hybrid()
     system = list(range(1, 9))
-    with Engine(model, prompt_cache_size=1) as engine:
+    with Engine(model, prompt_cache_size=2) as engine:
         run(engine, system + [20, 21], 2, boundaries=[8], system_end=8)
         assert engine.prefix_store.describe()["by_type"]["system"] == 1
         run(engine, system + [30, 31, 32], 2, boundaries=[8], system_end=8)
@@ -410,6 +411,102 @@ def test_system_entries_are_capped_so_conversations_keep_their_place():
         _, cached = run(engine, system + [7, 3] + [5, 4], 2, system_end=len(system))
         # The last conversation is still there: more than its system block hit.
         assert cached > len(system)
+
+
+@pytest.mark.parametrize("build", [tiny_llama, tiny_hybrid])
+def test_a_store_with_one_place_keeps_the_conversation(build):
+    """Not its system block alone: the conversation holds that too, and another
+    one with the same system block still starts from it."""
+    model = build()
+    system = [2, 6, 1, 14]
+    first = system + [7, 3]
+    with Engine(model, prompt_cache_size=1) as engine:
+        for _ in range(2):
+            out, _ = run(engine, first, 2, [len(system)], len(system))
+            assert engine.prefix_store.describe()["by_type"] == {
+                "assistant": 1,
+                "system": 0,
+            }
+            turn = first + out + [5, 4]
+            bounds = [len(system), len(first)]
+            _, cached = run(engine, turn, 2, bounds, len(system))
+            assert cached >= len(first)
+            other = system + [9, 9]
+            _, cached = run(engine, other, 2, [len(system)], len(system))
+            assert cached == len(system)
+
+
+def test_a_store_with_one_place_loads_the_conversation(tmp_path):
+    """The one that was used last, where a larger store was saved."""
+    model = tiny_llama()
+    system = [2, 6, 1, 14]
+    kw = {"prompt_cache_dir": str(tmp_path), "cache_identity": IDENTITY}
+    with Engine(model, **kw) as engine:
+        wait_loaded(engine)
+        for turn in ([7, 3], [5, 4, 3]):
+            run(engine, system + turn, 2, system_end=len(system))
+        newest = next(k for k, e in engine.prefix_store.entries() if len(k) > 4)
+    with Engine(model, prompt_cache_size=1, **kw) as engine:
+        wait_loaded(engine)
+        assert [k for k, _ in engine.prefix_store.entries()] == [newest]
+
+
+def steps(call):
+    """The bytecodes that `call` runs: what it costs, on any machine."""
+    count = 0
+
+    def trace(frame, event, _arg):
+        nonlocal count
+        frame.f_trace_opcodes = True
+        count += event == "opcode"
+        return trace
+
+    before = sys.gettrace()
+    # Python 3.12 counts no bytecode before the second `settrace` without this.
+    sys._getframe().f_trace_opcodes = True
+    sys.settrace(trace)
+    try:
+        call()
+    finally:
+        sys.settrace(before)
+    return count
+
+
+def test_a_new_chat_is_looked_up_in_the_same_steps_after_a_long_one():
+    """It parts from the long one behind the system block, in the first tokens
+    that the template writes for every chat."""
+    start = [*range(100, 200), 7, 8]
+
+    def lookup(rest):
+        store = PrefixStore()
+        for n in range(3):
+            talk = start + [n, *range(rest)]
+            store.insert("m", talk, kv_of(len(talk)))
+        found = []
+        taken = steps(lambda: found.append(store.fetch("m", start + [9, 9])))
+        assert found[0].covered == len(start)
+        return taken
+
+    lookup(1)  # the first copy of a class costs once more
+    assert lookup(4000) == lookup(500)
+
+
+def test_a_turn_of_a_long_conversation_takes_no_step_for_each_token():
+    def turn(length):
+        store = PrefixStore()
+        talk = list(range(length))
+        store.insert("m", talk, kv_of(length))
+        found = []
+        looked_up = steps(lambda: found.append(store.fetch("m", talk + [5, 6])))
+        assert found[0].covered == length
+        cache = kv_of(length + 3)
+        stored = steps(lambda: store.insert("m", talk + [5, 6, 7], cache))
+        assert len(store) == 1
+        return looked_up, stored
+
+    short, long = turn(1000), turn(9000)
+    more = [b - a for a, b in zip(short, long, strict=True)]
+    assert max(more) < 8000, f"{more} more steps for 8000 more tokens"
 
 
 def kv_of(tokens):
@@ -587,6 +684,58 @@ def test_a_conversation_has_to_fit_beside_its_own_system_block():
     assert before == {"assistant": 3, "system": 0}
     assert after["by_type"] == {"assistant": 3, "system": 1}
     assert after["refused_for_size"] == 1
+
+
+def test_the_bytes_of_an_entry_go_with_it_whichever_way_it_goes():
+    """Counted on, they leave the others ever less room, up to an empty store."""
+    store = PrefixStore(max_entries=4)
+    for _ in range(2):
+        store.insert("m", [1, 2, 3], kv_of(3))  # the same tokens again
+    assert len(store) == 1 and store.nbytes == 3 << 10
+    for tokens in ([4, 5], [6, 7]):  # one system entry more than the store keeps
+        store.insert("m", tokens, kv_of(2), cache_type="system")
+    assert len(store) == 2 and store.nbytes == 5 << 10
+    assert store.evict_one()  # for a prefill without room
+    assert len(store) == 1 and store.nbytes == 2 << 10
+
+
+def test_an_entry_that_was_used_stays_before_one_that_was_not():
+    store = PrefixStore(max_entries=2)
+    used, unused = [1, 2, 3], [4, 5, 6]
+    for tokens in (used, unused):
+        store.insert("m", tokens, kv_of(3))
+    assert store.fetch("m", [*used, 10]).covered == 3
+    store.insert("m", [7, 8, 9], kv_of(3))
+    assert store.has("m", used) and not store.has("m", unused)
+
+
+def test_a_shorter_entry_serves_where_the_longest_match_cannot_be_cut():
+    """The state of a recurrent layer goes back only to a restore point, and the
+    long entry has none: the system block in front of it still counts."""
+
+    def hybrid(tokens):
+        state = ArraysCache(1)
+        state[0] = mx.zeros((1, 1, 256))
+        return [*kv_of(tokens), state]
+
+    store = PrefixStore()
+    tokens = list(range(1, 21))
+    store.insert("m", tokens[:5], hybrid(5), cache_type="system")
+    store.insert("m", tokens, hybrid(20))
+    hit = store.fetch("m", [*tokens[:12], 50, 51])
+    assert hit is not None and hit.covered == 5
+    assert hit.cache[0].offset == 5
+
+
+def test_a_hit_brings_the_cache_of_its_own_entry():
+    """And not that of the system block, which matches as well."""
+    store = PrefixStore()
+    tokens = list(range(1, 21))
+    store.insert("m", tokens[:5], kv_of(5), cache_type="system")
+    store.insert("m", tokens, kv_of(20))
+    hit = store.fetch("m", [*tokens[:12], 50, 51])
+    assert hit is not None and hit.covered == 12
+    assert hit.cache[0].offset == 12
 
 
 def test_a_prefix_entry_owns_only_its_own_tokens():

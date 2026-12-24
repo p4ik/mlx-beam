@@ -8,6 +8,8 @@ import json
 import random
 from pathlib import Path
 
+import regex
+
 SPLIT_EXPRESSION = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -124,26 +126,45 @@ def tiktoken_model(tokens: list[bytes]) -> bytes:
     )
 
 
+def merged(data: bytes, ranks: dict[bytes, int], stop: int = 1) -> list[bytes]:
+    """The parts the rank algorithm leaves of `data`, `stop` or more."""
+    parts = [data[i : i + 1] for i in range(len(data))]
+    while len(parts) > stop:
+        pairs = [
+            (ranks[parts[i] + parts[i + 1]], i)
+            for i in range(len(parts) - 1)
+            if parts[i] + parts[i + 1] in ranks
+        ]
+        if not pairs:
+            break
+        i = min(pairs)[1]
+        parts[i : i + 2] = [parts[i] + parts[i + 1]]
+    return parts
+
+
 def merges(tokens: list[bytes]) -> list[tuple[bytes, bytes]]:
     """For each token by rank, the two parts the rank algorithm leaves of its
     bytes: the merge list the family's own tokenizer.json carries."""
     ranks = {token: rank for rank, token in enumerate(tokens)}
-    out = []
-    for token in tokens:
-        parts = [token[i : i + 1] for i in range(len(token))]
-        while len(parts) > 2:
-            pairs = [
-                (ranks[parts[i] + parts[i + 1]], i)
-                for i in range(len(parts) - 1)
-                if parts[i] + parts[i + 1] in ranks
-            ]
-            if not pairs:
-                break
-            i = min(pairs)[1]
-            parts[i : i + 2] = [parts[i] + parts[i + 1]]
-        if len(parts) == 2:
-            out.append((parts[0], parts[1]))
-    return out
+    found = (merged(token, ranks, stop=2) for token in tokens)
+    return [(parts[0], parts[1]) for parts in found if len(parts) == 2]
+
+
+def rank_ids(tokens: list[bytes], text: str, special: dict[str, int]) -> list[int]:
+    """The ids of `text` by the rank algorithm written out; the text of a
+    control token in `special` is its id."""
+    ranks = {token: rank for rank, token in enumerate(tokens)}
+    names = "|".join(map(regex.escape, special))
+    ids = []
+    for part in regex.split(f"({names})", text) if special else [text]:
+        if part in special:
+            ids.append(special[part])
+            continue
+        for piece in regex.findall(SPLIT_EXPRESSION, part):
+            data = piece.encode()
+            left = [data] if data in ranks else merged(data, ranks)
+            ids += [ranks[token] for token in left]
+    return ids
 
 
 def tokenizer_json(tokens: list[bytes]) -> dict:
@@ -253,16 +274,3 @@ def write_checkpoint(
         config = tokenizer_config(len(tokens))
     (folder / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
     return folder
-
-
-def tiktoken_encoding(tokens: list[bytes]):
-    """The reference engine on the same table; skips the test without it."""
-    import pytest
-
-    tiktoken = pytest.importorskip("tiktoken")
-    return tiktoken.Encoding(
-        name="stub",
-        pat_str=SPLIT_EXPRESSION,
-        mergeable_ranks={token: rank for rank, token in enumerate(tokens)},
-        special_tokens=controls(len(tokens)),
-    )

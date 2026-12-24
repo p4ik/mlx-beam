@@ -6,12 +6,20 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 # Names and addresses that mean this machine; a bind on one of them is
 # reachable only from processes on it, so no key is asked for.
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
+
+# A Host header's value: a name or an address, an IPv6 one in brackets, and
+# the port. A name outside ASCII arrives in its xn-- form.
+_HOST_HEADER = re.compile(r"([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]+)?")
+# What a browser leaves out of an Origin.
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 class AccessError(ValueError):
@@ -33,10 +41,48 @@ def _hostname(value: str) -> str:
     `[::1]:8000`, `::1`."""
     value = value.strip().lower()
     if value.startswith("["):
-        return value[1:].split("]", 1)[0]
-    if value.count(":") == 1:
+        value = value[1:].split("]", 1)[0]
+    elif value.count(":") == 1:
         return value.split(":", 1)[0]
-    return value  # a bare IPv6 address, or no port
+    try:
+        # In the short form, as a browser sends it, and without a zone, as in
+        # `fe80::1%en0`: that names an interface of one machine.
+        return str(ipaddress.IPv6Address(value.split("%", 1)[0]))
+    except ValueError:
+        return value
+
+
+def _allowed_host(entry: str) -> str:
+    """An entry of --allowed-hosts as `host_allowed` compares it. AccessError
+    for one that no Host header can equal."""
+    value = entry.strip().lower()
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        if not _HOST_HEADER.fullmatch(value):
+            raise AccessError(
+                f"--allowed-hosts {entry!r}: no Host header has this value; give "
+                "each name or address by itself, as in studio.local or "
+                "192.168.1.10, without http://, a path or a wildcard"
+            ) from None
+    return _hostname(value)
+
+
+def _check_key(key: str) -> None:
+    """AccessError for a key that no request can carry in a header. The key
+    itself stays out of the message, which goes to the log."""
+    if not key.strip():
+        problem = "is empty"
+    elif key[0].isspace() or "\r" in key or "\n" in key:
+        problem = "begins with white space or holds a line break"
+    elif any(ord(c) > 0xFF for c in key):
+        problem = "holds a character outside Latin-1"
+    else:
+        return
+    raise AccessError(
+        f"--api-key {problem}, so no request could carry it; give another key, or "
+        "leave the flag out to serve without one"
+    )
 
 
 @dataclass(frozen=True)
@@ -57,9 +103,10 @@ class Access:
     ) -> Access:
         """The policy for a bind: a key or the explicit skip is required
         off loopback, refused with both options named."""
-        if api_key and skip_api_key:
-            raise AccessError("--api-key and --skip-api-key exclude each other")
-        if api_key:
+        if api_key is not None:
+            _check_key(api_key)
+            if skip_api_key:
+                raise AccessError("--api-key and --skip-api-key exclude each other")
             mode = "key"
         elif skip_api_key:
             mode = "skipped"
@@ -72,8 +119,8 @@ class Access:
             )
         hosts = {_hostname(n) for n in LOOPBACK_NAMES}
         hosts.add(_hostname(host))
-        hosts.update(_hostname(n) for n in allowed_hosts if n.strip())
-        return cls(mode, api_key or None, tuple(sorted(hosts)))
+        hosts.update(_allowed_host(n) for n in allowed_hosts)
+        return cls(mode, api_key, tuple(sorted(hosts)))
 
     @classmethod
     def local(cls) -> Access:
@@ -110,20 +157,59 @@ class Access:
         return {"mode": self.mode, "allowed_hosts": list(self.hosts)}
 
 
+def _as_sent(origin: str) -> str | None:
+    """The origin as a browser sends it for a page there, or None where no
+    browser sends one like it."""
+    if "://" not in origin or "*" in origin or not origin.isascii():
+        return None
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in _DEFAULT_PORTS:
+        # An extension's or an app's own scheme; `file://` has no host.
+        return f"{parts.scheme}://{parts.netloc}" if parts.scheme else None
+    if not parts.hostname:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    shown = "" if port in (None, _DEFAULT_PORTS[parts.scheme]) else f":{port}"
+    return f"{parts.scheme}://{host}{shown}"
+
+
 def check_allowed_origins(origins: Sequence[str]) -> tuple[str, ...]:
-    """The origin list as the server keeps it; an entry no browser sends
-    (empty, or with whitespace in it) or `null` is refused - by `serve`
-    before the model loads, by `Served` when it is built."""
+    """The origin list as the server keeps it; an entry no browser sends or
+    `null` is refused - by `serve` before the model loads, by `Served` when
+    it is built."""
     for origin in origins:
         if not origin:
-            raise ValueError("an allowed origin must not be empty")
+            raise ValueError(
+                "--allowed-origins: an entry must not be empty; leave the flag out "
+                "to admit no page"
+            )
         # An origin goes back out as a header value: CR or LF would write
         # into the response, and no browser sends an Origin with whitespace.
         if any(c.isspace() for c in origin):
-            raise ValueError("an allowed origin must not contain whitespace")
+            raise ValueError(
+                f"--allowed-origins {origin!r}: an origin must not contain whitespace"
+            )
         if origin == "null":
             raise ValueError(
                 "--allowed-origins null would admit every sandboxed page and "
                 "local file; serve the page over http and list that origin"
+            )
+        if origin == "*":
+            continue
+        sent = _as_sent(origin)
+        if sent is None:
+            raise ValueError(
+                f"--allowed-origins {origin}: no browser sends this as an origin; "
+                "list each one as scheme://host[:port], as in https://app.example "
+                "(a name outside ASCII in its xn-- form), or * alone for every page"
+            )
+        if sent != origin:
+            raise ValueError(
+                f"--allowed-origins {origin}: a browser sends this origin as "
+                f"{sent}, so this entry would never match; list {sent}"
             )
     return tuple(origins)

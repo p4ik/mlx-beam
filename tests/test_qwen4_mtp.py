@@ -243,6 +243,18 @@ def test_a_manifest_that_names_another_form_is_refused(tmp_path):
         load_bundled_head(model, folder)
 
 
+def test_the_head_needs_no_weights_of_the_trunk(checkpoint):
+    """The start loads it before them."""
+    from mlx_beam.cli import model_without_weights
+
+    folder, packed_head, _ = checkpoint
+    bare = model_without_weights(folder, trust_remote_code=False)
+    head, _ = load_bundled_head(bare, folder)
+    got, want = flat(head), flat(packed_head)
+    assert got.keys() == want.keys()
+    assert all(mx.array_equal(got[k], v).item() for k, v in want.items())
+
+
 def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):
     """Read strictly from both weight files: every module packed as its
     tensors are, the block injects merged, the nine norms shifted - the
@@ -1068,8 +1080,9 @@ BF16 = pytest.param(
 
 
 def same_kernels(keep: int, dtype) -> bool:
-    """Whether a block and a shorter forward round alike: bf16 everywhere,
-    float32 from two tokens on (one token takes the GEMV path). Off the GPU
+    """Whether a block and a shorter forward round alike: float32 from two
+    tokens on, where one kind of kernel takes both; bf16 also at one token,
+    whose own kernel rounds to the same value for these inputs. Off the GPU
     the ops path runs, close only."""
     return mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16)
 
