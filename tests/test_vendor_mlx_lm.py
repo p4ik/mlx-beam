@@ -447,6 +447,46 @@ def scheduler(concurrency, **kw):
     )
 
 
+@pytest.mark.parametrize(
+    "decode, prompt", [(1, 1), (1, 2), (2, 2), (4, 2), (4, 4), (8, 8)]
+)
+def test_no_more_rows_than_the_decode_concurrency(decode, prompt):
+    """Rows end at different steps, and prompts are read beside those that go
+    on: each has a row to decode in, none is handed to a batch that is full."""
+    gen = BatchGenerator(
+        tiny_hybrid(),
+        stop_tokens=[],
+        completion_batch_size=decode,
+        prefill_batch_size=prompt,
+    )
+    left = set(gen.insert([SHORT] * 20, max_tokens=[2 + i % 5 for i in range(20)]))
+    most = 0
+    while left:
+        _, generated = gen.next()
+        left -= {r.uid for r in generated if r.finish_reason}
+        most = max(most, len(gen._generation_batch) + len(gen._prompt_batch))
+    gen.close()
+    assert most == decode
+
+
+@pytest.mark.parametrize("decode, prompt", [(1, 1), (2, 2), (8, 2)])
+def test_a_full_batch_decodes_on_beside_prompts_that_wait(decode, prompt):
+    """`next_generated` gives tokens until every row is done: `batch_generate`
+    takes an empty answer for the end."""
+    gen = BatchGenerator(
+        tiny_hybrid(),
+        stop_tokens=[],
+        completion_batch_size=decode,
+        prefill_batch_size=prompt,
+    )
+    left = dict.fromkeys(gen.insert([SHORT] * 20, max_tokens=[5] * 20), 5)
+    while generated := gen.next_generated():
+        for r in generated:
+            left[r.uid] -= 1
+    gen.close()
+    assert not any(left.values())
+
+
 def beside_newcomers(gen, long_, kinds, calls):
     """Row `long_` prefills beside newcomers of `kinds`, one queued in turn
     whenever the queue is empty, until its first token; the newcomers left
