@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, StopSequences
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
 from mlx_beam.engine import exact, persist
 from mlx_beam.engine.arrays import materialize
+from mlx_beam.engine.decode_buffer import DecodeBuffers
 from mlx_beam.engine.kv import (
     KVPolicy,
     describe_caches,
@@ -73,6 +74,7 @@ from mlx_beam.engine.thinking import (
     outside_budget,
 )
 from mlx_beam.engine.valve import PrefillValve
+from mlx_beam.families import DecodeBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +224,7 @@ class Engine:
         prefill_step_size: int = 2048,
         prefill_slice: int = 512,
         decode_share: float = 0.5,
+        decode_buffer: DecodeBuffer | None = None,
         prompt_cache_size: int = 16,
         prompt_cache_bytes: int | None = None,
         checkpoint_stride: int = 2048,
@@ -342,12 +345,16 @@ class Engine:
             prefill_slice=prefill_slice,
             decode_share=decode_share,
         )
+        self.decode_buffers = DecodeBuffers(decode_buffer)
         self._gen_args = dict(
             completion_batch_size=decode_concurrency,
             prefill_batch_size=prompt_concurrency,
             prefill_step_size=prefill_step_size,
             prefill_slice=prefill_slice,
             decode_share=decode_share,
+            # In decode steps only: one buffer of a wide prefill call could run
+            # into the driver's timeout.
+            decode_config=(None if self.decode_buffers.is_mlx else self.decode_buffers),
         )
         self.prefix_store = PrefixStore(
             max_entries=prompt_cache_size,
@@ -754,7 +761,10 @@ class Engine:
                 "parked_rows": gen.parked_rows if gen is not None else 0,
                 "parked": 0 if lot is None else len(lot),
             },
-            "batching": dict(self.batching),
+            "batching": {
+                **self.batching,
+                "decode_buffer": self.decode_buffers.describe(),
+            },
             # What the generator wired at start (None on a device without a
             # recommended working set) and what it found before.
             "wired_limit": {

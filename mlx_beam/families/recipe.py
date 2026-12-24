@@ -58,6 +58,19 @@ class Markers:
 
 
 @dataclass(frozen=True, kw_only=True)
+class DecodeBuffer:
+    """Larger GPU command buffers for the decode steps of a family. They pay where
+    a step has so many small operations that the GPU waits between its buffers,
+    which MLX does not tell. They cost copies of the KV cache, more with its size."""
+
+    operations: int
+    # Of the arrays they read, each array whole: millions of elements.
+    elements: int
+    # Up to this size of the caches of all rows they were measured to pay.
+    kv_bytes: int
+
+
+@dataclass(frozen=True, kw_only=True)
 class Family:
     """What is special about one model family, as data. A field left out says
     that the family has nothing special there."""
@@ -74,5 +87,7 @@ class Family:
     # layer has the table in the names of the checkpoint's tensors.
     ngram_table_packages: tuple[str, ...] = ()
     ngram_table_path: str = ""
+    # None: the limits of MLX.
+    decode_buffer: DecodeBuffer | None = None
     # How the model marks its reasoning, when no plain pair does.
     markers: Markers | None = None

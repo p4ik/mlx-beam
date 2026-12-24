@@ -15,6 +15,7 @@ from mlx_beam import __version__
 from mlx_beam.cli import doctor, main
 from tests.stub_tokenizer import StubTokenizer
 from tests.test_quantized_kv import TINY_LLAMA
+from tests.test_qwen4_moe import MOE
 
 PEP440 = re.compile(
     r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?(\+[0-9A-Za-z.]+)?$"
@@ -367,6 +368,10 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
     assert main(["serve", "--model", "x", *more_prompts]) == 3
     assert "--prompt-concurrency 2" in caplog.text
     assert "--decode-concurrency 1" in caplog.text
+    with monkeypatch.context() as environment:
+        environment.setenv("MLX_MAX_OPS_PER_BUFFER", "many")
+        assert main(["serve", "--model", "x"]) == 3
+    assert "MLX_MAX_OPS_PER_BUFFER must be a whole number" in caplog.text
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen(1)
@@ -461,6 +466,46 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     assert "the server's default budget of 2 holds none" in caplog.text
     assert "max_reasoning_tokens=2 (flag)" in caplog.text
     assert start("0") == "past" and start("3") == "past"
+
+
+@pytest.mark.parametrize(
+    "config, has_limits", [(MOE, True), (TINY_LLAMA, False)], ids=["qwen4_moe", "llama"]
+)
+def test_serve_hands_the_familys_buffer_limits_to_the_engine(
+    config, has_limits, tmp_path, monkeypatch
+):
+    import socket
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+    from mlx_beam import engine, families, modalities
+    from tests.stub_tokenizer import StubTokenizer
+
+    class Built(Exception):
+        """The start came as far as the engine."""
+
+    real = engine.Engine
+
+    def build(*args, **kwargs):
+        # The engine that only checks the flags has no weights and takes no limits.
+        if "decode_buffer" not in kwargs:
+            return real(*args, **kwargs)
+        raise Built(kwargs["decode_buffer"])
+
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = StubTokenizer()
+    tokenizer.vocabulary_source, tokenizer.tool_parser_type = "tiktoken.model", None
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: (None, config))
+    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
+    monkeypatch.setattr(engine, "Engine", build)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    with pytest.raises(Built) as built:
+        main(["serve", "--model", str(tmp_path), "--port", port])
+    family = families.by_model_type(config["model_type"])
+    assert built.value.args == (family.decode_buffer if has_limits else None,)
+    assert (built.value.args[0] is not None) == has_limits
 
 
 def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(

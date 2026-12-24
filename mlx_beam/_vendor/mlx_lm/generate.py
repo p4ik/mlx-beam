@@ -1727,6 +1727,7 @@ class BatchGenerator:
         prefill_step_size: int = 2048,
         prefill_slice: int = 512,
         decode_share: float = 0.5,
+        decode_config: Optional[Callable[[int], dict]] = None,
         max_kv_size: Optional[int] = None,
         stream=None,
         generation_batch=None,
@@ -1759,6 +1760,9 @@ class BatchGenerator:
         # Decode wall time granted per prefill wall time while both share
         # the worker; 0 = one decode step per prefill step, as upstream.
         self.decode_share = max(0.0, decode_share)
+        # MLX configuration that holds while a decode step runs, and only
+        # there, by the bytes of the batch's caches; VENDORED.md, decode config.
+        self.decode_config = decode_config
         self.prefill_batch_size = prefill_batch_size
         self.completion_batch_size = completion_batch_size
         self.max_kv_size = max_kv_size
@@ -2062,6 +2066,14 @@ class BatchGenerator:
         if pool > size + REBUILD_BUFFERS * batch.rebuilt_bytes():
             mx.clear_cache()
 
+    def _decode_step(self):
+        batch = self._generation_batch
+        if self.decode_config is None:
+            return batch.next()
+        size = sum(c.nbytes for c in batch.prompt_cache)
+        with mx.config.scoped_update(**self.decode_config(size)):
+            return batch.next()
+
     def _next(self):
         generation_responses = []
         prompt_responses = []
@@ -2076,7 +2088,7 @@ class BatchGenerator:
             budget = self.decode_share * last_prefill_s
             tic = time.perf_counter()
             while True:
-                step = self._generation_batch.next()
+                step = self._decode_step()
                 if self.on_step is not None and step:
                     self.on_step(step)
                 generation_responses += step
