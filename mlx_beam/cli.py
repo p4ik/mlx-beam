@@ -244,14 +244,14 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     batching.add_argument(
         "--decode-concurrency",
         type=_positive_int,
-        default=8,
-        help="sequences decoded in one batch",
+        help="sequences in one batch, those still prefilled included (default: 8, or "
+        "--prompt-concurrency where that is more)",
     )
     batching.add_argument(
         "--prompt-concurrency",
         type=_positive_int,
-        default=2,
-        help="prompts prefilled in one batch",
+        help="prompts prefilled in one batch, at most --decode-concurrency "
+        "(default: 2, or --decode-concurrency where that is less)",
     )
     batching.add_argument(
         "--prefill-step-size",
@@ -956,7 +956,7 @@ def serve(args) -> int:
     from mlx_beam.api.access import Access, check_allowed_origins
     from mlx_beam.api.chat import check_default_budget, utf8_table
     from mlx_beam.api.defaults import RequestDefaults
-    from mlx_beam.engine import Engine, EngineDead
+    from mlx_beam.engine import Engine, EngineDead, batch_rows
     from mlx_beam.server import Served
     from mlx_beam.server import serve as run_server
 
@@ -965,10 +965,11 @@ def serve(args) -> int:
     )
     log = logging.getLogger("beam")
     # Flags are checked before minutes of loading are spent on a typo: the
-    # KV policy, the template file, the draft flag, the request defaults
+    # KV policy, the batch, the template file, the draft flag, the defaults
     # the flags set, the access policy, the origin list, and the port.
     try:
         policy = kv_policy_from_args(args)
+        rows = batch_rows(args.decode_concurrency, args.prompt_concurrency)
         template = chat_template_from_args(args)
         check_speculative_flags(args)
         RequestDefaults.resolve(None, flags=default_flags(args))
@@ -982,6 +983,15 @@ def serve(args) -> int:
     except (StartupError, ValueError, OSError) as e:
         log.error("%s", e)
         return 3
+    if rows != (defaults := batch_rows(None, None)):
+        log.info(
+            "batching: decode concurrency %d (default %d), prompt concurrency %d "
+            "(default %d)",
+            rows[0],
+            defaults[0],
+            rows[1],
+            defaults[1],
+        )
     if access.mode != "loopback":
         log.warning(
             "listening on %s, reachable from other machines: access %s, hosts %s",
@@ -1128,8 +1138,8 @@ def serve(args) -> int:
         model,
         model_key=args.model,
         kv_policy=policy,
-        decode_concurrency=args.decode_concurrency,
-        prompt_concurrency=args.prompt_concurrency,
+        decode_concurrency=rows[0],
+        prompt_concurrency=rows[1],
         prefill_step_size=args.prefill_step_size,
         prefill_slice=args.prefill_slice,
         decode_share=args.decode_share,

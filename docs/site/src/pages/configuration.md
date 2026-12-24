@@ -78,8 +78,8 @@ Used when the client sends nothing; a flag beats the model's generation_config.j
 
 | Flag | Value | Default | What it does |
 |---|---|---|---|
-| `--decode-concurrency` | integer ≥ 1 | `8` | sequences decoded in one batch |
-| `--prompt-concurrency` | integer ≥ 1 | `2` | prompts prefilled in one batch |
+| `--decode-concurrency` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="sequences in one batch, those still prefilled included (default: 8, or --prompt-concurrency where that is more)">sequences in one batch, those still prefilled included</span> |
+| `--prompt-concurrency` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="prompts prefilled in one batch, at most --decode-concurrency (default: 2, or --decode-concurrency where that is less)">prompts prefilled in one batch, at most --decode-concurrency</span> |
 | `--prefill-step-size` | integer ≥ 1 | `2048` | prompt tokens per model call while prefilling |
 | `--prefill-slice` | integer ≥ 1 | `512` | prompt tokens a prefill runs before decode gets a turn |
 | `--decode-share` | `SHARE` | `0.5` | <span class="hint" tabindex="0" data-tip="share of the worker&#x27;s time decode keeps while a prefill runs (0-1)">share of the worker's time decode keeps while a prefill runs</span> |

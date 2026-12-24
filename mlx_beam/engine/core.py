@@ -179,6 +179,32 @@ def reset_peak_memory() -> dict:
     return before
 
 
+# The rows that decode together and the prompts that prefill together, unless
+# they are set (mlx-lm's server has 32 and 8; placeholders).
+DECODE_CONCURRENCY = 8
+PROMPT_CONCURRENCY = 2
+
+
+def batch_rows(decode: int | None, prompt: int | None) -> tuple[int, int]:
+    """The decode and the prompt concurrency: a value that was set holds, and
+    the default beside it gives way. `ValueError` when both are set and more
+    prompts would prefill than rows decode, or a value is below 1."""
+    if min(1 if decode is None else decode, 1 if prompt is None else prompt) < 1:
+        raise ValueError("the decode and the prompt concurrency must be at least 1")
+    if prompt is None:
+        decode = DECODE_CONCURRENCY if decode is None else decode
+        return decode, min(PROMPT_CONCURRENCY, decode)
+    if decode is None:
+        return max(DECODE_CONCURRENCY, prompt), prompt
+    if prompt > decode:
+        raise ValueError(
+            f"--prompt-concurrency {prompt} is more than --decode-concurrency "
+            f"{decode}: a prompt is read only with a row to decode in; raise "
+            "--decode-concurrency or leave --prompt-concurrency unset"
+        )
+    return decode, prompt
+
+
 class Engine:
     def __init__(
         self,
@@ -186,8 +212,8 @@ class Engine:
         *,
         model_key: str = "model",
         kv_policy: KVPolicy | None = None,
-        decode_concurrency: int = 8,
-        prompt_concurrency: int = 2,
+        decode_concurrency: int | None = None,
+        prompt_concurrency: int | None = None,
         prefill_step_size: int = 2048,
         prefill_slice: int = 512,
         decode_share: float = 0.5,
@@ -293,6 +319,9 @@ class Engine:
         self._rejected_queue_full = 0
         self.vocab_size = model_vocab_size(model)
         self._dead = False
+        decode_concurrency, prompt_concurrency = batch_rows(
+            decode_concurrency, prompt_concurrency
+        )
         # Our names on the outside (mlx-lm's server flags), the generator's
         # keyword names on the inside.
         self.batching = dict(

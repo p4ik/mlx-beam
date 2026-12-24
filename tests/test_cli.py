@@ -503,7 +503,7 @@ def test_a_folder_not_named_after_a_commit_keeps_the_revision(
     ]
 
 
-def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
+def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
     """A typo in the template path, a draft flag that is not 'bundled', a
     default out of range, an occupied port: every one of them is exit 3
     before the model is loaded - and argparse's own refusals stay 2."""
@@ -523,6 +523,10 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
     assert main(["serve", "--model", "x", "--chat-template", "tmpl/none.jinja"]) == 3
     assert main(["serve", "--model", "x", "--draft-model", "other/repo"]) == 3
     assert main(["serve", "--model", "x", "--temp", "9"]) == 3
+    more_prompts = ["--decode-concurrency", "1", "--prompt-concurrency", "2"]
+    assert main(["serve", "--model", "x", *more_prompts]) == 3
+    assert "--prompt-concurrency 2" in caplog.text
+    assert "--decode-concurrency 1" in caplog.text
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen(1)
@@ -540,6 +544,45 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch):
         with pytest.raises(SystemExit) as exc:
             main(["serve", "--model", "x", *bad])
         assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "flags, rows",
+    [
+        ([], None),
+        (["--decode-concurrency", "8", "--prompt-concurrency", "2"], None),
+        (["--decode-concurrency", "1"], (1, 1)),
+        (["--prompt-concurrency", "12"], (12, 12)),
+    ],
+)
+def test_the_start_logs_a_concurrency_other_than_the_default(
+    flags, rows, tmp_path, monkeypatch, caplog
+):
+    import socket
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+
+    class Loading(Exception):
+        """The start came as far as the weights."""
+
+    def load(*args, **kwargs):
+        raise Loading
+
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    monkeypatch.setattr(utils, "load", load)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    with caplog.at_level("INFO"), pytest.raises(Loading):
+        main(["serve", "--model", str(tmp_path), "--port", port, *flags])
+    lines = [r.getMessage() for r in caplog.records if "batching:" in r.getMessage()]
+    if rows is None:
+        assert not lines
+    else:
+        assert lines == [
+            f"batching: decode concurrency {rows[0]} (default 8), "
+            f"prompt concurrency {rows[1]} (default 2)"
+        ]
 
 
 def test_a_default_budget_without_room_for_a_block_stops_the_start(

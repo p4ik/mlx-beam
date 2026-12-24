@@ -189,6 +189,33 @@ def test_sampling_with_temperature_runs():
         assert len(out) == 5
 
 
+@pytest.mark.parametrize(
+    "decode, prompt, rows",
+    [
+        (None, None, (8, 2)),
+        (1, None, (1, 1)),
+        (4, None, (4, 2)),
+        (None, 4, (8, 4)),
+        (None, 12, (12, 12)),
+        (4, 4, (4, 4)),
+    ],
+)
+def test_a_concurrency_that_is_set_holds(decode, prompt, rows):
+    named = {"decode_concurrency": decode, "prompt_concurrency": prompt}
+    were_set = {name: value for name, value in named.items() if value is not None}
+    with Engine(tiny_llama(), **were_set) as engine:
+        batching = engine.health()["batching"]
+        out = collect(engine.submit(GenerationRequest([1, 2, 3], max_tokens=2)))
+    assert (batching["decode_concurrency"], batching["prompt_concurrency"]) == rows
+    assert len(out) == 2
+
+
+@pytest.mark.parametrize("rows", [(0, None), (None, 0), (2, 0)])
+def test_a_concurrency_below_one_is_refused(rows):
+    with pytest.raises(ValueError, match="at least 1"):
+        Engine(tiny_llama(), decode_concurrency=rows[0], prompt_concurrency=rows[1])
+
+
 def test_submissions_from_many_threads():
     model = tiny_hybrid()
     with Engine(model, decode_concurrency=8, prompt_concurrency=4) as engine:
