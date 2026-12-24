@@ -252,38 +252,49 @@ def test_the_restore_point_that_stays_is_the_one_the_next_turn_goes_back_to(
         assert run(engine, [*prompt[:41], 5, 6, 7], 2)[1] == 40
 
 
-@pytest.mark.parametrize("ends_with, kept", [("user", "message"), ("tool", "prompt")])
-def test_a_request_says_where_its_next_turn_goes_back_to(ends_with, kept):
-    """After a user message its end; the turns before it stay as they are. After
-    the result of a tool the end of the prompt: the next call follows on it."""
+@pytest.mark.parametrize("ends_with", ["user", "tool"])
+def test_a_request_says_where_its_next_turn_goes_back_to(ends_with):
+    """With room for one restore point. After a user message its end, for the
+    answer loses its empty think block; after the result of a tool the end of the
+    prompt, which the next call follows on."""
     call = {
         "id": "c",
         "type": "function",
         "function": {"name": "w9", "arguments": "{}"},
     }
+    calls = {"role": "assistant", "content": None, "tool_calls": [call]}
+    result = {"role": "tool", "tool_call_id": "c", "content": "w4 w5 w8"}
     messages = [{"role": "user", "content": "w3"}]
-    if ends_with == "tool":
-        messages += [
-            {"role": "assistant", "content": None, "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": "c", "content": "w4 w5 w8"},
+    if ends_with == "user":
+        tok, extra = ThinkOffStubTokenizer(), {"enable_thinking": False}
+        after = [
+            {"role": "assistant", "content": "w4"},
+            {"role": "user", "content": "w5"},
         ]
-    req = chat.parse_chat_request({"messages": messages, "enable_thinking": False}, "m")
-    request = chat.to_generation_request(ThinkOffStubTokenizer(), req)
-    points = {"message": request.boundaries[-1], "prompt": len(request.tokens) - 1}
-    model = tiny_hybrid()
+    else:
+        tok, extra = StubTokenizer(), {}
+        messages += [calls, result]
+        after = [calls, result]
 
-    def points_of(**kwargs):
-        with Engine(model, **kwargs) as engine:
-            list(engine.submit(request))
-            [(_, entry)] = engine.prefix_store.entries()
-            return entry
+    def request(messages):
+        req = chat.parse_chat_request({"messages": messages, **extra}, "m")
+        built = chat.to_generation_request(tok, req)
+        built.max_tokens = 2
+        return built
 
-    request.max_tokens = 2
-    entry = points_of()
-    assert set(entry.checkpoints) == set(points.values())
-    point = _snapshot_bytes(entry.checkpoints[points["prompt"]])
-    entry = points_of(prompt_cache_bytes=entry.nbytes - point)
-    assert set(entry.checkpoints) == {points[kept]}
+    first, model = request(messages), tiny_hybrid()
+    message, prompt = first.boundaries[-1], len(first.tokens) - 1
+    assert first.resume_at == (message if ends_with == "user" else None)
+    with Engine(model) as engine:
+        list(engine.submit(first))
+        [(_, entry)] = engine.prefix_store.entries()
+    assert set(entry.checkpoints) == {message, prompt}
+    room = entry.nbytes - _snapshot_bytes(entry.checkpoints[prompt])
+    with Engine(model, prompt_cache_bytes=room) as engine:
+        list(engine.submit(first))
+        stream = engine.submit(request(messages + after))
+        list(stream)
+    assert stream.prompt_cached == (message if ends_with == "user" else prompt)
 
 
 def test_system_entry_outlives_the_conversations():
