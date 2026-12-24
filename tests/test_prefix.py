@@ -589,6 +589,46 @@ def test_a_conversation_has_to_fit_beside_its_own_system_block():
     assert after["refused_for_size"] == 1
 
 
+def test_the_bytes_of_an_entry_go_with_it_whichever_way_it_goes():
+    """Counted on, they leave the others ever less room, up to an empty store."""
+    store = PrefixStore(max_entries=4)
+    for _ in range(2):
+        store.insert("m", [1, 2, 3], kv_of(3))  # the same tokens again
+    assert len(store) == 1 and store.nbytes == 3 << 10
+    for tokens in ([4, 5], [6, 7]):  # one system entry more than the store keeps
+        store.insert("m", tokens, kv_of(2), cache_type="system")
+    assert len(store) == 2 and store.nbytes == 5 << 10
+    assert store.evict_one()  # for a prefill without room
+    assert len(store) == 1 and store.nbytes == 2 << 10
+
+
+def test_an_entry_that_was_used_stays_before_one_that_was_not():
+    store = PrefixStore(max_entries=2)
+    used, unused = [1, 2, 3], [4, 5, 6]
+    for tokens in (used, unused):
+        store.insert("m", tokens, kv_of(3))
+    assert store.fetch("m", [*used, 10]).covered == 3
+    store.insert("m", [7, 8, 9], kv_of(3))
+    assert store.has("m", used) and not store.has("m", unused)
+
+
+def test_a_shorter_entry_serves_where_the_longest_match_cannot_be_cut():
+    """The state of a recurrent layer goes back only to a restore point, and the
+    long entry has none: the system block in front of it still counts."""
+
+    def hybrid(tokens):
+        state = ArraysCache(1)
+        state[0] = mx.zeros((1, 1, 256))
+        return [*kv_of(tokens), state]
+
+    store = PrefixStore()
+    tokens = list(range(1, 21))
+    store.insert("m", tokens[:5], hybrid(5), cache_type="system")
+    store.insert("m", tokens, hybrid(20))
+    hit = store.fetch("m", [*tokens[:12], 50, 51])
+    assert hit is not None and hit.covered == 5
+
+
 def test_a_prefix_entry_owns_only_its_own_tokens():
     """A system entry cut from a long conversation must not keep the whole
     conversation's KV buffers alive."""

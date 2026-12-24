@@ -1,5 +1,7 @@
 """Samplers: shared by setting, keyed when seeded, alternatives on request."""
 
+from dataclasses import replace
+
 import mlx.core as mx
 import pytest
 
@@ -33,6 +35,32 @@ def test_samplers_are_shared_by_their_settings():
     assert pool.get(SamplingParams(seed=1)) is greedy_sampler
 
 
+def test_settings_that_differ_never_share_a_sampler():
+    """One request would draw with the settings of another."""
+    pool = SamplerPool()
+    base = SamplingParams(
+        temperature=1.0,
+        min_p=0.1,
+        xtc_probability=0.5,
+        xtc_threshold=0.1,
+        xtc_special_tokens=(1,),
+    )
+    others = [
+        {"temperature": 0.9},
+        {"top_p": 0.5},
+        {"top_k": 3},
+        {"min_p": 0.2},
+        {"min_tokens_to_keep": 2},
+        {"xtc_probability": 0.4},
+        {"xtc_threshold": 0.2},
+        {"xtc_special_tokens": (2,)},
+    ]
+    shared = pool.get(base)
+    assert pool.get(replace(base)) is shared
+    for other in others:
+        assert pool.get(replace(base, **other)) is not shared, other
+
+
 def draws(sampler, n=32):
     logprobs = mx.log(mx.array([[0.3, 0.25, 0.2, 0.15, 0.1]]))
     return [sampler(logprobs).item() for _ in range(n)]
@@ -56,6 +84,14 @@ def test_seeded_sampler_ignores_the_global_state():
     # XTC with probability 1 removes every candidate above the threshold but
     # the least likely of them: index 3 (0.15) and the tail below stay.
     assert set(draws(SeededSampler(xtc))) == {3, 4}
+
+
+def test_a_seed_of_zero_repeats_like_any_other():
+    pool, zero = SamplerPool(), SamplingParams(temperature=1.0, seed=0)
+    mx.random.seed(1)
+    first = draws(pool.get(zero))
+    mx.random.seed(2)
+    assert draws(pool.get(zero)) == first
 
 
 def test_xtc_without_a_seed_draws_for_each_row_of_a_step():

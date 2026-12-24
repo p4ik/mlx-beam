@@ -31,6 +31,7 @@ from mlx_beam.engine.kv import (
 from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
 from mlx_beam.engine.request import PromptProgress
 from tests.test_quantized_kv import tiny_llama
+from tests.test_speculative import submit_together
 
 PROMPT = [3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43] * 35  # 420 tokens
 
@@ -351,3 +352,111 @@ def test_a_waiting_prefill_does_not_keep_the_rows_handed_over_beside_it():
     # 7.1 * one with the guard: the waiting row's own cache (2026-12-06,
     # M4 Pro, mlx 0.32.5).
     assert active[180] - active[20] < 40 * one
+
+
+# A first turn and what the second adds; the last two share their first. Two at a
+# time, in the orders below, rows leave the prompt batch from the front, from the
+# back or together, and the next one joins behind the one that stays.
+CONVERSATIONS = [
+    ([3, 7, 11, 13, 17] * 8, [5, 9, 13, 21] * 3),
+    ([2, 6, 1, 2, 8] * 5, [33, 35, 37, 39, 41]),
+    ([23, 29, 31, 37, 41, 43] * 10, [50, 52, 54] * 4),
+    ([23, 29, 31, 37, 41, 43] * 10, [9, 8, 7, 6] * 3),
+]
+
+
+def first_codes(caches, n):
+    """The codes of the first `n` tokens in a stored cache list."""
+    parts = [part for c in caches for part in (c.keys, c.values)]
+    return [a[..., :n, :] for part in parts for a in part]
+
+
+def assert_same_codes(got, want):
+    assert len(got) == len(want) > 0
+    assert all(mx.array_equal(g, w).item() for g, w in zip(got, want, strict=True))
+
+
+def second_turns(model, prefill, order, are_together):
+    """The events of each conversation's second turn, by its index."""
+    with Engine(
+        model,
+        kv_policy=KVPolicy(bits=4, prefill=prefill),
+        prompt_concurrency=2,
+        prefill_slice=4,
+    ) as engine:
+
+        def codes_of(tokens):
+            """What the prompt cache holds of `tokens`, by entry."""
+            n = len(tokens)
+            return [
+                first_codes(entry.cache, n)
+                for key, entry in engine.prefix_store.entries()
+                if list(key[:n]) == tokens
+            ]
+
+        firsts = [[*p, first_event(engine, p).token] for p, _ in CONVERSATIONS]
+        codes = [codes_of(first) for first in firsts]
+        requests = [
+            GenerationRequest(
+                firsts[i] + CONVERSATIONS[i][1], max_tokens=3, top_logprobs=64
+            )
+            for i in order
+        ]
+        if are_together:
+            streams = submit_together(engine, requests)
+            events = [list(stream) for stream in streams]
+        else:
+            streams, events = [], []
+            for request in requests:
+                streams.append(engine.submit(request))
+                events.append(list(streams[-1]))
+        assert [s.prompt_cached for s in streams] == [len(firsts[i]) for i in order]
+        for first, [before] in zip(firsts, codes, strict=True):
+            after = codes_of(first)
+            assert after
+            for held in after:
+                assert_same_codes(held, before)
+    return dict(zip(order, events, strict=True))
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2, 3), (1, 2, 0, 3), (2, 0, 3, 1)])
+@pytest.mark.parametrize("prefill", ["exact", "quantized"])
+def test_conversations_restored_side_by_side_keep_their_own_content(prefill, order):
+    """Each answers as it does alone, and what the prompt cache held of it stays
+    as it was, bit for bit."""
+    model = tiny_llama()
+    alone = second_turns(model, prefill, order, are_together=False)
+    together = second_turns(model, prefill, order, are_together=True)
+    for i in order:
+        for got, want in zip(together[i], alone[i], strict=True):
+            # 2e-6 apart here, up to 3e-3 where rounding moves a code by a step; the
+            # content of another conversation moves them by 1.4 or more, a prefix
+            # in the wrong place by 0.1 (2026-12-24, M5 Ultra, on the CPU).
+            assert dict(got.top_logprobs) == pytest.approx(
+                dict(want.top_logprobs), abs=0.05
+            ), f"conversation {i}"
+
+
+@pytest.mark.parametrize("prefill", ["exact", "quantized"])
+def test_a_row_taken_out_of_a_prefill_keeps_its_own_codes(prefill):
+    """What a cancelled request leaves for the prompt cache."""
+    model, policy = tiny_llama(), KVPolicy(bits=4, prefill=prefill)
+    entries = []
+    for prompt, _ in CONVERSATIONS:
+        entry = make_request_cache(model, policy)
+        model(mx.array([prompt]), cache=entry)
+        entries.append(for_store(entry))
+    gen = BatchGenerator(model, stop_tokens=[], prefill_slice=4)
+    uids = gen.insert(
+        [more for _, more in CONVERSATIONS],
+        caches=[for_prefill(copy.deepcopy(entry), policy) for entry in entries],
+        all_tokens=[list(prompt) for prompt, _ in CONVERSATIONS],
+    )
+    gen.next()
+    taken = gen.remove(uids, return_prompt_caches=True)
+    gen.close()
+    for uid, entry, (prompt, more) in zip(uids, entries, CONVERSATIONS, strict=True):
+        caches, tokens = taken[uid]
+        assert tokens == prompt + more[:4]
+        n = len(prompt)
+        assert_same_codes(first_codes(for_store(caches), n), first_codes(entry, n))

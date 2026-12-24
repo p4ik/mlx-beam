@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ from mlx_beam.engine import (
     Engine,
     EngineDead,
     GenerationRequest,
+    InvalidRequest,
     KVPolicy,
     persist,
 )
@@ -361,6 +363,47 @@ def test_max_queued_refuses_the_overflow_with_a_count():
             assert len(collect(s)) == 40
         # The backlog drained: the next one is admitted again.
         assert len(collect(engine.submit(GenerationRequest([5, 9], max_tokens=2)))) == 2
+
+
+def test_a_request_that_would_end_the_worker_is_refused():
+    """The worker serves everybody: a token id past the vocabulary or a setting
+    the sampler raises on must not reach it. The last value that holds is served."""
+    size = TINY_HYBRID["vocab_size"]
+    refused = [
+        ("token ids", [1, size], {}),
+        ("token ids", [1, -1], {}),
+        ("top_k", [1], {"top_k": size}),
+        ("logit_bias", [1], {"logit_bias": {size: 1.0}}),
+        ("logit_bias", [1], {"logit_bias": {-1: 1.0}}),
+        ("min_p", [1], {"min_p": 1.5}),
+        ("temperature", [1], {"temperature": -1.0}),
+        ("min_tokens_to_keep", [1], {"min_p": 0.1, "min_tokens_to_keep": size + 1}),
+        ("xtc_special_tokens", [1], {"xtc_special_tokens": (size,)}),
+    ]
+    served = [
+        ([1, size - 1], {"top_k": size - 1}),
+        ([1, 0], {"logit_bias": {0: 1.0, size - 1: 1.0}}),
+        ([1], {"min_p": 1.0, "min_tokens_to_keep": size}),
+        ([1], {"xtc_probability": 1.0, "xtc_special_tokens": (0, size - 1)}),
+    ]
+    with Engine(tiny_hybrid()) as engine:
+
+        def submit(tokens, settings, **kw):
+            sampling = SamplingParams(**{"temperature": 0.5, **settings})
+            return engine.submit(
+                GenerationRequest(tokens, max_tokens=1, sampling=sampling, **kw)
+            )
+
+        for named, tokens, settings in refused:
+            with pytest.raises(InvalidRequest, match=named):
+                submit(tokens, settings)
+        with pytest.raises(InvalidRequest, match="top_logprobs"):
+            submit([1], {}, top_logprobs=size + 1)
+        with pytest.raises(InvalidRequest, match="stop sequence"):
+            submit([1], {}, stop_sequences=[[size]])
+        for tokens, settings in served:
+            assert len(collect(submit(tokens, settings, top_logprobs=size))) == 1
+        assert engine.alive
 
 
 def test_cancelling_a_row_that_never_prefilled_does_not_kill_the_worker(monkeypatch):
@@ -941,6 +984,55 @@ def test_the_save_respects_free_space(tmp_path, monkeypatch):
     found = namespaces(tmp_path)
     assert len(found) == 1 and not (found[0] / "manifest.json").exists()
     assert not engine.alive and engine.health()["error"] is None
+
+
+def test_a_store_over_the_disk_cap_is_not_written(tmp_path):
+    with persistent_engine(
+        tiny_hybrid_q(), tmp_path, prompt_cache_disk_bytes=1
+    ) as engine:
+        wait_loaded(engine)
+        run(engine, SYS + U1)
+    h = persistent(engine)
+    assert h["save_skipped_over_cap"] == 1 and h["saved_entries"] == 0
+    assert not list(tmp_path.rglob("*.safetensors"))
+
+
+def test_what_the_store_writes_is_the_owners_alone(tmp_path):
+    """The files hold conversations, and the umask may let others read."""
+    before = os.umask(0)
+    try:
+        with persistent_engine(tiny_hybrid_q(), tmp_path) as engine:
+            wait_loaded(engine)
+            run(engine, SYS + U1)
+    finally:
+        os.umask(before)
+    assert persistent(engine)["saved_entries"] == 1
+    modes = {
+        p.relative_to(tmp_path).as_posix(): (p.is_dir(), stat.S_IMODE(p.stat().st_mode))
+        for p in tmp_path.rglob("*")
+    }
+    assert all(mode == (0o700 if is_dir else 0o600) for is_dir, mode in modes.values())
+    assert any(name.endswith(".safetensors") for name in modes)
+
+
+@pytest.mark.parametrize("damage", ["gone", "cut short"])
+def test_an_entry_whose_file_is_not_whole_any_more_is_written_again(tmp_path, damage):
+    model = tiny_hybrid_q()
+    with persistent_engine(model, tmp_path) as first:
+        wait_loaded(first)
+        run(first, SYS + U1)
+    with persistent_engine(model, tmp_path) as second:
+        wait_loaded(second)
+        assert persistent(second)["loaded_entries"] == 1
+        [file] = tmp_path.rglob("*.safetensors")
+        if damage == "gone":
+            file.unlink()
+        else:
+            os.truncate(file, file.stat().st_size // 2)
+    assert persistent(second)["saved_entries"] == 1
+    with persistent_engine(model, tmp_path) as third:
+        wait_loaded(third)
+        assert persistent(third)["loaded_entries"] == 1
 
 
 def test_health_reports_the_persistent_store(tmp_path):
