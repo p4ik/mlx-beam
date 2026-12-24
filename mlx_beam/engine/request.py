@@ -50,7 +50,7 @@ class ImageSpan:
     before that layer runs), and the image's digest - the prefix cache
     keys on it, so the same placeholders with another image never meet.
     `block` says the image's tokens attend to each other both ways in the
-    text model's sliding layers (Gemma 4's encoder-free models): the
+    text model's sliding layers (Gemma 4 from the 12B on): the
     prefill then keeps the span in one call and hands the model the
     block ids."""
 

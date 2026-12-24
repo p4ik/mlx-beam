@@ -3,9 +3,7 @@ checkpoint's processor cuts an image into 48-pixel patches with their
 (x, y) positions, the embedder projects each patch into the text width
 (LayerNorm, Dense, LayerNorm, plus a factorized position embedding,
 LayerNorm, then a scaleless RMSNorm and a Linear - transformers'
-Gemma4UnifiedVisionEmbedder), and the text model lets an image's tokens
-attend to each other both ways in its sliding layers: every span is a
-block, and the engine hands the trunk the block ids. The features are
+Gemma4UnifiedVisionEmbedder). The features are
 handed to the text model divided by sqrt(hidden), which that model
 multiplies back - as the E-series tower's features are.
 """
@@ -22,8 +20,6 @@ NAME = "gemma4_unified"
 # The HF layout keeps everything under `embed_vision`; mlx-vlm's
 # conversions split the patch embedder off as `vision_embedder`.
 PARTS = ("embed_vision", "vision_embedder")
-# An image's tokens form one block in the text model's sliding layers.
-BLOCKS = True
 
 
 def per_layer(config: dict) -> bool:

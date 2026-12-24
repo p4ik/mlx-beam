@@ -24,6 +24,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss gave its reasoning as the answer with thinking off or without room for
   it; such a request is now a 400. Send `reasoning_effort: low` or raise
   `max_tokens`. ([#104](https://github.com/p4ik/mlx-beam/pull/104))
+- Gemma 4 26B-A4B and 31B read images with a wrong attention mask, and the
+  answers about them could be wrong
+  ([#111](https://github.com/p4ik/mlx-beam/pull/111))
 
 ## [0.1.0a13] - 2026-12-19
 

@@ -1806,6 +1806,33 @@ def test_the_vision_identity_names_the_towers_pin(monkeypatch, tmp_path):
     assert {k for k in old if old[k] != new[k]} == {"vendored"}
 
 
+def test_the_vision_identity_names_what_the_prefill_did_with_an_image(
+    monkeypatch, tmp_path
+):
+    """An editable checkout keeps its version over a fix of the image mask:
+    the states another mask wrote are not read."""
+    import tests
+    from mlx_beam.cli import cache_identity
+
+    monkeypatch.setattr(tests, "__version__", "0.1", raising=False)
+
+    class Frontend:
+        def __init__(self, *needs):
+            self.needs = needs
+            self.processor = SimpleNamespace(
+                image_processor=SimpleNamespace(to_dict=dict)
+            )
+
+        def describe(self):
+            return {"provider": "stub"}
+
+    (tmp_path / "config.json").write_text("{}")
+    old = cache_identity(tmp_path, Frontend("input_embeddings"), None)["vision"]
+    blocks = Frontend("input_embeddings", "block_mask")
+    new = cache_identity(tmp_path, blocks, None)["vision"]
+    assert {k for k in old if old[k] != new[k]} == {"needs"}
+
+
 def test_the_vision_identity_names_the_processor_settings(monkeypatch, tmp_path):
     """The identity of an image entry carries the libraries that compute
     the features and a digest of the processor's effective settings."""

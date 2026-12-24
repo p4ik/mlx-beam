@@ -394,9 +394,12 @@ def test_provider_dispatches_by_model_type():
             provider.load(None, ".", unserved, None)
     finally:
         del families.UNSERVED["fake_vlm"]
-    # Gemma 4's encoder-free models: a family of their own, whose spans
-    # are blocks the trunk must mask.
-    unified = {"model_type": "gemma4_unified", "vision_config": {"x": 1}}
+    # Gemma 4's encoder-free models: a family of their own.
+    unified = {
+        "model_type": "gemma4_unified",
+        "vision_config": {"x": 1},
+        "text_config": {"use_bidirectional_attention": "vision"},
+    }
     assert provider.family_for(unified) == "gemma4_unified"
     assert provider.needs(unified) == ("input_embeddings", "block_mask")
     # What the tower will ask of the prefill, from the config alone.
@@ -1153,7 +1156,10 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
             "output_proj_dims": mm,
             "rms_norm_eps": 1e-6,
         },
-        "text_config": {"hidden_size": text_hidden},
+        "text_config": {
+            "hidden_size": text_hidden,
+            "use_bidirectional_attention": "vision",
+        },
     }
     mx.random.seed(3)
     t = gemma4_unified.Tower(config, None, dtype=mx.float32)

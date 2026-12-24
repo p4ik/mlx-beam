@@ -1,4 +1,4 @@
-"""Gemma 4's tower (the E-series): a ViT over an aspect-ratio-preserving
+"""Gemma 4's tower (the E-series, 26B-A4B and 31B): a ViT over an aspect-ratio-preserving
 resize with patch positions, bidirectional attention, a 3 x 3 pooler down
 to the soft tokens, then `embed_vision` - an RMSNorm without scale and a
 projection to the text width. Every image is one contiguous run of
