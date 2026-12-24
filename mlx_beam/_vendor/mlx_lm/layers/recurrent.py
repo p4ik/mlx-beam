@@ -335,6 +335,8 @@ def ssm_update(
         or state is None
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()
+        # The kernel leaves what 32 lanes cannot share evenly unwritten.
+        or state.shape[-1] % 32 != 0
     ):
         return ssm_attn(
             hidden_states,

@@ -567,6 +567,19 @@ and `test_the_chain_s_rows_keep_the_head_s_history_to_their_committed_tokens`),
 `tests/test_speculative.py`
 (`test_the_stash_holds_every_argument_the_forward_gave_the_recurrence`).
 
+`lane remainder` - `layers/recurrent.py`, `ssm_update`;
+`models/rwkv7/layers.py`, `Rwkv7TimeMixing._wkv7`: the Metal kernel runs only
+for a state size (`head_dim` on RWKV-7) that 32 divides, every other size
+takes the plain operations, as `gated_delta_update` already does. The kernels
+give each of 32 lanes `size // 32` entries and leave the rest unwritten, so the
+output misses their part; below 32 the RWKV-7 kernel does not build. The kernel
+of `ssm_update` runs for a call of one token on a state: for each token a model
+writes and for the last token of a prompt. The rest of a prompt takes the scan,
+which carries every entry and read uninitialized memory where the kernel had
+left it. A conversation from the prompt cache was thus answered differently from
+the same prompt read from its start (Falcon-H1, Granite 4, Mamba-2, Nemotron-H
+and PLaMo-2). Tests: `tests/test_recurrent_kernels.py`.
+
 `rotating merge` - `models/cache.py`, `BatchRotatingKVCache.merge`: a cache
 trimmed back to length 0 keeps its buffer, and the source slice `[..., -0:, :]`
 is the whole buffer, so the assignment into a zero-width destination raised a

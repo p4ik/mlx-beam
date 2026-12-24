@@ -43,6 +43,7 @@ modified = [
   "tokenizer_utils.py",
   "sample_utils.py",
   "layers/attention.py",
+  "layers/recurrent.py",
   "models/cache.py",
   "models/gemma4/model.py",
   "models/gemma4_text/config.py",
@@ -65,6 +66,7 @@ modified = [
   "models/qwen4_exp/config.py",
   "models/qwen4_exp/layers.py",
   "models/qwen4_exp/model.py",
+  "models/rwkv7/layers.py",
   "tool_parsers/qwen3_coder.py",
   "tool_parsers/mistral.py",
 ]
