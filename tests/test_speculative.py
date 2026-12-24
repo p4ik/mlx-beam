@@ -640,6 +640,8 @@ def test_a_row_joining_a_speculating_batch_gets_its_own_cycles():
     # step whatever a step costs against a prefill on this machine.
     engine = run_speculative(model, oracle, decode_share=0)
     with engine:
+        # Where a cycle is dear the regulator takes the plain step instead.
+        engine.speculator.regulator.fixed = 3
         oracle.start({a[-1]: [ta], b[-1]: [tb]})
         before = engine.speculator.describe()
         sa, sb = submit_together(
