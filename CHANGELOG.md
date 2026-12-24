@@ -9,8 +9,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Changed
 - `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
   gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
-- A tool call comes back as text when a value fits no type of its parameter, a
-  parameter is there twice or cut, or some text is no argument
+- A tool call comes back as text when a value fits no type of its parameter or,
+  outside JSON, a parameter is repeated or cut or text is left over
   ([#129](https://github.com/p4ik/mlx-beam/pull/129))
 - A JSON list or object for a tool parameter that also takes text always arrives as
   one; Qwen gave text, as did Muse, MiniMax and MiniCPM in some schemas

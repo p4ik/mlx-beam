@@ -80,7 +80,10 @@ def _resolved(schema: Any, root: dict, followed: set[str]) -> Any:
 
 
 def _is_followed(schema: Any, followed: set[str]) -> bool:
-    return isinstance(schema, dict) and schema.get("$ref") in followed
+    """Whether the schema is a reference that was followed, with no type beside it."""
+    reference = schema.get("$ref") if isinstance(schema, dict) else None
+    is_known = isinstance(reference, str) and reference in followed
+    return is_known and not _named_types(schema)
 
 
 def _has_reference(schema: Any) -> bool:

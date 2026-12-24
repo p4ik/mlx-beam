@@ -940,6 +940,29 @@ def test_an_object_beside_a_text_can_be_a_reference(written):
         assert arguments_read(module, tools, call(x=text)) == {"x": want}
 
 
+def test_two_branches_that_refer_to_one_schema_keep_the_types_they_add():
+    reference = {"$ref": "#/$defs/S"}
+    kinds = [{**reference, "type": kind} for kind in ("integer", "string")]
+    tools = refers({"description": "d"})
+    tools[0]["function"]["parameters"]["properties"]["x"] = {"anyOf": kinds}
+    text = AS_WRITTEN["glm47"][1](x="a b")
+    assert arguments_read(glm47, tools, text) == {"x": "a b"}
+
+
+@pytest.mark.parametrize("reference", [[], {}, None, 5])
+def test_a_reference_that_is_no_text_says_nothing(reference):
+    tools = [function("f", x={"anyOf": [{"$ref": reference}, {"type": "integer"}]})]
+    for module, text in (
+        (json_tools, '{"name": "f", "arguments": {"x": 5}}'),
+        (glm47, AS_WRITTEN["glm47"][1](x="5")),
+    ):
+        try:
+            got = arguments_read(module, tools, text)
+        except TypeError as error:
+            got = f"a 500: {error!r}"
+        assert got == {"x": 5}
+
+
 @as_written
 @pytest.mark.parametrize("schema", [{}, True, {"description": "d"}])
 def test_a_reference_to_a_schema_that_says_nothing_leaves_the_type_open(
@@ -1160,6 +1183,8 @@ def test_a_repair_leaves_a_string_in_the_format_s_own_quotes_alone(
         ("x:'it\\'s \"b\"'", {"x": 'it\'s "b"'}),
         ("a:['a','b',None]", {"a": ["a", "b", None]}),
         ("o:{'k':'v',b:True}", {"o": {"k": "v", "b": True}}),
+        # A quote of Python inside a string of JSON is the text's own.
+        ("x:\"look {'a': 1}\",n:None", {"x": "look {'a': 1}", "n": None}),
     ],
 )
 def test_gemma_4_strings_and_literals_of_python_are_mended(written, want):

@@ -136,8 +136,10 @@ _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 _PY_LITERAL = re.compile(r"(?<![\w\"'])(True|False|None)(?![\w\"'])")
 _UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
 # Python's string as a whole value or key: in a format with bare keys an apostrophe
-# can stand anywhere else.
-_PLACED_STRING = re.compile(r"([{:\[,]\s*)('(?:[^'\\]|\\.)*')(?=\s*[,:}\]])", re.DOTALL)
+# can stand anywhere else. A string of JSON comes first, with the quotes it holds.
+_PLACED_STRING = re.compile(
+    r""""(?:[^"\\]|\\.)*"|([{:\[,]\s*)('(?:[^'\\]|\\.)*')(?=\s*[,:}\]])""", re.DOTALL
+)
 
 
 def _json_segments(text: str) -> list[tuple[str, bool]]:
@@ -229,7 +231,9 @@ def repair_json_text(text: str, quote: str = '"') -> str:
         )
         if quote in out:
             return text  # a string left open: nothing says where it ends
-        out = _PLACED_STRING.sub(lambda placed: placed[1] + _requote(placed[2]), out)
+        out = _PLACED_STRING.sub(
+            lambda found: found[1] + _requote(found[2]) if found[2] else found[0], out
+        )
         return held.restore(_mended_syntax(out))
     if "'" in out and not _UNESCAPED_QUOTE.search(out):
         # No JSON string in the text: the quoting is Python's.
