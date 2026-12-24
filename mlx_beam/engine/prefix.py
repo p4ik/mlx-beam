@@ -144,6 +144,25 @@ class Entry:
     def drop_checkpoint(self, position: int) -> None:
         self.nbytes -= _snapshot_bytes(self.checkpoints.pop(position))
 
+    def shrink(self, room: int) -> None:
+        """Drops checkpoints until the entry fits, the oldest first. The state of
+        the last one before the end stays where a layer cannot trim, or the entry
+        would serve only an exact continuation."""
+        last = None
+        if recurrent_layers(self.cache) or stuck_layers(self.cache):
+            usable = usable_points(self.cache, self.checkpoints)
+            last = max((p for p in usable if p < self.length), default=None)
+        for position in sorted(self.checkpoints):
+            if self.nbytes <= room:
+                return
+            if position != last:
+                self.drop_checkpoint(position)
+            elif HEAD in (snap := self.checkpoints[position]):
+                # Without its history a draft head starts anew.
+                self.drop_checkpoint(position)
+                snap = {i: state for i, state in snap.items() if i != HEAD}
+                self.add_checkpoint(position, snap)
+
 
 @dataclass
 class Hit:
@@ -168,6 +187,20 @@ class StoreStats:
     refused_for_size: int = 0
 
 
+def stuck_layers(cache: list[Any]) -> list[int]:
+    """The sliding-window layers that cannot trim: once a window rotated, the
+    ring overwrote what a trim would need. Until then it trims like a
+    full-attention layer."""
+    return [i for i in window_layers(cache) if not cache[i].is_trimmable()]
+
+
+def usable_points(cache: list[Any], checkpoints: dict[int, dict]) -> list[int]:
+    """The checkpoints, oldest first, that hold every layer which goes back
+    only with one."""
+    need = [*recurrent_layers(cache), *stuck_layers(cache)]
+    return sorted(p for p, snap in checkpoints.items() if all(i in snap for i in need))
+
+
 def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
     """Cut a restored cache to the last usable boundary at or before target.
 
@@ -177,15 +210,9 @@ def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
     if target >= entry_len:
         return entry_len
     rec = recurrent_layers(cache)
-    # A rotated window cannot trim (the ring overwrote what a trim would
-    # need); until it rotates, it trims like a full-attention layer.
-    stuck = [i for i in window_layers(cache) if not cache[i].is_trimmable()]
+    stuck = stuck_layers(cache)
     if rec or stuck:
-        usable = [
-            p
-            for p, snap in checkpoints.items()
-            if p <= target and all(i in snap for i in (*rec, *stuck))
-        ]
+        usable = [p for p in usable_points(cache, checkpoints) if p <= target]
         if not usable:
             return -1
         pos = max(usable)
@@ -296,16 +323,7 @@ class PrefixStore:
         if cache_type == "assistant":
             # Conversations go before system entries.
             room -= sum(self._trie.get(*key).nbytes for key in self._lru["system"])
-        # The next turn goes back to one of the last positions; without any, the
-        # entry of a model that cannot trim serves only an exact continuation.
-        # The history of a draft head alone is no state to go back to.
-        points = sorted(entry.checkpoints)
-        states = [p for p in points if entry.checkpoints[p].keys() - {HEAD}]
-        for position in points:
-            if entry.nbytes <= room:
-                break
-            if position not in states[-1:]:
-                entry.drop_checkpoint(position)
+        entry.shrink(room)
         if entry.nbytes > room:
             # It would push every other conversation out, and then go itself.
             self.stats.refused_for_size += 1
