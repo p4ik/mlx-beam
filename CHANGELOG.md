@@ -50,6 +50,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--allowed-origins`, `--allowed-hosts` and `--api-key` refuse a value that no
   request can match. Write an origin as `https://app.example`, without a slash at
   the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- A checkpoint in the B.E.A.M. package layout loads only in a layout version that
+  beam reads; for any other the start stops and names both versions
+  ([#133](https://github.com/p4ik/mlx-beam/pull/133))
+- The manifest that `config.json` names has to be a file inside the package
+  ([#133](https://github.com/p4ik/mlx-beam/pull/133))
 
 ### Fixed
 - With a stop string or a refused tool call, the log probabilities could miss

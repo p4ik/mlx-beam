@@ -50,6 +50,9 @@ from tests.lazy_arrays import Table, computed_in_another_thread, lazy
 from tests.test_engine import TINY_QWEN35_WRAPPED
 from tests.test_vendor_mlx_lm import TINY_HYBRID
 
+# What a package manifest begins with.
+MANIFEST_HEAD = {"format": "beam", "version": 2, "compatible_from": 2}
+
 
 def tiny_qwen35(seed=0):
     mx.random.seed(seed)
@@ -2058,7 +2061,7 @@ def synthetic_head_checkpoint(
         if manifest_mtp is not None:
             entry = manifest_mtp
         (tmp_path / "extras" / "manifest.json").write_text(
-            json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+            json.dumps({**MANIFEST_HEAD, "parts": {"mtp": entry}})
         )
     elif layout == "shards":
         mx.save_safetensors(
@@ -2770,7 +2773,7 @@ def nextn_checkpoint(tmp_path, model, form_in_manifest="glm_nextn"):
     if form_in_manifest:
         entry["form"] = form_in_manifest
     (tmp_path / "extras" / "manifest.json").write_text(
-        json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+        json.dumps({**MANIFEST_HEAD, "parts": {"mtp": entry}})
     )
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     return head, tmp_path

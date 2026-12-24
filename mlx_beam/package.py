@@ -2,14 +2,28 @@
 (`extras.manifest`), the manifest names the parts (`parts.<name>` with a
 file, a SHA-256 and what the part carries). A checkpoint without the key is
 a plain MLX checkpoint and every reader falls back to its own defaults.
+
+Two fields say who reads a package right: `version`, the definition it was
+built by, and `compatible_from`, the oldest version a reader has to know for
+it. Each version is fixed, a field more is a new one.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
+from os.path import isfile
+from pathlib import Path, PurePosixPath
+from posixpath import normpath
 from typing import Any
+
+from mlx_beam.foreign_text import one_line
+
+FORMAT = "beam"
+# The versions of the layout that are read here, oldest first.
+VERSIONS = (2,)
+# Characters of a package's own note in the log (placeholder).
+MAX_NOTE = 500
 
 
 def read_object(file: Path) -> dict[str, Any]:
@@ -24,25 +38,100 @@ def read_object(file: Path) -> dict[str, Any]:
     return value
 
 
+def file_inside(name: object, where: str) -> str:
+    """The name of a file as a checkpoint gives it in `where`; ValueError for none and
+    for one outside the checkpoint's folder. By the name alone: what lies in a
+    snapshot of the Hub is a link to outside itself."""
+    if name is None or name == "":
+        raise ValueError(f"{where} names no file")
+    # A `/` at the end is a whole folder to the Hub's library.
+    if not isinstance(name, str) or name.endswith("/"):
+        raise ValueError(f"{where} is {name!r}, not a file name")
+    path = PurePosixPath(normpath(name))
+    if path.is_absolute() or path.parts[:1] == ("..",):
+        raise ValueError(f"{where} names a file outside the checkpoint, {name!r}")
+    return name
+
+
 def read_manifest(model_path: Path) -> dict[str, Any] | None:
     """The manifest config.json points at, or None for a plain checkpoint.
-    A key that points nowhere is an error: the package claims a layout it
-    does not have."""
+    ValueError for a package of a version that is not read right here. A key
+    that points nowhere is an error too: the package claims a layout it does
+    not have."""
     config_file = model_path / "config.json"
     if not config_file.is_file():
         return None
     extras = read_object(config_file).get("extras")
-    if not isinstance(extras, dict) or not extras.get("manifest"):
+    if not isinstance(extras, dict) or extras.get("manifest") is None:
         return None
-    file = model_path / extras["manifest"]
-    if not file.is_file():
+    name = file_inside(extras["manifest"], "config.json: extras.manifest")
+    file = model_path / name
+    # Not Path.is_file, which raises for a long name before Python 3.14.
+    if not isfile(file):
         raise FileNotFoundError(
-            f"config.json names extras.manifest {extras['manifest']}, not found"
+            f"config.json names extras.manifest {name!r}, not found"
         )
     manifest = read_object(file)
+    # First: a version that is not known may keep its parts elsewhere.
+    _check_version(manifest, file)
     if not isinstance(manifest.get("parts"), dict):
         raise ValueError(f"{file} is not a package manifest (no parts object)")
     return manifest
+
+
+def _check_version(manifest: dict[str, Any], file: Path) -> None:
+    found, version = manifest.get("format"), manifest.get("version")
+    if found != FORMAT:
+        raise ValueError(f"{file} names the format {found!r}, not {FORMAT!r}")
+    if type(version) is not int:
+        raise ValueError(f"{file} names no version of the layout, but {version!r}")
+    needed = manifest.get("compatible_from")
+    if needed is not None and (type(needed) is not int or not 0 < needed <= version):
+        raise ValueError(
+            f"{file}: compatible_from is {needed!r}, no version up to its own, {version}"
+        )
+    oldest, newest = VERSIONS[0], VERSIONS[-1]
+    if version in VERSIONS:
+        return
+    if version < oldest:
+        raise ValueError(
+            f"the package has layout version {version}, and this mlx-beam reads "
+            f"none before version {oldest}; use a newer revision of the package, or "
+            "the checkpoint it was built from"
+        )
+    if type(needed) is int and needed <= newest:
+        return
+    needs = needed if type(needed) is int else version
+    raise ValueError(
+        f"the package has layout version {version} and needs an mlx-beam that reads "
+        f"version {needs}; this one reads version {newest}, so update mlx-beam"
+        + _own_words(manifest, "incompatible")
+    )
+
+
+def describe_version(manifest: dict[str, Any]) -> str:
+    """The layout version for the log of the start; of a package newer than
+    this mlx-beam also what the package says is missing here."""
+    version, newest = manifest["version"], VERSIONS[-1]
+    if version <= newest:
+        return f"layout version {version}"
+    return (
+        f"layout version {version}, read as version {newest}"
+        f"{_own_words(manifest, 'compatible')}"
+    )
+
+
+def _own_words(manifest: dict[str, Any], kind: str) -> str:
+    """What the package tells an mlx-beam older than itself, as an addition to a
+    message: `compatible` to one that loads it, `incompatible` to one that does
+    not."""
+    notes = manifest.get("notes")
+    older = notes.get("older_versions") if isinstance(notes, dict) else None
+    text = older.get(kind) if isinstance(older, dict) else None
+    if not isinstance(text, str):
+        return ""
+    line = one_line(text, MAX_NOTE)
+    return f'; the package says: "{line}"' if line else ""
 
 
 def part(manifest: dict[str, Any] | None, name: str) -> dict[str, Any] | None:
