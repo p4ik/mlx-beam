@@ -1254,6 +1254,7 @@ def serve(args) -> int:
     from mlx_beam.api.defaults import RequestDefaults
     from mlx_beam.engine import Engine, EngineDead, batch_rows
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
+    from mlx_beam.package import describe_version, read_manifest
     from mlx_beam.server import Served
     from mlx_beam.server import serve as run_server
 
@@ -1327,6 +1328,9 @@ def serve(args) -> int:
                 "format is built in and none of its code runs"
             )
             trust_remote_code = False
+        manifest = read_manifest(folder)
+        if manifest is not None:
+            log.info("package: %s", describe_version(manifest))
         check_quantization(folder)
         bare_model = model_without_weights(folder, trust_remote_code)
         policy = policy_with_package_prefill(policy, args, folder, log)

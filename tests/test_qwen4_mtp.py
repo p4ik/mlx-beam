@@ -53,6 +53,7 @@ from tests.test_qwen4_moe import (
     tiny,
 )
 from tests.test_speculative import (
+    MANIFEST_HEAD,
     OracleProposer,
     close_after_rollback,
     collect,
@@ -212,7 +213,7 @@ def head_only(folder, ckpt: dict, manifest_form=None, **said):
         entry = {"file": "mtp/weights.safetensors", "sha256": sha256_of(file)}
         entry.update(form=manifest_form, **said)
         (folder / "extras" / "manifest.json").write_text(
-            json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+            json.dumps({**MANIFEST_HEAD, "parts": {"mtp": entry}})
         )
     (folder / "config.json").write_text(json.dumps(config))
     return folder

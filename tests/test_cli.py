@@ -291,7 +291,8 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
         json.dumps(
             {
                 "format": "beam",
-                "version": 1,
+                "version": 2,
+                "compatible_from": 2,
                 "parts": {
                     "kv_config": {
                         "file": "extras/kv_config.json",
