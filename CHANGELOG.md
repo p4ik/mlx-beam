@@ -47,6 +47,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
   was written without speculative decoding
   ([#116](https://github.com/p4ik/mlx-beam/pull/116))
+- A conversation too large for `--prompt-cache-bytes` pushed every other one out
+  of the prompt cache and was not stored itself
+  ([#117](https://github.com/p4ik/mlx-beam/pull/117))
 
 ## [0.1.0a13] - 2026-12-19
 

@@ -1236,17 +1236,11 @@ class Engine:
         stored = for_store(r.prompt_cache)
         tokens = self._store_key(s.request, list(r.all_tokens))
         self._head_checkpoint(r.uid, checkpoints, len(tokens))
-        self.prefix_store.insert(
-            self.model_key,
-            tokens,
-            stored,
-            checkpoints=checkpoints,
-            cache_type="assistant",
-        )
         if s.request.system_end:
             # The system block as its own entry: evicted after every
             # conversation, so the expensive prefix survives a full
-            # turnover of the store.
+            # turnover of the store. Before the conversation, which must fit
+            # beside it.
             self.prefix_store.insert_prefix(
                 self.model_key,
                 tokens,
@@ -1254,6 +1248,13 @@ class Engine:
                 checkpoints,
                 s.request.system_end,
             )
+        self.prefix_store.insert(
+            self.model_key,
+            tokens,
+            stored,
+            checkpoints=checkpoints,
+            cache_type="assistant",
+        )
 
     def _relieve_stall(self, gen: BatchGenerator) -> None:
         """The valve let nobody prefill this round: one store entry goes
