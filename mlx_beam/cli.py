@@ -667,10 +667,9 @@ def _settings_digest(frontend) -> str:
     import dataclasses
 
     from mlx_beam.chat_formats.mistral_common import image_config
-    from mlx_beam.renderer import prompt_format
 
     renderer = getattr(frontend, "renderer", None)
-    if renderer is not None and prompt_format(renderer).prepares_images:
+    if renderer is not None:
         try:
             config = image_config(renderer)
         except AttributeError as e:

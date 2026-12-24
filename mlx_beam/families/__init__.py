@@ -3,24 +3,17 @@ recipe by what it knows about the model and asks it for a capability."""
 
 from __future__ import annotations
 
-from mlx_beam.families.qwen4 import QWEN4
+from mlx_beam.families import qwen4
 from mlx_beam.families.recipe import Family
 
 __all__ = [
     "Family",
     "by_model_type",
-    "by_name",
     "has_ngram_table",
     "ngram_table_paths",
 ]
 
-_FAMILIES = (QWEN4,)
-
-
-def by_name(name: str) -> Family:
-    """The recipe of that name, for the family's own files; KeyError for
-    another name."""
-    return {family.name: family for family in _FAMILIES}[name]
+_FAMILIES = (qwen4.QWEN4,)
 
 
 def by_model_type(model_type: object) -> Family | None:

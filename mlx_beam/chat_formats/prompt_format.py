@@ -23,6 +23,3 @@ class PromptFormat:
     has_nine_character_ids: bool = False
     # No template names the tool-call parser: the vocabulary's marker does.
     finds_parser_in_vocabulary: bool = False
-    # The library that renders the prompt prepares the images too: their
-    # settings are the library's, not an image processor's.
-    prepares_images: bool = False

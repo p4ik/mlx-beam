@@ -2,11 +2,10 @@
 request, sent to a model of each format."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
-from mlx_beam import cli, renderer
+from mlx_beam import renderer
 from mlx_beam._vendor.mlx_lm import tokenizer_utils
 from mlx_beam.api import chat
 from mlx_beam.api.errors import ApiError
@@ -104,24 +103,3 @@ def test_a_new_id_has_the_form_the_format_takes(tokenizers, name):
         assert len(call["id"]) == 9 and call["id"].isalnum()
     else:
         assert call["id"].startswith("call_")
-
-
-@pytest.mark.parametrize("name", FORMATS)
-def test_only_mistral_common_names_the_image_settings_itself(tokenizers, name):
-    """For the others they are the image processor's."""
-
-    def frontend(config, processor):
-        inner = tokenizers[name]
-        backend = getattr(inner, "_tokenizer", inner)
-        encoder = SimpleNamespace(image_config=SimpleNamespace(size=config))
-        instruct = SimpleNamespace(image_encoder=encoder)
-        library = type(backend).__new__(type(backend))
-        library.tokenizer = SimpleNamespace(instruct_tokenizer=instruct)
-        images = SimpleNamespace(to_dict=lambda: {"size": processor})
-        return SimpleNamespace(renderer=library, image_processor=images)
-
-    first = cli._settings_digest(frontend(1, 1))
-    by_library = cli._settings_digest(frontend(2, 1)) != first
-    by_processor = cli._settings_digest(frontend(1, 2)) != first
-    assert by_library is (name == "mistral-common")
-    assert by_processor is (name != "mistral-common")

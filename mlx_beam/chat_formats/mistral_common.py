@@ -15,7 +15,6 @@ FORMAT = PromptFormat(
     name="mistral-common",
     has_nine_character_ids=True,
     finds_parser_in_vocabulary=True,
-    prepares_images=True,
 )
 
 # What mistral-common's tool-call marker is called in every tekken

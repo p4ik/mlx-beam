@@ -15,6 +15,7 @@ import shutil
 import socket
 import string
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from transformers.tokenization_mistral_common import (
@@ -278,6 +279,27 @@ def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
     assert started.chat_template_source == "mistral-common"
     said = "mistral-common renders the prompt; tool calls parsed by mistral"
     assert said in caplog.text
+
+
+def test_a_frontend_s_renderer_names_the_image_settings():
+    """The library that renders the prompt prepares the images too: its
+    settings key the prompt cache, not an image processor's."""
+
+    def digest(size):
+        encoder = SimpleNamespace(image_config=SimpleNamespace(size=size))
+        library = SimpleNamespace(
+            instruct_tokenizer=SimpleNamespace(image_encoder=encoder)
+        )
+        images = SimpleNamespace(to_dict=lambda: {"size": 1})
+        front = SimpleNamespace(
+            renderer=SimpleNamespace(tokenizer=library), image_processor=images
+        )
+        return cli._settings_digest(front)
+
+    assert digest(1) == digest(1) != digest(2)
+    bare = SimpleNamespace(renderer=SimpleNamespace(), image_processor=None)
+    with pytest.raises(cli.StartupError, match="the renderer SimpleNamespace names no"):
+        cli._settings_digest(bare)
 
 
 @pytest.mark.parametrize("flags", [(), ("--chat-template", "{{ messages }}")])

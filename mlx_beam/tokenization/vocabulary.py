@@ -15,17 +15,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from mlx_beam import families
 from mlx_beam.chat_formats.qwen4 import FORMAT_CONTROLS
+from mlx_beam.families.qwen4 import QWEN4
 from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, merge_list
 
 TIKTOKEN_MODEL = "tiktoken.model"
 TOKENIZER_JSON = "tokenizer.json"
 TOKENIZER_CONFIG = "tokenizer_config.json"
-
-# The ids after the last rank belong to control tokens; one the checkpoint
-# gives no name gets the family's reserved name.
-FAMILY = families.by_name("qwen4")
 
 # What the family's own tokenizer.json sets around its BPE model: the engine
 # adds no token, decodes bytes, and reads a control token as it stands.
@@ -110,11 +106,13 @@ def read(folder: str | os.PathLike) -> Vocabulary:
                 + ", ".join(missing)
             )
         first = len(tokens)
+        # The ids after the last rank belong to control tokens; one the
+        # checkpoint gives no name gets the family's reserved name.
         controls = {
-            named.get(i, FAMILY.reserved_token.format(id=i)): i
-            for i in range(first, first + FAMILY.control_slots)
+            named.get(i, QWEN4.reserved_token.format(id=i)): i
+            for i in range(first, first + QWEN4.control_slots)
         }
-        if len(controls) != FAMILY.control_slots:
+        if len(controls) != QWEN4.control_slots:
             raise _Unusable("two control tokens have the same text")
     except _Unusable as e:
         raise stop(f"{TOKENIZER_CONFIG} is not usable: {e}") from None
@@ -297,10 +295,10 @@ def _read_config(
             token_id = int(key)
         except (TypeError, ValueError):
             token_id = -1
-        if text is None or not first <= token_id < first + FAMILY.control_slots:
+        if text is None or not first <= token_id < first + QWEN4.control_slots:
             raise _Unusable(
                 f"added_tokens_decoder entry {key!r} is no control token: the "
-                f"{FAMILY.control_slots} control ids start at {first}, after the last rank"
+                f"{QWEN4.control_slots} control ids start at {first}, after the last rank"
             )
         named[token_id] = text
     names = set(named.values())
