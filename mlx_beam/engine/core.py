@@ -243,7 +243,11 @@ class Engine:
             # a later one puts 4 ahead (2.60x against 2.46x; 2026-12-06, M4 Pro 64 GB).
             # The proposer keeps its own depth: a lookup's copies run past it.
             self.speculator = Speculator(
-                proposer, max_draft_tokens, self._may_speculate, self._spec_coupling.get
+                proposer,
+                max_draft_tokens,
+                self._may_speculate,
+                self._spec_coupling.get,
+                self._ends_run,
             )
             if exact_verify not in ("auto", "off", "kernels", "positions"):
                 raise ValueError(
@@ -619,7 +623,7 @@ class Engine:
     def _may_speculate(self, uid: int, tokens: int) -> bool:
         """Whether the row may draft in a cycle of `tokens` now: the row was
         admitted with a proposer, and its thinking budget, if any, cannot
-        change state within the cycle - the verify runs the processors per
+        change state within the cycle, up to an opener (`_ends_run`) - the verify runs the processors per
         position, but a force that would arm inside the block must not be
         skipped over. A row that may not commits one token of the block."""
         if uid not in self._spec_coupling:
@@ -628,6 +632,12 @@ class Engine:
             return False  # see IMAGE_ROWS_PLAIN
         thinking = self._budgets.get(uid)
         return thinking is None or thinking.stable_for(tokens)
+
+    def _ends_run(self, uid: int, token: int) -> bool:
+        """Whether the row's thinking budget has to see `token` before the run
+        goes on: it can open a block."""
+        thinking = self._budgets.get(uid)
+        return thinking is not None and thinking.may_open(token)
 
     def _never_drafts(self, uid: int) -> bool:
         """A row `_may_speculate` rules out for its whole life (IMAGE_ROWS_PLAIN)."""

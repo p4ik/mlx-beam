@@ -1638,11 +1638,10 @@ def test_budget_row_speculates_after_the_forced_close():
     assert after["accepted"] > before["accepted"]
 
 
-def test_a_family_without_the_opener_mask_never_speculates_at_budget_zero():
-    """The price of a family whose opener is never masked, by its limits or
-    because the opener is several tokens without a label: with no mask there
-    is no stable stretch outside a block at budget 0 (or after the budget is
-    spent), so such a row decodes plainly. Documents the price; no guard."""
+def test_outside_a_block_only_an_opener_ends_the_run():
+    """Nothing counts there: the row drafts at any budget, spent or not, and
+    a token that can open a block is the last one of a run. A masked opener
+    cannot come, and without a budget there is nothing to see."""
     from dataclasses import replace
 
     from tests.stub_tokenizer import CHANNEL_CLOSE, CHANNEL_OPEN, NEWLINE
@@ -1653,10 +1652,113 @@ def test_a_family_without_the_opener_mask_never_speculates_at_budget_zero():
         (NEWLINE, CHANNEL_CLOSE, NEWLINE, NEWLINE),
         max_tokens=0,
     )
-    assert ThinkingBudget(limits).stable_for(3)
-    assert not ThinkingBudget(replace(limits, mask_opener=False)).stable_for(3)
-    several = replace(limits, start=(CHANNEL_OPEN, NEWLINE, CHANNEL_OPEN))
-    assert several.mask_opener and not ThinkingBudget(several).stable_for(3)
+    masked = ThinkingBudget(limits)
+    assert masked.stable_for(30) and not masked.may_open(CHANNEL_OPEN)
+    for unmasked in (
+        replace(limits, mask_opener=False),
+        replace(limits, start=(NEWLINE, CHANNEL_OPEN)),
+        replace(limits, max_tokens=500),
+    ):
+        budget = ThinkingBudget(unmasked)
+        assert budget.stable_for(30)
+        assert budget.may_open(CHANNEL_OPEN) and not budget.may_open(NEWLINE)
+        budget.observe(NEWLINE, None)
+        budget.observe(CHANNEL_OPEN, None)
+        assert not budget.may_open(CHANNEL_OPEN)
+    assert not ThinkingBudget(replace(limits, max_tokens=None)).may_open(CHANNEL_OPEN)
+
+
+def test_an_opener_behind_a_frame_ends_the_run_only_there():
+    """Muse opens a block with ` to`, a word of every text: only behind the
+    frame of a message does it end a run, and so does the frame's last token,
+    behind which an opener can follow at once."""
+    from dataclasses import replace
+
+    from tests.test_thinking import ASST, FS, MUSE, TO
+
+    budget = ThinkingBudget(replace(MUSE, at_frame=False, max_tokens=500))
+    assert budget.stable_for(30)
+    assert [budget.may_open(token) for token in (TO, FS, ASST)] == [False, False, True]
+    for token in (FS, ASST):
+        budget.observe(token, None)
+    assert budget.may_open(TO)
+
+
+@pytest.mark.parametrize("mode", ["off", "positions"])
+@pytest.mark.parametrize("budget", [0, 6])
+def test_an_opener_inside_the_drafts_is_closed_as_in_plain_decoding(budget, mode):
+    """A family whose opener is never masked: the budget is 0, or a first
+    block spent it, and the model opens a block in the middle of an accepted
+    run. The run ends there, the block is closed as without a proposer, and
+    the row drafts before and behind it."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    with Engine(model) as plain:
+        free = collect(plain.submit(GenerationRequest(prompt, max_tokens=40)))
+        end = next(t for t in range(63, 0, -1) if t not in free)
+        # A token the model writes by itself is the opener: one that comes
+        # again behind the first block, which spends a budget of 6.
+        for start in dict.fromkeys(free[8:]):
+            limits = ReasoningLimits(
+                (start,), (end,), (end,), max_tokens=budget, mask_opener=False
+            )
+            request = GenerationRequest(prompt, max_tokens=40, reasoning=limits)
+            truth = list(plain.submit(request))
+            tokens = [e.token for e in truth]
+            openers = [i for i, token in enumerate(tokens) if token == start]
+            if len(openers) >= 2 and end in tokens[openers[1] :]:
+                break
+    refused = truth[tokens.index(end, openers[1])]
+    assert openers[0] >= 8 and refused.forced and refused.suppressed
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle, exact_verify=mode)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        oracle.start(tokens)
+        out = list(engine.submit(request))
+        after = engine.speculator.describe()
+    assert _flags(out) == _flags(truth)
+    # One token a step while the block is closed, up to four in a cycle else.
+    cycles = after["cycles"] - before["cycles"]
+    assert cycles >= 6 and after["accepted"] - before["accepted"] >= 2 * cycles
+
+
+@pytest.mark.parametrize("mode", ["off", "positions"])
+def test_an_opener_behind_a_frame_inside_the_drafts_is_closed_too(mode):
+    """The frame of a message, the opener behind it and more stand in one
+    draft, and the budget is 0: the run ends with the frame, the next one with
+    the opener, and the block is closed as without a proposer. An end like that
+    is no refusal of the draft behind it."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    with Engine(model) as plain:
+        free = collect(plain.submit(GenerationRequest(prompt, max_tokens=40)))
+        end = next(t for t in range(63, 0, -1) if t not in free)
+        limits = ReasoningLimits(
+            free[10:11],
+            (end,),
+            (end,),
+            max_tokens=0,
+            mask_opener=False,
+            frame=free[8:10],
+        )
+        request = GenerationRequest(prompt, max_tokens=40, reasoning=limits)
+        truth = list(plain.submit(request))
+    tokens = [e.token for e in truth]
+    assert tokens[:11] == free[:11] and truth[tokens.index(end)].forced
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle, exact_verify=mode)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        engine.speculator.regulator.acceptance = [1.0] * 3
+        before = engine.speculator.describe()
+        oracle.start(tokens)
+        assert _flags(list(engine.submit(request))) == _flags(truth)
+        after = engine.speculator.describe()
+    cycles = after["cycles"] - before["cycles"]
+    assert cycles >= 6 and after["accepted"] - before["accepted"] >= 2 * cycles
+    assert engine.speculator.regulator.acceptance == [1.0] * 3
 
 
 def test_budget_that_arms_inside_a_block_is_left_to_plain_steps():
