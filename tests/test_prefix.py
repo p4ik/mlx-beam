@@ -6,6 +6,7 @@ for."""
 
 import json
 import logging
+import time
 
 import mlx.core as mx
 import pytest
@@ -27,7 +28,14 @@ from mlx_beam.engine.persist import (
     read_entry,
     write_entry,
 )
-from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore, cut_back, window_layers
+from mlx_beam.engine.prefix import (
+    HEAD,
+    Entry,
+    PrefixStore,
+    _snapshot_bytes,
+    cut_back,
+    window_layers,
+)
 from tests.stub_tokenizer import THINK_END, THINK_START, StubTokenizer
 from tests.test_engine import (
     IDENTITY,
@@ -206,6 +214,40 @@ def test_hybrid_second_turn_resumes_from_the_user_turn_boundary():
         turn2 = prompt[:4] + out + [6, 5, 7, THINK_START, THINK_END]
         _, cached = run(engine, turn2, boundaries=[3, 4, 4 + len(out) + 2])
         assert cached == 3
+
+
+@pytest.mark.parametrize("is_cancelled", [False, True])
+def test_the_restore_point_that_stays_is_the_one_the_next_turn_goes_back_to(
+    is_cancelled,
+):
+    """With room for one: the last boundary of the request, not the end of its
+    prompt, which the next turn renders differently."""
+    prompt = [1 + i % 60 for i in range(40)] + [61, 62, 63]
+    model = tiny_hybrid()
+
+    def turn(engine):
+        request = GenerationRequest(prompt, max_tokens=4, boundaries=[20, 40])
+        if is_cancelled:
+            request.max_tokens = 4000
+        stream = engine.submit(request)
+        for n, _ in enumerate(stream):
+            if is_cancelled and n == 2:
+                stream.cancel()
+        for _ in range(500):
+            if len(engine.prefix_store):  # a cancelled row goes in after its end
+                break
+            time.sleep(0.01)
+        [(_, entry)] = engine.prefix_store.entries()
+        return entry
+
+    with Engine(model) as engine:
+        entry = turn(engine)
+        assert sorted(entry.checkpoints) == [20, 40, 42]
+        point = _snapshot_bytes(entry.checkpoints[40])
+    # A cancelled row ends a few tokens earlier or later.
+    with Engine(model, prompt_cache_bytes=entry.nbytes - 3 * point // 2) as engine:
+        assert sorted(turn(engine).checkpoints) == [40]
+        assert run(engine, [*prompt[:41], 5, 6, 7], 2)[1] == 40
 
 
 def test_system_entry_outlives_the_conversations():
