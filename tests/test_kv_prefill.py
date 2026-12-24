@@ -457,7 +457,7 @@ def test_conversations_side_by_side_keep_their_own_content(prefill, rows, order)
     together = second_turns(tiny_llama(), prefill, rows, order, are_together=True)
     for i in order:
         for got, want in zip(together[i], alone[i], strict=True):
-            # 2e-6 apart here, up to 3e-3 where rounding moves a code by a step;
+            # 2e-6 apart here, up to 5e-3 where rounding moves a code by a step;
             # content in a wrong place moves one answer by 0.13 to 5 (2026-12-24,
             # M5 Ultra, on the CPU).
             assert dict(got.top_logprobs) == pytest.approx(
@@ -465,10 +465,10 @@ def test_conversations_side_by_side_keep_their_own_content(prefill, rows, order)
             ), f"conversation {i}"
 
 
-# 2e-6 apart at most, on the CPU and on Metal, and up to 3e-3 where rounding moves a
-# code by a step; four tokens with the keys of another row move an answer by 0.08
-# (2026-12-24, M5 Ultra).
-SAME_ANSWER = 0.01
+# 2e-6 apart at most; 5e-3 where rounding moves a code by a step, 1e-2 where it moves
+# eight. Four tokens with the keys of another row move an answer by 0.08 (2026-12-24,
+# M5 Ultra).
+SAME_ANSWER = 0.02
 
 
 @pytest.mark.parametrize("cancelled", [0, 1])
