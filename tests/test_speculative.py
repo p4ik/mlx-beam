@@ -374,6 +374,30 @@ def test_length_limit_inside_a_block():
     assert [e.token for e in events] == truth and events[-1].finish_reason == "length"
 
 
+def test_a_stop_token_as_the_last_one_allowed_is_a_stop_among_drafts_too():
+    """`length` would tell the client that the answer was cut."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13, 5]
+    truth = plain_transcript(model, prompt, 8)
+    # Inside the second block: a cycle starts on every fourth token.
+    end = next(i for i in range(5, 8) if truth[i] not in truth[:i])
+    request = GenerationRequest(
+        prompt, max_tokens=end + 1, stop_sequences=[[truth[end]]]
+    )
+    with Engine(model) as plain:
+        want = list(plain.submit(request))
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        accepted = engine.speculator.accepted
+        oracle.start(truth)
+        got = list(engine.submit(request))
+        assert engine.speculator.accepted - accepted >= 3
+    assert want[-1].finish_reason == got[-1].finish_reason == "stop"
+    assert tokens_of(got) == tokens_of(want) == truth[: end + 1]
+
+
 @pytest.mark.parametrize("right", [3, 0])
 @pytest.mark.parametrize("limit", ["stop", "length"])
 def test_a_row_its_limit_ends_counts_the_drafts_it_committed(limit, right):
@@ -1366,6 +1390,49 @@ def test_sampled_row_speculates_and_matches_its_plain_seeded_transcript(mode):
     assert spec["cycles"] > 0 and spec["accepted"] > 0
 
 
+def test_a_drafter_that_knows_the_targets_logits_is_never_refused():
+    """It draws through the row's chooser, which stands at the position each draft
+    is for: without one, or with the noise of another position, the drafts would
+    miss, and the text would be right all the same, only slower."""
+
+    class Mirror(OracleProposer):
+        """Hands out what it draws from the target's own logits, not the script."""
+
+        def propose(self, uid, hidden, token, choose=None, depth=None):
+            at = len(prompt) + self._pos.get(uid, 0)
+            script = super().propose(uid, hidden, token, choose, depth)
+            if not script.size:
+                return script
+            draw = choose or (lambda row, i: mx.argmax(row, axis=-1))
+            return mx.concatenate(
+                [draw(logits[:, at + i], i) for i in range(script.size)]
+            )
+
+    model = tiny_qwen35()
+    # No filter that could cut a token by rounding, and with the noise every draw
+    # leads the next best one by 0.46 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13], 12
+    request = GenerationRequest(
+        prompt, max_tokens=n, sampling=SamplingParams(temperature=0.9, seed=21)
+    )
+    with Engine(model) as plain:
+        truth = collect(plain.submit(request))
+    logits = model(mx.array([prompt + truth]))
+    mx.eval(logits)
+    mirror = Mirror(lambda call: 3)
+    engine = run_speculative(model, mirror)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        mirror.start(truth)
+        assert collect(engine.submit(request)) == truth
+        after = engine.speculator.describe()
+    drafted = after["drafted"] - before["drafted"]
+    # Only drafts past the length limit stay behind, in the last cycle.
+    assert drafted >= 6
+    assert drafted - (after["accepted"] - before["accepted"]) <= 3
+
+
 def test_unseeded_sampled_row_speculates():
     model = tiny_qwen35()
     # Drafts whatever the row: an oracle without a script drafts nothing.
@@ -1684,6 +1751,45 @@ def test_an_opener_behind_a_frame_ends_the_run_only_there():
     for token in (FS, ASST):
         budget.observe(token, None)
     assert budget.may_open(TO)
+
+
+def test_a_budget_holds_where_the_drafts_run_across_the_end_of_a_head():
+    """The prompt ends inside the head of a block. What the model writes of it is
+    counted at once, at its end: a cycle across that end would see the budget
+    only after its last token, and the block would go over it."""
+    model = tiny_qwen35()
+    # Every choice up to the last token leads by 0.04 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13, 5], 12
+    with Engine(model) as plain:
+        free = collect(plain.submit(GenerationRequest(prompt, max_tokens=24)))
+        # The head ends on a token the model writes by itself, behind more than
+        # a cycle can hold.
+        at = next(i for i in range(5, 20) if free[i] not in free[:i])
+        start, end, label = [t for t in range(62, 0, -1) if t not in free][:3]
+        limits = ReasoningLimits(
+            (start,),
+            (end,),
+            (end,),
+            seeded=True,
+            max_tokens=at + 3,
+            labels=((label,),),
+            label_end=(free[at],),
+            label_means_reasoning=lambda ids: True,
+            head=(label,),
+        )
+        request = GenerationRequest(prompt, max_tokens=n, reasoning=limits)
+        truth = list(plain.submit(request))
+    tokens = tokens_of(truth)
+    assert truth[tokens.index(end)].forced and truth[-1].thinking_truncated
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        accepted = engine.speculator.accepted
+        oracle.start(tokens)
+        out = list(engine.submit(request))
+        assert engine.speculator.accepted > accepted
+    assert _flags(out) == _flags(truth)
 
 
 @pytest.mark.parametrize("mode", ["off", "positions"])

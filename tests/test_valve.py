@@ -73,6 +73,25 @@ def test_smoothing_and_unknown_readers():
     assert MIN_WIDTH == GRID
 
 
+def test_the_free_memory_of_macos_is_what_vm_stat_can_give(monkeypatch):
+    """Free, speculative and inactive pages, in pages of the size it states."""
+    from mlx_beam.engine import valve
+
+    report = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                                 10.\n"
+        "Pages active:                              500.\n"
+        "Pages inactive:                             20.\n"
+        "Pages speculative:                           3.\n"
+        "Pages throttled:                             7.\n"
+        "Pages wired down:                          400.\n"
+    )
+    answer = valve.subprocess.CompletedProcess("vm_stat", 0, stdout=report)
+    monkeypatch.setattr(valve.sys, "platform", "darwin")
+    monkeypatch.setattr(valve.subprocess, "run", lambda *args, **kw: answer)
+    assert valve.free_memory() == (10 + 20 + 3) * 16384
+
+
 def test_generator_stalls_the_prefill_round_and_resumes():
     """The generator asks the valve before every prefill call; a stalled
     round prefills nobody, and the request still completes once the valve

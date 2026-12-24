@@ -7,6 +7,7 @@ the rest; without a frontend an image is the 400 naming the extra, or the
 reason the provider was refused."""
 
 import base64
+import gc
 import hashlib
 import itertools
 import json
@@ -25,13 +26,14 @@ from mlx_beam.engine.core import STALL_ROUNDS
 from mlx_beam.engine.kv import KVPolicy, for_prefill, for_store, make_request_cache
 from mlx_beam.engine.priming import PrimingPromptBatch
 from mlx_beam.engine.proposer import trunk
-from mlx_beam.engine.request import PromptProgress, ResultStream
+from mlx_beam.engine.request import PromptProgress, ResultStream, SamplingParams
+from mlx_beam.engine.sampling import SeededSampler
 from mlx_beam.engine.valve import PrefillValve
 from mlx_beam.modalities import Built, Image
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
 from tests.test_server import call
-from tests.test_speculative import tiny_qwen35
+from tests.test_speculative import FixedDraftProposer, tiny_qwen35
 
 PAD = 62  # the placeholder id a fake processor expands an image into
 K = 3  # placeholders per image
@@ -205,6 +207,81 @@ def test_prefill_in_slices_and_beside_a_text_row():
         ]
     assert out_a == reference(model, built.tokens, built.spans, 6)
     assert out_b == solo_b
+
+
+def test_an_image_cut_between_prefill_calls_answers_as_a_whole_one():
+    """Its features, and what comes on top of them ahead of single layers, go on
+    where the call before stopped."""
+    model = tiny_qwen35()
+    mx.random.seed(5)
+    features, extras = mx.random.normal((6, H)), {1: mx.random.normal((6, H)) * 3}
+    mx.eval(features, extras)
+    span = ImageSpan(3, 9, features, "a" * 64, extras)
+    prompt = [2, 6, 1, *[PAD] * 6, 7, 9]
+    answers = []
+    for width in (512, 2):
+        with Engine(model, prefill_slice=width) as engine:
+            request = GenerationRequest(
+                prompt, max_tokens=4, top_logprobs=64, spans=[span]
+            )
+            answers.append([dict(e.top_logprobs) for e in engine.submit(request)])
+    whole, cut = answers
+    for got, want in zip(cut, whole, strict=True):
+        # 1e-6 apart at most; features from a wrong place move them by 0.1 or more
+        # (2026-12-24, M5 Ultra, on the CPU).
+        assert got == pytest.approx(want, abs=1e-3)
+
+
+@pytest.mark.parametrize("ending", ["its last token", "a cancel"])
+def test_an_image_request_leaves_nothing_behind(ending):
+    """Neither the features, which weigh megabytes, nor the positions of its
+    prompt, nor the sampler its drafts were drawn with."""
+    size = 256
+    engine = Engine(
+        tiny_qwen35(),
+        proposer=FixedDraftProposer([1, 2, 3]),
+        prompt_cache_size=1,
+    )
+
+    def serve():
+        features = mx.ones((size, H))
+        positions = mx.stack([mx.arange(size + 4)] * 3)
+        mx.eval(features, positions)
+        request = GenerationRequest(
+            [3, *[PAD] * size, 7, 11, 13],
+            max_tokens=4 if ending == "its last token" else 200,
+            spans=[ImageSpan(1, 1 + size, features, "a" * 64)],
+            positions=positions,
+            sampling=SamplingParams(temperature=0.8, seed=1),
+        )
+        stream = engine.submit(request)
+        next(iter(stream))
+        if ending == "a cancel":
+            stream.cancel()
+        for _ in stream:
+            pass
+
+    def held():
+        """Bytes of arrays and samplers. The worker is through with every request
+        before it takes the next one, here one without an image."""
+        list(engine.submit(GenerationRequest([5], max_tokens=1)))
+        gc.collect()
+        mx.synchronize()
+        samplers = sum(type(o) is SeededSampler for o in gc.get_objects())
+        return mx.get_active_memory(), samplers
+
+    with engine:
+        for _ in range(5):
+            serve()
+        bytes_before, samplers_before = held()
+        for _ in range(20):
+            serve()
+        bytes_after, samplers_after = held()
+    # Under 2 KiB and no sampler more as it is; twenty requests that stay hold a
+    # sampler each, and their positions alone 60 KiB (2026-12-24, M5 Ultra, on the
+    # CPU).
+    assert bytes_after - bytes_before < 20 << 10
+    assert samplers_after - samplers_before < 5
 
 
 def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
@@ -1690,6 +1767,53 @@ def test_waiting_rows_run_in_order_and_pass_only_a_blocked_front(variant, monkey
         assert first_block == "B" and b_runs < a_runs
     else:
         assert first_block == "A" and a_runs < b_runs
+
+
+@pytest.mark.parametrize("beside", ["a prefill", "a decode"])
+def test_a_later_prompt_does_not_pass_an_image_that_waits_for_room(beside):
+    """The image waits in the lot while a text row is read, or, without room as
+    long as that row lives, at the front while it decodes. There is a place for
+    another prompt then: it would push the image back, and so would the next."""
+    model = gemma_with_blocks()
+    engine = Engine(
+        model,
+        prefill_step_size=128,
+        prefill_slice=128,
+        prompt_concurrency=2,
+        decode_share=0,  # one decode step a round, however long a call takes
+    )
+    labels = ["image", "text", "later"]
+    streams = queue_before_start(
+        engine,
+        [
+            GenerationRequest(prompt_of(100), max_tokens=2, spans=[block(0, 96)]),
+            GenerationRequest(prompt_of(200, shift=5), max_tokens=4),
+            GenerationRequest(prompt_of(40, shift=9), max_tokens=2),
+        ],
+        labels,
+    )
+    text = streams[1]
+    room = Room(
+        128
+        if beside == "a prefill"
+        else lambda: 64 if text in engine._live.values() else 128
+    )
+    engine.prefill_valve = room
+    room.engine = engine
+    with engine:
+        results = [outcome(stream) for stream in streams]
+        stalled = engine.health()["prefill_valve"]["block_stalled_rounds"]
+    assert [(len(tokens), error) for _, tokens, error in results] == [
+        (2, None),
+        (4, None),
+        (2, None),
+    ]
+    assert (stalled > 0) == (beside == "a decode")
+    first = {
+        label: next(i for i, (_, rows) in enumerate(room.calls()) if label in rows)
+        for label in labels
+    }
+    assert first["text"] < first["image"] < first["later"]
 
 
 @pytest.mark.parametrize(
