@@ -20,7 +20,11 @@ from mlx_beam.api import repair
 from mlx_beam.api.text_state_machine import TextStateMachine
 from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent
-from mlx_beam.tool_schema import STRING_QUOTES, schema_for
+from mlx_beam.tool_schema import (
+    STRING_QUOTES,
+    schema_for,
+    with_resolved_references,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -317,7 +321,7 @@ class ToolCallParser:
         label_end=None,
     ):
         self._parser = tool_parser
-        self._tools = tools
+        self._tools = with_resolved_references(tools)
         self._streaming = streaming
         self._start = start or ""
         self._end = end or ""

@@ -30,6 +30,8 @@ _VALUE_TYPES = {
 _INTEGER = re.compile(r"(?:(?:unsigned|long|short|u?int(?:eger)?) ?)+(?:\d\w*)?")
 _INDEX = re.compile(r"0|[1-9][0-9]{0,8}")
 _UNIONS = ("anyOf", "oneOf", "allOf")
+# The keywords that say something about the type of a value.
+_TYPE_KEYS = {"type", "enum", "const", *_UNIONS}
 # A branch no value fits, as a generated schema writes it for an optional one.
 _NEVER = {"not": {}}
 _HELD = re.compile("\x00(\\d+)\x00")
@@ -67,7 +69,8 @@ def _resolved(schema: Any, root: dict, followed: set[str]) -> Any:
         if reference in followed:
             break
         followed.add(reference)
-        schema = {**target, **schema}
+        for key, value in target.items():
+            schema.setdefault(key, value)
         reference = target.get("$ref")
     for union in _UNIONS:
         if isinstance(schema.get(union), list):
@@ -83,7 +86,7 @@ def _is_followed(schema: Any, followed: set[str]) -> bool:
     """Whether the schema is a reference that was followed, with no type beside it."""
     reference = schema.get("$ref") if isinstance(schema, dict) else None
     is_known = isinstance(reference, str) and reference in followed
-    return is_known and not _named_types(schema)
+    return is_known and _TYPE_KEYS.isdisjoint(schema)
 
 
 def _has_reference(schema: Any) -> bool:
@@ -100,32 +103,56 @@ def _has_reference(schema: Any) -> bool:
     return False
 
 
+class _Parameters(dict):
+    """The schema of each parameter of a tool. The local references of one are
+    resolved when it is read, and once: a call reads few of them."""
+
+    def __init__(self, properties: dict, root: dict) -> None:
+        super().__init__(properties)
+        self._root = root
+        self._unread = set(properties)
+
+    def __getitem__(self, name: str) -> Any:
+        if name in self._unread:
+            self._unread.remove(name)
+            try:
+                self[name] = _resolved(super().__getitem__(name), self._root, set())
+            except RecursionError:
+                # Nested deeper than Python follows: it says nothing.
+                self[name] = {}
+        return super().__getitem__(name)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self[name] if name in self else default
+
+
+def with_resolved_references(tools: Any) -> list[dict]:
+    """The functions of a request's tools, with the local references in the schema of
+    a parameter resolved. One list serves all calls of the request."""
+    functions = []
+    for tool in tools or ():
+        function = tool.get("function", tool) if isinstance(tool, dict) else None
+        if not isinstance(function, dict):
+            continue
+        schema = function.get("parameters") or function.get("input_schema")
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(properties, dict):
+            schema = {**schema, "properties": _Parameters(properties, schema)}
+        functions.append({"name": function.get("name"), "parameters": schema})
+    return functions
+
+
 def schema_for(tools: Any, name: str) -> dict | None:
-    """The declared parameters of the tool called `name`, their local references
-    resolved, or None when the request declared no such tool (nothing to
-    validate against)."""
+    """The declared parameters of the tool called `name`, or None when the request
+    declared no such tool (nothing to validate against)."""
     for tool in tools or ():
         if not isinstance(tool, dict):
             continue
         fn = tool.get("function", tool)
         if isinstance(fn, dict) and fn.get("name") == name:
             params = fn.get("parameters") or fn.get("input_schema")
-            return _with_resolved_properties(params) if isinstance(params, dict) else {}
+            return params if isinstance(params, dict) else {}
     return None
-
-
-def _with_resolved_properties(params: dict) -> dict:
-    properties = params.get("properties")
-    if not isinstance(properties, dict):
-        return params
-    resolved = {}
-    for key, schema in properties.items():
-        try:
-            resolved[key] = _resolved(schema, params, set())
-        except RecursionError:
-            # Nested deeper than Python follows: it says nothing.
-            resolved[key] = {}
-    return {**params, "properties": resolved}
 
 
 def schema_type(schema) -> str | None:

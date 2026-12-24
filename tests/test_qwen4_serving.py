@@ -34,7 +34,7 @@ from mlx_beam.engine.thinking import ThinkingBudget
 from mlx_beam.server import BeamServer, Served
 from mlx_beam.tokenization import qwen4 as serving
 from mlx_beam.tool_parsers import qwen4 as tool_parser
-from mlx_beam.tool_schema import decode_value
+from mlx_beam.tool_schema import decode_value, with_resolved_references
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
@@ -2096,7 +2096,9 @@ def test_a_value_is_typed_by_the_schema_it_refers_to(schema, raw, value):
     parameters = {"properties": properties, "$defs": {"S": schema}}
     tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
     markup = "".join(f"<parameter={k}>\n{raw}\n</parameter>\n" for k in "xo")
-    read = tool_parser.parse_tool_call(f"<function=f>\n{markup}</function>", tools)
+    read = tool_parser.parse_tool_call(
+        f"<function=f>\n{markup}</function>", with_resolved_references(tools)
+    )
     assert read["arguments"] == {"x": value, "o": value}
 
 

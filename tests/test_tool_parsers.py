@@ -1470,6 +1470,48 @@ SLOW_LIMIT_S = 2.0
 ATEM_END = "</atem:invoke>"
 
 
+def chain_of_references(length, keyword="title"):
+    """`S0` refers to `S1` and so on to a type."""
+    schemas = {
+        f"S{i}": {"$ref": f"#/$defs/S{i + 1}", keyword.format(i): i}
+        for i in range(length)
+    }
+    return {**schemas, f"S{length}": {"type": "integer"}}
+
+
+def nested_branches(depth):
+    """A reference beside a branch with the same one, and so on to a type."""
+    schema = {"type": "integer"}
+    for _ in range(depth):
+        schema = {"$ref": "#/$defs/S0", "anyOf": [schema]}
+    return {"anyOf": [{"$ref": "#/$defs/S0"}, schema]}
+
+
+@pytest.mark.parametrize(
+    "properties, schemas",
+    [
+        (dict.fromkeys(range(4000), {"$ref": "#/$defs/S0"}), chain_of_references(4000)),
+        ({0: {"$ref": "#/$defs/S0"}}, chain_of_references(20_000, "x-{}")),
+        (dict.fromkeys(range(100), nested_branches(800)), {"S0": {"title": "s"}}),
+    ],
+    ids=["many parameters", "one long chain", "nested branches"],
+)
+@pytest.mark.parametrize("module", [glm47, json_tools], ids=["glm47", "json_tools"])
+def test_references_are_followed_once_for_a_request(module, properties, schemas):
+    tool = function("f", **{f"p{i}": schema for i, schema in properties.items()})
+    tool["function"]["parameters"]["$defs"] = schemas
+    text = {
+        glm47: "f<arg_key>p0</arg_key><arg_value>12</arg_value>",
+        json_tools: '{"name": "f", "arguments": {"p0": 12}}',
+    }[module]
+    ladder = ladder_of(module, [tool])
+    start = time.perf_counter()
+    calls = ladder([(text, True)] * 10)[0]
+    assert time.perf_counter() - start < SLOW_LIMIT_S
+    read = [json.loads(call["function"]["arguments"]) for call in calls]
+    assert read == [{"p0": 12}] * 10
+
+
 def test_references_through_a_long_list_are_followed_in_no_time():
     """Each branch refers to the next one; the last is a type."""
     places = [f"#/properties/x/anyOf/{i}" for i in range(1, 6000)]
