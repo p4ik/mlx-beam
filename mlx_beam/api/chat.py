@@ -1035,7 +1035,7 @@ def to_generation_request(
         stop_sequences=stop_sequence_ids(tokenizer, req.stop),
         boundaries=bounds,
         # A template may write the turn after a user message another way than its
-        # prompt asked for; a tool's result is followed as the prompt has it.
+        # prompt asked for; most write the next call of a tool loop as it did.
         resume_at=req.assistant_start if is_after_user else None,
         system_end=system_end,
         spans=tuple(req.spans),
