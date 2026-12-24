@@ -7,6 +7,8 @@ https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/qwen3coder_to
 
 import ast
 import json
+import math
+from decimal import Decimal
 from typing import Any, Optional
 
 import regex as re
@@ -18,7 +20,20 @@ _name_regex = re.compile(r"\s*([^\s<>]+)>?")
 
 _string_types = {"string", "str", "text", "varchar", "char", "enum"}
 _bool_types = {"boolean", "bool", "binary"}
-_obj_types = {"object", "array", "arr"}
+_array_types = {"array", "arr"}
+# The names `mlx_beam.api.repair` checks a value against.
+_checked_types = {"integer", "number", "boolean", "object", "array", "null"}
+_value_types = {
+    str: "string",
+    bool: "boolean",
+    int: "integer",
+    float: "number",
+    dict: "object",
+    list: "array",
+    type(None): "null",
+}
+# What a reader raises on a text that is not its own, or is nested too deep.
+_UNREADABLE = (ValueError, ArithmeticError, SyntaxError, RecursionError, MemoryError)
 
 
 def _get_arguments_config(func_name: str, tools: Optional[Any]) -> dict:
@@ -49,79 +64,146 @@ def _closed_parameters(func_name: str, tools: Optional[Any]) -> Optional[set]:
     return None
 
 
-def _admits_string(param: dict) -> bool:
-    """Whether a schema without a ``type`` of its own allows a string: a
-    string branch in ``anyOf`` / ``oneOf``, or a string among its ``enum``."""
-    for branch in (param.get("anyOf") or []) + (param.get("oneOf") or []):
-        if not isinstance(branch, dict):
-            continue
-        types = branch.get("type")
-        types = types if isinstance(types, list) else [types]
-        if any(str(t).strip().lower() in _string_types for t in types):
-            return True
-        if "type" not in branch and _admits_string(branch):
-            return True
-    return any(isinstance(v, str) for v in param.get("enum") or [])
+def _json_type(name: Any) -> Optional[str]:
+    """The JSON type a schema's type name stands for, None for a name that is
+    no type of JSON."""
+    name = str(name).strip().lower()
+    if name in _string_types:
+        return "string"
+    if name in _bool_types:
+        return "boolean"
+    if name.startswith(("int", "uint", "long", "short", "unsigned")):
+        return "integer"
+    if name.startswith(("num", "float")):
+        return "number"
+    if name == "object" or name.startswith("dict"):
+        return "object"
+    if name in _array_types or name.startswith("list"):
+        return "array"
+    return "null" if name == "null" else None
+
+
+def _named_types(param: Any) -> list:
+    """The JSON types a parameter's schema names: in ``type``, in the branches
+    of ``anyOf`` and ``oneOf``, or by the values of its ``enum`` or ``const``.
+    None stands for a name or a branch that says nothing."""
+    if not isinstance(param, dict):
+        return []
+    if param.get("type") is not None:
+        names = param["type"]
+        return [_json_type(n) for n in (names if isinstance(names, list) else [names])]
+    lists = {k: v for k, v in param.items() if isinstance(v, list)}
+    types = []
+    for branch in lists.get("anyOf", []) + lists.get("oneOf", []):
+        types += _named_types(branch) or [None]
+    values = lists.get("enum", []) + ([param["const"]] if "const" in param else [])
+    return types + [_value_types.get(type(v)) for v in values]
 
 
 def _convert_param_value(param_value: str, param_name: str, param_config: dict) -> Any:
-    """Convert parameter value based on its type in the schema."""
-    if param_value.lower() == "null":
-        return None
-
-    if not (param := param_config.get(param_name, False)):
-        return param_value
-
-    if "type" in param:
-        param_type = str(param["type"]).strip().lower()
-    else:
-        # The types can sit in `anyOf` (VENDORED.md, string parameter).
-        if _admits_string(param):
-            return param_value
-        try:
-            value = json.loads(param_value)
-        except json.JSONDecodeError:
-            return param_value
-        return value if isinstance(value, (dict, list)) else param_value
-    if param_type in _string_types:
-        return param_value
-    elif (
-        param_type.startswith("int")
-        or param_type.startswith("uint")
-        or param_type.startswith("long")
-        or param_type.startswith("short")
-        or param_type.startswith("unsigned")
-    ):
-        float_param_value = float(param_value)
-        int_param_value = int(float_param_value)
-        if float_param_value - int_param_value != 0:
-            raise ValueError(f"Invalid integer literal {param_value!r}")
-        return int_param_value
-    elif param_type.startswith("num") or param_type.startswith("float"):
-        float_param_value = float(param_value)
-        int_param_value = int(float_param_value)
-        return (
-            float_param_value
-            if (float_param_value - int_param_value) != 0
-            else int_param_value
+    """A parameter's text as a value of a type its schema names (VENDORED.md,
+    typed parameter); `ValueError` when it is of none of them."""
+    param = param_config.get(param_name)
+    types = _named_types(param)
+    if "string" in types:
+        # `None` is how a template writes a null through Python; beside a string
+        # in `anyOf` it is that string's text.
+        is_null = param_value.lower() == "null" or (
+            param_value == "None" and "type" in param
         )
-    elif param_type in _bool_types:
-        return param_value.lower() == "true"
-    else:
-        if (
-            param_type in _obj_types
-            or param_type.startswith("dict")
-            or param_type.startswith("list")
-        ):
-            try:
-                return json.loads(param_value, strict=False)
-            except json.JSONDecodeError:
-                pass
+        return None if is_null and "null" in types else param_value
+    if None in types or not types:
+        return _read_untyped(param_value, param)
+    bare = param_value.strip()
+    if "null" in types and (bare.lower() == "null" or bare == "None"):
+        return None
+    names = param.get("type")
+    # Python's spelling and quotes around the value: not for one plain type.
+    is_loose = isinstance(names, list) or bool({"array", "object"} & set(types))
+    readers = (_json, ast.literal_eval) if is_loose else (_json,)
+    typed = readers
+    if {"integer", "number"} & set(types):
+        typed = (_number, *typed)
+    if "boolean" in types:
+        typed = (_boolean, *typed)
+    value = _read_typed(param_value, types, typed)
+    if isinstance(value, str) and is_loose:
+        # A number in quotes keeps its digits.
+        number = _read_typed(value, types, (_number,))
+        value = value if number is None else number
+    names = names if isinstance(names, list) else [names]
+    is_checked = all(name in _checked_types for name in names)
+    if value is None and "array" in types:
+        # One value for a list. The API makes a list of it where it checks the
+        # type, and says so.
+        one = _read_typed(param_value, ["number", "boolean"], readers)
+        if isinstance(one, int | float):
+            value = one if is_checked else [one]
+    if value is not None and not isinstance(value, str):
+        return value
+    if is_checked:
+        # The API checks it against the type, or mends it, also what a JSON
+        # string held.
+        return value if is_loose and value is not None else param_value
+    raise ValueError(f"Parameter {param_name!r} is none of {types}.")
 
+
+def _read_untyped(text: str, param: Any) -> Any:
+    """A value whose schema leaves a type open: as upstream reads it."""
+    if text.lower() == "null":
+        return None
+    if not param:
+        return text
+    try:
+        if "type" in param:
+            return ast.literal_eval(text)
+        value = json.loads(text)
+    except _UNREADABLE:
+        return text
+    return value if isinstance(value, (dict, list)) else text
+
+
+def _read_typed(text: str, types: list, readers: tuple) -> Any:
+    """The value of one of the types that a reader finds in the text, or a
+    string that the text holds in quotes, or None."""
+    held = None
+    for read in readers:
         try:
-            return ast.literal_eval(param_value)
-        except (ValueError, SyntaxError):
-            return param_value
+            value = read(text)
+        except _UNREADABLE:
+            continue
+        if isinstance(value, tuple):
+            value = list(value)
+        kind = _value_types.get(type(value))
+        if kind == "string":
+            held = value if held is None else held
+        elif kind not in (None, "null") and (
+            kind in types or (kind == "integer" and "number" in types)
+        ):
+            return value
+    return held
+
+
+def _json(text: str) -> Any:
+    """JSON, also with a raw line break in a string."""
+    return json.loads(text, strict=False)
+
+
+def _boolean(text: str) -> bool:
+    """A boolean in any case."""
+    word = text.strip().lower()
+    if word not in ("true", "false"):
+        raise ValueError("no boolean")
+    return word == "true"
+
+
+def _number(text: str) -> Any:
+    """The number the text is: a whole one as an integer with every digit."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("no number of JSON")
+    exact = Decimal(text)
+    return int(exact) if exact == exact.to_integral_value() else value
 
 
 def _parameter_bodies(parameters: str) -> list:

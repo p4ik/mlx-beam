@@ -649,15 +649,25 @@ Tests: `test_qwen_literal_end_tag_in_a_value`,
 `test_qwen_parameter_tag_inside_a_value_is_refused_not_silently_split`,
 `test_qwen_text_between_parameters_is_an_error_not_dropped`.
 
-`string parameter` - `tool_parsers/qwen3_coder.py`, `_admits_string` and its
-call in `_convert_param_value`: since mlx-lm #1910 a parameter whose schema
-has no `type` key is read as JSON when its text is a list or an object. A
-schema that names its types inside `anyOf` or `oneOf` (what an optional
-string gives: string or null) or by an `enum` has no such key either, so a
-string argument that holds a JSON document arrived as an object, which the
-schema rules out. The text now stays a string when a branch of `anyOf` /
-`oneOf` is a string or the `enum` holds one; a schema that names no type at
-all keeps upstream's rule. Tests:
+`typed parameter` - `tool_parsers/qwen3_coder.py`, `_convert_param_value` with
+`_json_type`, `_named_types`, `_read_typed`, `_read_untyped` and the readers
+`_json`, `_number` and `_boolean`: upstream reads an integer through `float()`
+(every digit past 2**53 is lost), any boolean but `true` as false, and `null`
+as None before it looks at the schema. The schema now decides, whether it names
+its types in `type`, in `anyOf` / `oneOf` or by an `enum` or a `const`. A
+parameter that may be a string keeps its text. Any other named type takes the value of that type,
+whole numbers with every digit, also as upstream reads it beside JSON: `True`
+in any case, a raw line break in a JSON string and one value for a list; for a
+list, an object or a `type` that is a list of types also Python's spelling.
+What a JSON string holds there goes to the API's check as it did, except a
+number, which is read here with every digit. A value of none of the types makes
+the call text again. `null` is None where the schema admits null, and so is
+`None`, which a template writes through Python, unless `anyOf` admits a string
+too. A schema that leaves a type open - it names none, a branch names none (a
+`$ref`), or JSON does not know the name - keeps upstream's rule (mlx-lm #1910:
+without a `type`, a list or an object is read as JSON). Tests:
+`test_qwen_types_a_value_by_its_schema_and_loses_nothing`,
+`test_qwen_a_value_no_branch_of_a_union_takes_is_no_call`,
 `test_qwen_text_stays_a_string_where_the_schema_admits_one`,
 `test_qwen_parameter_without_any_type_is_read_as_json`.
 

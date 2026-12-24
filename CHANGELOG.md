@@ -34,6 +34,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss and Muse: when `max_tokens` cut the output right behind a spent
   reasoning budget, a marker such as `<|start|>` could be the answer
   ([#112](https://github.com/p4ik/mlx-beam/pull/112))
+- Qwen3.5, Qwen3.8 and other models with the same call format: large integers in
+  a tool call lost digits, and `null` and wrong booleans went out changed
+  ([#113](https://github.com/p4ik/mlx-beam/pull/113))
 
 ## [0.1.0a13] - 2026-12-19
 
