@@ -29,9 +29,9 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
     BatchRotatingKVCache,
     CacheList,
-    PromptTrie,
     RotatingKVCache,
 )
+from mlx_beam.engine.token_trie import TokenTrie
 
 logger = logging.getLogger(__name__)
 
@@ -78,15 +78,6 @@ def checkpoint_layers(cache: list[Any]) -> list[int]:
     """Layers a boundary checkpoint must capture: recurrent state and
     sliding windows. Full-attention layers trim to any position."""
     return sorted(set(recurrent_layers(cache)) | set(window_layers(cache)))
-
-
-def _common_prefix(a: list[int], b: list[int]) -> int:
-    n = 0
-    for x, y in zip(a, b):  # noqa: B905 - lengths differ on purpose
-        if x != y:
-            break
-        n += 1
-    return n
 
 
 def compact_kv(cache: list[Any]) -> None:
@@ -240,7 +231,7 @@ class PrefixStore:
     def __init__(self, max_entries: int = 16, max_bytes: int = 1 << 63):
         self.max_entries = max_entries
         self.max_bytes = max_bytes
-        self._trie = PromptTrie()
+        self._trie: TokenTrie[Entry] = TokenTrie()
         self._lru: dict[str, deque] = {k: deque() for k in _ORDER}
         self._nbytes = 0
         self.stats = StoreStats()
@@ -259,19 +250,8 @@ class PrefixStore:
         ``tokens`` remains to prefill; None on a miss."""
         self.stats.lookups += 1
         want = len(tokens) - 1  # the generator needs one token to start
-        res = self._trie.search(model, tokens)
-        candidates: list[list[int]] = []
-        for key in (res.exact, res.longer, res.shorter):
-            if key is not None and key not in candidates:
-                candidates.append(key)
-        # Longest shared prefix first; a candidate that cannot be cut back to
-        # a usable boundary yields to the next.
-        scored = sorted(
-            ((min(len(k), _common_prefix(k, tokens)), k) for k in candidates),
-            key=lambda t: -t[0],
-        )
-        for shared, key in scored:
-            entry = self._trie.get(model, key)
+        # An entry that cannot be cut back to a usable boundary yields to the next.
+        for key, entry, shared in self._trie.search(model, tokens):
             target = min(shared, want)
             cache = copy.deepcopy(entry.cache)
             pos = cut_back(cache, entry.length, target, entry.checkpoints)
@@ -406,8 +386,10 @@ class PrefixStore:
         """Store the first ``upto`` tokens of a finished cache as an entry of
         its own; a recurrent layer needs a checkpoint at exactly ``upto``.
         Returns False when the prefix is already stored, cannot be cut or is
-        larger than the budget."""
+        larger than the budget, or the store has no place for a system entry."""
         if upto <= 0 or upto > len(tokens) or self.has(model, tokens[:upto]):
+            return False
+        if cache_type == "system" and not self.system_cap:
             return False
         copy_ = copy.deepcopy(cache)
         if cut_back(copy_, len(tokens), upto, checkpoints) != upto:
@@ -439,8 +421,9 @@ class PrefixStore:
     @property
     def system_cap(self) -> int:
         """System entries outlive conversations, but only so many: past a
-        quarter of the store they would crowd every conversation out."""
-        return max(1, self.max_entries // 4)
+        quarter of the store they would crowd every conversation out. A single
+        place is for the conversation, which holds its system block too."""
+        return max(1, self.max_entries // 4) if self.max_entries > 1 else 0
 
     def _pop_victim(self):
         # Assistant entries go first, then system; within a type the least
