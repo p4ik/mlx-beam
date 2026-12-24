@@ -208,7 +208,7 @@ class TokenEvent:
     thinking_truncated: bool = False
     response_truncated: bool = False
     # The budget put this token there, not the model: part of a forced
-    # close, up to and including the end marker.
+    # close, the head of the answer included.
     forced: bool = False
     # The budget closed this block at once (opener, head and close): its
     # tokens count nothing, and with routing on none of their text is

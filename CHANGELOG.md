@@ -27,6 +27,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Gemma 4 26B-A4B and 31B read images with a wrong attention mask, and the
   answers about them could be wrong
   ([#111](https://github.com/p4ik/mlx-beam/pull/111))
+- Muse went on with its reasoning in the answer, or wrote a tool call there as
+  text, once the reasoning budget was spent. Give requests with tools a larger
+  budget.
+  ([#112](https://github.com/p4ik/mlx-beam/pull/112))
+- gpt-oss and Muse: when `max_tokens` cut the output right behind a spent
+  reasoning budget, a marker such as `<|start|>` could be the answer
+  ([#112](https://github.com/p4ik/mlx-beam/pull/112))
 
 ## [0.1.0a13] - 2026-12-19
 

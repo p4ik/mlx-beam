@@ -722,7 +722,8 @@ def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
     tail are neither reasoning nor answer: the engine cuts the budget by
     both, as the API does - by the tail alone where the opener counts or
     the prompt holds it."""
-    assert outside_budget(MUSE) == len(MUSE.start) + close_tail(MUSE) == 5
+    spent = len(MUSE.start) + len(MUSE_CLOSE)
+    assert outside_budget(MUSE) == len(MUSE.start) + close_tail(MUSE) == spent
     assert outside_budget(replace(MUSE, seeded=True)) == close_tail(MUSE)
     for limits in (LIMITS, CHANNEL):
         assert outside_budget(limits) == close_tail(limits)
@@ -743,8 +744,8 @@ def test_the_reserve_begins_after_what_a_block_spends_beside_its_budget():
             )
             return engine.admit(request)[1]
 
-        assert cap(MUSE) == 100 - 60 - 5
-        assert cap(replace(MUSE, seeded=True)) == 100 - 60 - 4
+        assert cap(MUSE) == 100 - 60 - spent
+        assert cap(replace(MUSE, seeded=True)) == 100 - 60 - len(MUSE_CLOSE)
         assert cap(LIMITS) == 100 - 60 - close_tail(LIMITS)
 
 
@@ -1463,7 +1464,7 @@ def test_no_token_of_the_frame_family_is_masked():
     # After a forced close just the same.
     tracker = ThinkingBudget(limits_for(tok, MUSE_PROMPT, 3))
     steps = Steps(tracker, [TO, SELF, MSG, 10] + MUSE_CLOSE + [TO], prompt=FRAME)
-    steps.run(9)
+    steps.run(5 + len(MUSE_CLOSE))
     assert steps.out[-1] == TO and tracker.reasoning_tokens == 3
     out = tracker(mx.array([*FRAME, *steps.out]), logits)
     assert all(float(out[t]) == 0.0 for t in (SELF, EQ, USER)) and not tracker._block
@@ -1479,9 +1480,10 @@ def test_a_reasoning_head_at_budget_zero_is_closed_at_once_and_counts_nothing():
         assert tracker.reasoning_tokens == 0 and tracker._seen == cost, head
         assert not tracker.thinking_truncated
         # Suppressed from the head's end to the close's last token; forced
-        # on the four tokens of the close.
-        assert steps.suppressed == [False] * cost + [True] * 5 + [False] * 2, head
-        assert steps.forced == [False] * (cost + 1) + [True] * 4 + [False] * 2, head
+        # on the tokens of the close.
+        n = len(MUSE_CLOSE)
+        assert steps.suppressed == [False] * cost + [True] * (n + 1) + [False] * 2, head
+        assert steps.forced == [False] * (cost + 1) + [True] * n + [False] * 2, head
         # The assembler over the sequence as it was emitted: the head's
         # tokens without a flag, every count 0, nothing shown.
         tracker, asm, deltas = muse_assembled(limits, steps.out)
@@ -1533,8 +1535,9 @@ def test_a_reasoning_head_after_an_exhausted_budget_is_closed_at_once():
     # The first block spent the budget; the second head is let through,
     # closed at once and counts nothing. The flag of the first stays.
     assert tracker.reasoning_tokens == 3 and tracker.thinking_truncated
-    assert steps.suppressed == [False] * 12 + [True] * 5 + [False]
-    assert steps.forced == [False] * 4 + [True] * 4 + [False] * 5 + [True] * 4 + [False]
+    n = len(MUSE_CLOSE)
+    assert steps.suppressed == [False] * (8 + n) + [True] * (n + 1) + [False]
+    assert steps.forced == [False] * 4 + [True] * n + [False] * 5 + [True] * n + [False]
 
 
 def test_a_head_that_does_not_fit_is_suppressed_whatever_its_length():
@@ -1607,10 +1610,11 @@ def test_a_suppressed_head_stays_visible_without_routing():
         tracked_events(limits, ids), cached=0
     )
     # Counted 0 in every mode; with routing off the head, its marker and
-    # the end marker stay, the frame of the close is structural and cut.
+    # the end marker stay, as does the head of the answer; the frame of the
+    # close is structural and cut.
     assert out["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0
     content = out["choices"][0]["message"]["content"]
-    assert content == " to=self<|message|><|eom|>w10 "
+    assert content == " to=self<|message|><|eom|> to=user<|message|>w10 "
     out = chat.ChatResponder(tok, req, gen.tokens).complete(
         tracked_events(limits, ids), cached=0
     )
@@ -1692,8 +1696,8 @@ def test_the_head_counts_like_the_assembler():
     # goes through a fresh tracker, the assembler's sum is its count.
     for limit in (2, 3, 4):
         bounded = replace(limits, max_tokens=limit)
-        wishes = [TO, SELF, MSG] + list(range(10, 18))
-        tracker, steps = muse_steps(bounded, wishes, 11)
+        wishes = [TO, SELF, MSG] + list(range(10, 20))
+        tracker, steps = muse_steps(bounded, wishes, 13)
         again, asm, deltas = muse_assembled(bounded, steps.out)
         assert tracker.reasoning_tokens == again.reasoning_tokens == limit
         assert asm.reasoning_tokens == limit
@@ -1702,7 +1706,7 @@ def test_the_head_counts_like_the_assembler():
             f"w{t} " for t in range(10, 10 + free)
         )
         assert "".join(d.content for d in deltas) == "".join(
-            f"w{t} " for t in range(14 + free, 18)
+            f"w{t} " for t in range(10 + free + len(MUSE_CLOSE), 20)
         )
 
 
