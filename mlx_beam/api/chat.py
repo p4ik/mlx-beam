@@ -1084,7 +1084,7 @@ def reasoning_limits(
     at_frame = False
     opener_counted = True
     markers = tokenizer.think_markers
-    if markers.label_names == "recipient":
+    if markers.start == markers.recipient_opener:
         # A textual opener (Muse's ` to=`) is the frame's only right after
         # it, and the assembler holds it as a prefix: not counted. The
         # vocabulary may merge its tail into the label (` to`, `=self`), so

@@ -232,6 +232,23 @@ def test_a_vocabulary_with_two_kinds_of_markers_has_the_first(specials, family):
     assert xtml is (XTML_SPECIALS[0] in specials)
 
 
+@pytest.mark.parametrize(
+    "specials, lacking",
+    [(GEMMA_SPECIALS, t) for t in ("<|channel>", "<channel|>")]
+    + [
+        (HARMONY_SPECIALS, t)
+        for t in ("<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|constrain|>")
+    ]
+    + [(MUSE_SPECIALS, t) for t in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>")],
+)
+def test_a_vocabulary_without_one_of_the_tokens_is_not_the_family_s(specials, lacking):
+    assert lacking in specials
+    left = [t for t in specials if t != lacking]
+    tok = tu.TokenizerWrapper(FakeHF(left, NO_SWITCH))
+    assert tok.think_markers.name is None and not tok.has_thinking
+    assert tok.structural_markers == ()
+
+
 def test_a_channel_closes_the_way_a_plain_pair_does():
     tok = tu.TokenizerWrapper(FakeHF(GEMMA_SPECIALS, NO_SWITCH))
     assert tok.think_close_tokens is None

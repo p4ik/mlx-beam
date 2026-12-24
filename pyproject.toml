@@ -161,6 +161,7 @@ source_modules = [
   "mlx_beam.server",
   "mlx_beam.api",
   "mlx_beam.renderer",
+  "mlx_beam.modalities",
   "mlx_beam.engine",
   "mlx_beam._vendor",
 ]

@@ -557,7 +557,9 @@ class TextAssembler:
         self._label_end = markers.label_end or ""
         # A family whose opener is plain text at the frame (` to=`): text
         # there shuts the opener's window, as the budget reads it.
-        self._frame_window = markers.label_names == "recipient"
+        self._frame_window = bool(markers.start) and (
+            markers.start == markers.recipient_opener
+        )
         # The opener's label so far, until its line end shows up.
         self._label = seeded[len(self._think_start) :] if start == "label" else ""
         # A think block the template opened: with routing off the client
