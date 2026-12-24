@@ -15,34 +15,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from mlx_beam.chat_formats.qwen4 import (
-    IM_END,
-    IM_START,
-    THINK_CLOSE,
-    THINK_OPEN,
-    TOOL_CALL_CLOSE,
-    TOOL_CALL_OPEN,
-)
+from mlx_beam.chat_formats.qwen4 import FORMAT_CONTROLS
+from mlx_beam.families.qwen4 import QWEN4
 from mlx_beam.tokenization.bpe import SPLIT_EXPRESSION, merge_list
 
 TIKTOKEN_MODEL = "tiktoken.model"
 TOKENIZER_JSON = "tokenizer.json"
 TOKENIZER_CONFIG = "tokenizer_config.json"
-
-# The ids after the last rank belong to control tokens; one the checkpoint
-# gives no name gets the family's reserved name.
-CONTROL_SLOTS = 276
-RESERVED_NAME = "<|reserved_token_{id}|>"
-# Without one of these as a control token, the served format would encode
-# that marker as plain text.
-FORMAT_CONTROLS = (
-    IM_START,
-    IM_END,
-    THINK_OPEN,
-    THINK_CLOSE,
-    TOOL_CALL_OPEN,
-    TOOL_CALL_CLOSE,
-)
 
 # What the family's own tokenizer.json sets around its BPE model: the engine
 # adds no token, decodes bytes, and reads a control token as it stands.
@@ -127,11 +106,13 @@ def read(folder: str | os.PathLike) -> Vocabulary:
                 + ", ".join(missing)
             )
         first = len(tokens)
+        # The ids after the last rank belong to control tokens; one the
+        # checkpoint gives no name gets the family's reserved name.
         controls = {
-            named.get(i, RESERVED_NAME.format(id=i)): i
-            for i in range(first, first + CONTROL_SLOTS)
+            named.get(i, QWEN4.reserved_token.format(id=i)): i
+            for i in range(first, first + QWEN4.control_slots)
         }
-        if len(controls) != CONTROL_SLOTS:
+        if len(controls) != QWEN4.control_slots:
             raise _Unusable("two control tokens have the same text")
     except _Unusable as e:
         raise stop(f"{TOKENIZER_CONFIG} is not usable: {e}") from None
@@ -314,10 +295,10 @@ def _read_config(
             token_id = int(key)
         except (TypeError, ValueError):
             token_id = -1
-        if text is None or not first <= token_id < first + CONTROL_SLOTS:
+        if text is None or not first <= token_id < first + QWEN4.control_slots:
             raise _Unusable(
                 f"added_tokens_decoder entry {key!r} is no control token: the "
-                f"{CONTROL_SLOTS} control ids start at {first}, after the last rank"
+                f"{QWEN4.control_slots} control ids start at {first}, after the last rank"
             )
         named[token_id] = text
     names = set(named.values())

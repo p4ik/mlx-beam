@@ -14,12 +14,28 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from mlx_beam.chat_formats.prompt_format import PromptFormat
+
+FORMAT = PromptFormat(
+    name="qwen4", is_built_in=True, checks_effort_pair=True, takes_text_parts=True
+)
+
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 TOOL_CALL_OPEN, TOOL_CALL_CLOSE = "<tool_call>", "</tool_call>"
 IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
 VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
 AUDIO = "<|audio_start|><|audio_pad|><|audio_end|>"
+# Without one of these as a control token, the served format would encode
+# that marker as plain text.
+FORMAT_CONTROLS = (
+    IM_START,
+    IM_END,
+    THINK_OPEN,
+    THINK_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_CALL_CLOSE,
+)
 
 ROLES = ("system", "user", "assistant", "tool")
 EFFORTS = ("xhigh", "high", "low", "off")

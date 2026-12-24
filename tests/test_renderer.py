@@ -15,6 +15,7 @@ import shutil
 import socket
 import string
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from transformers.tokenization_mistral_common import (
@@ -29,9 +30,11 @@ from mlx_beam.api import chat, messages, responses, roles
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, logprob_entry
+from mlx_beam.chat_formats import mistral_common
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
+from tests.test_families import FakeHF
 from tests.test_quantized_kv import tiny_llama
 
 TOOLS = [
@@ -147,15 +150,15 @@ def test_the_tool_parser_comes_from_the_vocabulary():
     token gets none."""
     tok = wrapped()
     assert not tok.has_tool_calling
-    assert renderer.install_tool_parser(tok) == "mistral"
+    assert mistral_common.install_tool_parser(tok) == "mistral"
     assert tok.has_tool_calling and tok.tool_parser_type == "mistral"
     assert tok.tool_call_start == "[TOOL_CALLS]" and tok.tool_call_start_tokens == (9,)
     assert tok.tool_parser('calc[ARGS]{"expr": "2+2"}', TOOLS) == {
         "name": "calc",
         "arguments": {"expr": "2+2"},
     }
-    assert renderer.install_tool_parser(tok) == "mistral"  # idempotent
-    assert renderer.install_tool_parser(wrapped(tools_trained=False)) is None
+    assert mistral_common.install_tool_parser(tok) == "mistral"  # idempotent
+    assert mistral_common.install_tool_parser(wrapped(tools_trained=False)) is None
 
 
 def test_the_prompt_path_runs_on_ids_alone():
@@ -164,7 +167,7 @@ def test_the_prompt_path_runs_on_ids_alone():
     kwarg, developer rendered as system), the prompt comes back as ids
     with the tools passed through, and a tool-call turn renders."""
     tok = wrapped()
-    renderer.install_tool_parser(tok)
+    mistral_common.install_tool_parser(tok)
     assert tok.has_chat_template and not tok.has_thinking
     assert roles.describe(tok) == {"developer": "as system"}
     defaults = RequestDefaults.resolve(None, flags={})
@@ -245,17 +248,18 @@ def tekken(tekken_folder):
     """The real backend over that vocabulary, loaded the way the engine loads
     a checkpoint."""
     tok = tokenizer_utils.load(tekken_folder, {"mistral_format": True})
-    renderer.install_tool_parser(tok)
+    mistral_common.install_tool_parser(tok)
     return tok
 
 
-def _started(folder, monkeypatch, *flags):
+def _started(folder, monkeypatch, *flags, tokenizer=None):
     """What `beam serve` hands to the server for the checkpoint in `folder`,
-    with a tiny model in place of its own."""
+    with a tiny model in place of its own and `tokenizer`, when given."""
     served = []
 
     def load(path, tokenizer_config, **kwargs):
-        return tiny_llama(), tokenizer_utils.load(Path(path), tokenizer_config)
+        loaded = tokenizer or tokenizer_utils.load(Path(path), tokenizer_config)
+        return tiny_llama(), loaded
 
     monkeypatch.setattr(utils, "load", load)
     monkeypatch.setattr(server, "serve", lambda s, host, port: served.append(s))
@@ -275,6 +279,39 @@ def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
     assert started.chat_template_source == "mistral-common"
     said = "mistral-common renders the prompt; tool calls parsed by mistral"
     assert said in caplog.text
+
+
+def test_a_frontend_s_renderer_names_the_image_settings():
+    """The library that renders the prompt prepares the images too: its
+    settings key the prompt cache, not an image processor's."""
+
+    def digest(size):
+        encoder = SimpleNamespace(image_config=SimpleNamespace(size=size))
+        library = SimpleNamespace(
+            instruct_tokenizer=SimpleNamespace(image_encoder=encoder)
+        )
+        images = SimpleNamespace(to_dict=lambda: {"size": 1})
+        front = SimpleNamespace(
+            renderer=SimpleNamespace(tokenizer=library), image_processor=images
+        )
+        return cli._settings_digest(front)
+
+    assert digest(1) == digest(1) != digest(2)
+    bare = SimpleNamespace(renderer=SimpleNamespace(), image_processor=None)
+    with pytest.raises(cli.StartupError, match="the renderer SimpleNamespace names no"):
+        cli._settings_digest(bare)
+
+
+@pytest.mark.parametrize("flags", [(), ("--chat-template", "{{ messages }}")])
+def test_a_start_with_a_template_names_no_other_renderer(
+    flags, tmp_path, monkeypatch, caplog
+):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    tok = TokenizerWrapper(FakeHF((), "{{ messages }}"))
+    with caplog.at_level("INFO"):
+        started = _started(tmp_path, monkeypatch, *flags, tokenizer=tok)
+    assert started.chat_template_source == ("flag" if flags else "model")
+    assert "mistral-common" not in caplog.text and "Qwen4" not in caplog.text
 
 
 def test_only_a_built_in_format_refuses_an_effort_word_at_the_start(

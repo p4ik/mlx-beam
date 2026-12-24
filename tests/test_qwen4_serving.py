@@ -2549,6 +2549,9 @@ def test_a_start_with_remote_code_allowed_runs_none_of_it(folder, monkeypatch, c
     # Remote code would be imported under a package of transformers' own.
     assert not [n for n in set(sys.modules) - before if "tokenization_qwen4" in n]
     assert "--trust-remote-code has no effect on this checkpoint" in caplog.text
+    # The log names the format that renders, and no other.
+    assert "the Qwen4 format is built in" in caplog.text
+    assert "mistral-common" not in caplog.text
     health = served[0].health()
     assert health["template"]["source"] == "qwen4"
     assert health["template"]["detokenizer"] == "BytePieceStreamingDetokenizer"
