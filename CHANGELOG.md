@@ -12,6 +12,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#102](https://github.com/p4ik/mlx-beam/pull/102))
 - A tool call that was refused could be missing from the answer or stand behind
   the text that followed it ([#102](https://github.com/p4ik/mlx-beam/pull/102))
+- gpt-oss and Muse: a tool call that could not go out as one was missing from
+  the answer or stood there changed
+  ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
+  ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 
 ## [0.1.0a13] - 2026-12-19
 

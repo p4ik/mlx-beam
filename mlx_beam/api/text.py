@@ -46,23 +46,46 @@ class TextDelta:
             self.steps.append(part)
 
 
-def route_label(tokenizer, label: str) -> str:
+# Recipients of a message that are no tool.
+_READERS = ("", "user", "assistant")
+
+
+def route_label(tokenizer, label: str, opener: str = "") -> str:
     """Where the text after a label goes: reasoning, normal (the answer) or
     tool. Gemma's channels are all reasoning; Harmony's `analysis` is,
-    `final` is the answer, a `commentary` with a recipient (or a recipient
-    before the channel) a tool call; Muse's `self` is the reasoning, `user`
-    the answer, any other recipient a tool."""
+    `final` is the answer, a `commentary` with a recipient a tool call -
+    also when the recipient comes first, behind the opener ` to=`, and not
+    when it is a reader's (`user`, `assistant`); Muse's
+    `self` is the reasoning, `user` the answer, any other recipient a tool."""
     family = getattr(tokenizer, "think_family", None)
     label = label.strip()
     if family == "harmony":
+        if opener.strip() != "to=":
+            channel, _, recipient = label.partition("to=")
+            if re.match(r"\s*(user|assistant)(\s|<\||$)", recipient):
+                label = channel
         if "to=" in label or label.startswith("functions."):
             return "tool"
+        if opener.strip() == "to=":
+            recipient, _, channel = label.partition(tokenizer.think_start)
+            channel = channel.strip()
+            if recipient.strip() not in _READERS and not channel.startswith("final"):
+                return "tool"
+            label = channel
         return "reasoning" if label.startswith("analysis") else "normal"
     if family == "muse":
         if label == "self":
             return "reasoning"
-        return "normal" if label in ("", "user", "assistant") else "tool"
+        return "normal" if label in _READERS else "tool"
     return "reasoning"
+
+
+def _without_start_of(marker: str, text: str) -> str:
+    """`text` without the part of `marker` it ends in."""
+    for size in range(len(marker) - 1, 0, -1):
+        if text.endswith(marker[:size]):
+            return text[:-size]
+    return text
 
 
 def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
@@ -243,6 +266,9 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
         transitions["tool"] = (
             [(tokenizer.tool_call_end, "normal")] if tokenizer.tool_call_end else []
         )
+        if via_label and thinking:
+            # The call is a message: its end ends a call the model left open.
+            transitions["tool"].append((tokenizer.think_end, "normal"))
     for w in getattr(tokenizer, "structural_markers", None) or ():
         if frame and w == frame:
             transitions.setdefault("normal", []).append((w, "frame"))
@@ -549,21 +575,32 @@ class TextAssembler:
             getattr(tokenizer, "structural_markers", None) or ()
         )
         self._tool_text = ""
-        # A family that calls through the label: what an unended label is
-        # shows at its end; with routing off its text is held until then.
-        self._label_may_call = tools_enabled and bool(
-            getattr(tokenizer, "tool_call_via_label", False)
-        )
-        self._hold_label = self._label_may_call and not route_thinking
+        # A family that calls through the label: whether an unended label is
+        # in the content shows at its end. With routing off it is, unless the
+        # call goes out as one: its text is held until then.
+        via_label = bool(getattr(tokenizer, "tool_call_via_label", False))
+        self._label_may_call = via_label and (tools_enabled or route_thinking)
+        self._hold_label = via_label and tools_enabled and not route_thinking
         self._label_out = ""
-        # The opener of a label that turned out a tool call (Harmony's
-        # channel or recipient): what an unparsable call is handed back with.
-        # The label's opener, or the prompt's where the client gets the prompt's
-        # part: a refused call is handed back behind it.
+        # The label's opener as the model wrote it (Harmony's channel or
+        # recipient), or the prompt, when the client gets the prompt's part:
+        # a call that does not go out as one is handed back behind it.
         self._label_opener = (
             self._think_start if self._lead and start == "label" else ""
         )
         self._tool_opener: str | None = None
+        # The markers that end a call in a label family, by their control token.
+        ends = {
+            self._think_end: getattr(tokenizer, "think_end_tokens", None),
+            getattr(tokenizer, "tool_call_end", None): getattr(
+                tokenizer, "tool_call_end_tokens", None
+            ),
+        }
+        self._call_ends = {
+            marker: ids[0]
+            for marker, ids in ends.items()
+            if via_label and marker and ids and len(ids) == 1
+        }
         self._made_tool_call = False
         # The engine's stop matcher holds the eos ids and the stop words
         # alike; only an eos token is dropped unseen (feed).
@@ -704,26 +741,19 @@ class TextAssembler:
                 marker_fate = True
                 rest_fates = [(len(text), True)]
             else:
+                opened = ""
+                if self._prev != "label":
+                    self._label = ""
+                    opened = self._label_opener = self._written_opener(markers[-1])
                 shown = ""
                 if not self._route:
                     # With routing off the block goes out as the model wrote
                     # it, label and opener included - unless the label turns
                     # out a tool call, which is parsed, not shown.
-                    opened = self._think_start if self._prev != "label" else ""
-                    if text:
-                        opened = self._take_lead() or opened
-                    shown = opened + text
-                    self._opener_shown |= bool(opened)
+                    lead = self._take_lead() if text else ""
+                    shown = (lead or opened) + text
+                    self._opener_shown |= bool(lead or opened)
                 delta.content = held + shown
-                if self._prev != "label":
-                    self._label = ""
-                    # Which opener it was: a call that does not parse is handed
-                    # back behind the same one. The detokenizer drops the space
-                    # a stream starts with.
-                    openers = getattr(self._tokenizer, "think_openers", None) or ()
-                    self._label_opener = next(
-                        (o for o in openers if o.strip() == markers[-1].strip()), ""
-                    )
                 if opens_label:
                     marker_fate = self._fate("label")
                 label = self._label
@@ -735,12 +765,16 @@ class TextAssembler:
                     # a tool call (the header stays with the call's text
                     # for the parser).
                     label = (label + text).split(self._label_end, 1)[0]
-                    target = route_label(self._tokenizer, label)
+                    target = route_label(self._tokenizer, label, self._label_opener)
+                    named = _CALL if target == "tool" else not self._route
                     if target == "tool" and "tool" not in self._state[2]:
-                        target = "normal"  # tools off: the model's text as is
+                        # Tools off: the message as the model wrote it.
+                        target, named = "normal", True
+                        if not shown:
+                            delta.content += self._label_opener
+                            delta.content += label + self._label_end
                     self._state = self._enter(target)
                     current = target
-                    named = _CALL if target == "tool" else not self._route
                     self._resolve(_LABEL, named)
                     if opens_label:
                         marker_fate = named
@@ -754,6 +788,12 @@ class TextAssembler:
                     elif target == "tool":
                         self._tool_text = label + self._label_end + rest
                         self._tool_opener = self._label_opener
+                        own = ("", self._think_start.strip())
+                        if self._tool_opener.strip() not in own:
+                            # Harmony's recipient in the channel's place: the
+                            # parser reads the tool behind it.
+                            self._tool_text = self._tool_opener + self._tool_text
+                            self._tool_opener = ""
                         if shown:
                             delta.content = delta.content[: -len(shown)]
                     elif not shown:  # the label opened the answer; with
@@ -821,7 +861,11 @@ class TextAssembler:
                 # marker is the answer's, not the call's.
                 self._tool_text += head
                 head = ""
-                marker_fate = self._end_call(delta, closed=True)
+                # A label family's message can end before its call does.
+                message_ended = markers[:1] == [self._think_end]
+                if message_ended:
+                    self._tool_text += self._think_end
+                marker_fate = self._end_call(delta, closed=not message_ended)
                 returned = delta.content
             elif self._prev in ("reasoning", "label"):
                 # Text held back before the end marker (a `<` that could
@@ -830,7 +874,11 @@ class TextAssembler:
                     delta.reasoning = (
                         self._after_label(head) or "" if self._prev == "label" else head
                     )
-                    head = self._flush_label()
+                    head = self._flush_label(is_whole=True)
+                    if head:
+                        # The message of a call ended in its head.
+                        head += self._think_end
+                        marker_fate = True
                 else:
                     # A block the prompt opened may close on the first token.
                     head = (
@@ -1024,6 +1072,8 @@ class TextAssembler:
         self._state, pieces, current = TextStateMachine.step_pieces(
             self._state, segment
         )
+        if self._prev == "tool" and self._call_ends:
+            pieces, current = self._keep_call_open(pieces, current)
         if self._marker_text:
             pieces = [(self._spelled(text), *rest) for text, *rest in pieces]
         self._pieces = pieces
@@ -1174,12 +1224,93 @@ class TextAssembler:
     def _tail_len(self) -> int:
         return max((len(w) for w in self._stop_words), default=0)
 
-    def _flush_label(self) -> str:
-        """The held label as text, when its block or the stream ends before it
-        names a target."""
-        self._resolve(_LABEL, not self._route)
+    def _keep_call_open(
+        self, pieces: list[tuple[str, str, str]], current: str | None
+    ) -> tuple[list[tuple[str, str, str]], str | None]:
+        """The pieces and the state of a step that began in a call. Ordinary
+        tokens that write an end marker write a value's text: the call goes on
+        behind it."""
+        call_text = ""
+        while True:
+            kinds = [kind for _, kind, _ in pieces]
+            if "marker" not in kinds:
+                break
+            behind = kinds.index("marker") + 1
+            if current is None and behind == len(pieces):
+                break  # a stop string of the client, which may be the marker
+            text = "".join(text for text, _, _ in pieces[:behind])
+            end = self._decided + len(call_text) + len(text)
+            if not self._is_plain_text(pieces[behind - 1][0], end):
+                break
+            call_text += text
+            rest = "".join(text for text, _, _ in pieces[behind:]) + self._state[3]
+            name, root, states, _ = self._enter("tool")
+            self._state, pieces, current = TextStateMachine.step_pieces(
+                (name, root, states, ""), rest
+            )
+        if call_text:
+            pieces = [(call_text, "text", "tool"), *pieces]
+        return pieces, current
+
+    def _is_plain_text(self, marker: str, end: int) -> bool:
+        """Whether ordinary tokens wrote the call's end marker that ends at
+        `end` in the stream, not its control token."""
+        control = self._call_ends.get(marker)
+        if control is None:
+            return False
+        for event, start, stop in reversed(self._spans):
+            if stop <= end - len(marker):
+                break
+            if start < end and event.token == control:
+                return False
+        return True
+
+    def _reader_labels(self, name: str) -> set[str]:
+        """The labels of no call that the recipient begun in `name` can still
+        become."""
+        head, recipient = "", name.strip()
+        # Without an opener of the model's the prompt wrote the family's.
+        if (self._label_opener or self._think_start).strip() != "to=":
+            # Harmony's recipient behind the channel; none begun is a call's.
+            channel, to, recipient = name.partition("to=")
+            head, recipient = channel + to, recipient.strip()
+            if not recipient:
+                return set()
+        return {head + r for r in ("self", *_READERS) if r.startswith(recipient)}
+
+    def _flush_label(self, *, is_whole: bool = False) -> str:
+        """The label as text, when its block or the stream ends before the
+        label does: held with routing off, else that of a call cut in its
+        head - a name that could yet become a reader's or Muse's `self` is
+        none, unless it `is_whole` (the message ended behind it)."""
         out, self._label_out = self._label_out, ""
+        if self._route and self._label_may_call:
+            name = self._label
+            if self.stopped:
+                # A stop string can leave the start of the marker behind the name.
+                for marker in (self._label_end, self._think_start, self._think_end):
+                    name = _without_start_of(marker, name)
+            names = {name.strip()}
+            if name == self._label and not is_whole:
+                # No marker ends the name: it may go on.
+                names |= self._reader_labels(name)
+            targets = {
+                route_label(self._tokenizer, name, self._label_opener) for name in names
+            }
+            if targets == {"tool"}:
+                out = self._label_opener + self._label
+        self._resolve(_LABEL, bool(out) or not self._route)
         return out
+
+    def _written_opener(self, marker: str) -> str:
+        """The label's opener `marker` as the model wrote it: the detokenizer
+        drops the space a stream starts with (` to=`)."""
+        if self._decided:
+            return marker
+        written = self._tokenizer.decode(self._detok.tokens)
+        openers = getattr(self._tokenizer, "think_openers", None) or ()
+        whole = (o for o in openers if o.lstrip() == marker.lstrip())
+        return next((o for o in whole if written.startswith(o)), marker)
 
     def _take_lead(self) -> str:
         lead, self._lead = self._lead, ""
