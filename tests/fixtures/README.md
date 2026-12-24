@@ -46,3 +46,9 @@ are test data, some of them German.
 | File | Repository | Revision | License | SHA-256 |
 |---|---|---|---|---|
 | `chat_template.jinja` | `meta-models/Muse-Glimmer-30B` | `a4e59da52a7bc87ae7251dd5545c0dd437c44b68` | Apache-2.0 | `cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678` |
+
+## `muse-glimmer-1.5-30b/`
+
+| File | Repository | Revision | License | SHA-256 |
+|---|---|---|---|---|
+| `chat_template.jinja` | `meta-models/Muse-Glimmer-1.5-30B` | `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` | Apache-2.0 | `ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3` |

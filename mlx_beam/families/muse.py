@@ -4,7 +4,8 @@ from mlx_beam.families.recipe import Family, Markers
 
 # The message frame of gpt-oss without channels. The recipient behind
 # `<|start|>assistant` says what follows: `self` is the reasoning, a tool's
-# name a call, none or `user` the answer.
+# name a call, none or `user` the answer, `commentary` a note to the user
+# before or between the calls.
 MUSE = Family(
     markers=Markers(
         name="muse",
@@ -18,6 +19,7 @@ MUSE = Family(
         label_names="recipient",
         reasoning_label="self",
         recipient_opener=" to=",
+        readers=("", "user", "commentary"),
         calls_via_label=True,
         # Only the end of the head says whether the recipient reasons.
         can_mask_opener=False,

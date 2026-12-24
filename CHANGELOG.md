@@ -9,6 +9,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Changed
 - `/health.reasoning` has no `answer_opener_tokens`, and `switch` is `null` for
   gpt-oss ([#104](https://github.com/p4ik/mlx-beam/pull/104))
+- Muse: a tool with a name under which the model writes its own messages (`user`,
+  `self`, an empty name, on Muse 1.5 also `commentary`) is a 400. Rename it.
+  ([#123](https://github.com/p4ik/mlx-beam/pull/123))
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
@@ -37,6 +40,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss and Muse: when `max_tokens` cut the output right behind a spent
   reasoning budget, a marker such as `<|start|>` could be the answer
   ([#112](https://github.com/p4ik/mlx-beam/pull/112))
+- gpt-oss and Muse: when `max_tokens` cut the output in the head of the next
+  message, the answer ended in `<|start|>` or ` to`
+  ([#123](https://github.com/p4ik/mlx-beam/pull/123))
+- Muse: a note to the user before or between tool calls stood in the answer with
+  its markers ([#123](https://github.com/p4ik/mlx-beam/pull/123))
 - Qwen3.5, Qwen3.8 and other models with the same call format: large integers in
   a tool call lost digits, and `null` and wrong booleans went out changed
   ([#113](https://github.com/p4ik/mlx-beam/pull/113))

@@ -36,6 +36,8 @@ class Markers:
     # The opener that is plain text and names the recipient. It counts only
     # behind `frame`, up to the next marker; elsewhere it is the answer's text.
     recipient_opener: str | None = None
+    # The recipients that are no tool: a message to one is not a call.
+    readers: tuple[str, ...] = ("", "user", "assistant")
     # A tool call is opened by the label too, by no marker of its own.
     calls_via_label: bool = False
     # The namespace that shows a tool in a label without a recipient.

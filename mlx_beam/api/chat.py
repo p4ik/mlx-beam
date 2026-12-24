@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from jinja2 import Environment
 from jinja2.exceptions import TemplateError
 
 from mlx_beam.api.defaults import RequestDefaults
@@ -39,6 +40,7 @@ from mlx_beam.api.reasoning import (
     settle_effort_switch,
     translate_effort,
 )
+from mlx_beam.api.repair import declared_names
 from mlx_beam.api.roles import check_role, for_template
 from mlx_beam.api.text import (
     TextAssembler,
@@ -511,6 +513,30 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     return ApiError(f"{rejected}: {e}", param="messages")
 
 
+@functools.lru_cache(maxsize=16)
+def _written_by(template: str) -> str:
+    """The text a Jinja template has for the prompt: no code and no comment."""
+    parts = Environment().lex(template)
+    return "\n".join(text for _, kind, text in parts if kind in ("data", "string"))
+
+
+def _refuse_taken_names(tokenizer, tools: list[dict]) -> None:
+    """The 400 for a tool with a name the model addresses its reasoning or its
+    text to: a call would not be told from them, and never go out."""
+    markers = tokenizer.think_markers
+    if markers.label_names != "recipient":
+        return
+    written = _written_by(tokenizer.get_chat_template(tools=tools))
+    for name in declared_names(tools):
+        taken = name.strip() in (*markers.readers, markers.reasoning_label)
+        if taken and name.strip() in written:
+            raise ApiError(
+                f"a tool cannot have the name {name!r}: this model writes its own "
+                "messages under it; give the tool another name",
+                param="tools",
+            )
+
+
 def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     """The prompt's token ids; with images, rendered and expanded by the
     modality frontend (which also fills `req.spans`) - through the same
@@ -544,6 +570,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         req.reasoning_effort = req.template_kwargs.get("reasoning_effort")
     kwargs = dict(req.template_kwargs)
     if req.tools:
+        _refuse_taken_names(tokenizer, req.tools)
         kwargs["tools"] = req.tools
     cap = effort_capability(tokenizer)
     effort_kwarg = cap.kwarg or "reasoning_effort"
