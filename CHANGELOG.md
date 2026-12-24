@@ -41,6 +41,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   models' calls are mended ([#114](https://github.com/p4ik/mlx-beam/pull/114))
 - gpt-oss: a tool call cut off before its arguments went out as a call without
   arguments ([#114](https://github.com/p4ik/mlx-beam/pull/114))
+- With speculative decoding and several requests at once, the shared KV cache grew
+  longer than the longest of them
+  ([#115](https://github.com/p4ik/mlx-beam/pull/115))
 
 ## [0.1.0a13] - 2026-12-19
 
