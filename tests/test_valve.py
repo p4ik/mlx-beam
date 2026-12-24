@@ -1530,6 +1530,8 @@ def test_a_slice_below_the_narrowest_width_still_teaches(prefill_slice, narrowes
     # An engine that ended before, collected during a call, leaves no price.
     gc.collect()
     for tokens, samples in ((narrowest - 1, 0), (narrowest, 1), (3, 1)):
+        # The GPU lets go of the buffer of the call before a moment after `eval`.
+        mx.synchronize()
         v.begin(tokens)
         mx.eval(mx.zeros(MIB))
         v.observe(tokens)
