@@ -261,7 +261,8 @@ Harmony (gpt-oss: `<|channel|>` opens a label up to `<|message|>`, `analysis`
 is the reasoning, `final` the answer, a `commentary` with a `to=functions.*`
 recipient a tool call; the recipient may also precede the channel, so ` to=`
 opens a label as well) and Muse (ATEM: ` to=` after `<|start|>assistant`
-names the recipient - `self` reasons, a tool's name calls it, none answers).
+names the recipient - `self` reasons, a tool's name calls it, none, `user`
+and `commentary` answer).
 The markers of the three families are data in `mlx_beam/families/`, found by
 the control tokens of the vocabulary, and the wrapper hands them out as
 `think_markers`: the family's name, every opener, what the label says and
@@ -275,7 +276,8 @@ recipient) and `atem.py` (the `<atem:invoke>` block,
 values typed by the tool's schema). Routing by label is in
 `mlx_beam/api/text.py`. Tests: `tests/test_families.py` against the models'
 own chat templates (`tests/fixtures/gpt-oss-20b/`,
-`tests/fixtures/muse-glimmer-30b/`). Upstream has a parser of
+`tests/fixtures/muse-glimmer-30b/`,
+`tests/fixtures/muse-glimmer-1.5-30b/`). Upstream has a parser of
 its own for the `<atem:invoke>` block since mlx-lm #1976
 (`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
 says: a string argument that holds JSON text fails its schema, `1e3`

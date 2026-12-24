@@ -30,6 +30,7 @@ from tests.stub_tokenizer import (
     TO,
     TOOL_END,
     TOOL_START,
+    XTML_CLOSE,
     XTML_OPEN,
     XTML_SEP,
     XTML_THINK,
@@ -1643,6 +1644,25 @@ def test_text_held_between_two_suppressed_blocks_stays_at_a_stop_string(family):
     assert evs[len(block) - 1].suppressed and evs[-1].suppressed
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
     assert texts(asm, evs) == ("", "w12 ") and asm.stopped
+
+
+def test_a_marker_of_several_tokens_the_limit_cut_is_no_text():
+    tok = XtmlStubTokenizer()
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = tracked_events(None, [10, XTML_OPEN], finish="length")
+    assert texts(asm, evs) == ("", "w10 ")
+    assert [shown for _, shown in asm.pending_events] == [True, False]
+
+
+def test_a_call_cut_in_its_end_marker_keeps_the_marker_s_start():
+    """The text of a call that does not go out is what the model wrote."""
+    tok = XtmlStubTokenizer()
+    tok.tool_call_end = "<|close|>tools<|sep|>"
+    tok.tool_parser = json.loads  # the text is no JSON: no call
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    evs = tracked_events(None, [TOOL_START, 10, XTML_CLOSE], finish="length")
+    assert texts(asm, evs) == ("", "<tool_call>w10 <|close|>")
+    assert all(shown for _, shown in asm.pending_events)
 
 
 def test_a_suppressed_channel_is_no_reasoning_on_chat():

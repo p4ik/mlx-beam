@@ -48,17 +48,13 @@ class TextDelta:
             self.steps.append(part)
 
 
-# Recipients of a message that are no tool.
-_READERS = ("", "user", "assistant")
-
-
 def route_label(tokenizer, label: str, opener: str = "") -> str:
     """Where the text after a label goes: reasoning, normal (the answer) or
     tool. Behind a label that names nothing all is reasoning. A label that
     names the channel (Harmony) is the reasoning's or the answer's, and a
     tool call's when it has a recipient - also when the recipient comes
-    first, behind its own opener, and not when it is a reader's (`user`,
-    `assistant`). A label that names the recipient (Muse) is the
+    first, behind its own opener, and not when it is one of the family's
+    readers (`user`). A label that names the recipient (Muse) is the
     reasoning's, a reader's for the answer, or a tool's."""
     markers = tokenizer.think_markers
     label = label.strip()
@@ -66,7 +62,8 @@ def route_label(tokenizer, label: str, opener: str = "") -> str:
         to = markers.recipient_opener.strip()
         if opener.strip() != to:
             channel, _, recipient = label.partition(to)
-            if re.match(r"\s*(user|assistant)(\s|<\||$)", recipient):
+            names = "|".join(r for r in markers.readers if r)
+            if re.match(rf"\s*({names})(\s|<\||$)", recipient):
                 label = channel
         if to in label or label.startswith(markers.tool_namespace):
             return "tool"
@@ -74,14 +71,14 @@ def route_label(tokenizer, label: str, opener: str = "") -> str:
             recipient, _, channel = label.partition(markers.start)
             channel = channel.strip()
             is_answer = channel.startswith(markers.answer_label)
-            if recipient.strip() not in _READERS and not is_answer:
+            if recipient.strip() not in markers.readers and not is_answer:
                 return "tool"
             label = channel
         return "reasoning" if label.startswith(markers.reasoning_label) else "normal"
     if markers.label_names == "recipient":
         if label == markers.reasoning_label:
             return "reasoning"
-        return "normal" if label in _READERS else "tool"
+        return "normal" if label in markers.readers else "tool"
     return "reasoning"
 
 
@@ -522,6 +519,10 @@ class _Unit:
 _LABEL, _CALL = "label", "call"
 
 
+# The text of a control token, which no ordinary token writes whole.
+_CONTROL = re.compile(r"<\|[^<>|]+\|>")
+
+
 def _dropped(fate: bool | str) -> bool | str:
     """The fate of text a step keeps out of the content: not in it, unless a
     call still holds it."""
@@ -586,9 +587,10 @@ class TextAssembler:
         # Routing off: the content holds an opener that no end marker closed
         # yet. A structural end marker ends the message and is never shown.
         self._opener_shown = False
-        self._stray_end = self._think_end not in (
-            getattr(tokenizer, "structural_markers", None) or ()
-        )
+        structural = getattr(tokenizer, "structural_markers", None) or ()
+        self._stray_end = self._think_end not in structural
+        # What the automaton cuts, but for a call's own start and end.
+        self._cut = (*markers.openers, self._think_end, *structural)
         self._tool_text = ""
         # A family that calls through the label: whether an unended label is
         # in the content shows at its end. With routing off it is, unless the
@@ -597,6 +599,10 @@ class TextAssembler:
         self._label_may_call = via_label and (tools_enabled or route_thinking)
         self._hold_label = via_label and tools_enabled and not route_thinking
         self._label_out = ""
+        # The names of the tools where the label is a name, read as it is.
+        by_name = tools_enabled and markers.label_names == "recipient"
+        names = repair.declared_names(tools) if by_name else ()
+        self._tool_names = {name.strip() for name in names}
         # The label's opener as the model wrote it (Harmony's channel or
         # recipient), or the prompt, when the client gets the prompt's part:
         # a call that does not go out as one is handed back behind it.
@@ -786,7 +792,7 @@ class TextAssembler:
                     # a tool call (the header stays with the call's text
                     # for the parser).
                     label = (label + text).split(self._label_end, 1)[0]
-                    target = route_label(self._tokenizer, label, self._label_opener)
+                    target = self._target(label)
                     named = _CALL if target == "tool" else not self._route
                     if target == "tool" and "tool" not in self._state[2]:
                         # Tools off: the message as the model wrote it.
@@ -1108,14 +1114,35 @@ class TextAssembler:
     def _flush(self) -> str | None:
         """The automaton's buffer when the stream ends is text the model
         wrote (a marker that never completed), released in the state the
-        segment ended in. What beam wrote at its end, the start of the close
-        of a spent budget, goes with routing on."""
+        segment ended in. The start of a message or a marker is none, and
+        what beam wrote at its end, the start of the close of a spent budget,
+        goes with routing on."""
         self._state, flushed, current = TextStateMachine.flush(self._state)
+        if flushed and self._is_cut_marker(flushed, current):
+            flushed = ""
         if self._route:
             flushed = flushed[: max(0, len(flushed) - self._forced_length())]
         if flushed:
             self._pieces.append((flushed, "text", current))
         return current
+
+    def _is_cut_marker(self, held: str, state: str | None) -> bool:
+        """Whether the output ended inside a marker of the family whose start is
+        `held`: a control token began it, or it is the recipient's opener right
+        behind a message's frame. The raw endpoint and a call's text keep it."""
+        if self._raw or state == "tool":
+            return False
+        if state == "frame" and self._route:
+            opener, frame = self._markers.recipient_opener or "", self._markers.frame
+            if opener.startswith(held) or opener.lstrip().startswith(held):
+                written = self._tokenizer.decode(self._detok.tokens)
+                before = written.removesuffix(held).rstrip()
+                return not before or before.endswith(frame)
+        begin = self._read - len(held)
+        return any(marker.startswith(held) for marker in self._cut) and any(
+            start == begin and _CONTROL.fullmatch(held[: end - start])
+            for _, start, end in self._spans
+        )
 
     def _forced_length(self) -> int:
         """How much text the forced tokens at the end of the stream wrote."""
@@ -1315,10 +1342,18 @@ class TextAssembler:
             head, recipient = channel + to, recipient.strip()
             if not recipient:
                 return set()
-        labels = set(_READERS)
+        labels = set(self._markers.readers)
         if self._markers.label_names == "recipient":
             labels.add(self._markers.reasoning_label)
         return {head + r for r in labels if r.startswith(recipient)}
+
+    def _target(self, label: str) -> str:
+        """Where the text behind the label goes. A reader's name is the tool's
+        that has it: the request is refused where the template writes the name
+        for the reader."""
+        target = route_label(self._tokenizer, label, self._label_opener)
+        is_tool = target == "normal" and label.strip() in self._tool_names
+        return "tool" if is_tool else target
 
     def _flush_label(self, *, is_whole: bool = False) -> str:
         """The label as text, when its block or the stream ends before the
@@ -1336,10 +1371,7 @@ class TextAssembler:
             if name == self._label and not is_whole:
                 # No marker ends the name: it may go on.
                 names |= self._reader_labels(name)
-            targets = {
-                route_label(self._tokenizer, name, self._label_opener) for name in names
-            }
-            if targets == {"tool"}:
+            if {self._target(name) for name in names} == {"tool"}:
                 out = self._label_opener + self._label
         self._resolve(_LABEL, bool(out) or not self._route)
         return out

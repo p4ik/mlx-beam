@@ -72,7 +72,7 @@ def parse_tool_call(text: str, tools: Optional[Any] = None):
     return calls[0] if len(calls) == 1 else calls
 
 
-# The recipient after `<|start|>assistant` opens the call as a label (the
-# text assembler routes a label that is neither `self` nor `user` here).
+# The recipient after `<|start|>assistant` opens the call as a label (the text
+# assembler routes one here that is no reader and not the reasoning's).
 tool_call_start = " to="
 tool_call_end = "</atem:function_calls>"
