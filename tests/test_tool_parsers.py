@@ -13,6 +13,7 @@ from mlx_beam._vendor.mlx_lm.tool_parsers import (
     pythonic,
     qwen3_coder,
 )
+from mlx_beam.api.text import ToolCallParser
 
 WRITE = [
     {
@@ -179,8 +180,6 @@ def test_qwen_text_stays_a_string_where_the_schema_admits_one(schema, content):
     the schema names its types inside `anyOf`, not in a `type` of its own."""
     import json
 
-    from mlx_beam.api.text import ToolCallParser
-
     ladder = ToolCallParser(
         qwen3_coder.parse_tool_call,
         one_parameter(schema),
@@ -209,14 +208,150 @@ def test_qwen_parameter_without_any_type_is_read_as_json():
     assert qwen3_coder.parse_tool_call(text, tools)["arguments"] == {"content": [1, 2]}
 
 
+STRING_OR_OBJECT = {"anyOf": [{"type": "object"}, {"type": "string"}]}
+INTEGER_OR_NULL = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+OF_NO_TYPE = {"description": "anything"}
+BIG = 9007199254740993  # 2**53 + 1, which no float holds
+AS_TEXT = object()
+# Python's JSON reader stops at 9998 levels on 3.12.14 and at 116215 on 3.14.7
+# (2026-12-07, Mac mini M4 Pro); json.dumps at 9998 and 104594.
+DEPTH = 300_000
+
+
+@pytest.mark.parametrize(
+    "written, schema, want",
+    [
+        (str(BIG), {"type": "integer"}, BIG),
+        (str(BIG), {"type": "number"}, BIG),
+        (str(BIG), {"type": "int"}, BIG),
+        ("null", {"type": "string"}, "null"),
+        ("null", {"type": "text"}, "null"),
+        ("null", STRING_OR_OBJECT, "null"),
+        ("1", {"type": "boolean"}, AS_TEXT),
+        ("yes", {"type": "boolean"}, AS_TEXT),
+        ("True", {"type": ["string", "null"]}, "True"),
+        ("12", INTEGER_OR_NULL, 12),
+        ("7", {"enum": [7, 8]}, 7),
+        (f"{BIG}.0", {"type": "integer"}, BIG),
+        (f"{BIG}.", {"type": "integer"}, BIG),
+        (f"{BIG}.0", {"type": "number"}, BIG),
+        (f"{BIG}.0", INTEGER_OR_NULL, BIG),
+        ("1e23", INTEGER_OR_NULL, 10**23),
+        ("null", {"type": "int"}, AS_TEXT),
+        ("soon", {"type": "int"}, AS_TEXT),
+        ("None", INTEGER_OR_NULL, None),
+        ("12", {"type": "list"}, [12]),
+        ("12", {"anyOf": [{"type": "array"}, {"type": "null"}]}, [12]),
+        ("(1, 2)", {"type": "array"}, [1, 2]),
+        ("TRUE", {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, True),
+        (" null", INTEGER_OR_NULL, None),
+        ("null", {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/S"}]}, "null"),
+        ("-" * 100_000 + "1", {"type": "double"}, "-" * 100_000 + "1"),
+        (str(BIG), {"anyOf": [{"type": "integer"}, {"const": None}]}, BIG),
+        ("null", {"anyOf": [{"type": "string"}, {"const": None}]}, None),
+        ("null", {"anyOf": [{"const": "auto"}, {"type": "integer"}]}, "null"),
+        (str(BIG), {"type": None, **INTEGER_OR_NULL}, BIG),
+        ("12", {"anyOf": "integer"}, "12"),
+        ("abc", {"enum": "abc"}, "abc"),
+        # Read the same before.
+        ("007", {"type": "array"}, AS_TEXT),
+        ('"007"', {"type": "array"}, AS_TEXT),
+        ('"true"', {"type": "array"}, AS_TEXT),
+        ('"12"', {"type": "integer"}, AS_TEXT),
+        ("12 # x", {"type": "integer"}, AS_TEXT),
+        ("0o17", {"type": "integer"}, AS_TEXT),
+        ("0e" + "9" * 19, {"type": "number"}, 0.0),
+        (" null", {"type": ["string", "null"]}, " null"),
+        ("12", OF_NO_TYPE, "12"),
+        ("null", {"properties": {"a": {"type": "boolean"}}}, None),
+        ('{"a": 1}', {"items": {"type": "integer"}}, {"a": 1}),
+        ("[1, 2]", OF_NO_TYPE, [1, 2]),
+        ('{"a": 1}', {"type": "text"}, '{"a": 1}'),
+        ('{"a": 1}', STRING_OR_OBJECT, '{"a": 1}'),
+        ("True", {"type": "boolean"}, True),
+        ("{'a': True}", {"type": "object"}, {"a": True}),
+        ('{"a": "x\ny"}', {"type": "object"}, {"a": "x\ny"}),
+        ("12", {"type": "array"}, [12]),
+        ("null", INTEGER_OR_NULL, None),
+        ("NULL", {"type": ["string", "null"]}, None),
+        ("None", {"type": ["string", "null"]}, None),
+        ("None", {"anyOf": [{"type": "string"}, {"type": "null"}]}, "None"),
+        ("none", {"type": ["string", "null"]}, "none"),
+        ("None", {"type": ["int", "null"]}, None),
+        ("null", OF_NO_TYPE, None),
+        ("null", {"type": "integer"}, AS_TEXT),
+        ("12.0", {"type": "number"}, 12),
+        ("0.1", {"type": "number"}, 0.1),
+        ("1e999", {"type": "number"}, AS_TEXT),
+        ("[" * DEPTH, {"type": "array"}, AS_TEXT),
+        ("1e3", {"type": "integer"}, 1000),
+        ("007", {"type": "integer"}, 7),
+        ("1_000", {"type": "integer"}, 1000),
+        ("5.", {"type": "integer"}, 5),
+        ("1.5", {"type": "integer"}, AS_TEXT),
+        ('{"a": true,}', {"type": "object"}, {"a": True}),
+        ("[1, null,]", {"type": ["array", "null"]}, [1, None]),
+        ('"{\\"a\\": 1}"', {"type": "object"}, {"a": 1}),
+        ('"[1, 2]"', {"type": "array"}, [1, 2]),
+        ('"[1, null,]"', {"type": "array"}, [1, None]),
+        ('"12"', {"type": ["integer", "null"]}, 12),
+        (f'"{BIG}"', {"type": ["number", "null"]}, BIG),
+        ('"true"', {"type": ["boolean", "null"]}, True),
+        ('"null"', {"type": ["integer", "null"]}, None),
+        ('"None"', {"type": ["integer", "null"]}, None),
+        ('{"a": 1}', {"anyOf": [{"type": "integer"}, {"type": "object"}]}, {"a": 1}),
+        ("1.5", {"type": "double"}, 1.5),
+        ("null", {"type": "double"}, None),
+        ("2026-01-02", {"type": "date"}, "2026-01-02"),
+        ("true", {"type": "date"}, "true"),
+        ("0x10", {"type": ["integer", "null"]}, 16),
+        ("12", {"anyOf": [{"type": "array"}, OF_NO_TYPE]}, "12"),
+        ("007", {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/S"}]}, "007"),
+        ("soon", {"anyOf": [{"type": "integer"}, OF_NO_TYPE]}, "soon"),
+        ("{0}", {"anyOf": [{"$ref": "#/$defs/S"}, {"type": "null"}]}, "{0}"),
+    ],
+)
+def test_qwen_types_a_value_by_its_schema_and_loses_nothing(written, schema, want):
+    """`AS_TEXT`: the value fits no type the schema names, and the call goes
+    back as the model wrote it."""
+    tools = [function("f", x=schema)]
+    text = xml_call(written)
+    if want is AS_TEXT:
+        ladder = ToolCallParser(
+            qwen3_coder.parse_tool_call,
+            tools,
+            streaming=False,
+            start="<tool_call>",
+            end="</tool_call>",
+            dialect="qwen3_coder",
+        )
+        assert ladder([(text, True)]) == ([], [f"<tool_call>{text}</tool_call>"])
+    else:
+        got = through_the_ladder(qwen3_coder, tools, text, "qwen3_coder")
+        assert got == [("f", {"x": want})]
+        assert type(got[0][1]["x"]) is type(want)
+
+
+def test_qwen_a_value_no_branch_of_a_union_takes_is_no_call():
+    """The ladder checks a parameter with a `type` alone."""
+    with pytest.raises(ValueError, match="none of"):
+        qwen3_coder.parse_tool_call(
+            xml_call("soon"), [function("f", x=INTEGER_OR_NULL)]
+        )
+
+
+def test_qwen_a_parameter_the_schema_does_not_name_keeps_its_text():
+    tools = [function("f", y={"type": "string"})]
+    got = through_the_ladder(qwen3_coder, tools, xml_call("12"), "qwen3_coder")
+    assert got == [("f", {"x": "12"})]
+
+
 def function(name, **properties):
     parameters = {"type": "object", "properties": properties}
     return {"type": "function", "function": {"name": name, "parameters": parameters}}
 
 
 def through_the_ladder(module, tools, text, dialect):
-    from mlx_beam.api.text import ToolCallParser
-
     ladder = ToolCallParser(
         module.parse_tool_call,
         tools,
@@ -293,8 +428,6 @@ def xml_call(value: str) -> str:
     ],
 )
 def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(module, text, kind):
-    from mlx_beam.api.text import ToolCallParser
-
     ladder = ToolCallParser(
         module.parse_tool_call,
         [function("f", x={"type": kind})],
@@ -342,8 +475,6 @@ DIGITS = "1" * (sys.get_int_max_str_digits() + 1)
 def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(
     module, text, schema
 ):
-    from mlx_beam.api.text import ToolCallParser
-
     ladder = ToolCallParser(
         module.parse_tool_call,
         [function("f", x=schema)],
@@ -355,9 +486,6 @@ def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(
     assert ladder([(text, True)]) == ([], ["<tool_call>" + text + "</tool_call>"])
 
 
-# Python's JSON reader stops at 9998 levels on 3.12.14 and at 116215 on 3.14.7
-# (2026-12-07, Mac mini M4 Pro); json.dumps at 9998 and 104594.
-DEPTH = 300_000
 DEEP = "[" * DEPTH + "]" * DEPTH
 
 
@@ -384,8 +512,6 @@ def written_deep(text, tools=None):
     ids=["read", "read-mended", "arguments-as-text", "coerced", "written"],
 )
 def test_a_value_nested_deeper_than_python_reads_goes_back_as_text(parse, text):
-    from mlx_beam.api.text import ToolCallParser
-
     ladder = ToolCallParser(
         parse,
         [function("f", x={"type": "array"})],
