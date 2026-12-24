@@ -26,8 +26,8 @@ MUSE = Family(
         forced_close="<|eom|><|start|>assistant to=user<|message|>",
         frame="<|start|>assistant",
         structural=("<|start|>assistant", "<|message|>", "<|eom|>"),
-        # Upstream's parser reads a string argument as JSON (VENDORED.md,
-        # marker families).
+        # Upstream's parser opens a call at its block, not at the recipient
+        # (VENDORED.md, marker families).
         parser_instead_of=(("muse_spark", "atem"),),
     ),
 )

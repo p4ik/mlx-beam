@@ -34,7 +34,7 @@ from mlx_beam.engine.thinking import ThinkingBudget
 from mlx_beam.server import BeamServer, Served
 from mlx_beam.tokenization import qwen4 as serving
 from mlx_beam.tool_parsers import qwen4 as tool_parser
-from mlx_beam.tool_schema import decode_value
+from mlx_beam.tool_schema import decode_value, with_resolved_references
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
@@ -2051,11 +2051,60 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
         ("NaN", {"type": "number"}, "NaN"),
         ("[1e999]", {"type": "array"}, "[1e999]"),
         ("Infinity", None, "Infinity"),
+        # What the reference does not know is read as for the other formats.
+        ("1.10", {"const": "1.10"}, "1.10"),
+        ("1.10", {"anyOf": [{"const": "1.10"}, {"const": "2"}]}, "1.10"),
+        ("1.10", {"type": "text"}, "1.10"),
+        ("2", {"const": 2}, 2),
+        ("1.10", {"allOf": [{"type": "string"}, {"description": "d"}]}, "1.10"),
+        ("1", {"enum": ["all", 1, 2]}, 1),
+        ("all", {"enum": ["all", 1, 2]}, "all"),
+        # Beside a text its place in the union does not count.
+        ("[1]", {"anyOf": [{"type": "string"}, {"type": "array"}]}, [1]),
+        ('{"a": 1}', {"type": ["string", "object"]}, {"a": 1}),
+        ("[1]", {"type": ["object", "array", "string"]}, [1]),
+        ("[1]", {"type": ["string", "object"]}, "[1]"),
+        ("['a']", {"type": ["array", "string"]}, "['a']"),
+        ("5", {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "5"),
+        ("true", {"type": ["boolean", "string"]}, "true"),
+        ("5", {"anyOf": [{"const": "auto"}, {"type": "integer"}]}, 5),
     ],
 )
 def test_the_schema_forms_a_value_is_typed_by(raw, schema, value):
     decoded = decode_value(raw, schema)
     assert decoded == value and type(decoded) is type(value)
+
+
+@pytest.mark.parametrize(
+    "schema, raw, value",
+    [
+        ({"enum": ["1", "2"], "type": "string"}, "1", "1"),
+        ({"type": "integer"}, "12", 12),
+        ({"type": "object"}, '{"a": 1}', {"a": 1}),
+        # Every type of a union counts, not the first one alone.
+        ({"anyOf": [{"type": "object"}, {"type": "array"}]}, "[1]", [1]),
+        # One that says nothing: any JSON value, as without the reference.
+        ({}, '{"a": 1}', {"a": 1}),
+        ({}, "1.10", 1.1),
+        (True, "[1]", [1]),
+    ],
+)
+def test_a_value_is_typed_by_the_schema_it_refers_to(schema, raw, value):
+    """The reference parser of Qwen4 knows no `$ref`."""
+    reference = {"$ref": "#/$defs/S"}
+    properties = {"x": reference, "o": {"anyOf": [reference, {"type": "null"}]}}
+    parameters = {"properties": properties, "$defs": {"S": schema}}
+    tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    markup = "".join(f"<parameter={k}>\n{raw}\n</parameter>\n" for k in "xo")
+    read = tool_parser.parse_tool_call(
+        f"<function=f>\n{markup}</function>", with_resolved_references(tools)
+    )
+    assert read["arguments"] == {"x": value, "o": value}
+
+
+def test_a_text_beside_a_reference_that_says_nothing_stays():
+    schema = {"anyOf": [{"$ref": "#/$defs/S"}, {"type": "string"}]}
+    assert decode_value("1.10", schema) == "1.10"
 
 
 # Pydantic's form of an optional parameter: the types in `anyOf`, no `type`.

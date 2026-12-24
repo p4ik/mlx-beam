@@ -299,9 +299,9 @@ own chat templates (`tests/fixtures/gpt-oss-20b/`,
 `tests/fixtures/muse-glimmer-30b/`,
 `tests/fixtures/muse-glimmer-1.5-30b/`). Upstream has a parser of
 its own for the `<atem:invoke>` block since mlx-lm #1976
-(`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
-says: a string argument that holds JSON text fails its schema, `1e3`
-comes back as `1000.0`, line breaks around a value are cut).
+(`tool_parsers/muse_spark.py`), which opens a call at the block and not at
+the recipient; here it reads the block with `atem.py` (`typed parameter`
+below).
 `_infer_tool_parser` asks for `atem` first, so a template never selects
 upstream's. The inference comes last, though: a checkpoint's
 `tokenizer_config.json` can name `muse_spark` (upstream's loader writes
@@ -687,45 +687,122 @@ evidence of a switch or of an opened block. Tests: `tests/test_api.py`
 `tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`),
 `tests/test_harmony_without_reasoning.py`.
 
-`parameter end` - `tool_parsers/qwen3_coder.py`, `_parameter_bodies` and
-`_closed_parameters`: upstream cuts every parameter at the first
-`</parameter>` (`<parameter=(.*?)</parameter>`), so a value that contains the
-tag literally - a file with this markup, HTML - comes back shortened, with no
-error. A parameter now ends at the last `</parameter>` before the next
-`<parameter=` or the end of the call, and a parameter without an end tag is
-an error (the call was cut short) instead of a silently missing argument. A
-literal `<parameter=name>` inside a value cannot be told from a second
-parameter, so a name seen twice, one a schema with `additionalProperties:
-false` rules out, or text left between a parameter's end tag and the next
-tag (a literal tag split the value) raises instead of overwriting or
-dropping part of an argument; the engine then returns the call as text.
-Unescaped markup stays ambiguous, so the promise is "never silently", not
-"always parsed". Stays after the pin bump unless upstream fixes it.
-Tests: `test_qwen_literal_end_tag_in_a_value`,
+`parameter end` - `split_values` and `tagged_values` in
+`mlx_beam/tool_schema.py`, for the parsers of `tool_parsers/` whose format
+writes a parameter between tags (`atem.py`, `glm47.py` and `laguna.py` through
+it, `longcat.py`, `minicpm5.py`, `minimax_m2.py`, `muse_spark.py`,
+`qwen3_coder.py`): upstream cuts every parameter at the first end tag, so a
+value that contains the tag literally - a file with this markup, HTML - comes
+back shortened, with no error. A parameter now ends at the last end tag before
+the next parameter or the end of the call, and a parameter without an end tag
+is an error (the call was cut short) instead of a silently missing argument. An
+opening tag inside a value that has not ended is text where the tool has no
+parameter of its name (not for Qwen3-Coder). Any other cannot be told from a
+second parameter, so a name seen twice, one a schema with
+`additionalProperties: false` rules out, or text left outside of all parameters
+(a literal tag split the value) raises instead of overwriting or dropping part
+of an argument; the engine then returns the call as text. MiniCPM5 writes a
+text with markup in a CDATA block: where a value begins with one, `minicpm5.py`
+takes the tags in it for text. Unescaped markup stays ambiguous, so the promise
+is "never silently", not "always parsed". Stays after the pin bump unless
+upstream fixes it. Tests:
+`test_qwen_literal_end_tag_in_a_value`,
 `test_qwen_parameter_tag_inside_a_value_is_refused_not_silently_split`,
-`test_qwen_text_between_parameters_is_an_error_not_dropped`.
+`test_qwen_text_between_parameters_is_an_error_not_dropped`,
+`test_a_value_that_holds_the_end_marker_is_whole`,
+`test_a_tag_of_no_parameter_in_a_value_is_text`,
+`test_minicpm_takes_the_tags_in_cdata_for_text`,
+`test_no_argument_is_lost_without_a_word`.
 
-`typed parameter` - `tool_parsers/qwen3_coder.py`, `_convert_param_value` with
-`_json_type`, `_named_types`, `_read_typed`, `_read_untyped` and the readers
-`_json`, `_number` and `_boolean`: upstream reads an integer through `float()`
-(every digit past 2**53 is lost), any boolean but `true` as false, and `null`
-as None before it looks at the schema. The schema now decides, whether it names
-its types in `type`, in `anyOf` / `oneOf` or by an `enum` or a `const`. A
-parameter that may be a string keeps its text. Any other named type takes the value of that type,
-whole numbers with every digit, also as upstream reads it beside JSON: `True`
-in any case, a raw line break in a JSON string and one value for a list; for a
-list, an object or a `type` that is a list of types also Python's spelling.
-What a JSON string holds there goes to the API's check as it did, except a
-number, which is read here with every digit. A value of none of the types makes
-the call text again. `null` is None where the schema admits null, and so is
-`None`, which a template writes through Python, unless `anyOf` admits a string
-too. A schema that leaves a type open - it names none, a branch names none (a
-`$ref`), or JSON does not know the name - keeps upstream's rule (mlx-lm #1910:
-without a `type`, a list or an object is read as JSON). Tests:
+`typed parameter` - `typed_arguments` with `read_json_first`, `read_text_first`
+and `read_text_strictly` in `mlx_beam/tool_schema.py`, for the same parsers and
+the `key=value` call of `glm47.py`: upstream has a reader of its own in each
+parser. They cut the white space at both ends of a text (a file loses its last
+line break), look at the `type` of a schema alone, so a text for an optional
+parameter (`anyOf` with null) becomes the number or the object it looks like,
+fail on a schema that is `true`, read an integer through `float()` (every digit
+past 2**53 is lost), any boolean but `true` as false, and `null` as None before
+they look at the schema. The schema now decides, whether it names its types in
+`type`, in `anyOf` / `oneOf`, in `allOf`, by an `enum` or a `const`, or in the
+schema that a local `$ref` names. A parameter that may be any string keeps its
+text, white space included; `null` is None there where the schema admits null,
+and a text that is a JSON list or object in full is one where the schema names
+that type beside the string. Where the schema names each of its strings
+(`enum`, `const`), a text that is none of them has the type that is left: `5`
+for `int | "auto"` is the number. A branch no value fits (`{"not": {}}`) does
+not count. Any other named type takes the value of that type, whole numbers
+with every digit, also as upstream reads it beside JSON: `True` in any case, a
+raw line break in a JSON string, one value for a list, Python's spelling and a
+value in quotes. The parser of Qwen3-Coder is stricter: it reads JSON alone for
+one plain type. MiniMax and MiniCPM5 take `yes`, `on` and `1` and their
+opposites for a boolean where nothing else fits. A text of none of the types
+goes to the API as it is, whose check mends it or makes the call text again.
+Where a schema leaves the type open - it names none, a branch names none, or
+JSON does not know the name - each format keeps the rule of its reference: any
+JSON value (GLM, LongCat, Muse), or the text and, unless the schema is `{}`,
+only a list or an object as JSON (Qwen3-Coder, mlx-lm #1910; MiniMax and
+MiniCPM5). The templates of Qwen3-Coder and MiniCPM5 write a null through
+Python, so their parsers take `None` too. Tests:
 `test_qwen_types_a_value_by_its_schema_and_loses_nothing`,
 `test_qwen_a_value_no_branch_of_a_union_takes_is_no_call`,
 `test_qwen_text_stays_a_string_where_the_schema_admits_one`,
-`test_qwen_parameter_without_any_type_is_read_as_json`.
+`test_qwen_parameter_without_any_type_is_read_as_json`,
+`test_a_text_reaches_the_client_as_the_model_wrote_it`,
+`test_the_type_of_a_value_comes_from_the_schema`,
+`test_a_list_or_an_object_beside_a_text_is_read`,
+`test_a_value_beside_fixed_texts_has_the_type_it_fits`,
+`test_a_fixed_text_has_no_white_space_or_quotes_around_it`,
+`test_a_branch_that_no_value_fits_leaves_the_type_to_the_others`,
+`test_a_text_that_is_never_a_list_is_not_read_as_one`,
+`test_a_number_in_quotes_or_in_hexadecimal_is_one`,
+`test_a_boolean_in_other_words_is_one_where_nothing_else_fits`,
+`test_a_local_reference_is_read_as_the_schema_it_names`,
+`test_a_type_is_an_integer_by_its_whole_name`,
+`test_a_reference_can_lead_through_a_list`,
+`test_a_reference_that_leads_nowhere_says_nothing`,
+`test_a_reference_to_a_schema_that_says_nothing_leaves_the_type_open`,
+`test_every_type_of_a_union_behind_a_reference_counts`,
+`test_all_of_names_the_type_its_branches_name`,
+`test_a_schema_that_says_nothing_about_a_parameter_is_no_error`.
+
+`calls outside the format` - `tool_parsers/glm47.py`, `tool_parsers/longcat.py`:
+a JSON list in a GLM call gives every call of it, where upstream takes the
+first. Text that is no call is an error; upstream makes an argument `raw` of
+it. A LongCat call without arguments is one, not an `AttributeError`. Tests:
+`test_glm_reads_every_call_of_a_json_list`, `test_glm_invents_no_argument`,
+`test_longcat_reads_a_call_without_arguments`.
+
+`quoted strings` - `tool_parsers/gemma4.py`, `tool_parsers/function_gemma.py`:
+both formats are one, with other quotes around a string (`STRING_QUOTES` in
+`mlx_beam/tool_schema.py`), and are read by one parser. Upstream's for
+FunctionGemma ends a call at the first brace, also in a string, and cuts a list
+at its comma. A text without quotes is read for FunctionGemma alone, as upstream
+does: a comma ends it, and what follows is an argument only where the tool has
+the name. The calls of a block follow each other, so none is taken out of a
+string. What Python writes otherwise (`None`, a string in its quotes) the API
+mends. Tests: `test_function_gemma_reads_braces_and_nested_values`,
+`test_function_gemma_reads_a_text_without_quotes`,
+`test_gemma_makes_no_parameter_out_of_a_text_without_quotes`,
+`test_gemma_4_strings_and_literals_of_python_are_mended`,
+`test_gemma_takes_no_call_out_of_a_string`.
+
+`call that is no Python` - `tool_parsers/pythonic.py`, `_readings` and
+`_parse_bare_call`: for a text `ast` does not read (a raw line break in a
+string, a text without quotes) upstream searches for `key=value`. It reads a
+string in quotes once more as Python, so `"12345"` is a number, and skips what
+it does not find. A text that is Python is not touched. One with a name Python
+does not take gets another for `ast`. In one with a raw line break, or with
+another string Python does not read, every string stays as it is written, as with
+upstream: a template that writes the line break raw writes a backslash raw too.
+Only `\"` and `\'` are undone, where they hide the end of the string. A call with
+a text without quotes is read argument by argument, and a rest is an error, as is
+a name given twice. Tests:
+`test_pythonic_text_that_is_no_python_keeps_its_strings`,
+`test_pythonic_text_that_is_no_python_keeps_its_backslashes`,
+`test_pythonic_reads_a_text_in_triple_quotes`,
+`test_pythonic_reads_what_stands_beside_a_line_break`,
+`test_pythonic_reads_a_text_without_quotes`,
+`test_pythonic_loses_no_argument_and_no_call`.
 
 `byte pieces` - `tokenizer_utils.py`, `BytePieceStreamingDetokenizer` and
 `load`: a streaming detokenizer over the tokenizer's own byte pieces, chosen
