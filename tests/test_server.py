@@ -4,6 +4,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 
 import pytest
 
@@ -136,6 +137,45 @@ def test_completions_with_token_ids(server):
     out = json.loads(raw)
     assert status == 200 and out["object"] == "text_completion"
     assert out["usage"]["prompt_tokens"] == 3
+
+
+def test_a_stop_string_costs_no_more_than_the_step_on_its_way(server, monkeypatch):
+    """The API ends the row; what the engine had begun by then is in no answer, no
+    usage and no log probability."""
+    engine, computed = server.served.engine, []
+    key, step = engine._store_key, engine._gen.next
+
+    def stored(request, tokens):
+        computed.append(len(tokens) - len(request.tokens))
+        return key(request, tokens)
+
+    def slow(*args, **kw):
+        out = step(*args, **kw)
+        time.sleep(0.02)  # as long as a step of a real model
+        return out
+
+    monkeypatch.setattr(engine, "_store_key", stored)
+    monkeypatch.setattr(engine._gen, "next", slow)
+    body = {"prompt": [3, 24, 40, 3, 24, 40], "max_tokens": 30, "temperature": 0}
+
+    def ask(**kw):
+        raw = call(server, "POST", "/v1/completions", {**body, "logprobs": 0, **kw})[2]
+        out = json.loads(raw)
+        return out["choices"][0], out["usage"]["completion_tokens"]
+
+    choice, _ = ask()
+    whole, tokens = choice["text"], choice["logprobs"]["tokens"]
+    for at in (3, 8, 15):
+        stop = "".join(tokens[at : at + 2]).strip()
+        computed.clear()
+        choice, used = ask(stop=stop)
+        assert choice["text"] == whole[: whole.index(stop)]
+        assert choice["finish_reason"] == "stop"
+        assert used == len(choice["logprobs"]["tokens"]) <= at + 2
+        deadline = time.monotonic() + 5
+        while not computed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert computed[0] - used <= 1
 
 
 def test_metrics_expose_the_health_counters(server):

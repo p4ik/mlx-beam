@@ -1347,14 +1347,21 @@ class Engine:
                 continue  # nothing new beyond what the store already had
             try:
                 cache = for_store(cache)
+                request, key = stream.request, self._store_key(stream.request, tokens)
+                if request.system_end and len(tokens) >= len(request.tokens):
+                    # The answer ended at a stop string, as far as anyone
+                    # knows here: as for a finished row (_store_finished).
+                    self.prefix_store.insert_prefix(
+                        self.model_key, key, cache, checkpoints, request.system_end
+                    )
                 self.prefix_store.insert(
                     self.model_key,
-                    self._store_key(stream.request, list(tokens)),
+                    key,
                     cache,
                     checkpoints=checkpoints,
                     cache_type="assistant",
-                    resume_at=stream.request.resume_at,
-                    turn=self._turn(stream.request, origin),
+                    resume_at=request.resume_at,
+                    turn=self._turn(request, origin),
                     origin=origin,
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure

@@ -71,6 +71,9 @@ class FakeHF:
     def get_vocab(self):
         return dict(self._vocab)
 
+    def get_added_vocab(self):
+        return {t: self._vocab[t] for t in self._specials}
+
     def __len__(self):
         return len(self._vocab) + 1
 
@@ -412,6 +415,16 @@ class ScriptTokenizer:
 
     def rfind_think_end(self, tokens, start=None, end=None):
         return self._rfind(tokens, self.think_end_tokens or (-1,))
+
+
+class MarkedScriptTokenizer(ScriptTokenizer):
+    """It names its control tokens, as the wrapper does for a real vocabulary:
+    the same text from other pieces is text."""
+
+    @property
+    def marker_tokens(self):
+        control = {*HARMONY_SPECIALS, *MUSE_SPECIALS}
+        return {self._ids[p]: p for p in self._pieces if p in control}
 
 
 class EuroScriptTokenizer(ScriptTokenizer):
@@ -796,27 +809,24 @@ def test_a_tool_the_template_leaves_the_name_to_is_called(name):
 
 
 @pytest.mark.parametrize(
-    "written, finish, stops",
+    "written, finish",
     [
-        ([" to=", "commentary"], "length", None),
-        ([" to=", "comm"], "length", None),
-        ([" to=", "commentary", "<|eom|>"], None, None),
-        ([" to=", "commentary", "<|message|>"], None, ["ssage|>"]),
+        ([" to=", "commentary"], "length"),
+        ([" to=", "comm"], "length"),
+        ([" to=", "commentary", "<|eom|>"], None),
     ],
-    ids=["limit", "limit in the name", "end of the message", "stop string"],
+    ids=["limit", "limit in the name", "end of the message"],
 )
-def test_the_cut_head_of_a_call_to_a_tool_of_that_name_is_text(written, finish, stops):
+def test_the_cut_head_of_a_call_to_a_tool_of_that_name_is_text(written, finish):
     """As the head of every other call."""
     tok = ScriptTokenizer(MUSE, written)
     tools = named("chat", "commentary")["tools"]
-    asm = TextAssembler(
-        tok, prompt_tokens=tok.ids(FRAME), tools=tools, stop_words=stops
-    )
+    asm = TextAssembler(tok, prompt_tokens=tok.ids(FRAME), tools=tools)
     ids = tok.ids(written)
     ends = [*[None] * (len(ids) - 1), finish]
     events = [TokenEvent(t, -0.1, end) for t, end in zip(ids, ends, strict=True)]
     text = "".join(asm.feed(e).content for e in events)
-    assert text == "".join(written).removesuffix("ssage|>" if stops else "")
+    assert text == "".join(written)
     assert all(shown for _, shown in asm.pending_events)
 
 
@@ -1014,11 +1024,8 @@ def test_a_prompt_in_a_reasoning_head_at_budget_zero_is_closed_at_once():
 
 @pytest.mark.parametrize("stop", ["start", "|>assist"])
 @pytest.mark.parametrize("family", ["harmony", "muse"])
-def test_a_stop_string_in_the_close_of_a_suppressed_block_shows_none_of_it(
-    family, stop
-):
-    """The stop string ends the output in the frame the close writes: what of
-    it comes before the stop string is the budget's, not the answer's."""
+def test_a_stop_string_in_the_close_of_a_suppressed_block_ends_nothing(family, stop):
+    """The frame the close writes is no text of the answer."""
     if family == "harmony":
         prompt, wrapped = ["<|channel|>", "analysis"], HARMONY
         pieces = ["<|message|>", *HARMONY_CLOSE]
@@ -1031,7 +1038,7 @@ def test_a_stop_string_in_the_close_of_a_suppressed_block_shows_none_of_it(
     assert evs[pieces.index("assistant")].suppressed
     asm = TextAssembler(tok, prompt_tokens=tok.ids(prompt), stop_words=[stop])
     deltas = [asm.feed(e) for e in evs]
-    assert asm.stopped and not any(d.content or d.reasoning for d in deltas)
+    assert not asm.stopped and not any(d.content or d.reasoning for d in deltas)
     assert not any(shown for _, shown in asm.pending_events)
 
 
@@ -1382,21 +1389,14 @@ def test_a_call_that_does_not_go_out_is_the_text_the_model_wrote(
 
 
 @pytest.mark.parametrize("way", WAYS)
-@pytest.mark.parametrize("stop", ["eos", "word"])
 @pytest.mark.parametrize("place", ["head", "text"])
 @CALL_HEADS
-def test_a_call_a_stop_ends_is_the_text_the_model_wrote(
-    family, head, good, bad, end, place, stop, way
+def test_a_call_the_stop_token_ends_is_the_text_the_model_wrote(
+    family, head, good, bad, end, place, way
 ):
-    """The stop token or the stop string itself is no text of the model."""
-    written = [*head, bad] if place == "text" else _cut(head)
-    pieces = [*written, "" if stop == "eos" else "HALT"]
+    pieces = [*([*head, bad] if place == "text" else _cut(head)), ""]
     tok = ScriptTokenizer(family, pieces)
-    words = {"stop_words": ["HALT"]} if stop == "word" else {}
-    finish = "stop" if stop == "eos" else None
-    content, reasoning, calls, shown = fed(
-        tok, pieces, FRAME, finish, **WAYS[way], **words
-    )
+    content, reasoning, calls, shown = fed(tok, pieces, FRAME, "stop", **WAYS[way])
     assert (content, reasoning, calls) == ("".join(pieces[:-1]), "", [])
     assert shown == [True] * (len(pieces) - 1) + [False]
 
@@ -1530,75 +1530,7 @@ def test_a_recipient_of_muse_cut_where_it_could_be_a_reader_is_no_text(recipient
     assert (content, reasoning, calls) == ("", "", []) and not any(shown)
 
 
-@pytest.mark.parametrize(
-    "family, recipient, marker, is_call",
-    [
-        (MUSE, "self", "<|message|>", False),
-        (MUSE, "user", "<|message|>", False),
-        (MUSE, "commentary", "<|message|>", False),
-        (MUSE, "get_weather", "<|message|>", True),
-        (MUSE, "use", "<|message|>", True),
-        (HARMONY, "assistant", "<|channel|>", False),
-        (HARMONY, "assist", "<|channel|>", True),
-        (HARMONY, "functions.get_weather", "<|channel|>", True),
-    ],
-)
-@pytest.mark.parametrize("size", [1, 4, -2], ids=["one", "four", "all-but-two"])
-def test_a_recipient_is_read_without_the_marker_a_stop_string_cuts(
-    family, recipient, marker, is_call, size
-):
-    """The stop string ends the output inside the marker behind the name:
-    what is left of the marker is no part of it, and the name is whole."""
-    pieces = [" to=", recipient, marker]
-    tok = ScriptTokenizer(family, pieces)
-    left, stop = marker[:size], marker[size:]
-    content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
-    written = " to=" + recipient + left if is_call else ""
-    assert (content, reasoning, calls) == (written, "", [])
-    assert shown == [is_call] * 3
-
-
-@pytest.mark.parametrize(
-    "family, recipient, marker, is_call",
-    [
-        (MUSE, "user", "<|eom|>", False),
-        (MUSE, "use", "<|eom|>", True),
-        (HARMONY, "assistant", "<|end|>", False),
-        (HARMONY, "assist", "<|end|>", True),
-    ],
-)
-@pytest.mark.parametrize("size", [1, 3], ids=["one", "three"])
-def test_a_recipient_is_read_without_the_end_marker_a_stop_string_cuts(
-    family, recipient, marker, is_call, size
-):
-    """The message ends in its head, the output in the end marker."""
-    pieces = [" to=", recipient, marker]
-    tok = ScriptTokenizer(family, pieces)
-    left, stop = marker[:size], marker[size:-1]
-    content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
-    written = " to=" + recipient + left if is_call else ""
-    assert (content, reasoning, calls) == (written, "", [])
-    assert shown == [is_call] * 3
-
-
-@pytest.mark.parametrize(
-    "family, reader, marker, stop",
-    [
-        (MUSE, "user", "<|message|>", "r<|me"),
-        (HARMONY, "assistant", "<|channel|>", "t<|ch"),
-    ],
-)
-def test_a_stop_string_that_begins_in_a_reader_s_name_shows_none_of_it(
-    family, reader, marker, stop
-):
-    pieces = [" to=", reader, marker]
-    tok = ScriptTokenizer(family, pieces)
-    content, reasoning, calls, shown = fed(tok, pieces, FRAME, stop_words=[stop])
-    assert (content, reasoning, calls) == ("", "", []) and not any(shown)
-
-
 def test_an_opener_begun_again_in_the_name_is_text_at_the_length_limit():
-    """No stop string cut a marker here: the name is what the model wrote."""
     pieces = [" to=", " to"]
     tok = ScriptTokenizer(MUSE, pieces)
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, "length")
@@ -1672,13 +1604,15 @@ def test_a_label_shown_as_it_comes_is_listed_as_it_comes():
     "opener", [[" to="], [" to", "="], [" ", "to="], ["to="], ["au", "to="], ["auto="]]
 )
 def test_an_opener_at_the_start_of_the_stream_is_as_the_model_wrote_it(opener, way):
-    """The detokenizer drops the space a stream starts with: ` to=` and `to=`
-    arrive as the same text. A token that is that space alone is not listed."""
+    """The detokenizer drops the space a text starts with: ` to=` and `to=`
+    arrive as the same text, and a token that is that space alone is not listed.
+    On the raw endpoint the text goes on from the prompt and keeps it."""
     pieces = [*opener, *RECIPIENT_FIRST[1:], '{"city": no', "<|call|>"]
     tok = EuroScriptTokenizer(HARMONY, pieces)
     content, _, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
     assert (content, calls) == ("".join(pieces), [])
-    assert shown == [opener != [" ", "to="]] + [True] * (len(pieces) - 1)
+    keeps_space = way == "raw" or opener != [" ", "to="]
+    assert shown == [keeps_space] + [True] * (len(pieces) - 1)
 
 
 @pytest.mark.parametrize("way", WAYS)
@@ -1802,7 +1736,7 @@ def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
         before, _, after = ATEM_CALL.partition("Oslo")
         body = ["<atem:function_calls>\n" + before, *value, after]
     pieces = [*head, *body, end]
-    tok = ScriptTokenizer(family, [*pieces, marker])
+    tok = MarkedScriptTokenizer(family, [*pieces, marker])
     content, reasoning, calls, asm = run(
         tok, pieces, TOOLS, prompt=tok.ids(FRAME), stop_words=stops, **WAYS[way]
     )
@@ -1813,18 +1747,6 @@ def test_a_marker_that_ordinary_tokens_write_in_an_argument_is_text(
     assert not any(shown for _, shown in asm.pending_events)
 
 
-def test_a_stop_string_behind_a_marker_s_text_in_one_token_leaves_the_call_whole():
-    pieces = [*CHANNEL_FIRST, '{"city": "', "<|", "call", '|> Oslo"}HALT']
-    tok = ScriptTokenizer(HARMONY, [*pieces, "<|call|>"])
-    content, _, calls, asm = run(
-        tok, pieces, TOOLS, prompt=tok.ids(FRAME), stop_words=["HALT"]
-    )
-    assert asm.stopped and content == ""
-    assert [json.loads(c["function"]["arguments"]) for c in calls] == [
-        {"city": "<|call|> Oslo"}
-    ]
-
-
 @pytest.mark.parametrize("recipient", ["se", "us", "use"])
 def test_a_recipient_cut_behind_the_prompt_s_opener_is_no_text(recipient):
     """Muse: `self` or `user` could yet stand there."""
@@ -1833,36 +1755,12 @@ def test_a_recipient_cut_behind_the_prompt_s_opener_is_no_text(recipient):
     assert out == ("", "", [], [False])
 
 
-@pytest.mark.parametrize("marker", ["<|end|>", "<|call|>"])
-def test_a_stop_string_that_is_an_end_marker_stops_at_its_text_too(marker):
-    """The client's stop string counts as text, whichever tokens write it."""
-    body = ['{"city": "', "<|", marker[2:-2], "|>", ' Oslo"}']
-    pieces = [*CHANNEL_FIRST, *body]
-    tok = ScriptTokenizer(HARMONY, [*pieces, marker])
-    asm = TextAssembler(
-        tok, prompt_tokens=tok.ids(FRAME), tools=TOOLS, stop_words=[marker]
-    )
-    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in tok.ids(pieces)]
-    assert asm.stopped and asm.stopped_word == marker
-    written = "".join(CHANNEL_FIRST) + '{"city": "'
-    assert "".join(d.content for d in deltas) == written
-
-
 def test_a_refused_call_of_another_namespace_ends_with_its_message():
     pieces = [" to=", "browser.search", "<|channel|>", "analysis", "<|message|>"]
     pieces += ["{}", "<|end|>", *FRAME, "<|channel|>", "analysis", "<|message|>", "hm"]
     tok = ScriptTokenizer(HARMONY, pieces)
     content, reasoning, calls, _ = fed(tok, pieces, FRAME, "length")
     assert (content, reasoning, calls) == ("".join(pieces[:7]), "hm", [])
-
-
-class MarkedScriptTokenizer(ScriptTokenizer):
-    """Harmony's control tokens as markers: with a stop string the text is
-    matched as written, part by part."""
-
-    @property
-    def marker_tokens(self):
-        return {self._ids[p]: p for p in self._pieces if p in HARMONY_SPECIALS}
 
 
 @pytest.mark.parametrize("route", [False, True], ids=["inline", "routed"])
@@ -1985,11 +1883,9 @@ def test_a_label_in_parts_its_end_marker_closes_is_shown_as_written_without_rout
     assert not [c for d in deltas for c in d.tool_calls]
 
 
-@pytest.mark.parametrize("cut", ["length", "stop"])
-def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
-    """Routing off, a label the stream ends in before its end - at the
-    length limit or a stop string - goes out as the model wrote it, and the
-    log probabilities of its tokens with it."""
+def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing():
+    """Routing off, a label the limit cuts goes out as the model wrote it, and
+    the log probabilities of its tokens with it."""
     head = ["<|start|>", "assistant"]
     model = ["<|channel|>", *CALL_LABEL[:3]]
     tok = ScriptTokenizer(HARMONY, [*head, *model, "<|end|>"])
@@ -1999,24 +1895,17 @@ def test_a_label_the_stream_ends_in_is_shown_as_written_without_routing(cut):
         prompt_tokens=prompt,
         tools=TOOLS,
         route_thinking=False,
-        stop_words=["functions"] if cut == "stop" else None,
     )
     evs = tracked_events(
         limits_for(tok, prompt, tools=True), tok.ids(model), eos=tok.eos
     )
-    if cut == "length":
-        # The limit ends the stream on the label's last token, no stop token.
-        evs = [*evs[:-2], replace(evs[-2], finish_reason="length")]
+    # The limit ends the stream on the label's last token, no stop token.
+    evs = [*evs[:-2], replace(evs[-2], finish_reason="length")]
     deltas = [asm.feed(e) for e in evs]
-    written = "<|channel|>commentary to=" + (
-        "functions.get_weather" if cut == "length" else ""
-    )
+    written = "<|channel|>commentary to=functions.get_weather"
     assert "".join(d.content for d in deltas) == written
     assert not [c for d in deltas for c in d.tool_calls]
-    # The stop string's token is booked too; none of its text came out.
-    assert [shown for _, shown in asm.pending_events] == (
-        [True] * 4 if cut == "length" else [True, True, True, False]
-    )
+    assert [shown for _, shown in asm.pending_events] == [True] * 4
 
 
 @pytest.mark.parametrize(
@@ -2653,8 +2542,10 @@ def test_harmony_stops_over_the_character_the_close_waited_for(stop, route):
         reasoning, content = reasoning + delta.reasoning, content + delta.content
         if delta.finish_reason:
             break
-    assert delta.finish_reason == "stop" and asm.stopped == (stop is not None)
-    shown = "w20 w21 " + ("" if stop else "\u20ac")
+    # Reasoning that is routed apart is no text a stop string ends.
+    ends = stop is not None and not route
+    assert delta.finish_reason == "stop" and asm.stopped == ends
+    shown = "w20 w21 " + ("" if ends else "\u20ac")
     if route:
         assert (reasoning, content) == (shown, "")
     elif stop:
@@ -2743,15 +2634,14 @@ HEAD = ["<|channel|>", "commentary to=functions.get_weather", "<|message|>"]
 def ended(body, finish):
     """A gpt-oss call with `body`, ended by its marker as an EOS token, by
     another EOS token, by `max_tokens` or by a stop string."""
-    pieces = [*HEAD, *body, "<|call|>", "STOP"]
+    pieces = [*HEAD, *body, "<|call|>"]
     tok = ScriptTokenizer(HARMONY, pieces)
     tok.eos_token_ids = {tok.eos, *tok.ids(["<|call|>"])}
-    asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS, stop_words=["STOP"])
+    asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS)
     last, reason = {
         "marker": (["<|call|>"], "stop"),
         "other eos": ([""], "stop"),
         "limit": ([], "length"),
-        "stop string": (["STOP"], None),
     }[finish]
     ids = tok.ids([*HEAD, *body, *last])
     evs = [TokenEvent(t, -0.1) for t in ids[:-1]]
@@ -2774,7 +2664,7 @@ def test_a_harmony_call_its_own_marker_ends_is_mended(body):
     assert (content, finish) == ("", "tool_calls")
 
 
-@pytest.mark.parametrize("finish", ["other eos", "limit", "stop string"])
+@pytest.mark.parametrize("finish", ["other eos", "limit"])
 @pytest.mark.parametrize("body", ['{"city": "Oslo",}', '{"city": "Oslo"'])
 def test_a_harmony_call_that_was_cut_is_not_mended(body, finish):
     calls, content, reason, _ = ended([body], finish)
@@ -2820,22 +2710,6 @@ def test_mending_a_harmony_call_leaves_the_name_of_its_tool():
     assert (call["name"], call["arguments"]) == ("set-True", '{"on": true}')
 
 
-def test_a_stop_string_found_at_the_marker_cuts_a_harmony_call():
-    """The detokenizer holds the space until the stream ends, so the stop
-    string matches at the marker: the rest of the call is no whole one."""
-    pieces = [*HEAD, '{"city": "Oslo and Berlin"}', " ", "<|call|>"]
-    tok = EuroScriptTokenizer(HARMONY, pieces)
-    tok.eos_token_ids = {tok.eos, *tok.ids(["<|call|>"])}
-    asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS, stop_words=['lin"} '])
-    ids = tok.ids(pieces)
-    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in ids[:-1]]
-    deltas.append(asm.feed(TokenEvent(ids[-1], -0.1, "stop")))
-    assert not any(d.tool_calls for d in deltas)
-    text = "".join(d.content for d in deltas)
-    assert text == "".join([*HEAD, '{"city": "Oslo and Ber'])
-    assert deltas[-1].finish_reason == "stop"
-
-
 def test_a_harmony_call_nothing_can_mend_comes_back_without_the_eos():
     calls, content, finish, listed = ended(["{no"], "marker")
     assert not calls and content == "".join([*HEAD, "{no"]) and finish == "stop"
@@ -2844,7 +2718,7 @@ def test_a_harmony_call_nothing_can_mend_comes_back_without_the_eos():
 
 @pytest.mark.parametrize(
     "finish, is_call",
-    [("marker", True), ("other eos", False), ("limit", False), ("stop string", False)],
+    [("marker", True), ("other eos", False), ("limit", False)],
 )
 def test_a_harmony_call_without_a_body_is_one_when_its_marker_ends_it(finish, is_call):
     """Cut before its arguments, it is no call without arguments."""

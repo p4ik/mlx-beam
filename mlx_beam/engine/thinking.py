@@ -43,7 +43,8 @@ class ReasoningLimits:
     # Whether a label the model wrote means reasoning - the API's routing,
     # so the budget counts exactly what the API shows as reasoning (a label
     # with stray whitespace too); without it, only `labels` do.
-    label_means_reasoning: Callable[[tuple[int, ...]], bool] | None = None
+    # A recipient written ahead of the opener comes with it (`message`).
+    label_means_reasoning: Callable[..., bool] | None = None
     # Whether the opener is masked once no block fits; False for a family
     # whose block is closed at once instead and counts nothing (Gemma 4's
     # channel, whose model writes the head without a masked opener). An
@@ -57,6 +58,12 @@ class ReasoningLimits:
     # A family that names its reasoning in the head of a message of its own;
     # Harmony: while the prompt leaves that head to the model.
     head_to_come: bool = False
+    # What begins a message: it ends a block the model left open, and what
+    # stands between it and the opener is the head's too (Harmony's recipient).
+    message: tuple[int, ...] = ()
+    # A block without a label opens only ahead of the answer: whether a token
+    # writes a text that is none (whitespace). None: it opens anywhere.
+    is_blank: Callable[[int], bool] | None = None
     # Whether the opener itself is a reasoning token: a marker (`<|channel|>`)
     # is, a textual opener the assembler holds as a prefix (` to`) is not -
     # the budget counts what usage.reasoning_tokens counts.
@@ -68,6 +75,10 @@ class ReasoningLimits:
     # (tools on offer, a family with a marker of its own); the block ends
     # there for the budget too.
     tool_start: tuple[int, ...] = ()
+    # What begins and ends a call in the answer, for a family whose block has no
+    # label: right behind the call a block can open again.
+    call_start: tuple[int, ...] = ()
+    call_end: tuple[int, ...] = ()
     # The label the prompt holds after the opener, when it ends inside one
     # the budget reads; the budget starts in that head and pays nothing for it.
     head: tuple[int, ...] | None = None
@@ -170,10 +181,12 @@ def min_block(limits: ReasoningLimits) -> int:
     return entry_cost(limits) + 1 + close_counted(limits)
 
 
-def _means_reasoning(limits: ReasoningLimits, label: tuple[int, ...]) -> bool:
+def _means_reasoning(
+    limits: ReasoningLimits, label: tuple[int, ...], ahead: tuple[int, ...] = ()
+) -> bool:
     verdict = limits.label_means_reasoning
     if verdict is not None:
-        return verdict(label)
+        return verdict(label, ahead) if ahead else verdict(label)
     return label in limits.labels
 
 
@@ -259,6 +272,14 @@ class ThinkingBudget:
         # open at the frame, shut by the first token that is no opener.
         self._frame = _Matcher(limits.frame)
         self._window = limits.at_frame
+        self._message = _Matcher(limits.message)
+        # The head's tokens ahead of its opener; None: the message has text.
+        self._ahead: list[int] | None = [] if limits.head_to_come else None
+        # Whether the answer has begun: an opener behind it is its text.
+        self._answered = False
+        self._call_start = _Matcher(limits.call_start)
+        self._call_end = _Matcher(limits.call_end)
+        self._in_call = False
         # Set while the label written so far means reasoning and its header
         # leaves no room for the free token the arming counts on (a form
         # longer than the canonical one): the step that ends the label
@@ -540,6 +561,10 @@ class ThinkingBudget:
                         self._disarm()
             elif self._tool.feed(token):
                 self._leave_block()
+                self._in_call = bool(self.limits.call_end)
+            elif self._message.feed(token):
+                self._leave_block()
+                self._begin_message()
             else:
                 self._count(1)
                 self._gate_opener()
@@ -551,6 +576,9 @@ class ThinkingBudget:
             self._label.append(token)
             if self._label_end.feed(token):
                 self._end_head()
+            elif self._message.feed(token):
+                self._leave_head()
+                self._begin_message()
             elif self._head_aborts():
                 # ` to` followed by text, not by a recipient: no head.
                 self._leave_head()
@@ -558,10 +586,34 @@ class ThinkingBudget:
                 self._close_on_end = self._header_overruns()
         elif self.limits.frame:
             self._at_frame(token)
+        elif self._in_call:
+            if self._call_end.feed(token):
+                self._in_call = self._answered = False
+        elif self._call_start.feed(token):
+            self._in_call = True
+        elif self._answered:
+            pass
         elif self._start.feed(token):
             self._open()
+        elif self._message.feed(token):
+            self._begin_message()
+        elif self._ahead is not None:
+            self._ahead.append(token)
+            if self._label_end.feed(token):
+                self._ahead = None  # behind it stands the message's text
+        elif self.limits.is_blank is not None and not self._start.matched:
+            # An end marker that ends nothing is cut from the answer.
+            is_text = token not in self.limits.end and not self.limits.is_blank(token)
+            self._answered = is_text
         if finish_reason == "length" and self.in_reasoning:
             self.thinking_truncated = True
+
+    def _begin_message(self) -> None:
+        """Behind the marker that begins a message: its head comes next."""
+        self._label_end = _Matcher(self.limits.label_end)
+        self._start = _Matcher(self.limits.start)
+        self._ahead = []
+        self._window = bool(self.limits.frame)
 
     def _at_frame(self, token: int) -> None:
         """A frame family outside a block: the frame opens the window, in
@@ -620,6 +672,7 @@ class ThinkingBudget:
         else:
             self._state = "normal"
         self._label = []
+        self._ahead = None
         self._window = False
         self._head_paid = 0
         self._seeded_head = False
@@ -684,7 +737,7 @@ class ThinkingBudget:
         return self.reasoning_tokens + cost > limit - 1 - self._close_counted
 
     def _means_reasoning(self, label: tuple[int, ...]) -> bool:
-        return _means_reasoning(self.limits, label)
+        return _means_reasoning(self.limits, label, tuple(self._ahead or ()))
 
     @property
     def in_reasoning(self) -> bool:
@@ -722,6 +775,8 @@ class ThinkingBudget:
         limits = self.limits
         if limits.max_tokens is None or self._state == "reasoning" or self._block:
             return False
+        if self._answered and not limits.call_end:
+            return False  # else a call can end in the run, in front of `token`
         if token in limits.frame[-1:]:
             return True
         return (self._window or not limits.frame) and token in limits.start[-1:]
