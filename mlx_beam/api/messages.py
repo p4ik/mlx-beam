@@ -545,8 +545,6 @@ class MessagesResponder:
         self._index = -1
         self._open: str | None = None  # "thinking" or "text"
         self._last_event = time.monotonic()
-        # False once a keepalive sent counts that the end has to correct.
-        self._counts_stand = True
 
         self._repairs: list[dict] = []
 
@@ -612,7 +610,6 @@ class MessagesResponder:
             return [
                 {"type": "content_block_delta", "index": self._index, "delta": delta}
             ]
-        self._counts_stand = False
         if not self._started:
             return [self._start(cached)]
         # Only when due: LiteLLM takes a message_delta without a reason for the
@@ -635,7 +632,7 @@ class MessagesResponder:
 
     def stream(self, events, cached: int) -> Iterator[dict]:
         """Anthropic's stream: message_start, a ping, per block start /
-        delta / stop, message_delta with the stop reason and the output
+        delta / stop, message_delta with the stop reason and the whole
         usage, message_stop. `final` holds the whole message afterwards."""
         for payload in self._stream(events, cached):
             if payload["type"] != "ping":
@@ -752,14 +749,13 @@ class MessagesResponder:
                 break
         yield from close_current()
         stop = self._stop(finish)
-        usage = self._usage(cached)
-        if self._counts_stand:
-            usage = {"output_tokens": self.assembler.tokens}
         delta = {"stop_reason": stop[0], "stop_sequence": stop[1]}
         yield {
             "type": "message_delta",
             "delta": {**delta, **self._repaired()},
-            "usage": usage,
+            # Cumulative at Anthropic: it replaces the counts of message_start, and
+            # LangChain for Python reads no others.
+            "usage": self._usage(cached),
         }
         self.final = {**self._message(content, stop, cached), **self._repaired()}
         yield {"type": "message_stop"}

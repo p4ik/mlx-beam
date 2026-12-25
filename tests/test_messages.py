@@ -383,7 +383,8 @@ def test_blocks_in_order_and_the_stream_events():
     assert deltas[-1]["type"] == "input_json_delta"
     assert json.loads(deltas[-1]["partial_json"]) == {"words": "w21"}
     assert evs[-2]["delta"] == {"stop_reason": "tool_use", "stop_sequence": None}
-    assert evs[-2]["usage"] == {"output_tokens": 10}
+    # Whole, since a client may read the usage of this event alone.
+    assert evs[-2]["usage"] == final["usage"]
     assert final["type"] == "message" and final["role"] == "assistant"
     assert [b["type"] for b in final["content"]] == ["thinking", "text", "tool_use"]
     assert final["content"][0]["thinking"] == "w10 w11 "
