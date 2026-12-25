@@ -692,7 +692,8 @@ def save_store(
     vision: Any = None,
 ) -> SaveReport:
     """The store into its namespace folder within `budget_s`: system
-    entries first, then conversations newest first; an entry read from a
+    entries first, then conversations newest first, as far as they fit under
+    `cap_bytes`; where none does, the folder stays as it is. An entry read from a
     file that is still whole is not written again. Then the manifest
     turns, the files it no longer names go, and the sweep runs under the
     same deadline. A failure raises; the caller counts it."""
@@ -700,17 +701,25 @@ def save_store(
     started = monotonic()
     deadline = started + budget_s
     ns_dir = namespace_dir(dir, ns)
-    entries = list(store.entries())
-    nbytes = sum(e.nbytes for _, e in entries)
-    if nbytes > cap_bytes:
-        r.skipped_over_cap = 1
-        r.disk_bytes = _namespace_bytes(ns_dir)
+    # Each file has all of its entry, also what entries share in memory.
+    entries, nbytes = [], 0
+    for key, entry in store.entries():
+        if nbytes + entry.nbytes <= cap_bytes:
+            entries.append((key, entry))
+            nbytes += entry.nbytes
+        else:
+            r.skipped_over_cap += 1
+    if r.skipped_over_cap:
         log.warning(
-            "prompt cache: not saved, the store alone (%.1f MB) is over the disk cap (%.1f MB)",
-            _mb(nbytes),
+            "prompt cache: %d of %d entries are not saved, they do not fit under "
+            "the disk cap (%.1f MB)",
+            r.skipped_over_cap,
+            len(store),
             _mb(cap_bytes),
         )
-        return r
+        if not entries:
+            r.disk_bytes = _namespace_bytes(ns_dir)
+            return r
     try:
         old = read_manifest(ns_dir)
     except (OSError, ValueError) as e:
@@ -769,6 +778,10 @@ def save_store(
         }
         r.entries += 1
         r.bytes += size
+    if entries and not records:
+        # No time for one: what is there serves the next start better than nothing.
+        r.disk_bytes = _namespace_bytes(ns_dir)
+        return r
     # The manifest in the store's own order: system first, oldest first.
     ordered = []
     for kind in ("system", "assistant"):

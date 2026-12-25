@@ -14,7 +14,8 @@ import time
 import mlx.core as mx
 import pytest
 
-from mlx_beam._vendor.mlx_lm.models import falcon_h1
+from mlx_beam._vendor.mlx_lm.generate import _cache_arrays
+from mlx_beam._vendor.mlx_lm.models import falcon_h1, gpt_oss, qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
     CacheList,
@@ -55,9 +56,11 @@ from tests.test_engine import (
     tiny_hybrid_q,
     wait_loaded,
 )
-from tests.test_model_classes import SYSTEM, A, B, plain, tiny
+from tests.test_model_classes import CLASSES, SYSTEM, A, B, plain, tiny
 from tests.test_quantized_kv import tiny_llama
 from tests.test_recurrent_kernels import FAMILIES
+from tests.test_speculative import submit_together
+from tests.test_vendor_mlx_lm import TINY_HYBRID
 
 
 def run(engine, tokens, max_tokens=4, boundaries=(), system_end=None):
@@ -747,6 +750,185 @@ def test_a_question_whose_end_is_not_known_stays_beside_another_one():
         list(engine.submit(unknown))
         assert ask(engine, [*start, 40, 41, 42])[2] == len(start)
         assert conversations(engine) == 2
+
+
+def branched(store, kind="recurrent", first="assistant"):
+    """Three branches that start from one entry: each holds the state at its end. A
+    system entry is cut from a conversation, as the engine does it."""
+
+    def caches(tokens):
+        if kind == "window":
+            state = window_of(tokens, 32)
+        else:
+            state = ArraysCache(1)
+            state[0] = mx.ones((1, 64, 1024))
+        mx.eval(*_cache_arrays([state]))
+        return [*kv_of(tokens), state]
+
+    base = list(range(64))
+    branches = [[*base, 70 + n, *range(63)] for n in range(3)]
+    if first == "system":
+        _, state = caches(64)
+        is_window = kind == "window"
+        point = prefix_module.snapshot_window(state) if is_window else state.cache
+        mx.eval([a for a in point if isinstance(a, mx.array)])
+        points = {64: {1: point}}
+        assert store.insert_prefix("m", branches[0], caches(128), points, 64)
+    else:
+        store.insert("m", base, caches(64), {})
+    points = [store.fetch("m", branch).checkpoints for branch in branches]
+    for branch, point in zip(branches, points, strict=True):
+        assert store.insert("m", branch, caches(128), point)
+    return store
+
+
+@pytest.mark.parametrize("first", ["system", "assistant"])
+@pytest.mark.parametrize("kind", ["recurrent", "window"])
+def test_the_count_is_the_memory_that_the_entries_hold(kind, first):
+    """A system entry stays beside its branches, a conversation goes."""
+
+    def held():
+        gc.collect()
+        return mx.get_active_memory() - before
+
+    before = 0
+    before = held()
+    store = branched(PrefixStore(), kind, first)
+    assert len(store) == (4 if first == "system" else 3)
+    while len(store):
+        assert store.describe()["bytes"] == store.nbytes == held()
+        assert store.evict_one()
+    assert store.nbytes == held() == 0
+
+
+def with_large_states(kind):
+    """A tiny model whose states take 128 KiB an array, so that a copy too many shows
+    beside what MLX rounds up to whole pages."""
+    mx.random.seed(0)
+    if kind == "window":
+        sizes = dict(num_key_value_heads=2, head_dim=256, sliding_window=64)
+        args = gpt_oss.ModelArgs.from_dict({**CLASSES["gpt_oss"]["cfg"], **sizes})
+        model = gpt_oss.Model(args)
+    else:
+        sizes = dict(linear_key_head_dim=128, linear_value_head_dim=128)
+        sizes |= dict(num_key_value_heads=2, head_dim=128)
+        model = qwen3_next.Model(qwen3_next.ModelArgs(**{**TINY_HYBRID, **sizes}))
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("kind", ["recurrent", "window"])
+def test_a_system_entry_ends_with_the_restore_point_of_the_conversation(kind):
+    """As the engine makes both: the state there is one, not a copy for each, and the
+    count is no more than what MLX has back once all of it has gone."""
+    system = [1 + i % 50 for i in range(200)]
+    n = len(system)
+    with Engine(with_large_states(kind)) as engine:
+        for own in (5, 6):
+            run(engine, [*system, own, 7, 8], boundaries=[n], system_end=n)
+    store = engine.prefix_store
+    kept = [entry for _, entry in store.entries()]
+    [ends] = [entry.end_state() for entry in kept if entry.cache_type == "system"]
+    assert len(kept) == 3 and ends
+    for layer, state in ends.items():
+        for entry in kept:
+            for ours, theirs in zip(state, entry.checkpoints[n][layer], strict=True):
+                assert ours is theirs or not isinstance(ours, mx.array)
+    del kept, ends, state, entry, ours, theirs
+    gc.collect()
+    counted, held = store.nbytes, mx.get_active_memory()
+    while store.evict_one():
+        pass
+    gc.collect()
+    assert 1 << 20 < counted <= held - mx.get_active_memory()
+
+
+def test_branches_stay_while_what_they_hold_fits():
+    """Not only while each of them has room for all that it holds."""
+    whole = branched(PrefixStore())
+    full = sum(entry.nbytes for _, entry in whole.entries())
+    assert whole.nbytes < full
+    assert len(branched(PrefixStore(max_bytes=whole.nbytes))) == 3
+    assert len(branched(PrefixStore(max_bytes=whole.nbytes - 1))) == 2
+
+
+def test_a_state_of_the_system_block_takes_no_room_in_a_conversation():
+    """The last restore point that has to go is one that frees memory."""
+    points = {n: _snap(float(n)) for n in (4, 6, 8)}
+    system = ("m", list(range(4)), _hybrid_caches(4), {4: points[4]}, "system")
+    talk = ("m", list(range(10)), _hybrid_caches(10), points)
+    store = PrefixStore()
+    store.insert(*system)
+    store.insert(*talk)
+    for less, stay in ((0, {4, 6, 8}), (1, {4, 8})):
+        tight = PrefixStore(max_bytes=store.nbytes - less)
+        assert tight.insert(*system) and tight.insert(*talk)
+        assert set(tight._trie.get("m", talk[1]).checkpoints) == stay
+        assert tight.nbytes <= tight.max_bytes and len(tight) == 2
+
+
+def test_the_history_in_a_state_of_the_system_block_makes_no_room():
+    """Leaving it out frees nothing, so a conversation one byte too large is not
+    taken in, and the count says so."""
+    point = {4: {**_snap(4.0), HEAD: [mx.zeros((1, 8, 256))]}}
+    system = ("m", list(range(4)), _hybrid_caches(4), point, "system")
+    talk = ("m", list(range(10)), _hybrid_caches(10), point)
+    store = PrefixStore()
+    assert store.insert(*system) and store.insert(*talk)
+    for less in (0, 1):
+        tight = PrefixStore(max_bytes=store.nbytes - less)
+        tight.insert(*system)
+        assert tight.insert(*talk) == (not less)
+        assert tight.stats.refused_for_size == less and len(tight) == 2 - less
+
+
+def test_a_store_is_saved_where_the_disk_has_as_much_room_as_it_takes(tmp_path):
+    """Its files take more, since each has all of its entry: those that fit."""
+    model = tiny_hybrid()
+    prompt = [1 + i % 50 for i in range(30)]
+
+    def branches(engine):
+        text = prompt + run(engine, prompt)[0]
+        made = [GenerationRequest([*text, 20 + n, 21], max_tokens=4) for n in range(3)]
+        for stream in submit_together(engine, made):
+            list(stream)
+
+    with Engine(model) as engine:
+        branches(engine)
+        room = engine.prefix_store.nbytes
+    kw = {"prompt_cache_dir": str(tmp_path), "cache_identity": IDENTITY}
+    kw |= {"prompt_cache_bytes": room, "prompt_cache_disk_bytes": room}
+    with Engine(model, **kw) as engine:
+        wait_loaded(engine)
+        branches(engine)
+        assert len(engine.prefix_store) == 3
+    assert len(manifest(the_namespace(tmp_path))["entries"]) == 2
+
+
+def test_a_file_has_all_that_its_entry_holds(tmp_path):
+    """Entries from the disk share nothing: as many are loaded as have room then."""
+    model = tiny_hybrid()
+    kw = {"prompt_cache_dir": str(tmp_path), "cache_identity": IDENTITY}
+    with Engine(model, **kw) as engine:
+        wait_loaded(engine)
+        prompt = [1 + i % 50 for i in range(30)]
+        text = prompt + run(engine, prompt)[0]
+        streams = submit_together(
+            engine,
+            [GenerationRequest([*text, 20 + n, 21], max_tokens=4) for n in range(3)],
+        )
+        for stream in streams:
+            list(stream)
+        store = engine.prefix_store
+        held, sizes = store.nbytes, [entry.nbytes for _, entry in store.entries()]
+    assert len(sizes) == 3 and held < sum(sizes)
+    records = manifest(the_namespace(tmp_path))["entries"]
+    assert [record["nbytes"] for record in records] == sizes[::-1]
+    for room, loaded in ((sum(sizes), 3), (held, 2)):
+        with Engine(model, prompt_cache_bytes=room, **kw) as engine:
+            wait_loaded(engine)
+            assert len(engine.prefix_store) == loaded
+            assert engine.prefix_store.nbytes == sum(sizes[:loaded])
 
 
 OLD, OLD_TURN = [*range(1, 11), 61, 62, 20, 21, 22], Turn(10, 10)
@@ -1479,7 +1661,7 @@ def test_a_turn_of_a_long_conversation_takes_no_step_for_each_token():
 def kv_of(tokens):
     """The cache of `tokens` tokens: 1 KiB each."""
     cache = KVCache()
-    cache.keys = cache.values = mx.zeros((1, 1, tokens, 128))
+    cache.keys, cache.values = (mx.zeros((1, 1, tokens, 128)) for _ in range(2))
     cache.offset = tokens
     return [cache]
 
@@ -1590,7 +1772,7 @@ def test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only(is_nested):
 def window_of(tokens, size):
     """A sliding window of `size` tokens after `tokens`: 1 KiB each."""
     cache = RotatingKVCache(max_size=size)
-    cache.update_and_fetch(*[mx.zeros((1, 1, tokens, 128))] * 2)
+    cache.update_and_fetch(*(mx.zeros((1, 1, tokens, 128)) for _ in range(2)))
     return cache
 
 
@@ -2274,6 +2456,21 @@ def test_a_system_entry_is_taken_whole_after_a_restart(tmp_path, monkeypatch, na
         wait_loaded(b)
         tokens_b, cached_b = run(b, SYSTEM + B, boundaries=[n], system_end=n)
     assert cached_b == n and restored == [] and tokens_b == tokens_r
+
+
+def test_a_save_without_time_for_one_entry_leaves_the_folder_as_it_is(tmp_path):
+    """What an earlier start wrote is worth more than an empty folder."""
+    log = logging.getLogger("t")
+    saved, late = PrefixStore(), PrefixStore()
+    saved.insert("m", [1, 2, 3, 4, 5], kv_entry(5).cache)
+    late.insert("m", [7, 8, 9], kv_entry(3).cache)
+    persist.save_store(saved, str(tmp_path), "ns", {}, 30.0, 10**12, log)
+    before = manifest(tmp_path / "ns")
+    report = persist.save_store(late, str(tmp_path), "ns", {}, 0.0, 10**12, log)
+    assert (report.entries, report.skipped_entries) == (0, 1)
+    assert manifest(tmp_path / "ns") == before and report.disk_bytes > 0
+    [file] = (tmp_path / "ns").glob("*.safetensors")
+    assert file.name == before["entries"][0]["file"]
 
 
 def test_entries_are_saved_system_first_then_newest(tmp_path, monkeypatch):

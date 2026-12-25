@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections import deque
-from collections.abc import Callable, Iterable
+from collections import Counter, deque
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -76,6 +76,22 @@ def restore_window(c: RotatingKVCache, snap: list) -> None:
     )
 
 
+def state_of(c: Any) -> list:
+    """What a checkpoint holds of this layer, without a copy: for a cache of an entry,
+    which nobody writes into."""
+    if isinstance(c, ArraysCache):
+        return c.cache
+    return [c.keys, c.values, c.offset, c.keep, c.max_size, c._idx]
+
+
+def put_state(c: Any, state: list) -> None:
+    """The reverse of `state_of`; `cut_back` copies, for a row that writes."""
+    if isinstance(c, ArraysCache):
+        c.cache = list(state)
+    else:
+        c.keys, c.values, c.offset, c.keep, c.max_size, c._idx = state
+
+
 def checkpoint_layers(cache: list[Any]) -> list[int]:
     """Layers a boundary checkpoint must capture: recurrent state and
     sliding windows. Full-attention layers trim to any position."""
@@ -107,9 +123,13 @@ def compact_kv(cache: list[Any]) -> None:
 HEAD = "head"
 
 
-def _snapshot_bytes(snap: dict) -> int:
+def _snapshot_arrays(snap: dict) -> list[mx.array]:
     # A window snapshot carries scalars next to its arrays; only arrays weigh.
-    return sum(getattr(a, "nbytes", 0) for arrays in snap.values() for a in arrays)
+    return [a for state in snap.values() for a in state if isinstance(a, mx.array)]
+
+
+def _snapshot_bytes(snap: dict) -> int:
+    return sum(a.nbytes for a in _snapshot_arrays(snap))
 
 
 class Turn(NamedTuple):
@@ -132,6 +152,7 @@ class Entry:
     # head's history under HEAD (empty for plain models without a head)
     checkpoints: dict[int, dict]
     cache_type: str
+    # All that it holds, as its file does; in memory others can hold a part of it.
     nbytes: int = 0
     # The file an entry was read from or written to; None for one the
     # process computed and has not written.
@@ -144,6 +165,16 @@ class Entry:
             _snapshot_bytes(s) for s in self.checkpoints.values()
         )
 
+    def arrays(self) -> Iterator[mx.array]:
+        yield from _cache_arrays(self.cache)
+        for snap in self.checkpoints.values():
+            yield from _snapshot_arrays(snap)
+
+    def end_state(self) -> dict[int, list]:
+        """What a checkpoint at the end holds: the arrays of the cache themselves, so
+        they are counted once."""
+        return {i: state_of(self.cache[i]) for i in checkpoint_layers(self.cache)}
+
     def add_checkpoint(self, position: int, snap: dict[int, list]) -> None:
         self.checkpoints[position] = snap
         self.nbytes += _snapshot_bytes(snap)
@@ -151,8 +182,14 @@ class Entry:
     def drop_checkpoint(self, position: int) -> None:
         self.nbytes -= _snapshot_bytes(self.checkpoints.pop(position))
 
-    def shrink(self, room: int, resume_at: int | None = None) -> None:
-        """Drops checkpoints until the entry fits, the oldest first. Where a layer
+    def shrink(
+        self,
+        room: int,
+        resume_at: int | None = None,
+        shared: Collection[int] = (),
+    ) -> None:
+        """Drops checkpoints until the entry fits, the oldest first, but none of
+        `shared`, which would free nothing. Where a layer
         cannot trim, the state of one stays, or the entry would serve only an
         exact continuation: the last one at or before `resume_at`, where the next
         turn goes back to, else the last one before the end."""
@@ -166,9 +203,10 @@ class Entry:
         for position in sorted(self.checkpoints):
             if self.nbytes <= room:
                 return
-            if position != kept:
+            if position != kept and position not in shared:
                 self.drop_checkpoint(position)
-        if self.nbytes > room and HEAD in self.checkpoints.get(kept, {}):
+        has_history = HEAD in self.checkpoints.get(kept, {})
+        if self.nbytes > room and has_history and kept not in shared:
             # Without its history a draft head starts anew.
             snap = self.checkpoints[kept]
             self.drop_checkpoint(kept)
@@ -267,7 +305,10 @@ class PrefixStore:
         self.max_bytes = max_bytes
         self._trie: TokenTrie[Entry] = TokenTrie()
         self._lru: dict[str, deque] = {k: deque() for k in _ORDER}
+        # What all entries take, and by its `id` how many times they hold an array:
+        # one that several share counts once.
         self._nbytes = 0
+        self._holds: Counter[int] = Counter()
         self.stats = StoreStats()
         # The prompts that wait, in the order they come in: a number of its own, the
         # model and the key of each. What they start from is evicted last.
@@ -298,21 +339,12 @@ class PrefixStore:
         cache = copy.deepcopy(entry.cache)
         pos = cut_back(cache, entry.length, target, entry.checkpoints)
         carried = {p: s for p, s in entry.checkpoints.items() if p <= pos}
-        stateful = checkpoint_layers(cache)
-        if stateful and pos == entry.length:
+        if pos == entry.length and (end := entry.end_state()):
             # Restored whole: the entry's end state is the restore point
             # this request stands on. Carried along (shared, not copied),
             # it survives the entry being replaced or evicted before the
             # request finishes. A head sidecar already there stays.
-            end = dict(carried.get(pos, {}))
-            for i in stateful:
-                if i not in end:
-                    end[i] = (
-                        entry.cache[i].cache
-                        if isinstance(entry.cache[i], ArraysCache)
-                        else snapshot_window(entry.cache[i])
-                    )
-            carried[pos] = end
+            carried[pos] = {**end, **carried.get(pos, {})}
         if len(key) == len(tokens):
             kind = "exact"
         elif len(key) < len(tokens):
@@ -375,11 +407,22 @@ class PrefixStore:
             file=file,
             turn=turn,
         )
-        room = self.max_bytes
+        room, shared = self.max_bytes, set()
         if cache_type == "assistant":
-            # Conversations go before system entries.
-            room -= sum(self._trie.get(*key).nbytes for key in self._lru["system"])
-        entry.shrink(room, resume_at)
+            # Conversations go before system entries, and hold some of their states.
+            held = {
+                id(a): a.nbytes
+                for key in self._lru["system"]
+                for a in self._trie.get(*key).arrays()
+            }
+            shared = {
+                position
+                for position, snap in entry.checkpoints.items()
+                if all(id(a) in held for a in _snapshot_arrays(snap))
+            }
+            room -= sum(held.values())
+            room += sum(_snapshot_bytes(entry.checkpoints[p]) for p in shared)
+        entry.shrink(room, resume_at, shared)
         if entry.nbytes > room:
             # It would push every other conversation out, and then go itself.
             self.stats.refused_for_size += 1
@@ -395,13 +438,13 @@ class PrefixStore:
         # here they own their bytes and the batch can be released.
         mx.eval(*_cache_arrays(cache))
         tokens, prev = self._trie.add(model, tokens, entry)
+        self._hold(entry.arrays())
         if prev is None:
             self._changed(tokens, new=entry)
         else:
             # Its own heir where it can be cut back to all points of the one before.
             is_heir = prev.checkpoints.keys() <= entry.checkpoints.keys()
             self._forget(tokens, prev, heir=tokens if is_heir else None)
-        self._nbytes += entry.nbytes
         self._lru[cache_type].append((model, tokens))
         # Prefixes this entry can be cut back to are redundant copies - except
         # a system entry, which exists to outlive the conversations above it.
@@ -420,14 +463,7 @@ class PrefixStore:
                 # prefix_len). Moved, not copied - the old KV cache is what
                 # goes away. One entry per conversation, not one per turn.
                 inherited = dict(old.checkpoints)
-                end = dict(inherited.get(prefix_len, {}))
-                for i in stateful:
-                    if i not in end:
-                        end[i] = (
-                            old.cache[i].cache
-                            if isinstance(old.cache[i], ArraysCache)
-                            else snapshot_window(old.cache[i])
-                        )
+                end = {**old.end_state(), **inherited.get(prefix_len, {})}
                 inherited[prefix_len] = end
                 for position, snap in sorted(inherited.items(), reverse=True):
                     size = _snapshot_bytes(snap)
@@ -437,7 +473,7 @@ class PrefixStore:
                         and entry.nbytes + size <= room
                     ):
                         entry.add_checkpoint(position, snap)
-                        self._nbytes += size
+                        self._hold(_snapshot_arrays(snap))
             self._forget(prefix, old, heir=tokens)
         # An entry that cannot be cut back serves nothing but what goes on from its end.
         if cuttable and origin and self._is_taken_on(model, origin, tokens, turn):
@@ -505,6 +541,11 @@ class PrefixStore:
         if cut_back(copy_, len(tokens), upto, checkpoints) != upto:
             return False
         compact_kv(copy_)
+        # The conversation holds the state there as well: one array, counted once.
+        stateful = checkpoint_layers(copy_)
+        for i, state in checkpoints.get(upto, {}).items():
+            if i in stateful:
+                put_state(copy_[i], state)
         kept = {p: s for p, s in checkpoints.items() if p <= upto}
         return self.insert(model, tokens[:upto], copy_, kept, cache_type)
 
@@ -516,9 +557,22 @@ class PrefixStore:
             used = [e for e in q if e[1] is key]
             self._lru[kind] = deque([e for e in q if e[1] is not key] + used)
 
+    def _hold(self, arrays: Iterable[mx.array]) -> None:
+        for a in arrays:
+            self._holds[id(a)] += 1
+            if self._holds[id(a)] == 1:
+                self._nbytes += a.nbytes
+
+    def _let_go(self, arrays: Iterable[mx.array]) -> None:
+        for a in arrays:
+            self._holds[id(a)] -= 1
+            if not self._holds[id(a)]:
+                del self._holds[id(a)]
+                self._nbytes -= a.nbytes
+
     def _forget(self, key, entry, heir=None) -> None:
         """An entry has left the trie; `heir` is the key that goes on from it."""
-        self._nbytes -= entry.nbytes
+        self._let_go(entry.arrays())
         for kind, q in self._lru.items():
             self._lru[kind] = deque(e for e in q if e[1] is not key)
         self._changed(key, heir)
