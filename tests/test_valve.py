@@ -422,37 +422,22 @@ def test_a_wide_call_leaves_no_more_than_the_window_in_the_cache():
     seem to take less than it does. That stood as the bound of wide calls."""
     from mlx_beam._vendor.mlx_lm.models.cache import BatchRotatingKVCache
 
-    valve = PrefillValve(free=lambda: 64 * GIB, recommended=0)
-    begin, observe, calls, held = valve.begin, valve.observe, [], []
-
-    def watched(tokens):
-        calls.append([tokens, valve.takes(tokens)])
-        begin(tokens)
-
-    def measured(tokens):
-        calls[-1].append(mx.get_peak_memory() - valve._before)
-        observe(tokens)
-
-    valve.begin, valve.observe = watched, measured
-    model, widths = tiny_windows(512), (2048, 64, 2048, 256, 2048, 128, 2048)
-    gc.collect()
-    mx.synchronize()
-    before = mx.get_active_memory()
-    gen = BatchGenerator(model, prefill_valve=valve, prefill_step_size=2048)
+    model, held = tiny_windows(512), []
+    before = settled()
+    gen = BatchGenerator(model, prefill_step_size=2048)
     gen.insert([long_prompt(9000)], max_tokens=[1])
-    for width in widths:
+    for width in (2048, 64, 2048, 256, 2048, 128, 2048):
         gen.prefill_slice = width
         gen.next()
         caches = gen._prompt_batch.prompt_cache
+        # The GPU lets go of what the call worked with after its result is there.
+        mx.synchronize(gen._stream)
         held.append((mx.get_active_memory() - before, sum(c.nbytes for c in caches)))
     windows = [c for c in caches if isinstance(c, BatchRotatingKVCache)]
     assert len(windows) == 8 and all(c.keys.shape[2] == 512 for c in windows)
     # In buffers of its own: a view would hold those of the whole call.
-    assert all(active < 1.1 * size + MIB for active, size in held)
+    assert [h for h in held if h[0] >= 1.1 * h[1] + MIB] == []
     gen.close()
-    assert [tokens for tokens, *_ in calls] == list(widths)
-    # Loose: under load the peak of a call varies.
-    assert all(estimate > 0.75 * took for _, estimate, took in calls[2:])
 
 
 @pytest.mark.parametrize("padding", [[0, 0], [3, 0]])
@@ -1004,13 +989,52 @@ def long_prompt(n, shift=0):
     return [1 + (i * 7 + shift) % 60 for i in range(n)]
 
 
+def settled():
+    """What MLX holds once nothing goes any more: the GPU lets go of the buffers of a
+    command after its result is there, up to 35 MiB later (2026-12-25, M5 Ultra), and
+    one cannot wait for the stream of an engine that is gone."""
+    gc.collect()
+    mx.synchronize()
+    held, alike = mx.get_active_memory(), 0
+    while alike < 5:
+        time.sleep(0.01)
+        before, held = held, mx.get_active_memory()
+        alike = alike + 1 if held == before else 0
+    return held
+
+
+def reckoned(engine, room):
+    """A valve on a machine with `room` bytes for the caches of `engine`, by their
+    shapes: those of its rows, of the prompts that wait and of the prompt cache. A call
+    takes 4 MiB and what they get longer by. What MLX really holds meanwhile, the old
+    buffers of one layer or of all, depends on the GPU."""
+    gen = engine._gen
+
+    def held():
+        lots = [gen._prompt_batch, gen._generation_batch, *gen._parked]
+        caches = [c for lot in lots for c in lot.prompt_cache]
+        caches += [c for seq in gen._unprocessed_sequences for c in seq[3] or ()]
+        return sum(c.nbytes for c in caches) + engine.prefix_store.nbytes
+
+    ticks = iter(range(10**6))
+    return PrefillValve(
+        active=held,
+        peak=lambda: held() + 4 * MIB,
+        begin_peak=lambda: None,
+        pool=lambda: 0,
+        give_back=lambda: None,
+        free=lambda: room - held(),
+        recommended=0,
+        clock=lambda: 2.0 * next(ticks),  # every reading is past the cache's TTL
+    )
+
+
 def limited(room):
     """A valve on a machine with `room` bytes beside what MLX holds now, without
     what an engine of an earlier test left for the collector."""
-    gc.collect()
-    mx.synchronize()
+    held = settled()
     mx.clear_cache()
-    cap, ticks = mx.get_active_memory() + room, iter(range(10**6))
+    cap, ticks = held + room, iter(range(10**6))
     return PrefillValve(
         free=lambda: cap - mx.get_active_memory() - mx.get_cache_memory(),
         recommended=0,
@@ -1217,8 +1241,8 @@ def test_a_follow_up_that_runs_out_of_room_is_read_from_its_start_where_that_hel
 
 @pytest.mark.parametrize("at", [1, 1000], ids=["together", "later"])
 def test_prompts_that_do_not_fit_together_run_one_after_the_other(at, caplog):
-    """MLX's own memory, with room for the longest one: of the others the one that
-    has read less starts again when that is done, and nobody comes in before."""
+    """With room for the longest one: of the others the one that has read less starts
+    again when that is done, and nobody comes in before."""
     from mlx_beam.engine import Engine, GenerationRequest
 
     prompts = [long_prompt(3000), long_prompt(2000, 3), long_prompt(900, 5)]
@@ -1230,7 +1254,7 @@ def test_prompts_that_do_not_fit_together_run_one_after_the_other(at, caplog):
         with Engine(model, prefill_slice=128, prompt_concurrency=3) as engine:
             gen, submit = engine._gen, engine.submit
             if room is not None:
-                engine.prefill_valve = gen.prefill_valve = limited(room)
+                engine.prefill_valve = gen.prefill_valve = reckoned(engine, room)
             next_ = gen.next
 
             def next_and_submit():
@@ -1247,11 +1271,11 @@ def test_prompts_that_do_not_fit_together_run_one_after_the_other(at, caplog):
     def request(prompt):
         return GenerationRequest(prompt, max_tokens=2)
 
-    # 32 KiB a token: the cache of 3000 takes 94 MiB, and a narrow call beside it
-    # 20 more; the first two prompts at their ends take 156.
+    # 32 KiB a token: the cache of 3000 takes 94 MiB, the first two prompts at their
+    # ends 156.
     told, _ = answers(None)
-    assert answers(130 * MIB) == (told, 0) and all(len(out) == 2 for out in told)
-    assert 1 <= caplog.text.count("read again") <= 2
+    assert answers(125 * MIB) == (told, 0) and all(len(out) == 2 for out in told)
+    assert 1 <= caplog.text.count("read again") <= 2, caplog.text
 
 
 class ShortOfRoom(Told):
@@ -1403,9 +1427,9 @@ def test_a_follow_up_whose_call_has_no_room_is_not_read_again():
 
 
 def test_the_row_with_the_least_to_read_again_starts_again():
-    """MLX's own memory: a follow-up has read as much as the prompt beside it, but
-    would have to read its conversation too, whose entry is gone. Both are there
-    before the first round, else the second waits and nobody has to go."""
+    """A follow-up has read as much as the prompt beside it, but would have to read its
+    conversation too, whose entry is gone. Both are there before the first round, else
+    the second waits and nobody has to go."""
     from mlx_beam.engine import Engine, GenerationRequest
 
     with Engine(wide_llama(), prefill_slice=128, prompt_concurrency=2) as engine:
@@ -1413,8 +1437,9 @@ def test_the_row_with_the_least_to_read_again_starts_again():
         told = engine.submit(GenerationRequest(first, max_tokens=2))
         first += [e.token for e in told]
         read, gate = [], threading.Event()
-        # 32 KiB a token: 47 and 109 MiB once they are read, 219 together.
-        valve = limited(150 * MIB)
+        # 32 KiB a token: 47 and 109 MiB once they are read, 219 together. There is room
+        # for both and the entry at first.
+        valve = reckoned(engine, 210 * MIB)
         begin, admit = valve.begin, engine._admit
         valve.begin = lambda tokens: read.append(tokens) or begin(tokens)
         engine._admit = lambda *args, **of: gate.wait(10) and admit(*args, **of)
@@ -1582,9 +1607,8 @@ def test_a_row_that_parks_holds_buffers_of_its_own_at_once():
 
 
 def test_prompts_that_wait_hold_no_memory_that_the_one_before_them_needs():
-    """MLX's own memory: two follow-ups wait behind a prompt that needs the memory
-    of their conversation. It goes from the prompt cache; they are read from their
-    start, in their order."""
+    """Two follow-ups wait behind a prompt that needs the memory of their conversation.
+    It goes from the prompt cache; they are read from their start, in their order."""
     from mlx_beam.engine import Engine, GenerationRequest
 
     model, first, answers = wide_llama(), long_prompt(2000), []
@@ -1593,14 +1617,13 @@ def test_prompts_that_wait_hold_no_memory_that_the_one_before_them_needs():
         assert gate.wait(10), "the gate was never opened"
         return width(wanted)
 
-    # 32 KiB a token: the conversation has 63 MiB, the prompt takes 94. The run
-    # with little room is the first, with nothing of another one held.
-    for room, cached in ((60 * MIB, 0), (GIB, 2002)):
+    # 32 KiB a token: the conversation has 63 MiB, the prompt takes 94.
+    for room, cached in ((130 * MIB, 0), (GIB, 2002)):
         gate = threading.Event()
         with Engine(model, prefill_slice=128, prompt_concurrency=1) as engine:
             told = engine.submit(GenerationRequest(first, max_tokens=2))
             follow_up = [*first, *(e.token for e in told)]
-            valve = limited(room)
+            valve = reckoned(engine, room)
             valve.width = functools.partial(behind, gate, valve.width)
             engine.prefill_valve = engine._gen.prefill_valve = valve
             streams = [

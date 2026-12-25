@@ -2,6 +2,7 @@
 the time allows, shorter beside others than alone, and never wider than memory
 has room for. The scheduler reads a clock that only the model calls move."""
 
+import functools
 import importlib
 
 import mlx.core as mx
@@ -32,6 +33,14 @@ generate = importlib.import_module("mlx_beam._vendor.mlx_lm.generate")
 # What a pause of an answer and a call that nobody waits for may last; what is
 # read with a price from the call before can take a little longer.
 PAUSE_S, CALL_S, SLACK = 0.5, 1.0, 1.05
+
+
+@pytest.fixture(autouse=True)
+def room_for_every_call(monkeypatch):
+    """An engine cuts its first call by what the warm-up took, which is far too much:
+    the width of the calls here does not go by what is free on this Mac."""
+    ample = functools.partial(core.PrefillValve, free=lambda: 900 * GIB, recommended=0)
+    monkeypatch.setattr(core, "PrefillValve", ample)
 
 
 def new_pace(seconds_per_token=None, context=0):
