@@ -818,7 +818,8 @@ class Engine:
                 # What the last batch was built from, layer by layer.
                 "applied": self._applied_caches,
                 # Layers the policy may quantize, and the ones it must not,
-                # each with the reason (sinks, MLA, sliding window, recurrent).
+                # each with the reason (sinks, MLA, sliding window, recurrent, no
+                # attention).
                 "quantizable_layers": self._kv_quantizable,
                 "exceptions": self._kv_exceptions,
             },

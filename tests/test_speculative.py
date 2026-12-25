@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchRotatingKVCache,
     CacheList,
     KVCache,
+    RotatingKVCache,
     make_prompt_cache,
 )
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
@@ -42,6 +43,7 @@ from mlx_beam.engine.request import SamplingParams
 from mlx_beam.engine.speculative import (
     RollbackUnsupported,
     SpeculativeGenerationBatch,
+    arm,
     rollback_recurrent,
     rollback_window,
     take_back,
@@ -513,11 +515,12 @@ def assert_entry_holds_exactly(model, engine, prompt, out):
 
 @pytest.mark.parametrize("rows", [2, 4])
 @pytest.mark.parametrize("bits", [None, 8], ids=["full", "quantized"])
-@pytest.mark.parametrize("paired", [False, True], ids=["layers", "cache_list"])
-def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, paired):
+@pytest.mark.parametrize("form", ["layers", "cache_list", "unfilled_first"])
+def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, form):
     """1200 cycles whose rows accept different counts: the padding that every
-    row has comes off again, of every layer and of both caches of one, a growth
-    step at a time, and each row keeps its own keys and values in order."""
+    row has comes off again, of every layer and of both caches of one, also
+    behind a layer that fills no cache, a growth step at a time, and each row
+    keeps its own keys and values in order."""
     rng = random.Random(rows)
     single = KVCache if bits is None else partial(MergeableQuantizedKVCache, 64, bits)
     empty = [single() for _ in range(rows)]
@@ -525,7 +528,12 @@ def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, paired):
     for cache in empty:
         cache.update_and_fetch(first, first)
     caches = [empty[0].merge(empty) for _ in range(2)]
-    layers = [CacheList(*caches)] if paired else caches
+    unfilled = single().merge([single() for _ in range(rows)])
+    layers = {
+        "layers": caches,
+        "cache_list": [CacheList(*caches)],
+        "unfilled_first": [unfilled, *caches],
+    }[form]
     written, cuts = [[0] for _ in range(rows)], 0
     for cycle in range(1, 1201):
         tokens = [4 * cycle + at for at in range(4)]
@@ -556,6 +564,25 @@ def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, paired):
                     held = mx.dequantize(*held, group_size=64, bits=bits)
                 got = held[0, 0, : len(written[row]), 0]
                 assert mx.allclose(got, sign * want).item()
+
+
+def test_only_what_the_block_wrote_is_taken_back():
+    """One cache got the block of four, of which the rows keep one and two
+    tokens. The others got nothing: a plain one, a window, and the one before it
+    in its own layer, which must not hide it."""
+
+    def rows(fresh):
+        return fresh().merge([fresh(), fresh()])
+
+    written = rows(KVCache)
+    unwritten = [rows(KVCache), rows(partial(RotatingKVCache, 8)), rows(KVCache)]
+    layers = [*unwritten[:2], CacheList(unwritten[2], written)]
+    _, windows = arm(layers)
+    block = mx.ones((2, 1, 4, 8))
+    written.update_and_fetch(block, block)
+    take_back(layers, windows, [1, 2], 4)
+    assert written.offset.tolist() == [1, 2]
+    assert all(cache.empty() for cache in unwritten)
 
 
 def test_rows_go_on_as_before_where_their_shared_padding_comes_off(monkeypatch):

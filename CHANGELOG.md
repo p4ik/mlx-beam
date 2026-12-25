@@ -272,6 +272,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Speculative decoding went on where plain decoding was faster, and a short run
   of refused drafts could pause it for long
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- Models with a linear layer in place of attention in some blocks, such as Llama
+  3.1 Nemotron 51B, did not start
+  ([#132](https://github.com/p4ik/mlx-beam/pull/132))
 - `plain_steps` in `/health` and `/metrics` counted one step too many whenever
   requests started to decode
   ([#143](https://github.com/p4ik/mlx-beam/pull/143))

@@ -32,6 +32,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     CacheList,
     KVCache,
     RotatingKVCache,
+    UnusedCache,
 )
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
@@ -59,7 +60,13 @@ NAMESPACE_NAME = re.compile(r"[0-9a-f]{64}")
 # load.
 CLASSES = {
     c.__name__: c
-    for c in (KVCache, MergeableQuantizedKVCache, ArraysCache, RotatingKVCache)
+    for c in (
+        KVCache,
+        MergeableQuantizedKVCache,
+        ArraysCache,
+        RotatingKVCache,
+        UnusedCache,
+    )
 }
 # The fields of each class's ``state`` tuple, in its order.
 FIELDS = {
@@ -67,6 +74,7 @@ FIELDS = {
     "MergeableQuantizedKVCache": ("keys", "values", "offset", "group_size", "bits"),
     "ArraysCache": ("cache", "left_padding", "lengths"),
     "RotatingKVCache": ("keys", "values", "offset", "keep", "max_size", "_idx"),
+    "UnusedCache": (),
 }
 
 

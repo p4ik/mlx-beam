@@ -462,6 +462,8 @@ def take_back(caches: list, windows: dict, keep: list[int], total: int) -> None:
     for i, c in enumerate(caches):
         if isinstance(c, ArraysCache):
             rollback_recurrent(c, keep if ragged else top, total)
+        elif c.empty():
+            continue  # Nothing was written, and there is no padding to read.
         elif i in windows:
             rollback_window(c, windows[i], keep if ragged else top, total)
         else:
@@ -481,7 +483,7 @@ def take_back(caches: list, windows: dict, keep: list[int], total: int) -> None:
                 # rows, 8192 tokens, M5 Ultra, 2026-12-24). It is the same in
                 # every layer.
                 if shared is None:
-                    parts = getattr(c, "caches", (c,))
+                    parts = [p for p in getattr(c, "caches", (c,)) if not p.empty()]
                     shared = min(min(p.left_padding.tolist()) for p in parts)
                 if shared >= BatchKVCache.step:
                     c.filter(list(range(len(keep))))

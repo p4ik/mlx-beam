@@ -661,6 +661,23 @@ sliding-window model reusing a cached prefix across turns. Guarded with
 `or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache` (a
 window that wrapped, then trimmed to 0).
 
+`empty layer` - `models/cache.py`, `UnusedCache`, ours: the place of a layer that
+keeps nothing. It takes part in a batch, holds no bytes and tells the KV policy
+that there is nothing to quantize. `models/nemotron_nas/model.py`: a block with a
+linear layer in place of attention gets it (`Model.make_cache`); upstream gives it
+a `KVCache` that stays empty. The mask comes from the first cache that attention
+fills (`NemotronNASModel`). Also `extract` of `BatchKVCache`,
+`BatchRotatingKVCache` and `ArraysCache` and `finalize` of the first two: a batch
+that nothing was written to gives back a row as empty as a new cache, and has no
+padding to move. Upstream slices the missing arrays. `CacheList.empty` asks every
+part, upstream the first alone. Tests:
+`test_a_batch_no_layer_wrote_to_gives_back_empty_rows`,
+`test_only_what_the_block_wrote_is_taken_back`,
+`test_a_layer_that_fills_no_cache_leaves_every_row_its_own`,
+`test_a_cancelled_row_goes_on_from_the_prompt_cache`,
+`test_a_layer_that_fills_no_cache_comes_back_from_disk`,
+`test_kv_bits_go_only_to_layers_that_keep_something`.
+
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in
 temporal order and keeps at most `max_size - 1` of its entries, trimming
@@ -1076,7 +1093,7 @@ caches itself and hands them to `BatchGenerator.insert`.
 defaults from the first populated cache silently turned a 4-bit configuration
 into 8-bit batches (measured: greedy output under 4, 8 and mixed bits
 byte-identical); `MergeableQuantizedKVCache.keys_and_values` tolerates an
-empty cache; `merge` refuses caches quantized differently instead of
+empty cache, as do `extract` and `finalize` of the batch; `merge` refuses caches quantized differently instead of
 writing packed rows of one width into another. Dropped: the per-layer
 `mx.eval` in `update_and_fetch` (the generator evaluates every cache's
 full state after each prefill call, before it clears the buffer pool - the
