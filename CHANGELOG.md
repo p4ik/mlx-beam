@@ -141,8 +141,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   request can match. Write an origin as `https://app.example`, without a slash at
   the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 - `beam serve` fetches an image part in a file of its own only with a vision package
-  that serves it, also when that is installed later
-  ([#135](https://github.com/p4ik/mlx-beam/pull/135))
+  of this release or later that serves it, also when installed later
+  ([#135](https://github.com/p4ik/mlx-beam/pull/135),
+  [#156](https://github.com/p4ik/mlx-beam/pull/156))
+- A tokenizer with code of its own is refused without `--trust-remote-code`; the
+  server no longer asks on the terminal
+  ([#156](https://github.com/p4ik/mlx-beam/pull/156))
+- `beam serve` fetches the Python files of a repository only with
+  `--trust-remote-code`, and a start without a network does not ask for them
+  ([#156](https://github.com/p4ik/mlx-beam/pull/156))
 - `huggingface_hub` 1.32.0 or later is required
   ([#135](https://github.com/p4ik/mlx-beam/pull/135))
 - A checkpoint in the B.E.A.M. package layout loads only in a layout version that
@@ -362,9 +369,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 - An end token 0 in the model's `generation_config.json` was ignored, and an answer
   could run on past its end ([#138](https://github.com/p4ik/mlx-beam/pull/138))
-- Without a network, a start waited 23 s for a missing file and did not name it;
-  it goes on without an image part or an unrequested draft head
-  ([#135](https://github.com/p4ik/mlx-beam/pull/135))
+- Without an answer from the Hub, a start waited 23 s or more for a missing file and
+  did not name it; image parts and unrequested draft heads are optional
+  ([#135](https://github.com/p4ik/mlx-beam/pull/135),
+  [#156](https://github.com/p4ik/mlx-beam/pull/156))
 - A vision package that does not load was reported as one that is not installed;
   `/health.vision` and the error for an image give the reason
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))

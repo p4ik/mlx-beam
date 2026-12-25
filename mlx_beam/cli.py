@@ -421,7 +421,7 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--trust-remote-code",
         action="store_true",
-        help="run a model_file shipped inside the checkpoint",
+        help="run code shipped inside the checkpoint: its model_file, tokenizer or processor",
     )
     p.add_argument(
         "--log-level",
@@ -1323,7 +1323,7 @@ def serve(args) -> int:
     # weights take minutes to fetch and to read.
     try:
         # Only config.json: a refused flag stops the start before the download.
-        config_folder = fetch_config(args.model)
+        config_folder, hub_error = fetch_config(args.model)
         renderer.check_flags(config_folder, template)
         check_template_args(renderer.native_format(config_folder), args)
         if args.stream_ngram_table:
@@ -1332,7 +1332,9 @@ def serve(args) -> int:
             ngram_table.check_family(config_folder)
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
-        folder = fetch_without_weights(args.model, config_folder)
+        folder = fetch_without_weights(
+            args.model, config_folder, runs_code=trust_remote_code, error=hub_error
+        )
         check_kernels_coverage(folder, args)
         rendering = renderer.choose(folder, template)
         if rendering.format.is_built_in and trust_remote_code:
@@ -1362,11 +1364,11 @@ def serve(args) -> int:
     # Handed to the tokenizer at load: the tool markers, the reasoning
     # switch and a `<think>` the vocabulary lacks are read from the template
     # that will actually render. Custom tokenizer code needs the same
-    # consent the model's does.
-    tokenizer_config = {"chat_template": template} if template else {}
+    # consent the model's does; without a word transformers asks on the terminal.
+    tokenizer_config = {"trust_remote_code": trust_remote_code}
+    if template:
+        tokenizer_config["chat_template"] = template
     tokenizer_config.update(rendering.tokenizer_kwargs)
-    if trust_remote_code:
-        tokenizer_config["trust_remote_code"] = True
     try:
         tokenizer = load_tokenizer(
             folder,
@@ -1375,7 +1377,13 @@ def serve(args) -> int:
         )
     # The libraries raise anything on a file of another shape.
     except Exception as e:  # noqa: BLE001
-        return _refuse(log, f"tokenizer: {reason_of(e, folder, TOKENIZER_FILES)}")
+        reason = reason_of(e, folder, TOKENIZER_FILES)
+        if not trust_remote_code and "trust_remote_code=True" in reason:
+            reason = (
+                "the checkpoint builds it with its own code, and that does not run "
+                "without --trust-remote-code; pass the flag if you trust the checkpoint"
+            )
+        return _refuse(log, f"tokenizer: {reason}")
     template_source = "flag" if template else "model"
     if rendering.format.is_built_in:
         log.info(
@@ -1440,7 +1448,11 @@ def serve(args) -> int:
             return _refuse(log, f"reasoning budget: {e}")
     try:
         model_path = fetch_weights(
-            args.model, folder, bare_model=bare_model, drafts=bool(args.draft_model)
+            args.model,
+            folder,
+            bare_model=bare_model,
+            drafts=bool(args.draft_model),
+            error=hub_error,
         )
     except (OSError, ValueError) as e:
         return _refuse(log, e)

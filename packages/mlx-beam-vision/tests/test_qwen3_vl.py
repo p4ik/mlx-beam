@@ -2535,6 +2535,31 @@ def test_a_valid_index_is_followed(tmp_path, monkeypatch):
     assert "stale" not in str(exc.value) and "dropped" not in str(exc.value)
 
 
+def test_the_provider_names_the_files_of_the_tower_before_they_are_there(tmp_path):
+    """By the tensors, as the load picks them: a file it shares with another part is
+    one of them, and what is no name is left to the load."""
+    from mlx_beam_vision import provider
+
+    assert provider.files(tmp_path, MISTRAL3_CONFIG) == []
+    named = {
+        "vision_tower.a": "optiq/vision.safetensors",
+        "model.multi_modal_projector.a": "audio.safetensors",
+        "vision_tower.b": 5,
+        "audio_tower.a": "audio.safetensors",
+        "speech.a": "speech.safetensors",
+        "model.layers.0.a": "model.safetensors",
+    }
+    _write_index(tmp_path, named)
+    assert provider.files(tmp_path, MISTRAL3_CONFIG) == [
+        "audio.safetensors",
+        "optiq/vision.safetensors",
+    ]
+    assert provider.files(tmp_path, {**MISTRAL3_CONFIG, "vision_config": None}) == []
+    (tmp_path / "model.safetensors.index.json").write_text("{broken")
+    with pytest.raises(ValueError, match="model.safetensors.index.json is no JSON"):
+        provider.files(tmp_path, MISTRAL3_CONFIG)
+
+
 def _auto_processor_refuses(monkeypatch, what="Can't load video processor"):
     import transformers
 

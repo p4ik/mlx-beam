@@ -1,14 +1,20 @@
 """What a start fetches from the Hub, asked of the real client library against a
 Hub on this machine; and what it says when a file is missing."""
 
+import errno
 import json
 import logging
+import os
 import shutil
 import socket
+import time
+from functools import partial
+from pathlib import Path
+from stat import S_ISREG
 
 import mlx.core as mx
 import pytest
-from huggingface_hub import HfApi, constants
+from huggingface_hub import constants
 from huggingface_hub.errors import IncompleteSnapshotError
 from mlx.utils import tree_flatten
 
@@ -36,6 +42,12 @@ class Tower:
     needs = staticmethod(lambda config: ("input_embeddings",))
     supports = staticmethod(lambda config: True)
 
+    @staticmethod
+    def files(folder, config):
+        index = json.loads((folder / download.INDEX).read_text())
+        named = index["weight_map"].items()
+        return sorted({file for name, file in named if name.startswith("vision")})
+
 
 class Demanding(Tower):
     needs = staticmethod(lambda config: ("layer_hook",))
@@ -54,8 +66,8 @@ def fill(hub, commit=FIRST, manifest=False):
         }
         hub.put("extras/manifest.json", {**MANIFEST_HEAD, "parts": parts}, commit)
     hub.put("config.json", config, commit)
-    named = [*SHARDS, HEAD, IMAGES]
-    index = {"weight_map": {f"tensor.{i}": name for i, name in enumerate(named)}}
+    weight_map = {f"tensor.{i}": name for i, name in enumerate([*SHARDS, HEAD])}
+    index = {"weight_map": {**weight_map, "vision.a": IMAGES}}
     hub.put("model.safetensors.index.json", index, commit)
     hub.put("tokenizer.json", {}, commit)
     hub.put("README.md", "read me", commit)
@@ -79,8 +91,8 @@ def offline(tmp_path, monkeypatch):
     fill(hub)
     with serving(hub, monkeypatch, tmp_path / "cache"):
         monkeypatch.setattr(modalities, "_registered", [Tower])
-        folder = download.fetch_config("org/model")
-        download.fetch_without_weights("org/model", folder)
+        folder, _ = download.fetch_config("org/model")
+        download.fetch_without_weights("org/model", folder, runs_code=False)
         download.fetch_weights("org/model", folder, bare_model=None, drafts=False)
     assert (folder / IMAGES).is_file()
     return folder
@@ -115,6 +127,14 @@ def fetched(hub):
     return {name for name in hub.sent if name in WEIGHTS}
 
 
+def reached(start, *flags):
+    """The folder of a start that came to the weights, else why it stopped."""
+    try:
+        return start(*flags)
+    except AtTheWeights as e:
+        return e.args[0]
+
+
 def at_the_weights(start, *flags):
     with pytest.raises(AtTheWeights) as reached:
         start(*flags)
@@ -139,44 +159,92 @@ def test_the_image_part_comes_only_with_a_package_that_serves_it(
     assert hub.sent == [IMAGES] and (folder / IMAGES).is_file()
 
 
-def test_an_image_part_that_only_the_index_names_comes_too(hub, start, monkeypatch):
-    """The image package looks for it there. What the manifest says is another
-    part does not come with it."""
-    parts = {
-        "mtp": {"file": HEAD},
-        "vision": None,
-        "audio": {"file": "audio.safetensors"},
-    }
+def test_the_image_part_is_what_the_image_package_reads(hub, start, monkeypatch):
+    """The projector lies in the file that the manifest names for the audio part, and
+    the index names a part that nobody else does."""
+    provider = pytest.importorskip("mlx_beam_vision.provider")
+    shared, foreign = "audio.safetensors", "speech/weights.safetensors"
     fill(hub, manifest=True)
-    hub.put("extras/manifest.json", {**MANIFEST_HEAD, "parts": parts})
-    named = [*SHARDS, HEAD, IMAGES, "audio.safetensors"]
-    index = {"weight_map": {f"tensor.{i}": name for i, name in enumerate(named)}}
-    hub.put(download.INDEX, index)
-    monkeypatch.setattr(modalities, "_registered", [Tower])
-    at_the_weights(start)
-    assert fetched(hub) == {*SHARDS, HEAD, IMAGES}
-
-
-def test_an_image_part_in_two_files_comes_whole(hub, start, monkeypatch):
-    """The manifest names the tower, the index the projector too; the image
-    package reads what the index names."""
-    images = pytest.importorskip("mlx_beam_vision.weights")
-    projector = "optiq/projector.safetensors"
-    fill(hub, manifest=True)
+    config = json.loads((hub.root / FIRST / "config.json").read_text())
+    hub.put("config.json", {**config, "vision_config": {"model_type": "pixtral"}})
     files = {
-        "tower.a": IMAGES,
-        "projector.a": projector,
-        "audio.a": "audio.safetensors",
+        "vision_tower.a": IMAGES,
+        "multi_modal_projector.a": shared,
+        "audio_tower.a": shared,
+        "speech.a": foreign,
     }
     hub.put(download.INDEX, {"weight_map": files})
-    for name, file in files.items():
-        mx.save_safetensors(str(hub.root / FIRST / file), {name: mx.zeros((2,))})
-    monkeypatch.setattr(modalities, "_registered", [Tower])
+    hub.put(foreign, b"")
+    for file in {*files.values()}:
+        tensors = {name: mx.zeros((2,)) for name, at in files.items() if at == file}
+        mx.save_safetensors(str(hub.root / FIRST / file), tensors)
+    monkeypatch.setitem(provider.FAMILIES, config["model_type"], "mistral3")
+    monkeypatch.setattr(modalities, "_registered", [provider])
     folder = at_the_weights(start)
-    assert fetched(hub) == {*SHARDS, HEAD, IMAGES} and projector in hub.sent
-    tensors, read, _ = images.load_prefixed(folder, ("tower.", "projector."))
-    assert set(tensors) == {"tower.a", "projector.a"}
-    assert read == sorted([IMAGES, projector])
+    assert {n for n in hub.sent if n.endswith(".safetensors")} == {
+        *SHARDS,
+        HEAD,
+        IMAGES,
+        shared,
+    }
+    loaded = provider.families.Loaded(
+        folder, provider.families.module_for("mistral3").PARTS
+    )
+    assert loaded.index == "followed" and loaded.shards == sorted([IMAGES, shared])
+
+
+@pytest.mark.parametrize("refused", ["images", "head"])
+def test_a_part_that_is_refused_costs_no_other_file(hub, start, monkeypatch, refused):
+    """The library ends a download at the first file that does not come: here one
+    after the other, and this one is the first."""
+    first = "extra/weights.safetensors"
+    head, images = (first, IMAGES) if refused == "head" else (HEAD, first)
+    weight_map = {"tensor.0": SHARDS[0], "tensor.1": SHARDS[1], "vision.a": images}
+    hub.put("config.json", {**TINY_LLAMA, "mtp_file": head})
+    hub.put(download.INDEX, {"weight_map": weight_map})
+    hub.put(first, "a part")
+    hub.refused = {first}
+    alone = partial(utils.snapshot_download, max_workers=1)
+    monkeypatch.setattr(utils, "snapshot_download", alone)
+    monkeypatch.setattr(modalities, "_registered", [Tower])
+    folder, _ = download.fetch_config("org/model")
+    assert reached(start) == folder
+    assert fetched(hub) == {*SHARDS, IMAGES if refused == "head" else HEAD}
+
+
+class Older:
+    """An image package from before it named its files."""
+
+    needs, supports = Tower.needs, Tower.supports
+
+
+class Failing(Tower):
+    @staticmethod
+    def files(folder, config):
+        raise RuntimeError("no such family")
+
+
+@pytest.mark.parametrize(
+    "provider, said",
+    [(Older, "Older is too old to name its files"), (Failing, "no such family")],
+)
+def test_an_image_package_that_names_no_files_is_in_the_log(
+    hub, start, monkeypatch, caplog, provider, said
+):
+    monkeypatch.setattr(modalities, "_registered", [provider])
+    at_the_weights(start)
+    assert fetched(hub) == {*SHARDS, HEAD} and said in caplog.text
+    assert ("update the package" in caplog.text) == (provider is Older)
+
+
+def test_code_comes_only_when_it_may_run(hub, start):
+    hub.put("tokenization_own.py", "")
+    hub.put("evals/questions.jsonl", "")
+    folder = at_the_weights(start)
+    assert not {n for n in hub.sent if n.endswith((".py", ".jsonl"))}
+    at_the_weights(start, "--trust-remote-code")
+    assert (folder / "tokenization_own.py").is_file()
+    assert not (folder / "evals").exists()
 
 
 def test_the_weights_of_the_model_come_from_the_root_alone(hub, start):
@@ -208,8 +276,8 @@ def test_a_complete_checkpoint_is_not_asked_for_again(hub, start):
     before = hub.requests
     hub.sent.clear()
     at_the_weights(start)
-    # The newest commit of the branch, and no more.
-    assert hub.requests == before + 1 and hub.sent == []
+    # Whether the Hub answers, the newest commit of the branch, and no more.
+    assert hub.requests == before + 2 and hub.sent == []
 
 
 def test_every_file_comes_from_the_commit_of_the_first(hub, start, monkeypatch):
@@ -243,13 +311,21 @@ def test_a_folder_not_named_after_a_commit_is_asked_for_whole(
         return str(folder)
 
     monkeypatch.setattr(utils, "snapshot_download", fetch)
-    assert download.fetch_without_weights("org/model", folder) == folder
+    got = download.fetch_without_weights("org/model", folder, runs_code=False)
+    assert got == folder
     assert asked == [("org/model", None, download.WITHOUT_WEIGHTS)]
 
 
-def test_one_error_of_the_hub_ends_no_start(hub, start):
+def test_one_error_of_the_hub_ends_no_start(hub, start, monkeypatch):
     """It answered, so the library is asked, which tries again."""
-    hub.errors = [503, 503]
+    config = download.fetch_config
+
+    def and_then_the_errors(model):
+        folder = config(model)
+        hub.errors = [503, 503]
+        return folder
+
+    monkeypatch.setattr(download, "fetch_config", and_then_the_errors)
     at_the_weights(start)
     assert hub.errors == [] and fetched(hub) == {*SHARDS, HEAD}
 
@@ -260,24 +336,23 @@ def test_one_broken_connection_or_slow_answer_ends_no_start(
 ):
     """The Hub is asked again, each time with the limit the user set."""
     monkeypatch.setattr(constants, "HF_HUB_ETAG_TIMEOUT", 1)
-    config, ask, limits = download.fetch_config, HfApi.repo_info, []
+    config, ask, limits = download.fetch_config, download.get_hf_file_metadata, []
 
     def and_then_the_fault(model):
         folder = config(model)
         setattr(hub, fault, size)
         return folder
 
-    def noted(self, *repo, revision=None, timeout=None, **kwargs):
-        if revision == FIRST:
-            limits.append(timeout)
-        return ask(self, *repo, revision=revision, timeout=timeout, **kwargs)
+    def noted(url, timeout=None):
+        limits.append(timeout)
+        return ask(url, timeout=timeout)
 
     monkeypatch.setattr(download, "fetch_config", and_then_the_fault)
-    monkeypatch.setattr(HfApi, "repo_info", noted)
+    monkeypatch.setattr(download, "get_hf_file_metadata", noted)
     at_the_weights(start)
     assert fetched(hub) == {*SHARDS, HEAD}
-    # Twice for the small files, once for the weights.
-    assert limits == [1, 1, 1]
+    # Twice for the small files, once for the weights and once for the head.
+    assert limits == [1, 1, 1, 1]
 
 
 @pytest.mark.parametrize("value", [["x"], {"b": 1}, 5, None])
@@ -295,12 +370,11 @@ BROKEN += [json.dumps({"weight_map": {"a": entry}}) for entry in (5, None, ["x"]
 
 
 @pytest.mark.parametrize("index", BROKEN)
-def test_a_broken_index_is_done_without(hub, start, monkeypatch, caplog, index):
+def test_a_broken_index_is_done_without(hub, start, monkeypatch, index):
     hub.put(download.INDEX, index)
     monkeypatch.setattr(modalities, "_registered", [Tower])
     at_the_weights(start)
     assert fetched(hub) == {*SHARDS, HEAD}
-    assert download.INDEX in caplog.text and "without the index" in caplog.text
 
 
 # -- what is missing ----------------------------------------------------------
@@ -328,6 +402,169 @@ def test_a_complete_checkpoint_starts_without_the_hub(
     assert sum(waited) < 1
 
 
+def test_a_hub_that_takes_the_question_and_never_answers_is_no_connection(
+    hub, start, monkeypatch, caplog
+):
+    """The library alone would wait without a limit; this one breaks off some time."""
+    folder = at_the_weights(start)
+    monkeypatch.setattr(constants, "HF_HUB_ETAG_TIMEOUT", 0.2)
+    hub.holds_s = 10.0
+    began = time.monotonic()
+    assert reached(start) == folder
+    assert f"the start uses commit {FIRST} from the cache" in caplog.text
+    said = start(model="org/other")
+    assert time.monotonic() - began < hub.holds_s
+    assert said.startswith("--model org/other: config.json is not in the cache")
+    assert "no connection to the Hub" in said
+
+
+def test_a_hub_that_does_not_answer_is_asked_in_the_first_step_alone(
+    hub, start, monkeypatch
+):
+    """Without a listing no step knows whether something is missing."""
+    monkeypatch.setattr(modalities, "_registered", [Tower])
+    folder = without_a_listing(at_the_weights(start), monkeypatch)
+    monkeypatch.setattr(constants, "HF_HUB_ETAG_TIMEOUT", 0.2)
+    hub.holds_s, before = 10.0, hub.requests
+    assert reached(start) == folder
+    assert hub.requests == before + download.ATTEMPTS
+
+
+def test_a_connection_that_breaks_behind_the_question_leaves_the_cache(
+    hub, start, monkeypatch, caplog
+):
+    """Some versions of the library look there only after some of the errors. One such
+    break is no lost network: what is missing is still fetched."""
+    folder = at_the_weights(start)
+    (folder / SHARDS[1]).unlink()
+    real = utils.snapshot_download
+
+    class ConnectionReset(Exception):
+        """Like a transport's: no OSError."""
+
+    breaks = [ConnectionReset("by the peer")]
+
+    def breaking(repo, **kwargs):
+        if breaks and not kwargs.get("local_files_only"):
+            raise breaks.pop()
+        return real(repo, **kwargs)
+
+    monkeypatch.setattr(utils, "snapshot_download", breaking)
+    assert reached(start) == folder
+    assert (folder / SHARDS[1]).is_file()
+    assert "ConnectionReset: by the peer" in caplog.text
+    assert f"the start uses commit {FIRST} from the cache" in caplog.text
+
+
+@pytest.mark.parametrize("listing", [True, False], ids=["listing", "no-listing"])
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 503])
+def test_an_error_of_the_hub_at_the_first_question_leaves_the_cache(
+    hub, start, monkeypatch, caplog, status, listing
+):
+    folder = at_the_weights(start)
+    if not listing:
+        folder = without_a_listing(folder, monkeypatch)
+    hub.status, waited = status, []
+    monkeypatch.setattr("time.sleep", waited.append)
+    assert reached(start) == folder
+    assert sum(waited) < 1
+    said = [
+        r.getMessage() for r in caplog.records if "from the cache" in r.getMessage()
+    ]
+    assert len(said) == 1 and "the Hub answers with an error" in said[0]
+    assert str(status) in said[0] and f"the start uses commit {FIRST}" in said[0]
+    said = start(model="org/other")
+    assert said.startswith("--model org/other: config.json is not in the cache")
+    assert str(status) in said
+
+
+def test_a_hub_that_fails_behind_its_answer_is_in_the_log(
+    hub, start, monkeypatch, caplog
+):
+    """The library then takes the commit of the last start and says nothing."""
+    folder = at_the_weights(start)
+    fill(hub, SECOND)
+    hub.head, hub.status, hub.answers = SECOND, 503, 1
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert reached(start) == folder
+    assert f"the Hub names commit {SECOND}" in caplog.text
+    assert f"the start uses commit {FIRST}" in caplog.text
+
+
+@pytest.mark.parametrize("answers", [0, 1, 2, 99])
+def test_a_cache_that_cannot_be_checked_is_in_the_log_once(
+    hub, start, monkeypatch, caplog, answers
+):
+    """The Hub gives no listing; which question fails must not matter."""
+    folder = without_a_listing(at_the_weights(start), monkeypatch)
+    hub.status, hub.answers = 503, answers
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert reached(start) == folder
+    said = [r.getMessage() for r in caplog.records if "listing" in r.getMessage()]
+    assert len(said) == 1 and f"no listing of commit {FIRST}" in said[0]
+
+
+def test_a_hub_that_fails_behind_a_newer_commit_leaves_the_last_one(
+    hub, start, monkeypatch, caplog
+):
+    """Both questions for the branch are answered, and the listing of the newer commit
+    is not. The versions of the library end that with errors of their own."""
+    folder = at_the_weights(start)
+    fill(hub, SECOND)
+    hub.head, hub.status, hub.answers = SECOND, 503, 2
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert reached(start) == folder
+    assert "503" in caplog.text
+    assert f"the start uses commit {FIRST} from the cache" in caplog.text
+
+
+def test_a_cache_with_its_listing_says_nothing_of_it(offline, start, caplog):
+    assert at_the_weights(start) == offline
+    assert "listing" not in caplog.text
+
+
+def test_another_source_than_the_hub_is_asked_alone(tmp_path, monkeypatch):
+    """MLXLM_USE_MODELSCOPE puts it in the place of the library's download."""
+
+    def source(repo, *, allow_patterns):
+        return str(tmp_path)
+
+    monkeypatch.setattr(download, "IS_FROM_THE_HUB", False)
+    monkeypatch.setattr(utils, "snapshot_download", source)
+    assert download.fetch_config("org/model") == (tmp_path, None)
+
+
+def test_a_hub_that_lists_its_files_and_gives_none_is_no_connection(
+    hub, start, monkeypatch
+):
+    """The library would wait between its tries, and at each of them."""
+    download.fetch_config("org/model")
+    hub.is_silent, waited = True, []
+    monkeypatch.setattr("time.sleep", waited.append)
+    said = start()
+    assert sum(waited) < 1
+    assert "tokenizer.json" in said and "no connection to the Hub" in said
+
+
+@pytest.mark.parametrize("flag", [None, "--trust-remote-code"])
+def test_a_file_that_no_start_reads_may_be_missing(tmp_path, start, monkeypatch, flag):
+    """Without a connection, in a cache that another tool filled."""
+    code, notes = "tokenization_own.py", "evals/questions.jsonl"
+    hub = Hub(tmp_path / "hub")
+    fill(hub)
+    hub.put(code, "")
+    hub.put(notes, "{}")
+    with serving(hub, monkeypatch, tmp_path / "cache"):
+        folder = at_the_weights(start)
+    for name in (code, notes):
+        (folder / name).unlink(missing_ok=True)
+    if flag is None:
+        assert reached(start) == folder
+    else:
+        said = str(reached(start, flag))
+        assert f"{code} not in the cache" in said and notes not in said
+
+
 @pytest.mark.parametrize("listing", [True, False], ids=["listing", "no-listing"])
 def test_a_missing_head_is_named_at_once_where_it_was_asked_for(
     offline, start, monkeypatch, listing
@@ -340,6 +577,28 @@ def test_a_missing_head_is_named_at_once_where_it_was_asked_for(
     said = start("--draft-model", "bundled")
     assert HEAD in said and "no connection to the Hub" in said
     assert sum(waited) < 1
+
+
+def test_a_head_that_is_there_is_not_looked_for_in_the_listing(hub, start):
+    """Put there by hand, or named another way than the listing has it."""
+    hub.put("config.json", {**TINY_LLAMA, "mtp_file": "mtp/mine.safetensors"})
+    folder = at_the_weights(start)
+    (folder / "mtp").mkdir(exist_ok=True)
+    mine = folder / "mtp" / "mine.safetensors"
+    mine.write_text("no weights")
+    said = str(reached(start, "--draft-model", "bundled"))
+    assert "does not have it" not in said and mine.name in said
+
+
+def test_a_head_the_checkpoint_does_not_have_stops_the_start_ahead_of_the_weights(
+    hub, start
+):
+    """It was asked for, and the listing of the commit tells before gigabytes come."""
+    config = {**TINY_LLAMA, "mtp_file": "mtp/other.safetensors"}
+    hub.put("config.json", config)
+    said = start("--draft-model", "bundled")
+    assert "mtp/other.safetensors" in said and "does not have it" in said
+    assert fetched(hub) == set()
 
 
 @pytest.mark.parametrize("listing", [True, False], ids=["listing", "no-listing"])
@@ -382,9 +641,9 @@ def test_the_way_out_of_a_broken_generation_config_spares_other_revisions(hub, s
         hub.put(GENERATION, broken, commit)
         hub.head = commit
         assert "; replace the link, not its target, with a corrected file" in start()
-    second = download.fetch_config("org/model") / GENERATION
+    second = download.fetch_config("org/model")[0] / GENERATION
     hub.head = FIRST
-    folder = download.fetch_config("org/model")
+    folder, _ = download.fetch_config("org/model")
     first = folder / GENERATION
     assert first.resolve() == second.resolve()
     first.unlink()
@@ -441,8 +700,8 @@ def test_a_missing_file_of_the_model_stops_the_start(offline, start, name):
 @pytest.mark.parametrize("network", [True, False], ids=["refused", "no-network"])
 def test_the_error_names_the_files_and_has_its_own_class(hub, network):
     """The Hub answers and does not give the file, or nothing answers."""
-    folder = download.fetch_config("org/model")
-    download.fetch_without_weights("org/model", folder)
+    folder, _ = download.fetch_config("org/model")
+    download.fetch_without_weights("org/model", folder, runs_code=False)
     hub.refused = {SHARDS[1]}
     if not network:
         hub.breaks = 99
@@ -482,15 +741,17 @@ def test_a_download_that_breaks_off_stops_the_start_with_a_reason(
     hub, start, monkeypatch
 ):
     real = utils.snapshot_download
+    signed = "https://cdn.test/file?X-Signature=SECRET&Expires=1 (403)"
 
-    def broken(repo, revision=None, allow_patterns=None):
+    def broken(repo, *, allow_patterns, **kwargs):
         if SHARDS[0] in allow_patterns:
-            raise RuntimeError("connection lost")
-        return real(repo, revision=revision, allow_patterns=allow_patterns)
+            raise RuntimeError(f"connection lost: {signed}")
+        return real(repo, allow_patterns=allow_patterns, **kwargs)
 
     monkeypatch.setattr(utils, "snapshot_download", broken)
     said = start()
-    assert said.startswith("--model org/model: ") and "connection lost" in said
+    assert said.startswith("--model org/model: ")
+    assert "connection lost: https://cdn.test/file (403)" in said
 
 
 def test_a_repository_that_is_not_there_stops_the_start_with_a_reason(hub, start):
@@ -510,7 +771,8 @@ def test_without_the_hub_and_the_checkpoint_the_start_says_so(
     with serving(Hub(tmp_path / "hub"), monkeypatch, tmp_path / "cache"):
         pass
     said = start()
-    assert said.startswith("--model org/model: ") and "check your internet" in said
+    assert said.startswith("--model org/model: config.json is not in the cache")
+    assert "no connection to the Hub" in said
 
 
 # -- a folder on this machine -------------------------------------------------
@@ -589,10 +851,34 @@ def test_a_load_that_fails_for_another_reason_names_that_one(folder, load):
 
 
 @pytest.mark.parametrize("index", BROKEN)
-def test_a_broken_index_hides_no_reason(folder, load, monkeypatch, index):
+def test_a_broken_index_hides_no_reason(folder, load, monkeypatch, caplog, index):
     monkeypatch.setattr(modalities, "_registered", [Tower])
     (folder / download.INDEX).write_text(index)
     assert load(folder) == "loaded"
+    for name in SHARDS:
+        (folder / name).unlink()
+    assert "No safetensors found" in load(folder)
+    assert download.INDEX in caplog.text and "without the index" in caplog.text
+
+
+def test_a_name_too_long_for_a_file_hides_no_reason(folder, load, monkeypatch):
+    """Of a draft head that this start does not use, and of a shard in the index."""
+
+    def before_3_14(self, **kwargs):
+        """As `Path.is_file` was: only a missing file is no error."""
+        try:
+            return S_ISREG(os.stat(self).st_mode)
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+                raise
+            return False
+
+    monkeypatch.setattr(Path, "is_file", before_3_14)
+    long = "x" * 5000
+    config = {**TINY_LLAMA, "mtp_file": f"{long}.safetensors"}
+    (folder / "config.json").write_text(json.dumps(config))
+    assert load(folder) == "loaded"
+    write_index(folder, {"model.a": f"model{long}.safetensors"})
     for name in SHARDS:
         (folder / name).unlink()
     assert "No safetensors found" in load(folder)

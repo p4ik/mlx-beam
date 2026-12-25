@@ -30,7 +30,10 @@ def shards_for(model_path: Path, prefixes: Iterable[str]) -> dict[str, list[str]
     index = model_path / INDEX
     prefixes = tuple(prefixes)
     if index.is_file():
-        weight_map = json.loads(index.read_text()).get("weight_map", {})
+        try:
+            weight_map = json.loads(index.read_text()).get("weight_map", {})
+        except ValueError as e:
+            raise ValueError(f"{index} is no JSON: {e}") from None
         out: dict[str, list[str]] = {}
         for name, shard in weight_map.items():
             if name.startswith(prefixes):

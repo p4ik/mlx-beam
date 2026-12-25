@@ -5,11 +5,14 @@ A provider module exposes `supports(config) -> bool` (the checkpoint's
 config.json, plus what it ships), `load(model, model_path, config,
 tokenizer, *, trust_remote_code=False) -> Frontend`, and may expose
 `needs(config) -> tuple[str, ...]` - what its frontend will ask of the
-prefill, known before any weight is read. A frontend turns a request's
-messages and images into the prompt's token ids and the image spans the
-prefill embeds (`build`), and says what it is (`describe`). Nothing here
-imports a frontend: the core without the package answers image input
-with a 400 that names the extra, never with a guess.
+prefill - and `files(model_path, config) -> list[str]` - the files of
+the checkpoint that `load` will read a tower from -, both known before
+any weight is there; a file that is not named is not fetched. A frontend
+turns a request's messages and images into the prompt's token ids and
+the image spans the prefill embeds (`build`), and says what it is
+(`describe`). Nothing here imports a frontend: the core without the
+package answers image input with a 400 that names the extra, never with
+a guess.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from importlib.metadata import entry_points
+from pathlib import Path
 from typing import Any, Protocol
 
 from mlx_beam.engine.arrays import materialize
@@ -125,20 +129,33 @@ def unmet_needs(model, needs: Sequence[str]) -> list[str]:
     return [name for name in needs if not can.get(name, False)]
 
 
-def serves_images(model: Any | None, config: dict) -> bool:
-    """Whether `load_frontend` will load a tower for this checkpoint, asked before
-    its files are there. `model` needs no weights; None leaves out what the
-    provider needs of it."""
+def image_files(model: Any | None, model_path: Path, config: dict) -> list[str]:
+    """The files that `load_frontend` will read a tower from, asked before they are
+    there; [] where nothing here serves this checkpoint. `model` needs no weights;
+    None leaves out what the provider needs of it."""
     for provider in providers()[0]:
         try:
             if not provider.supports(config):
                 continue
             stated = getattr(provider, "needs", None)
-            if model is None or not (stated and unmet_needs(model, stated(config))):
-                return True
+            if model is not None and stated and unmet_needs(model, stated(config)):
+                continue
         except Exception:  # noqa: BLE001 - load_frontend meets it again and reports it
             continue
-    return False
+        name = getattr(provider, "__name__", str(provider))
+        if not hasattr(provider, "files"):
+            logger.warning(
+                "modality provider %s is too old to name its files, and only those in "
+                "the model's own are fetched; update the package",
+                name,
+            )
+            return []
+        try:
+            return list(provider.files(model_path, config))
+        except Exception as e:  # noqa: BLE001 - one provider's failure is its own
+            said = one_line(f"{name}: {e!r}")  # It may quote the checkpoint.
+            logger.warning("modality provider names no files: %s", said)
+    return []
 
 
 def _compare_templates(frontend, tokenizer) -> None:

@@ -21,13 +21,13 @@ class Hub:
     def __init__(self, root: Path):
         self.root = root
         self.head = FIRST
-        # Where the branch stands once somebody has asked for it.
+        # Where the branch stands once its config.json was sent.
         self.moves_to: str | None = None
         # The paths of the files that were sent, in order.
         self.sent: list[str] = []
         self.requests = 0
         self.unknown: set[str] = set()
-        # What the next questions for a commit are answered with instead.
+        # What the next questions about a file are answered with instead.
         self.errors: list[int] = []
         # How many of the next connections break off, and how long the first
         # answer behind them takes.
@@ -35,6 +35,14 @@ class Hub:
         self.slow_s = 0.0
         # Files the Hub lists and does not give.
         self.refused: set[str] = set()
+        # Whether it says what it has and gives no answer about a file.
+        self.is_silent = False
+        # The error it answers each question about a repository with, and how many
+        # questions about a branch it answers before that.
+        self.status: int | None = None
+        self.answers = 0
+        # How long it holds each question before it breaks off without an answer.
+        self.holds_s = 0.0
 
     def put(self, name: str, content: bytes | str | dict, commit: str = FIRST) -> None:
         file = self.root / commit / name
@@ -68,6 +76,10 @@ def _handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             hub.requests += 1
+            if hub.holds_s:
+                time.sleep(hub.holds_s)
+                self.close_connection = True
+                return None
             if hub.breaks:
                 hub.breaks -= 1
                 self.close_connection = True
@@ -86,11 +98,11 @@ def _handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
             repo, what, revision = "/".join(path[:2]), path[2], path[3]
             if repo in hub.unknown:
                 return self._answer(404, X_Error_Code="RepoNotFound")
-            if what == "revision" and revision != "main" and hub.errors:
-                return self._answer(hub.errors.pop(0))
+            if hub.status:
+                if what != "revision" or not hub.answers:
+                    return self._answer(hub.status)
+                hub.answers -= 1
             commit = hub.head if revision == "main" else revision
-            if revision == "main" and hub.moves_to:
-                hub.head = hub.moves_to
             files = hub.files(commit)
             if what == "revision":
                 answer = {"id": repo, "modelId": repo, "sha": commit, "siblings": []}
@@ -112,6 +124,11 @@ def _handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
             # org/name/resolve/<commit>/<file>
             if "/".join(path[:2]) in hub.unknown:
                 return self._answer(404, X_Error_Code="RepoNotFound")
+            if hub.is_silent:
+                self.close_connection = True
+                return None
+            if self.command == "HEAD" and hub.errors:
+                return self._answer(hub.errors.pop(0))
             commit, name = path[3], "/".join(path[4:])
             if name in hub.refused:
                 return self._answer(403)
@@ -120,6 +137,8 @@ def _handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
                 return self._answer(404, X_Error_Code="EntryNotFound")
             if self.command == "GET":
                 hub.sent.append(name)
+                if name == "config.json" and hub.moves_to:
+                    hub.head = hub.moves_to
             etag = f'"{hashlib.sha1(content).hexdigest()}"'
             return self._answer(200, content, ETag=etag, X_Repo_Commit=commit)
 
