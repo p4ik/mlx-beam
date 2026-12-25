@@ -184,6 +184,65 @@ def test_the_regulator_gets_a_price_while_a_prompt_waits(monkeypatch):
     assert priced[-1] == pytest.approx(0.1)
 
 
+def test_nobody_is_looked_up_while_a_row_has_no_room(monkeypatch):
+    """A prompt in the queue cannot join a row whose narrowest call does not fit, and
+    each look into the prompt cache would hold up the answers."""
+    clock = Clock(0.01, monkeypatch)
+    clock.times(BatchGenerator, "_decode_step", monkeypatch)
+    with Engine(tiny_hybrid(), prompt_concurrency=2) as engine:
+        valve = Full(clock, most_rows=0)
+        valve.most = 0
+        put_in(engine, valve)
+        fetch, looks = engine.prefix_store.fetch, []
+
+        def looking(model, tokens):
+            looks.append((clock.now, tokens))
+            return fetch(model, tokens)
+
+        engine.prefix_store.fetch = looking
+        prompts = [(SHORT, 60), (LONG, 2), (OTHER, 2)]
+        streams = submit_together(
+            engine, [GenerationRequest(p, max_tokens=n) for p, n in prompts]
+        )
+        assert [len(collect(stream)) for stream in streams] == [60, 2, 2]
+    tries = valve.beside
+    assert len(tries) > 5
+    held = [tokens for at, tokens in looks if tries[0] < at < tries[-1]]
+    assert held == []
+
+
+def test_a_prompt_is_looked_up_again_once_the_row_had_room(monkeypatch):
+    """It can join the row while that is still read, not only when it is done."""
+    clock = Clock(0.01, monkeypatch)
+    clock.times(BatchGenerator, "_decode_step", monkeypatch)
+
+    class FullForAWhile(Full):
+        def width(self, wanted):
+            if len(self.beside) == 5:
+                self.most_rows = 9
+            return super().width(wanted)
+
+    with Engine(tiny_hybrid(), prompt_concurrency=2, prefill_slice=16) as engine:
+        valve = FullForAWhile(clock, most_rows=0)
+        valve.most = 0
+        put_in(engine, valve)
+        fetch, looks = engine.prefix_store.fetch, []
+
+        def looking(model, tokens):
+            looks.append((len(valve.gen._currently_processing), tokens))
+            return fetch(model, tokens)
+
+        engine.prefix_store.fetch = looking
+        prompts = [(SHORT, 60), (LONG, 2), (OTHER, 2)]
+        streams = submit_together(
+            engine, [GenerationRequest(p, max_tokens=n) for p, n in prompts]
+        )
+        assert [len(collect(stream)) for stream in streams] == [60, 2, 2]
+    assert len(valve.beside) == 5
+    # Beside the long row, in the rounds after its first call.
+    assert [rows for rows, tokens in looks if tokens == OTHER].count(1) > 1
+
+
 def test_a_prompt_that_waits_alone_does_not_keep_the_worker_busy(monkeypatch):
     """With nothing to decode the worker sleeps between two tries, and after
     STALL_ROUNDS of them the prompt is refused."""

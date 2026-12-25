@@ -18,6 +18,17 @@ LOG = logging.getLogger(__name__)
 class PerToken(PromptTrie):
     """mlx-lm's trie; its search answers as ours does."""
 
+    def __init__(self):
+        super().__init__()
+        # A store knows a key by its list.
+        self._lists = {}
+
+    def _as_kept(self, key):
+        return self._lists.setdefault(tuple(key), key)
+
+    def add(self, model, tokens, value):
+        return self._as_kept(tokens), super().add(model, tokens, value)
+
     def search(self, model, tokens):
         found = super().search(model, tokens)
         keys = [
@@ -27,7 +38,13 @@ class PerToken(PromptTrie):
         ]
         if found.shorter == found.longer:
             keys.pop()
-        return [(k, self.get(model, k), n) for k, n in keys if k is not None]
+        return [
+            (self._as_kept(k), self.get(model, k), n) for k, n in keys if k is not None
+        ]
+
+    def pop_prefixes(self, model, tokens):
+        found = super().pop_prefixes(model, tokens)
+        return [(self._as_kept(tokens[:n]), value) for n, value in found]
 
 
 def per_token(size):
