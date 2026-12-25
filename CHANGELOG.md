@@ -386,6 +386,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Requests that waited for a slot did not use what the prompt cache got in the
   meantime: 24 with one system prompt read it 24 times
   ([#150](https://github.com/p4ik/mlx-beam/pull/150))
+- With reasoning models, every turn of a conversation stayed in the prompt cache as
+  its own copy: a long chat took much more memory and pushed other conversations out
+  ([#155](https://github.com/p4ik/mlx-beam/pull/155))
 
 ## [0.1.0a13] - 2026-12-19
 

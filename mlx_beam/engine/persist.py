@@ -36,7 +36,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
 )
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
-from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore
+from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore, Turn
 from mlx_beam.engine.private_dir import NotPrivate, make_private_dir, why_open
 
 # Raised when a reader of the format before would misread a file (2: a
@@ -301,6 +301,8 @@ def entry_to_tensors(
         "cache_type": entry.cache_type,
         "checkpoints": json.dumps(checkpoints),
     }
+    if entry.turn is not None:
+        metadata["turn"] = json.dumps([entry.turn.answer, entry.turn.question])
     if with_head:
         metadata["head_digest"] = head_digest
     if any(k < 0 for k in key):
@@ -336,7 +338,17 @@ def entry_from_tensors(
             i = int(layer)
             snap[i] = _get(arrays, f"cp.{pos}.{i}{_window(classes, i)}", spec)
         checkpoints[int(pos)] = snap
-    entry = Entry(cache, int(metadata["length"]), checkpoints, metadata["cache_type"])
+    turn = None
+    if "turn" in metadata:
+        answer, question = json.loads(metadata["turn"])
+        turn = Turn(int(answer), None if question is None else int(question))
+    entry = Entry(
+        cache,
+        int(metadata["length"]),
+        checkpoints,
+        metadata["cache_type"],
+        turn=turn,
+    )
     return key, entry
 
 
@@ -424,7 +436,7 @@ def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
         key, entry = entry_from_tensors(arrays, metadata, expected.get("head_digest"))
     except IncompatibleEntry:
         raise
-    except (KeyError, ValueError, TypeError, RecursionError) as e:
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError) as e:
         raise CorruptEntry(f"{path}: {e!r}") from None
     entry.file = os.path.basename(path)
     return key, entry
@@ -910,6 +922,7 @@ def load_store(
                 entry.checkpoints,
                 entry.cache_type,
                 file=entry.file,
+                turn=entry.turn,
             )
         except Exception:  # noqa: BLE001 - one entry, not the start
             r.failures += 1

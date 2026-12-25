@@ -45,7 +45,9 @@ from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.prefix import (
     HEAD,
     Hit,
+    Origin,
     PrefixStore,
+    Turn,
     recurrent_layers,
     snapshot_window,
     window_layers,
@@ -415,8 +417,9 @@ class Engine:
         self._arrived = threading.Condition(self._lock)
         self._cancelled: set = set()
         self._live: dict[int, ResultStream] = {}
-        # uid -> (tokens already covered, checkpoints collected so far)
-        self._bookkeeping: dict[int, tuple[int, dict]] = {}
+        # uid -> (tokens already covered, checkpoints collected so far, the entry
+        # that it started from)
+        self._bookkeeping: dict[int, tuple[int, dict, Origin | None]] = {}
         # uid -> positions of the stride checkpoints (boundaries are never thinned)
         self._stride: dict[int, list[int]] = {}
         self._samplers = SamplerPool()
@@ -1206,7 +1209,9 @@ class Engine:
         self.prefix_store.took(self.model_key, hit)
         # Copies of the store's own checkpoint dicts: a sidecar written into
         # a row's checkpoints must never land in the entry it came from.
-        self._bookkeeping[uid] = (covered, {p: dict(c) for p, c in carried.items()})
+        checkpoints = {p: dict(c) for p, c in carried.items()}
+        origin = None if hit is None else Origin(hit.key, hit.shared, hit.question)
+        self._bookkeeping[uid] = (covered, checkpoints, origin)
         self._stride[uid] = []
         stream.prompt_cached = covered
         stream.put(PromptProgress(0, len(tokens) - covered, covered))
@@ -1296,7 +1301,7 @@ class Engine:
         taken = self._stride.get(uid)
         if taken is None:
             return
-        covered, checkpoints = self._bookkeeping[uid]
+        covered, checkpoints, _ = self._bookkeeping[uid]
         last = max([covered, *taken])
         if position // stride <= last // stride or position in checkpoints:
             return
@@ -1341,7 +1346,7 @@ class Engine:
         self._check_rows()
         self._let_go_of_rows(gen)
         for u, stream in zip(uids, streams, strict=True):
-            covered, checkpoints = self._bookkeeping.pop(u, (0, {}))
+            covered, checkpoints, origin = self._bookkeeping.pop(u, (0, {}, None))
             self._stride.pop(u, None)
             self._budgets.pop(u, None)
             self._observed.pop(u, None)
@@ -1364,6 +1369,8 @@ class Engine:
                     checkpoints=checkpoints,
                     cache_type="assistant",
                     resume_at=stream.request.resume_at,
+                    turn=self._turn(stream.request, origin),
+                    origin=origin,
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure
                 traceback.print_exc()
@@ -1410,7 +1417,28 @@ class Engine:
                 )
             )
 
-    def _store_finished(self, s: ResultStream, r, checkpoints: dict) -> None:
+    @staticmethod
+    def _turn(request: GenerationRequest, origin: Origin | None) -> Turn | None:
+        """Where the turn stands that this request adds to its conversation; None for
+        a prompt that says of no turn where it is."""
+        if not (request.answer_start or request.resume_at):
+            return None
+        # The same prompt again starts from its end but one token, and so does the
+        # answer of a template that writes nothing to open it.
+        last = len(request.tokens) - 1
+        answer = min(request.answer_start or request.resume_at, last)
+        question = min(request.resume_at, last) if request.resume_at else None
+        if question is None and origin is not None and origin.question is not None:
+            # A step of a loop of tools has the question of the step before it, which
+            # ends at the last boundary.
+            earlier = sorted(request.boundaries)[:-1]
+            if all(boundary < origin.question for boundary in earlier):
+                question = origin.question
+        return Turn(answer, question, request.follows_answer)
+
+    def _store_finished(
+        self, s: ResultStream, r, checkpoints: dict, origin: Origin | None
+    ) -> None:
         """A finished row into the prefix store, plus its system block as an
         entry of its own when the request marked one."""
         own_recurrent_state(r.prompt_cache)
@@ -1435,6 +1463,8 @@ class Engine:
             checkpoints=checkpoints,
             cache_type="assistant",
             resume_at=s.request.resume_at,
+            turn=self._turn(s.request, origin),
+            origin=origin,
         )
 
     def _relieve_stall(self, gen: BatchGenerator) -> None:
@@ -1853,10 +1883,12 @@ class Engine:
                         # store that fails costs that entry, not the engine:
                         # the token still goes out, health counts the loss.
                         self._check_rows()
-                        _, checkpoints = self._bookkeeping.pop(r.uid, (0, {}))
+                        _, checkpoints, origin = self._bookkeeping.pop(
+                            r.uid, (0, {}, None)
+                        )
                         self._stride.pop(r.uid, None)
                         try:
-                            self._store_finished(s, r, checkpoints)
+                            self._store_finished(s, r, checkpoints, origin)
                         except Exception:  # noqa: BLE001 - logged and counted
                             self.store_failures += 1
                             logger.exception(

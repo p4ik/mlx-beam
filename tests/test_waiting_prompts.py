@@ -138,6 +138,38 @@ def test_answers_do_not_push_out_what_the_queue_goes_on_from(build):
     assert max(most) <= 8
 
 
+@pytest.mark.parametrize("slots", [1, 3])
+@pytest.mark.parametrize("build", [tiny_llama, tiny_hybrid])
+def test_a_turn_leaves_the_entry_that_a_waiting_prompt_goes_on_from(build, slots):
+    """The first turn that comes in drops the reasoning of the answer before it. One
+    behind it has the answer word for word and finds all of it."""
+    asked, frame = [*SYSTEM, 5, 6, 7], [61, 62, 63]
+
+    def turn(tokens):
+        n = len(tokens)
+        return GenerationRequest(
+            [*tokens, *frame],
+            max_tokens=6,
+            boundaries=[n],
+            resume_at=n,
+            follows_answer=len(tokens) > len(asked),
+        )
+
+    with Engine(build(), decode_concurrency=slots) as engine:
+        said = answers([engine.submit(turn(asked))])[0]
+        whole = [*asked, *frame, *said]
+        dropped = [
+            turn([*asked, *frame[:2], 60, *said[3:], 8, 9 + n]) for n in range(3)
+        ]
+        streams = submit_together(engine, [*dropped, turn([*whole, 8, 9])])
+        out = answers(streams)
+        assert streams[-1].prompt_cached == len(whole)
+        assert all(s.prompt_cached >= len(asked) for s in streams[:-1])
+        kept = [key for key, _ in engine.prefix_store.entries()]
+    # The entry they started from has gone, each of the four has its own.
+    assert whole not in kept and len(kept) == 4 and len(out) == 4
+
+
 def test_a_prompt_without_room_holds_and_counts_nothing_until_it_comes_in():
     """It has a slot, but its cache does not fit beside the row that is read."""
     seen = []
