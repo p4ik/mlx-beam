@@ -3882,7 +3882,7 @@ def test_kernels_stop_the_start_where_a_block_can_leave_the_switch(monkeypatch):
 def test_the_config_and_the_loaded_model_meet_the_same_coverage(tmp_path, name):
     """The start reads the coverage of the exact kernels from config.json,
     the engine and a batch from the loaded model, with one function: each
-    finds the sparse path the model's attention takes, and only that."""
+    finds what the model's attention does beside the switch, and only that."""
     from types import SimpleNamespace
 
     from mlx_beam._vendor.mlx_lm.models import qwen4_exp
@@ -3913,21 +3913,28 @@ def test_the_config_and_the_loaded_model_meet_the_same_coverage(tmp_path, name):
     }
     assert bool(taken) is sparse
     gap = exact.kernels_gap(text_model(model).args)
-    assert (gap is not None) is sparse
     (tmp_path / "config.json").write_text(json.dumps(config))
     args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
-    if not sparse:
+    if name == "qwen35":
+        assert gap is None
         check_kernels_coverage(tmp_path, args)
         return
-    assert all(flag in gap for flag in taken)
+    # A dense DSA model still has a latent that its heads share.
+    assert gap is not None and all(flag in gap for flag in taken)
+    assert ("one latent" in gap) is not sparse
     with pytest.raises(StartupError) as refused:
         check_kernels_coverage(tmp_path, args)
     assert gap in str(refused.value) and "positions" not in str(refused.value)
 
 
 def test_kernels_are_granted_where_the_sparse_path_is_off():
+    from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+    from tests.test_layout import QWEN4_EXP
+
+    text = dict(QWEN4_EXP["text_config"], sparse_attention=False)
+    config = dict(QWEN4_EXP, text_config=text)
     with run_speculative(
-        tiny_dsa(sparse_prefill=False),
+        qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(config)),
         OracleProposer(lambda call: 0),
         exact_verify="kernels",
     ) as engine:

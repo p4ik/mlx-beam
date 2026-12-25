@@ -581,6 +581,13 @@ def test_speculative_verify_matches_plain_greedy(name, mode):
     mode never feeds a rejected draft and rolls nothing back; it is the
     reference the block mode is measured against."""
     model = tiny(name)
+    if mode == "kernels" and CLASSES[name]["unquantizable"] == "MLA":
+        engine = run_speculative(
+            model, OracleProposer(lambda call: 0), exact_verify=mode
+        )
+        with pytest.raises(EngineDead, match="one latent"):
+            engine.start()
+        return
     prompt = SYSTEM + A
     n = 12
     truth = plain(model, prompt, n)
