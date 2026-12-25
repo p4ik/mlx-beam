@@ -561,13 +561,26 @@ into one product only for a single row). The block computes the same sum with
 the heads as query positions, and for a batch it sums the values in blocks of
 keys. Up to a latent width of 256, where MLX has a kernel with scores in float32,
 and for few keys (`FEW_READS`, `FEW_KEYS`), where MLX is about as fast or faster,
-it calls `scaled_dot_product_attention` as upstream does; several tokens at once
-also go that way. The keys of all rows count, so a row that joins or leaves can
-change which way computes the others, and their last bits with it. So can the
-padding of a row, which moves its keys over the blocks.
-`mistral4` keeps its own form for several tokens and `sparse_attention` stays
-as it is. `deepseek_v2`, `minicpm3` and `youtu_llm` cache keys and values of
-each head, so they share nothing. Tests: `tests/test_latent_attention.py`
+it calls `scaled_dot_product_attention` as upstream does. The keys of all rows
+count, so a row that joins or leaves can change which way computes the others, and
+their last bits with it. So can the padding of a row, which moves its keys over the
+blocks. For several tokens at once upstream expands the latent into keys and values
+of each head, computes the scores of the position apart and hands them to MLX as a
+mask, a matrix of all heads, tokens and keys. The block does so only where neither
+of these is better. First, up to 64 tokens (`FEW_TOKENS`) and from 1,024 keys on,
+each head and token is a row of one product with the shared keys, its scores in
+float32, and its sum too but for float16; nothing is expanded. Second, where the content and the position
+together are as wide as the values (192 and 64 against 256 in GLM-4.7-Flash and GLM
+DSA, 64 and 64 against 128 in Mistral 4), they go side by side in one call as the
+authors compute them (`mistral4` did so in its own file), and MLX's kernels for that
+need no such matrix. The kernel of width 256 is forced: by itself MLX 0.33.0 takes it
+only from 512 tokens on, and only on GPUs with Neural Accelerators
+(`ScaledDotProductAttention::use_fallback`). It pays from 256 tokens on, so for this
+width the first way goes up to 255. For more than 8 tokens MLX has no kernel with
+keys wider than the values (128 and 64 against 128 in the other packages).
+`sparse_attention` stays as it is.
+`deepseek_v2`, `minicpm3` and `youtu_llm` cache keys and values of each head, so
+they share nothing. Tests: `tests/test_latent_attention.py`
 (every package against the computation of the authors' code, its steps against
 one pass, the error in half precision, and that every package with this
 attention calls the block).
