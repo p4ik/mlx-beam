@@ -7,6 +7,7 @@ says. The chat templates are the models' own (tests/fixtures/<model>/)."""
 import json
 import re
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +58,16 @@ HARMONY_SPECIALS = (
 MUSE_SPECIALS = ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|begin_of_text|>")
 
 
+@lru_cache
+def _compiled(template: str):
+    """The template for jinja2, compiled once as transformers does."""
+    from jinja2 import Environment
+
+    env = Environment()
+    env.filters["tojson"] = lambda v: json.dumps(v)
+    return env.from_string(template)
+
+
 class FakeHF:
     """Enough of a Hugging Face tokenizer for the wrapper's inference: a
     vocabulary of special tokens and words, a chat template, encode by
@@ -87,12 +98,7 @@ class FakeHF:
     def apply_chat_template(
         self, messages, add_generation_prompt=True, tokenize=True, **kw
     ):
-        # The template rendered by jinja2 as transformers would render it.
-        from jinja2 import Environment
-
-        env = Environment()
-        env.filters["tojson"] = lambda v: __import__("json").dumps(v)
-        text = env.from_string(self.chat_template).render(
+        text = _compiled(self.chat_template).render(
             messages=messages,
             add_generation_prompt=add_generation_prompt,
             bos_token="<|begin_of_text|>",

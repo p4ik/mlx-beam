@@ -90,8 +90,9 @@ jobs:
       - run: uv run pytest -q
 
   build:
-    # A push to main was tested in its pull request; a tag or a dispatch is
-    # tested again above before anything leaves the repository.
+    # A push to main was tested in its pull request, on the Mac with the newest
+    # Python alone, and the CI run of the push tests every Python. A tag or a
+    # dispatch is tested again above before anything leaves the repository.
     needs: [verify, test]
     if: always() && needs.verify.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-latest
