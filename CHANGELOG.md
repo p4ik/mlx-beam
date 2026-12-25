@@ -245,6 +245,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A long prompt beside a stream of short ones could be refused as too large for
   memory
   ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- While a prompt waited for memory, every answer beside it slowed down to fewer
+  than 20 steps per second
+  ([#142](https://github.com/p4ik/mlx-beam/pull/142))
 - Prompts read at the same time could all be refused as too large for memory,
   although there was room for each of them alone
   ([#140](https://github.com/p4ik/mlx-beam/pull/140))

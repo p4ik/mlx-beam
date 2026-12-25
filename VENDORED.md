@@ -273,8 +273,12 @@ call's peak from bytes per token learned on this machine and holds it
 under min(recommended working set, held + pool + free), cutting the width or
 stalling the round instead of letting Metal fail. `stalled_calls` counts
 the rounds held back; `stall_streak` counts them in a row and is reset by
-a prefill call that ran, not by the valve's answer. With the argument
-left out no call is held back. Tests: `tests/test_valve.py`.
+a prefill call that ran, not by the valve's answer. After a round held back
+the caller can hold the next one (`hold_prefill(seconds)`): the rows that
+decode go on meanwhile, two steps at the least so that the regulator can
+price one, and a row that ends or is removed ends the wait. With the argument
+left out no call is held back. Tests: `tests/test_valve.py`,
+`tests/test_held_prompt.py`.
 
 `caches of rows that join or leave` - `generate.py`, `_own_buffers`,
 `_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows

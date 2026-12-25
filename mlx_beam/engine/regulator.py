@@ -121,6 +121,8 @@ class Regulator:
         self._missed_at: dict[tuple[int, int], int] = {}
         # Per width: the steps chosen while the plain step has no price.
         self._unpriced: dict[int, int] = defaultdict(int)
+        # Per width: a price of the plain step fell due and did not come yet.
+        self._is_due: dict[int, bool] = defaultdict(bool)
         # Per width: the rows the head drafted for in its last cycle alone.
         self._drafted: dict[int, int] = {}
         # The width of the plain step whose forward is still on its way; 0:
@@ -211,6 +213,14 @@ class Regulator:
         self._why[width] = why
         return k
 
+    def _measures_plain(self, width: int, at: int) -> bool:
+        """Whether step `at` since a price of the plain step fell due is a plain
+        one: PLAIN_STEPS in a row, and the next where other work parted them."""
+        if at == 0:
+            self._is_due[width] = True
+        is_next = self._is_due[width] and self._sent_off == width
+        return 0 <= at < PLAIN_STEPS or (at == PLAIN_STEPS and is_next)
+
     def choose(self, width: int) -> tuple[int, bool]:
         """(depth, plain) for the next step of `width` rows. `plain`: a
         measured plain step is due - the first at a width, the price every
@@ -228,9 +238,7 @@ class Regulator:
         if width not in self.plain_cost:
             tries = self._unpriced[width] % PLAIN_EVERY
             self._unpriced[width] += 1
-            # Where the last of them has none before it, the next is the price.
-            is_next = tries == PLAIN_STEPS and self._sent_off == width
-            if tries < PLAIN_STEPS or is_next:
+            if self._measures_plain(width, tries):
                 return self._chosen(width, 0, MEASURED), True
             # Other work runs behind every step, so no two plain ones follow
             # each other and none is a price: the drafts run without it.
@@ -248,9 +256,9 @@ class Regulator:
                 self._probing[width] = PROBE_CYCLES - 1
                 return self._chosen(width, self._best(width)), False
             # Where a lookup drafts at depth 0, the price comes from here.
-            due = 0 <= cycles % PROBE_EVERY - PROBE_EVERY // 2 < PLAIN_STEPS
+            due = self._measures_plain(width, cycles % PROBE_EVERY - PROBE_EVERY // 2)
             return self._chosen(width, 0, FASTER), due
-        if cycles % PLAIN_EVERY < PLAIN_STEPS <= cycles:
+        if cycles >= PLAIN_STEPS and self._measures_plain(width, cycles % PLAIN_EVERY):
             return self._chosen(width, 0, MEASURED), True
         best = self._best(width)
         if cycles % PROBE_EVERY == 0:
@@ -349,6 +357,7 @@ class Regulator:
             self.sources,
             self._mixed,
             self._probing,
+            self._is_due,
         ):
             per_width.clear()
         self.tokens_saved = 0
@@ -456,6 +465,8 @@ class Regulator:
         same width came right before it; while the width is parked it also
         counts the cooldown down."""
         waited, self._sent_off = self._sent_off == width, width
+        if waited:
+            self._is_due[width] = False
         if self.measure and waited:
             self._unpriced[width] = 0
             old = self.plain_cost.get(width)

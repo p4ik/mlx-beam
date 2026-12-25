@@ -80,8 +80,8 @@ from mlx_beam.families import DecodeBuffer
 logger = logging.getLogger(__name__)
 
 # A prefill the valve stalls: rounds with the store empty and nothing
-# decoding before a prompt starts again or is refused, and the pause per
-# stalled round while something else may free memory (placeholder).
+# decoding before a prompt starts again or is refused, and the pause between
+# two of them while something else may free memory (placeholder).
 STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
 
@@ -1338,22 +1338,22 @@ class Engine:
 
     def _relieve_stall(self, gen: BatchGenerator) -> None:
         """The valve let nobody prefill this round: one store entry goes
-        (memory the prefill may have), or the worker waits while something
+        (memory the prefill may have), or the prompt is held while something
         decodes (its finish frees memory), and only a round with neither
-        counts. After STALL_ROUNDS such rounds the prompts that wait give back
-        the caches they were given; then the prefilling row with the least to
-        read again starts again when the others are done, each before any does
-        twice. A row alone starts again where that takes less: without the copy
-        of its cached prefix, which is larger while a prompt is read when the
-        entry is quantized. Else it is refused with a 400 rather than holding
-        every prompt behind it for ever. A block stall counts only when it says
-        so (`counts`)."""
+        counts and lets the worker sleep. After STALL_ROUNDS such rounds the
+        prompts that wait give back the caches they were given; then the
+        prefilling row with the least to read again starts again when the others
+        are done, each before any does twice. A row alone starts again where that
+        takes less: without the copy of its cached prefix, which is larger while a
+        prompt is read when the entry is quantized. Else it is refused with a 400
+        rather than holding every prompt behind it for ever. A block stall counts
+        only when it says so (`counts`)."""
         if self.prefix_store.evict_one():
             gen.stall_streak = 0
             return
         if len(gen._generation_batch) > 0:
             gen.stall_streak = 0
-            time.sleep(STALL_SLEEP_S)
+            gen.hold_prefill(STALL_SLEEP_S)
             return
         block = gen.block_stall
         if block is not None and not block.counts:

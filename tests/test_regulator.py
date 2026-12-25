@@ -366,6 +366,55 @@ def test_one_interruption_does_not_cost_the_plain_step_its_price():
     assert reg.plain_cost[1] == 0.010
 
 
+@pytest.mark.parametrize("every", [None, 2, 3, 4])
+@pytest.mark.parametrize("wins", ["the drafts", "the plain step"])
+def test_the_plain_price_stays_current_where_other_work_runs_now_and_then(wins, every):
+    """A prompt that waits for memory is tried again behind every second step,
+    where steps are slow. It parts the two that measure, every time: the next one
+    is the price then, and only then. Where the plain step wins, a lookup drafts at
+    depth 0 and leaves none but these."""
+    if wins == "the drafts":
+        period, holds, cycle_s = PLAIN_EVERY, 3, 0.012
+    else:
+        period, holds, cycle_s = PROBE_EVERY, 0, 0.030
+    for first in range(every or 1):
+        reg, priced, taken = Regulator(3), [], []
+        for i in range(period, 5 * period):
+            if every and i % every == first:
+                reg.paused(is_idle=False)
+            k, plain = reg.choose(1)
+            before = reg.plain_cost.get(1)
+            if plain:
+                taken.append(i)
+                reg.observe_plain(1, 0.010 + i * 1e-6)
+            elif k:
+                reg.observe_cycle(1, k, [min(holds, k)], cycle_s, [holds < k])
+            else:
+                reg.observe_cycle(1, 4, [2], 0.012, [True], ["ngram"])
+            if reg.plain_cost.get(1) != before:
+                priced.append(i)
+        assert not reg.parked[1] and len(priced) >= 4
+        gaps = [b - a for a, b in zip(priced, priced[1:], strict=False)]
+        assert max(gaps) <= period + PLAIN_STEPS, (first, priced)
+        # A third one where the second is a price would be a draft less.
+        assert len(taken) <= PLAIN_STEPS * len(priced) + (len(priced) if every else 0)
+        if not every:
+            assert len(taken) == PLAIN_STEPS * len(priced)
+
+
+def test_costs_set_by_hand_take_no_third_plain_step():
+    """No price is booked then: two plain steps in a row end the measurement."""
+    reg, taken = loaded(costs={1: 1.1, 2: 1.2, 3: 1.3}), 0
+    for _ in range(4 * PLAIN_EVERY - 1):
+        k, plain = reg.choose(1)
+        taken += plain
+        if plain:
+            reg.observe_plain(1, 1.0)
+        else:
+            reg.observe_cycle(1, k, [k], 1.1, [False])
+    assert taken == 3 * PLAIN_STEPS
+
+
 def test_expected_tokens_and_rates_follow_the_chain():
     reg = loaded(costs={1: 1.06, 2: 1.12, 3: 1.18})
     assert reg.expected_committed(0) == 1.0
