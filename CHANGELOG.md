@@ -409,6 +409,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - The KV cache of the last answer stayed in memory until the next request, also
   where the prompt cache did not keep it
   ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- With Falcon-H1 and Baichuan-M1, a stored answer also held the recurrent state of
+  the rows beside it, which `--prompt-cache-bytes` did not count
+  ([#153](https://github.com/p4ik/mlx-beam/pull/153))
 - Requests that waited for a slot did not use what the prompt cache got in the
   meantime: 24 with one system prompt read it 24 times
   ([#150](https://github.com/p4ik/mlx-beam/pull/150))

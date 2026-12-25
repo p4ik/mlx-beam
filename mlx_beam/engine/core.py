@@ -106,15 +106,6 @@ class InvalidRequest(ValueError):
     """A request the worker would choke on; refused before it is queued."""
 
 
-def own_recurrent_state(caches: list) -> None:
-    """extract() hands back views into the batch arrays; a stored entry must
-    own its bytes, or every entry pins a whole batch array per layer."""
-    for i in recurrent_layers(caches):
-        caches[i].cache = [
-            None if a is None else mx.contiguous(a) for a in caches[i].cache
-        ]
-
-
 class QueueFull(RuntimeError):
     """More requests are waiting than --max-queued allows; try again later."""
 
@@ -1244,16 +1235,8 @@ class Engine:
         caches = batch.prompt_cache
         rec = recurrent_layers(caches)
         win = window_layers(caches) if windows else []
-        # extract() slices the batch buffers; own the bytes, or every
-        # snapshot pins a whole batch array per layer. A window's extract()
-        # already copies its row in temporal order.
-        snap = {
-            i: [
-                None if a is None else mx.contiguous(a)
-                for a in caches[i].extract(idx).cache
-            ]
-            for i in rec
-        }
+        # extract() copies the row, a window's in temporal order.
+        snap = {i: caches[i].extract(idx).cache for i in rec}
         for i in win:
             snap[i] = snapshot_window(caches[i].extract(idx))
         for arrays in snap.values():
@@ -1358,7 +1341,6 @@ class Engine:
             if len(tokens) <= covered:
                 continue  # nothing new beyond what the store already had
             try:
-                own_recurrent_state(cache)
                 cache = for_store(cache)
                 self.prefix_store.insert(
                     self.model_key,
@@ -1416,7 +1398,6 @@ class Engine:
     def _store_finished(self, s: ResultStream, r, checkpoints: dict) -> None:
         """A finished row into the prefix store, plus its system block as an
         entry of its own when the request marked one."""
-        own_recurrent_state(r.prompt_cache)
         stored = for_store(r.prompt_cache)
         tokens = self._store_key(s.request, list(r.all_tokens))
         self._head_checkpoint(r.uid, checkpoints, len(tokens))

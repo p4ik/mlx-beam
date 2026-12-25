@@ -4,6 +4,7 @@ The acceptance: a hybrid that resumes from a checkpoint decodes the same
 tokens as a cold run, and the store never hands out a state it cannot vouch
 for."""
 
+import gc
 import json
 import logging
 import random
@@ -875,6 +876,28 @@ def test_a_conversation_keeps_its_last_restore_point_or_is_not_taken_in(has_head
     long = list(range(200, 250))
     assert not store.insert("m", long, [*kv_of(50), state(1)], points(50))
     assert len(store) == 2 and store.has("m", [99, 98])
+
+
+@pytest.mark.parametrize("is_nested", [False, True], ids=["layer", "part of a layer"])
+def test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only(is_nested):
+    """MLX's own memory: a slice holds the state of all rows, and an entry of the
+    prompt cache would count for one of four. Falcon-H1 has the state beside keys
+    and values in one layer."""
+    gc.collect()
+    mx.synchronize()
+    held = mx.get_active_memory()
+    state = ArraysCache(2)
+    for i in range(2):
+        state[i] = mx.ones((4, 1 << 18))  # 1 MiB a row
+    mx.eval(state.cache)
+    batch = CacheList(state) if is_nested else state
+    mx.clear_cache()  # a freed buffer that is larger would count with all it has
+    row = batch.extract(1)
+    mx.eval((row.caches[0] if is_nested else row).cache)
+    del state, batch
+    gc.collect()
+    mx.synchronize()
+    assert mx.get_active_memory() - held == row.nbytes == 2 << 20
 
 
 def window_of(tokens, size):
