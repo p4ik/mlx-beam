@@ -2537,14 +2537,13 @@ def test_a_valid_index_is_followed(tmp_path, monkeypatch):
 
 def test_the_provider_names_the_files_of_the_tower_before_they_are_there(tmp_path):
     """By the tensors, as the load picks them: a file it shares with another part is
-    one of them, and what is no name is left to the load."""
+    one of them. What the load would refuse has no name here either."""
     from mlx_beam_vision import provider
 
     assert provider.files(tmp_path, MISTRAL3_CONFIG) == []
     named = {
         "vision_tower.a": "optiq/vision.safetensors",
         "model.multi_modal_projector.a": "audio.safetensors",
-        "vision_tower.b": 5,
         "audio_tower.a": "audio.safetensors",
         "speech.a": "speech.safetensors",
         "model.layers.0.a": "model.safetensors",
@@ -2558,6 +2557,29 @@ def test_the_provider_names_the_files_of_the_tower_before_they_are_there(tmp_pat
     (tmp_path / "model.safetensors.index.json").write_text("{broken")
     with pytest.raises(ValueError, match="model.safetensors.index.json is no JSON"):
         provider.files(tmp_path, MISTRAL3_CONFIG)
+    for entry in (5, None, ["x"], "../vision.safetensors"):
+        _write_index(tmp_path, {**named, "vision_tower.b": entry})
+        with pytest.raises(ValueError, match="names (no|a) file"):
+            provider.files(tmp_path, MISTRAL3_CONFIG)
+
+
+def test_an_index_that_leads_outside_the_checkpoint_is_refused(tmp_path, monkeypatch):
+    """The file is there and holds the tower; it is not opened."""
+    from mlx_beam_vision.families import mistral3
+
+    _, tower, projector = _mistral3_mini()
+    mx.save_safetensors(str(tmp_path / "other.safetensors"), {**tower, **projector})
+    folder = tmp_path / "model"
+    folder.mkdir()
+    (tmp_path / "folder").mkdir()
+    (folder / "folder").symlink_to(tmp_path / "folder")
+    seen = _spy_on_load(monkeypatch)
+    names = ("../other.safetensors", "folder/../other.safetensors")
+    for name in (*names, str(tmp_path / "other.safetensors")):
+        _write_index(folder, dict.fromkeys((*tower, *projector), name))
+        with pytest.raises(ValueError, match="outside the checkpoint"):
+            mistral3.Tower(MISTRAL3_CONFIG, folder, dtype=mx.float32)
+    assert seen == []
 
 
 def _auto_processor_refuses(monkeypatch, what="Can't load video processor"):

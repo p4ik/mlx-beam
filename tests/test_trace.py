@@ -116,7 +116,7 @@ def test_the_start_says_what_the_warm_up_says(name, asked):
 def test_an_error_in_the_model_s_own_code_is_a_reason_to_stop():
     """What a forward raises here it raises with weights too."""
     for name, drafts, said in (
-        ("gemma2", False, "cannot read a quantized KV cache, leave the KV bits out"),
+        ("gemma2", False, "cannot read a quantized KV cache"),
         ("phi", True, "cannot take drafts"),
     ):
         policy = KVPolicy() if drafts else KVPolicy(bits=8)
@@ -134,7 +134,7 @@ def test_the_trace_reads_no_weight():
     assert mx.get_peak_memory() - before < 2**20
 
 
-def test_a_forward_that_needs_a_value_is_left_to_the_warm_up(caplog):
+def test_a_forward_that_needs_a_value_is_left_to_the_warm_up():
     """Its routing reads what the weights gave: no verdict, and no computing."""
 
     class Routes(nn.Module):
@@ -148,6 +148,4 @@ def test_a_forward_that_needs_a_value_is_left_to_the_warm_up(caplog):
                 raise AssertionError("the trace computed a value")
             return tokens
 
-    with caplog.at_level("INFO"):
-        check_caches(Routes(), KVPolicy(), drafts=False)
-    assert "checked at the warm-up only" in caplog.text
+    assert check_caches(Routes(), KVPolicy(), drafts=False) is False

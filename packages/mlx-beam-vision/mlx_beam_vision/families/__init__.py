@@ -91,9 +91,7 @@ def files(family: str, model_path: Path) -> list[str]:
     they need not be there. Without an index it reads the model's own file."""
     if not (model_path / INDEX).is_file():
         return []
-    shards = shards_for(model_path, prefixes(module_for(family).PARTS))
-    # What is no name is for the load to report.
-    return sorted(shard for shard in shards if isinstance(shard, str))
+    return sorted(shards_for(model_path, prefixes(module_for(family).PARTS)))
 
 
 class Loaded:

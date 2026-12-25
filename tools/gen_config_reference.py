@@ -61,6 +61,8 @@ def value_column(action: argparse.Action) -> str:
         return " / ".join(f"`{c}`" for c in action.choices)
     if action.metavar:
         name = action.metavar if isinstance(action.metavar, str) else action.metavar[0]
+        if name.startswith("{"):
+            return " / ".join(f"`{word}`" for word in name.strip("{}").split(","))
         return f"`{name}`" + (" (one or more)" if action.nargs == "+" else "")
     kind = getattr(action.type, "__name__", None)
     return {

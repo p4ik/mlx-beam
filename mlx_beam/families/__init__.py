@@ -3,12 +3,19 @@ recipe by what it knows about the model and asks it for a capability."""
 
 from __future__ import annotations
 
-from mlx_beam.families import gemma4, glm4_moe_lite, gpt_oss, muse, qwen4
-from mlx_beam.families.recipe import DecodeBuffer, Family, Markers, TemplateEdits
+from mlx_beam.families import gemma4, glm4_moe_lite, gpt_oss, muse, qwen3_5, qwen4
+from mlx_beam.families.recipe import (
+    DecodeBuffer,
+    Family,
+    KVBits,
+    Markers,
+    TemplateEdits,
+)
 
 __all__ = [
     "DecodeBuffer",
     "Family",
+    "KVBits",
     "Markers",
     "TemplateEdits",
     "by_model_type",
@@ -25,12 +32,15 @@ _FAMILIES = (
     glm4_moe_lite.GLM4_MOE_LITE,
     gpt_oss.GPT_OSS,
     muse.MUSE,
+    qwen3_5.QWEN3_5,
     qwen4.QWEN4,
 )
 
 
 def by_model_type(model_type: object) -> Family | None:
     """The recipe for a checkpoint's `model_type`; None for a model without."""
+    if not isinstance(model_type, str):
+        return None
     return {t: f for f in _FAMILIES for t in f.model_types}.get(model_type)
 
 

@@ -338,8 +338,8 @@ def test_an_argument_that_only_the_processor_s_template_reads_stops_the_start(
         ({"bit": 8}, "no 'bit'"),
         ({"bits": 8, "group": 32}, "no 'group'"),
         ([{"layer_idx": 0, "bits": 8, "groupsize": 32}], "no 'groupsize'"),
-        ({"bits": 8.0}, "got 8.0"),
-        ({"bits": 8, "group_size": 64.0}, "got 64.0"),
+        ({"bits": 8.0}, "bits must be one of (4, 8)"),
+        ({"bits": 8, "group_size": 64.0}, "group_size must be one of (32, 64, 128)"),
         ({"bits": 8, "layers": {"2": 4}}, "names layer 2"),
         ([{"layer_idx": 99, "bits": 8}], "names layer 99"),
         ({"layers": {"-1": 8}}, "names layer -1"),
@@ -350,7 +350,7 @@ def test_a_kv_profile_that_says_nothing_to_this_model_stops_the_start(
 ):
     file = tmp_path / "kv.json"
     file.write_text(json.dumps(profile))
-    assert said in start("--kv-config", str(file))
+    assert said in start("--kv-bits", str(file))
 
 
 @pytest.mark.parametrize(
@@ -364,7 +364,7 @@ def test_a_kv_profile_that_says_nothing_to_this_model_stops_the_start(
 def test_a_kv_profile_for_layers_the_model_has_starts(start, tmp_path, profile):
     file = tmp_path / "kv.json"
     file.write_text(json.dumps(profile))
-    assert start("--kv-config", str(file)) == "weights"
+    assert start("--kv-bits", str(file)) == "weights"
 
 
 def test_a_kv_profile_that_lists_a_sliding_window_too_starts(start, tmp_path):
@@ -372,9 +372,9 @@ def test_a_kv_profile_that_lists_a_sliding_window_too_starts(start, tmp_path):
     /health says so. Bits for windows alone would quantize nothing."""
     file = tmp_path / "kv.json"
     file.write_text(json.dumps({"layers": {"0": 4, "1": 8}}))
-    assert start("--kv-config", str(file), config=GEMMA) == "weights"
+    assert start("--kv-bits", str(file), config=GEMMA) == "weights"
     file.write_text(json.dumps({"layers": {"0": 4}}))
-    assert "sliding window" in start("--kv-config", str(file), config=GEMMA)
+    assert "sliding window" in start("--kv-bits", str(file), config=GEMMA)
 
 
 def family(name, **sizes):
@@ -396,19 +396,19 @@ def family(name, **sizes):
             family("phi3", hidden_size=192),
             ["--kv-bits", "8"],
             "96",
-            "use --kv-group-size 32",
+            "set --kv-group-size 32, or leave --kv-bits out",
         ),
         (
             family("qwen2", hidden_size=128),
             ["--kv-bits", "8", "--kv-group-size", "128"],
             "64",
-            "use --kv-group-size 64",
+            "set --kv-group-size 64, or leave --kv-bits out",
         ),
         (
             family("qwen2", hidden_size=80),
             ["--kv-bits", "8"],
             "40",
-            "leave the KV bits out (--kv-bits or --kv-config)",
+            "and no other does; leave --kv-bits out",
         ),
     ],
 )
@@ -433,7 +433,6 @@ def test_bits_no_layer_can_take_stop_the_start_before_the_weights(start):
     "idle, partner",
     [
         (["--kv-group-size", "32"], ["--kv-bits", "8"]),
-        (["--kv-prefill", "quantized"], ["--kv-bits", "8"]),
         (["--max-lookup-tokens", "8"], ["--lookup"]),
         (["--min-lookup-match", "4"], ["--lookup"]),
         (["--exact-verify", "kernels"], ["--lookup"]),
@@ -497,7 +496,7 @@ def test_a_flag_that_only_this_model_makes_idle_is_in_the_log(
         "--api-key",
         "--allowed-hosts",
         "--chat-template",
-        "--kv-config",
+        "--kv-bits",
         "--draft-model",
         "--prompt-cache-dir",
     ],
@@ -860,7 +859,65 @@ def test_a_broken_file_is_named_and_so_is_the_flag_that_needs_it(start, name, te
 
 def test_a_draft_file_that_is_no_name_stops_the_start(start):
     said = start("--draft-model", "bundled", config={**LLAMA, "mtp_file": 7})
-    assert said == "--draft-model bundled: config.json: mtp_file is 7, not a file name"
+    assert said.endswith("config.json: mtp_file is of type int, not a file name")
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        {"auto_map": {"AutoTokenizer": ["tokenization_own.Tok", None]}},
+        {"auto_map": {"AutoTokenizer": ["org/repo--tokenization_own.Tok", None]}},
+        {"auto_map": ["tokenization_own.Tok", "tokenization_own.TokFast"]},
+        {"auto_map": None, "fast_tokenizer_files": None},
+        {"auto_map": {"AutoTokenizer": ["", None]}, "fast_tokenizer_files": [""]},
+        {"fast_tokenizer_files": ["tokenizer.json", "tokenizer.4.0.0.json"]},
+        {"auto_map": 5, "fast_tokenizer_files": {"a": [1]}},
+    ],
+)
+def test_a_tokenizer_that_names_files_of_its_own_starts(start, named):
+    """Also code of another repository of the Hub, which has a form of its own."""
+    assert start(files={"tokenizer_config.json": named}) == "weights"
+    assert start(config={**LLAMA, **named}) == "weights"
+
+
+OUTSIDE = [
+    "../other.safetensors",
+    "mtp/../../other.safetensors",
+    "folder/../other.safetensors",
+    "/other.safetensors",
+]
+
+
+@pytest.mark.parametrize("name", OUTSIDE)
+def test_a_file_outside_the_checkpoint_is_not_read(start, tmp_path, name):
+    """The name is refused before a file is looked for: it is there."""
+    if name.startswith("/"):
+        name = str(tmp_path / name[1:])
+    (tmp_path / "other.safetensors").write_bytes(b"x")
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model" / "folder").symlink_to(tmp_path / "folder")
+    outside = f"names a file outside the checkpoint, {name!r}"
+    head = ("--draft-model", "bundled")
+    assert outside in start(*head, config={**LLAMA, "mtp_file": name})
+    files = {INDEX: {"weight_map": {"mtp.fc.weight": name}}}
+    assert outside in start(*head, files=files)
+    named = {"fast_tokenizer_files": ["tokenizer.json", name]}
+    files = {"tokenizer_config.json": named}
+    assert f"tokenizer_config.json: fast_tokenizer_files {outside}" in start(
+        files=files
+    )
+    # Code that is not the checkpoint's, whose own the flag trusts.
+    for ref in (f"{name}.Tok", f"org/repo--{name}.Tok", f"{name}--own.Tok"):
+        files = {"tokenizer_config.json": {"auto_map": {"AutoTokenizer": [None, ref]}}}
+        said = start("--trust-remote-code", files=files)
+        assert "tokenizer_config.json: auto_map names a file outside" in said
+        config = {**LLAMA, "auto_map": {"AutoConfig": ref}}
+        files = {"tokenizer_config.json": {}}
+        said = start("--trust-remote-code", config=config, files=files)
+        assert "tokenizer: config.json: auto_map names a file outside" in said
+    own = {**LLAMA, "model_file": name}
+    assert outside in start("--trust-remote-code", config=own)
 
 
 def test_a_tokenizer_with_code_of_its_own_is_refused_and_nobody_is_asked(
@@ -954,7 +1011,8 @@ def test_a_head_that_cannot_be_loaded_stops_the_start_before_the_weights(
     head = tmp_path / "mtp" / "weights.safetensors"
     head.write_bytes(head.read_bytes()[:-8] + b"\0" * 8)
     assert cli.main(argv) == 3
-    assert "--draft-model bundled: parts.mtp" in caplog.text
+    said = "--draft-model bundled: mtp/weights.safetensors has sha256"
+    assert said in caplog.text
 
 
 @pytest.mark.parametrize("content", [b"no tensors in here", b""])

@@ -1,6 +1,6 @@
 """Gemma 4."""
 
-from mlx_beam.families.recipe import Family, Markers, TemplateEdits
+from mlx_beam.families.recipe import Family, KVBits, Markers, TemplateEdits
 
 # The authors' loops over the messages in front of one or behind it go on to the
 # last one when they have what they look for: a loop of many turns with a call
@@ -52,6 +52,10 @@ _LATER = (_ended(_CALL_RESULTS), _ended(_NEXT_ROLE))
 # model writes the label as more than one token (`thought` after the template,
 # ` thought` when it opens the channel itself after a tool response).
 GEMMA4 = Family(
+    model_types=("gemma4", "gemma4_text", "gemma4_unified"),
+    # KL 0.0005 to the answer without, for one token behind 2,936; with a long context
+    # nothing is measured (26B-A4B at 4 bit, 2026-09-18, M4 Pro).
+    kv_bits=KVBits(bits=8, released=False),
     markers=Markers(
         name="channel",
         start="<|channel>",

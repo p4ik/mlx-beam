@@ -34,7 +34,13 @@ from mlx_beam import modalities
 from mlx_beam._vendor.mlx_lm import utils
 from mlx_beam.engine.proposer import bundled_head_names
 from mlx_beam.foreign_text import one_line
-from mlx_beam.package import manifest_name, read_object
+from mlx_beam.package import (
+    file_inside,
+    manifest_name,
+    part,
+    read_manifest,
+    read_object,
+)
 
 logger = logging.getLogger("beam.download")
 
@@ -123,9 +129,16 @@ def fetch_without_weights(
 ) -> Path:
     """`folder`, from `fetch_config` as `error` is, with every file but the weights:
     enough for the checks of the start, and there in seconds. The checkpoint's code
-    only when it may run."""
+    only when it may run. The KV profile of a package comes by its name, whatever that
+    is; who reads it says what a missing one means."""
     code = [CODE] if runs_code else []
-    folder = _fetch(model, folder, [*WITHOUT_WEIGHTS, *code], error=error)
+    profile = _profile_files(folder)
+    try:
+        folder = _fetch(model, folder, [*WITHOUT_WEIGHTS, *code], profile, error=error)
+    except NotCached as e:
+        if any(name not in profile for name in e.missing):
+            raise
+        logger.warning("%s", one_line(e))
     if not Path(model).exists() and _commit(folder) and _listed(model, folder) is None:
         said = (
             f"--model {model}: there is no listing of commit {folder.name}, so the "
@@ -348,6 +361,14 @@ def _commit(folder: Path) -> str | None:
     return None
 
 
+def _profile_files(folder: Path) -> list[str]:
+    try:
+        entry = part(read_manifest(folder), "kv_config")
+    except ValueError:
+        return []  # Who reads the profile says so.
+    return [] if entry is None else [entry["file"]]
+
+
 def _head_files(folder: Path) -> list[str]:
     try:
         return bundled_head_names(folder)[0]
@@ -358,27 +379,41 @@ def _head_files(folder: Path) -> list[str]:
 def _image_files(folder: Path, bare_model: Any) -> list[str]:
     """The files outside the model's own that the image package will read here."""
     config = read_object(folder / "config.json")
-    files = modalities.image_files(bare_model, folder, config)
+    files = []
+    for name in modalities.image_files(bare_model, folder, config):
+        try:
+            files.append(file_inside(name, f"{INDEX}, for the image part,"))
+        except ValueError as e:
+            logger.warning("%s; the start goes on without", one_line(e))
     return [file for file in files if not _is_trunk(file)]
 
 
 def _weight_map(folder: Path) -> dict[str, str]:
     """The index: the file of each tensor. Empty without one, and with a warning
-    for one that cannot be read: the loader itself does without."""
+    for one that cannot be read: the loader itself does without. An entry that names
+    no file of the checkpoint is left out alone; who needs its tensor refuses it."""
     index = folder / INDEX
     if not index.is_file():
         return {}
     try:
         weight_map = read_object(index).get("weight_map")
-        if isinstance(weight_map, dict) and all(
-            isinstance(file, str) for file in weight_map.values()
-        ):
-            return weight_map
-        problem = f"{index} names no file for each tensor"
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"{index} names no file for each tensor")
     except (OSError, ValueError) as e:
-        problem = str(e)
-    logger.warning("%s; the start goes on without the index", one_line(problem))
-    return {}
+        logger.warning("%s; the start goes on without the index", one_line(e))
+        return {}
+    files, problems = {}, []
+    for tensor, file in weight_map.items():
+        try:
+            files[tensor] = file_inside(file, f"{index}, {tensor}")
+        except ValueError as e:
+            problems.append(str(e))
+    if problems:
+        more = f" and {len(problems) - 1} more like it" if len(problems) > 1 else ""
+        logger.warning(
+            "%s; the start goes on without this entry%s", one_line(problems[0]), more
+        )
+    return files
 
 
 def _is_trunk(name: str) -> bool:

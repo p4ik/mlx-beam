@@ -138,7 +138,7 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   none, such as `--min-response-tokens 512` on gpt-oss without
   `--max-completion-tokens` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 - `beam serve` refuses an empty value, a flag without the one it belongs to, such
-  as `--kv-group-size` without `--kv-bits`, and an unknown name in `--kv-config` or
+  as `--kv-group-size` without `--kv-bits`, and an unknown name in a KV profile or
   `--chat-template-args` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 - `--chat-template` refuses a text or a file that is no Jinja template
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
@@ -172,6 +172,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
 - The manifest that `config.json` names has to be a file inside the package
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
+- `--kv-bits` alone says how the KV cache is quantized: `auto`, `bundled`, `4`, `8`,
+  `off` or the path of a profile. `--kv-config` is gone; give its file to `--kv-bits`.
+  ([#164](https://github.com/p4ik/mlx-beam/pull/164))
+- A valid KV profile in a package's manifest that fits the model is used without a
+  flag; else the log and `/health` say why. `--kv-bits off` prevents it.
+  ([#164](https://github.com/p4ik/mlx-beam/pull/164))
+- `--kv-group-size` beside a KV profile stops the start, and layers that a list leaves
+  out keep full precision
+  ([#164](https://github.com/p4ik/mlx-beam/pull/164))
+- A checkpoint no longer starts when its manifest, `model_file` or tokenizer names a
+  file outside its folder; a draft head or image part there is not read
+  ([#164](https://github.com/p4ik/mlx-beam/pull/164))
 - A package that needs a newer mlx-beam stops the start with the version to update
   to; where only a part is missing, the log says so
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))

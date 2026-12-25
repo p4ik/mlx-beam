@@ -289,12 +289,62 @@ def test_a_package_for_a_newer_beam_stops_before_the_rest_is_fetched(
     assert hub.sent == ["config.json", "extras/manifest*.json"]
 
 
+PROFILE = "extras/profile.kv"
+
+
+def fill_with_a_kv_profile(hub):
+    """A package whose profile has a name that no pattern of the loader matches."""
+    fill(hub, manifest=True)
+    parts = {"mtp": {"file": HEAD}, "kv_config": {"file": PROFILE}}
+    hub.put("extras/manifest.json", {**MANIFEST_HEAD, "parts": parts})
+    hub.put(PROFILE, json.dumps([{"layer_idx": 1, "bits": 4, "group_size": 32}]))
+
+
+def test_the_kv_profile_of_a_package_comes_by_its_name(hub, start):
+    fill_with_a_kv_profile(hub)
+    folder = at_the_weights(start)
+    assert (folder / PROFILE).is_file() and hub.sent.count(PROFILE) == 1
+    at_the_weights(start, "--kv-bits", "bundled")
+
+
+@pytest.mark.parametrize("listing", [True, False], ids=["listing", "no-listing"])
+def test_a_kv_profile_that_cannot_be_had_stops_only_who_asked_for_it(
+    tmp_path, start, monkeypatch, caplog, listing
+):
+    hub = Hub(tmp_path / "hub")
+    fill_with_a_kv_profile(hub)
+    with serving(hub, monkeypatch, tmp_path / "cache"):
+        folder = at_the_weights(start)
+    if not listing:
+        folder = without_a_listing(folder, monkeypatch)
+    (folder / PROFILE).unlink()
+    assert at_the_weights(start) == folder
+    assert f"{PROFILE} not in the cache" in caplog.text
+    missing = f"parts.kv_config.file {PROFILE}, not found"
+    assert missing in caplog.text
+    assert missing in start("--kv-bits", "bundled")
+
+
+def no_listing(*args, **kwargs):
+    raise CachedRepoTreeNotFoundError
+
+
+def test_an_image_part_that_is_a_folder_fetches_none_of_it(
+    hub, start, monkeypatch, caplog
+):
+    """Without a listing the library would take the name for all that is in it."""
+    monkeypatch.setattr(download, "get_cached_repo_tree", no_listing)
+    monkeypatch.setattr(modalities, "_registered", [Tower])
+    named = {f"tensor.{i}": name for i, name in enumerate([*SHARDS, HEAD])}
+    hub.put(download.INDEX, {"weight_map": {**named, "vision.a": "optiq/"}})
+    at_the_weights(start)
+    assert fetched(hub) == {*SHARDS, HEAD}
+    said = "for the image part, is 'optiq/', not a file name; the start goes on without"
+    assert caplog.text.count(said) == 1
+
+
 def test_a_manifest_that_is_a_folder_fetches_none_of_it(hub, start, monkeypatch):
     """Without a listing the library would take the name for all that is in it."""
-
-    def no_listing(*args, **kwargs):
-        raise CachedRepoTreeNotFoundError
-
     monkeypatch.setattr(download, "get_cached_repo_tree", no_listing)
     hub.put("config.json", {**TINY_LLAMA, "extras": {"manifest": "mtp/"}})
     assert "extras.manifest is 'mtp/', not a file name" in start()
@@ -398,7 +448,6 @@ def test_an_index_with_no_file_for_the_head_is_done_without(hub, start, value):
 
 # An index the loader of the model never reads.
 BROKEN = ["{broken", "[]", '{"weight_map": null}', '{"weight_map": []}']
-BROKEN += [json.dumps({"weight_map": {"a": entry}}) for entry in (5, None, ["x"])]
 
 
 @pytest.mark.parametrize("index", BROKEN)
@@ -858,6 +907,22 @@ def test_a_shard_that_is_not_there_is_named(folder, load):
     assert load(folder) == "loaded"
     (folder / SHARDS[1]).unlink()
     assert f"{SHARDS[1]} is not there" in load(folder)
+
+
+@pytest.mark.parametrize(
+    "entry", [5, None, ["x"], "", "optiq/", "../b.safetensors", "a/../b.safetensors"]
+)
+def test_an_entry_of_the_index_that_is_no_file_is_left_out_alone(
+    folder, load, caplog, entry
+):
+    """The others still tell which shard is missing."""
+    index = json.loads((folder / download.INDEX).read_text())["weight_map"]
+    write_index(folder, {"other": entry, **index})
+    assert load(folder) == "loaded"
+    (folder / SHARDS[1]).unlink()
+    assert f"{SHARDS[1]} is not there" in load(folder)
+    assert f"{download.INDEX}, other " in caplog.text
+    assert "the start goes on without this entry\n" in caplog.text
 
 
 def test_a_folder_without_weights_says_so(folder, load):

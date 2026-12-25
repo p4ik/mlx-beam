@@ -267,7 +267,7 @@ def test_the_group_size_check_reads_a_wrapper_s_head_dim():
     engine = Engine(model, kv_policy=KVPolicy(bits=4, group_size=64))
     with pytest.raises(EngineDead, match="group size 64 does not divide") as exc:
         engine.start()
-    assert "head_dim 96" in str(exc.value)
+    assert "the 96 values a head" in str(exc.value)
 
 
 @pytest.mark.parametrize("name", cases(["muse_spark", "gemma3"], muse_spark=METAL))

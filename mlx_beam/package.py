@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from os.path import isfile
 from pathlib import Path, PurePosixPath
-from posixpath import normpath
 from typing import Any
 
 from packaging.version import Version
@@ -57,11 +57,21 @@ def file_inside(name: object, where: str) -> str:
         raise ValueError(f"{where} names no file")
     # A `/` at the end is a whole folder to the Hub's library.
     if not isinstance(name, str) or name.endswith("/"):
-        raise ValueError(f"{where} is {name!r}, not a file name")
-    path = PurePosixPath(normpath(name))
-    if path.is_absolute() or path.parts[:1] == ("..",):
-        raise ValueError(f"{where} names a file outside the checkpoint, {name!r}")
+        raise ValueError(f"{where} is {shown(name)}, not a file name")
+    refuse_outside(name, where)
     return name
+
+
+def refuse_outside(name: str, where: str) -> None:
+    """ValueError for a name that is no path below the checkpoint's folder, and for no
+    other: whether it names a file is for who reads that."""
+    path = PurePosixPath(name)
+    # Nothing is resolved here, so no `..` is taken at all.
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(
+            f"{where} names a file outside the checkpoint, {name!r}; a path in it has "
+            "no '..' and does not begin with '/'"
+        )
 
 
 def manifest_name(model_path: Path) -> str | None:
@@ -100,6 +110,10 @@ def read_manifest(model_path: Path) -> dict[str, Any] | None:
         )
     if not isinstance(manifest.get("parts"), dict):
         raise ValueError(f"{file} is not a package manifest (no parts object)")
+    for name, entry in manifest["parts"].items():
+        # Whoever reads the part: a package has no business outside its folder.
+        if isinstance(entry, dict) and isinstance(entry.get("file"), str):
+            refuse_outside(entry["file"], f"the manifest's parts.{name}")
     return manifest
 
 
@@ -268,8 +282,16 @@ def _note(manifest: dict[str, Any]) -> str:
 
 
 def part(manifest: dict[str, Any] | None, name: str) -> dict[str, Any] | None:
+    """The manifest's entry for a part, which names its file; None for a part the
+    package does not have. ValueError for an entry that is none."""
     entry = (manifest or {}).get("parts", {}).get(name)
-    return entry if isinstance(entry, dict) else None
+    if entry is None:
+        return None
+    where = f"the manifest's parts.{name}"
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where} is {shown(entry)}, no object")
+    file_inside(entry.get("file"), where)
+    return entry
 
 
 def sha256_of(file: Path) -> str:
@@ -284,20 +306,40 @@ def verify_part_file(model_path: Path, name: str, entry: dict[str, Any]) -> Path
     """The part's file, checked against the manifest's SHA-256 when it has
     one. A mismatch is an error, not a warning: the bytes are not what the
     package was measured with."""
+    file = _part_file(model_path, name, entry)
+    _check_sum(name, entry, lambda: sha256_of(file))
+    return file
+
+
+def read_part(model_path: Path, name: str, entry: dict[str, Any]) -> bytes:
+    """What the file of a small part holds, checked as `verify_part_file` does. Read
+    once, so that what is used is what was checked."""
+    content = _part_file(model_path, name, entry).read_bytes()
+    _check_sum(name, entry, lambda: hashlib.sha256(content).hexdigest())
+    return content
+
+
+def _part_file(model_path: Path, name: str, entry: dict[str, Any]) -> Path:
     file = model_path / entry["file"]
     if not file.is_file():
         raise FileNotFoundError(
             f"manifest names parts.{name}.file {entry['file']}, not found"
         )
-    expected = entry.get("sha256")
-    if expected:
-        actual = sha256_of(file)
-        if actual != expected:
-            raise ValueError(
-                f"parts.{name}: {entry['file']} has sha256 {actual[:12]}…, the "
-                f"manifest says {expected[:12]}…"
-            )
     return file
+
+
+def _check_sum(name: str, entry: dict[str, Any], digest: Callable[[], str]) -> None:
+    expected = entry.get("sha256")
+    if expected is None:
+        return
+    if not isinstance(expected, str):
+        raise ValueError(f"the manifest's parts.{name}.sha256 is no text")
+    actual = digest()
+    if actual != expected.lower():
+        raise ValueError(
+            f"{entry['file']} has sha256 {actual[:12]}…, the manifest says "
+            f"{expected[:12]}…"
+        )
 
 
 def read_generation_config(model_path: Path) -> dict[str, Any]:
