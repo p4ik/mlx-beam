@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -92,6 +93,11 @@ def _write_packed(dst, src, row: int, start: int):
         d[row : row + 1, :, start : start + n] = s_
 
 
+def _packed_bytes(prefixes: Iterable[Any]) -> int:
+    """The bytes of the codes kept for restored prefixes, None for none."""
+    return sum(a.nbytes for p in prefixes if p for part in p for a in part)
+
+
 class DeferredQuantizedKVCache(KVCache):
     """A plain cache for the prefill that knows it will be quantized.
 
@@ -110,6 +116,10 @@ class DeferredQuantizedKVCache(KVCache):
         self.pending_group_size = group_size
         # (packed keys, packed values) of the restored prefix, or None
         self.packed_prefix = None
+
+    @property
+    def nbytes(self) -> int:
+        return super().nbytes + _packed_bytes([self.packed_prefix])
 
     @classmethod
     def merge(cls, caches):
@@ -149,6 +159,10 @@ class DeferredBatchKVCache(BatchKVCache):
     pending_bits = 8
     pending_group_size = 64
     packed_prefixes: list = []
+
+    @property
+    def nbytes(self) -> int:
+        return super().nbytes + _packed_bytes(self.packed_prefixes)
 
     def filter(self, batch_indices):
         super().filter(batch_indices)
@@ -213,6 +227,12 @@ def for_prefill(caches: list[Any], policy: KVPolicy) -> list[Any]:
         dequantized(c) if isinstance(c, MergeableQuantizedKVCache) else c
         for c in caches
     ]
+
+
+def keeps_codes(caches: list[Any]) -> bool:
+    """Whether a row of a prompt batch holds the codes of a restored prefix
+    beside that prefix at model precision."""
+    return any(p is not None for c in caches for p in getattr(c, "packed_prefixes", ()))
 
 
 def for_store(caches: list[Any]) -> list[Any]:

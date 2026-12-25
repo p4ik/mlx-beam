@@ -19,6 +19,7 @@ from mlx_beam.engine.regulator import (
     PARKED,
     PLAIN_EVERY,
     PLAIN_MARGIN,
+    PLAIN_STEPS,
     PRICE_EVERY,
     PRICE_SAMPLES,
     PROBE_CYCLES,
@@ -44,6 +45,12 @@ def loaded(cap=3, plain=1.0, acceptance=(0.9, 0.8, 0.7), costs=None, width=1):
     reg.acceptance = list(acceptance)
     reg.cycle_cost = {(width, k): c for k, c in (costs or {}).items()}
     return reg
+
+
+def price_plain(reg, width, seconds):
+    """Two plain steps in a row: the second is the price."""
+    for _ in range(PLAIN_STEPS):
+        reg.observe_plain(width, seconds)
 
 
 # A head whose drafts never held.
@@ -87,7 +94,7 @@ def test_the_plain_step_runs_where_it_is_faster_and_the_drafts_come_back():
     assert not reg.parked[1]
     drive(reg, 6 * PROBE_EVERY, **cost, holds=lambda n: 1)
     depths = drive(reg, PROBE_EVERY, **cost, holds=lambda n: 1)
-    assert depths.count(1) >= PROBE_EVERY - 1
+    assert depths.count(1) >= PROBE_EVERY - PLAIN_STEPS
 
 
 def test_the_plain_step_needs_a_margin():
@@ -131,7 +138,7 @@ def test_a_dip_of_eight_cycles_starts_no_park():
     assert reg.losses[1] == 8 and 0 in dip
     drive(reg, 200, **cost, holds=lambda n: 1)
     depths = drive(reg, PROBE_EVERY, **cost, holds=lambda n: 1)
-    assert reg.parks[1] == 0 and depths.count(1) >= PROBE_EVERY - 1
+    assert reg.parks[1] == 0 and depths.count(1) >= PROBE_EVERY - PLAIN_STEPS
 
 
 def test_drafts_that_hold_again_start_no_park():
@@ -145,7 +152,7 @@ def test_drafts_that_hold_again_start_no_park():
     parks = reg.parks[1]
     drive(reg, 12 * PROBE_EVERY, **cost, holds=lambda n: 1)
     depths = drive(reg, PROBE_EVERY, **cost, holds=lambda n: 1)
-    assert reg.parks[1] == parks and depths.count(1) >= PROBE_EVERY - 1
+    assert reg.parks[1] == parks and depths.count(1) >= PROBE_EVERY - PLAIN_STEPS
 
 
 def test_a_row_that_copies_is_no_row_whose_drafts_failed():
@@ -200,22 +207,112 @@ def test_a_row_that_gets_no_drafts_counts_one_token_in_a_cycle():
         assert (depths.count(1) > 900) == wins and (depths.count(0) > 900) != wins
 
 
-def test_a_cycle_right_after_a_plain_step_is_no_price():
-    """It can wait for work the plain step sent off: three times the price."""
+def test_a_step_is_a_price_only_behind_one_of_its_kind():
+    """A plain step sends its forward off and waits for the one before it: the
+    first one waits for nothing, and a cycle behind one waits for both. Work of
+    another kind in between lets that forward come to its end."""
     reg = Regulator(1)
+    reg.observe_plain(1, 0.001)
+    assert reg.choose(1) == (0, True)  # no price yet
     reg.observe_plain(1, 0.010)
+    assert reg.cost(1, 0) == 0.010
     for seconds in (0.030, 0.012):
         reg.observe_cycle(1, 1, [1], seconds, [False])
     assert reg.cost(1, 1) == 0.012
     for _ in range(PARK_AFTER):
-        reg.observe_plain(1, 0.010)
+        reg.observe_plain(1, 0.001)
         reg.observe_cycle(1, 1, [1], 0.030, [False])
-    assert reg.cost(1, 1) == 0.012
-    reg.unmeasured_step()
+    assert (reg.cost(1, 0), reg.cost(1, 1)) == (0.010, 0.012)
+    # A plain step nobody timed, and one of another width, count as one too.
+    reg.unmeasured_plain(1)
     reg.observe_cycle(1, 1, [1], 0.030, [False])
+    reg.unmeasured_plain(2)
+    reg.observe_plain(1, 0.001)
+    assert (reg.cost(1, 0), reg.cost(1, 1)) == (0.010, 0.012)
+    # Behind a prefill nothing is on its way: the plain step is no price, the
+    # cycle is one.
+    reg.paused()
+    reg.observe_plain(1, 0.001)
+    reg.paused()
+    reg.observe_cycle(1, 1, [1], 0.028, [False])
+    assert reg.cost(1, 0) == 0.010
+    assert reg.cost(1, 1) == pytest.approx(0.012 + EMA * 0.016)
+
+
+def test_a_step_that_may_wait_for_other_work_is_no_price():
+    """The first step of a prompt can hold more than a step, such as the
+    quantization of its cache: neither the plain step nor the cycle behind it
+    is a price."""
+    reg = Regulator(1)
+    reg.paused(is_idle=False)
+    reg.observe_plain(1, 0.050)
+    assert reg.cost(1, 0) is None
+    reg.observe_plain(1, 0.010)
+    assert reg.cost(1, 0) == 0.010
+    for seconds in (0.030, 0.012):
+        reg.paused()
+        reg.observe_cycle(1, 1, [1], seconds, [False])
+    reg.paused(is_idle=False)
+    reg.observe_cycle(1, 1, [1], 0.040, [False])
     assert reg.cost(1, 1) == 0.012
-    reg.observe_cycle(1, 1, [1], 0.014, [False])
-    assert reg.cost(1, 1) == pytest.approx(0.012 + EMA * 0.002)
+
+
+def test_drafts_run_where_no_plain_step_can_be_priced():
+    """Other work runs behind every step, a prompt that waits for memory: two
+    plain steps never follow each other. The drafts run without a price, and
+    the plain step is tried again now and then."""
+    reg = Regulator(3)
+    chosen = []
+
+    def step():
+        k, plain = reg.choose(1)
+        chosen.append(k)
+        if k == 0:
+            reg.observe_plain(1, 0.001)
+        else:
+            reg.observe_cycle(1, k, [k], 0.012, [False])
+
+    for _ in range(3 * PLAIN_EVERY):
+        step()
+        reg.paused()
+    assert reg.cost(1, 0) is None
+    assert chosen == ([0] * PLAIN_STEPS + [3] * (PLAIN_EVERY - PLAIN_STEPS)) * 3
+    # The other work is over: the next two plain steps give the price.
+    for _ in range(PLAIN_STEPS):
+        step()
+    assert reg.cost(1, 0) == 0.001 and reg.choose(1)[0] > 0
+    # Without it again, as behind a pause, the plain step comes first.
+    del reg.plain_cost[1]
+    reg.paused()
+    assert [reg.choose(1)[0] for _ in range(PLAIN_STEPS + 1)] == [0] * PLAIN_STEPS + [3]
+
+
+def test_the_price_of_a_plain_step_that_wins_takes_two_in_a_row():
+    """A lookup drafts at depth 0 and leaves no plain step but those that are
+    due: one alone would be behind a cycle, and no price."""
+    reg = loaded(costs={1: 9.0, 2: 9.0, 3: 9.0})
+    steps = [reg.choose(1) for _ in range(4 * PROBE_EVERY)]
+    due = [i for i, (k, plain) in enumerate(steps) if plain]
+    assert len(due) == 4 * PLAIN_STEPS and all(steps[i][0] == 0 for i in due)
+    assert all(due[i + 1] == due[i] + 1 for i in range(0, len(due), PLAIN_STEPS))
+
+
+def test_a_lookup_alone_runs_where_no_plain_step_can_be_priced():
+    """It is asked at depth 0, except in the plain steps that try for a price."""
+    reg = Regulator(None)
+    asked = []
+    for _ in range(2 * PLAIN_EVERY):
+        k, plain = reg.choose(1)
+        assert k == 0
+        asked.append(not plain)
+        if plain:
+            reg.observe_plain(1, 0.001)
+        reg.paused()
+    assert asked == ([False] * PLAIN_STEPS + [True] * (PLAIN_EVERY - PLAIN_STEPS)) * 2
+    tries = [reg.choose(1) for _ in range(PLAIN_STEPS + 1)]
+    assert tries == [(0, True)] * PLAIN_STEPS + [(0, False)]
+    reg.reset()
+    assert reg.choose(1) == (0, True)
 
 
 def test_health_says_why_a_width_runs_plain_steps():
@@ -257,6 +354,67 @@ def test_health_names_why_a_width_runs_plain_steps_at_the_top():
             assert not h["parked"] and h["depth"] == 0
 
 
+def test_one_interruption_does_not_cost_the_plain_step_its_price():
+    """The second try follows on a prefill call and is none; the next step is."""
+    reg = Regulator(3)
+    for _ in range(PLAIN_STEPS):
+        assert reg.choose(1) == (0, True)
+        reg.paused()
+        reg.observe_plain(1, 0.010)
+    assert 1 not in reg.plain_cost and reg.choose(1) == (0, True)
+    reg.observe_plain(1, 0.010)
+    assert reg.plain_cost[1] == 0.010
+
+
+@pytest.mark.parametrize("every", [None, 2, 3, 4])
+@pytest.mark.parametrize("wins", ["the drafts", "the plain step"])
+def test_the_plain_price_stays_current_where_other_work_runs_now_and_then(wins, every):
+    """A prompt that waits for memory is tried again behind every second step,
+    where steps are slow. It parts the two that measure, every time: the next one
+    is the price then, and only then. Where the plain step wins, a lookup drafts at
+    depth 0 and leaves none but these."""
+    if wins == "the drafts":
+        period, holds, cycle_s = PLAIN_EVERY, 3, 0.012
+    else:
+        period, holds, cycle_s = PROBE_EVERY, 0, 0.030
+    for first in range(every or 1):
+        reg, priced, taken = Regulator(3), [], []
+        for i in range(period, 5 * period):
+            if every and i % every == first:
+                reg.paused(is_idle=False)
+            k, plain = reg.choose(1)
+            before = reg.plain_cost.get(1)
+            if plain:
+                taken.append(i)
+                reg.observe_plain(1, 0.010 + i * 1e-6)
+            elif k:
+                reg.observe_cycle(1, k, [min(holds, k)], cycle_s, [holds < k])
+            else:
+                reg.observe_cycle(1, 4, [2], 0.012, [True], ["ngram"])
+            if reg.plain_cost.get(1) != before:
+                priced.append(i)
+        assert not reg.parked[1] and len(priced) >= 4
+        gaps = [b - a for a, b in zip(priced, priced[1:], strict=False)]
+        assert max(gaps) <= period + PLAIN_STEPS, (first, priced)
+        # A third one where the second is a price would be a draft less.
+        assert len(taken) <= PLAIN_STEPS * len(priced) + (len(priced) if every else 0)
+        if not every:
+            assert len(taken) == PLAIN_STEPS * len(priced)
+
+
+def test_costs_set_by_hand_take_no_third_plain_step():
+    """No price is booked then: two plain steps in a row end the measurement."""
+    reg, taken = loaded(costs={1: 1.1, 2: 1.2, 3: 1.3}), 0
+    for _ in range(4 * PLAIN_EVERY - 1):
+        k, plain = reg.choose(1)
+        taken += plain
+        if plain:
+            reg.observe_plain(1, 1.0)
+        else:
+            reg.observe_cycle(1, k, [k], 1.1, [False])
+    assert taken == 3 * PLAIN_STEPS
+
+
 def test_expected_tokens_and_rates_follow_the_chain():
     reg = loaded(costs={1: 1.06, 2: 1.12, 3: 1.18})
     assert reg.expected_committed(0) == 1.0
@@ -281,7 +439,7 @@ def test_nothing_measured_takes_a_plain_step_then_the_cap():
     assert reg.cost(1, 1) is None and reg.rate(1, 1) is None
     # The price every cycle is held against comes first, then the cap.
     assert reg.choose(1) == (0, True)
-    reg.observe_plain(1, 0.010)
+    price_plain(reg, 1, 0.010)
     assert reg.choose(1) == (3, False)
     reg.observe_cycle(1, 3, [2], 0.012, [True])
     assert reg.plain_cost == {1: 0.010} and reg.cycle_cost == {(1, 3): 0.012}
@@ -322,7 +480,7 @@ def test_costs_and_park_are_per_width():
     assert reg.rate(4, 3) == pytest.approx(4 * 3.124 / 3.6)
     # A width never stepped has no price: a plain step first, then the cap.
     assert reg.cost(2, 3) is None and reg.choose(2) == (0, True)
-    reg.observe_plain(2, 0.010)
+    price_plain(reg, 2, 0.010)
     assert reg.choose(2) == (3, False)
     reg.cycle_cost.update({(4, 1): 3.4, (4, 2): 3.5})
     lose(reg, 4, 3, 3.6, PARK_AFTER)
@@ -355,7 +513,7 @@ def test_costs_and_park_are_per_width():
 def test_the_first_cycle_of_a_width_and_depth_is_no_cost():
     """It runs shapes no cycle ran before: the second replaces it."""
     reg = Regulator(3)
-    reg.observe_plain(2, 0.010)
+    price_plain(reg, 2, 0.010)
     estimate = reg.cost(2, 3)
     reg.observe_cycle(2, 3, [0, 0], 0.100, [True, True])
     assert reg.losses[2] == 0 and reg.cost(2, 3) == estimate
@@ -454,13 +612,13 @@ def test_lookup_rows_feed_the_cost_but_not_the_acceptance():
     assert not reg.parked[1]
     reg = Regulator(3)
     assert reg.choose(1) == (0, True)  # nothing measured: a plain step to measure
-    reg.observe_plain(1, 1.0)
+    price_plain(reg, 1, 1.0)
     assert reg.choose(1) == (3, False)
     reg.parked[1] = True
     assert reg.choose(1) == (0, False)
     reg.parked[1] = False
     chosen = [reg.choose(1) for _ in range(PLAIN_EVERY)]
-    assert chosen.count((0, True)) == 1 and (0, False) not in chosen
+    assert chosen.count((0, True)) == PLAIN_STEPS and (0, False) not in chosen
     # Without a head there is no depth to pick, and no acceptance to report.
     reg.applies_to = None
     assert reg.choose(1) == (0, False)
@@ -673,7 +831,7 @@ def test_the_heads_own_cycle_is_judged_at_its_price_beside_a_copy():
     and the head, which wins at its price, takes no loss."""
     reg = Regulator(1)
     assert reg.choose(2) == (0, True)
-    reg.observe_plain(2, 0.1)
+    price_plain(reg, 2, 0.1)
     reg.observe_cycle(2, 16, [16, 1], 0.3, [False, False], ["lookup", "mtp"], [16, 1])
     for seconds in (0.12, 0.30, 0.12, 0.12):
         reg.observe_cycle(2, 1, [0, 1], seconds, [True, False], ["mtp", "mtp"])
@@ -705,7 +863,7 @@ def test_a_park_ends_with_the_plain_step_and_the_heads_price_measured_again():
     # /health reads the width between the park's end and its plain step.
     health = reg.describe()
     assert health["rate"][2][0] is None and 2 not in health["cost_ms"]["plain"]
-    reg.observe_plain(2, 0.2)
+    price_plain(reg, 2, 0.2)
     assert reg.plain_cost[2] == 0.2
     k, plain = reg.choose(2)
     assert k == 1 and not plain and reg.price_due(2, k)
@@ -735,7 +893,7 @@ def test_a_head_alone_measures_the_plain_step_anew_as_a_park_ends():
         drive(reg, 1, 0.2, lambda k: 0.25, lambda n: 0)
     assert 1 not in reg.plain_cost and reg.describe()["cost_ms"]["cycle"] == {}
     assert reg.choose(1) == (0, True)
-    reg.observe_plain(1, 0.2)
+    price_plain(reg, 1, 0.2)
     assert reg.plain_cost[1] == 0.2
 
 
@@ -752,7 +910,7 @@ def test_one_plain_step_early_in_a_park_keeps_no_old_plain_price():
         reg.observe_cycle(2, 16, [16, 0], 0.3, [False, False], ["lookup", None])
         reg.tick(2)
     assert 2 not in reg.plain_cost and reg.choose(2) == (0, True)
-    reg.observe_plain(2, 0.2)
+    price_plain(reg, 2, 0.2)
     assert reg.plain_cost[2] == 0.2
 
 
@@ -762,7 +920,7 @@ def test_a_missed_price_is_due_again_after_price_every_steps():
     width, and then it is asked for again."""
     reg = Regulator(1)
     assert reg.choose(2) == (0, True)
-    reg.observe_plain(2, 0.1)
+    price_plain(reg, 2, 0.1)
     reg.observe_cycle(2, 16, [16, 1], 0.3, [False, False], ["lookup", "mtp"], [16, 1])
     k, plain = reg.choose(2)
     assert k == 1 and not plain and reg.price_due(2, k)
@@ -808,7 +966,7 @@ def test_a_cycle_with_a_copy_is_no_price_of_the_heads():
     head measured itself, its row gets no verdict, even where the estimate
     would call it a loss."""
     reg = Regulator(3)
-    reg.observe_plain(2, 0.1)
+    price_plain(reg, 2, 0.1)
     for _ in range(PARK_AFTER + 2):
         reg.observe_cycle(2, 3, [3, 0], 0.5, [False, True], ["lookup", "mtp"], [3, 3])
     costs = reg.describe()["cost_ms"]

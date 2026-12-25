@@ -1,8 +1,9 @@
 """What a request says about thinking, and what the chat template can take.
 
-Three things live here: the aliases clients use for the same limits, the
-effort levels mapped onto what a template accepts, and the mirroring of a
-conversation's earlier reasoning into the message keys the renderer reads.
+Four things live here: the aliases clients use for the same limits, the
+template arguments a client or the server may give, the effort levels mapped
+onto what a template accepts, and the mirroring of a conversation's earlier
+reasoning into the message keys the renderer reads.
 The engine never invents reasoning; it only copies what the client sent
 into a key the client left empty.
 """
@@ -12,8 +13,11 @@ from __future__ import annotations
 import contextlib
 import inspect
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from types import MappingProxyType
+from typing import Any
 
 from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 from jinja2.ext import Extension
@@ -34,6 +38,8 @@ EFFORT_OFF = ("none", "false", "off")
 REASONING_KEYS = ("reasoning_content", "thinking", "reasoning")
 # Kwarg names a template may take the effort under, searched in its source.
 EFFORT_KWARGS = ("reasoning_effort", "reasoning_strength", "thinking_budget")
+# The names templates have for the thinking switch.
+SWITCH_KWARGS = frozenset({"enable_thinking", "thinking"})
 # Words the probe renders with, the client's vocabulary plus what some
 # templates call the rungs; a template that validates says which it takes.
 PROBE_WORDS = ORDINAL + ("ultra", "moderate")
@@ -127,19 +133,22 @@ def probe_effort(tokenizer) -> EffortCapability:
     if not kwarg.startswith("reasoning_"):
         # A budget in tokens, not a word: reported, never probed with words.
         return EffortCapability("template", kwarg, False)
-    accepted, rejected = [], []
-    for word in PROBE_WORDS:
-        try:
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": "hi"}],
-                add_generation_prompt=True,
-                tokenize=False,
-                **{kwarg: word},
-            )
-            accepted.append(word)
-        except Exception:  # noqa: BLE001 - the template's verdict is the data
-            rejected.append(word)
-    return EffortCapability("template", kwarg, bool(rejected), tuple(accepted))
+    accepted = tuple(w for w in PROBE_WORDS if _renders(tokenizer, kwarg, w))
+    checks = len(accepted) < len(PROBE_WORDS)
+    return EffortCapability("template", kwarg, checks, accepted)
+
+
+def _renders(tokenizer, kwarg: str, word: str) -> bool:
+    try:
+        tokenizer.apply_chat_template(
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=True,
+            tokenize=False,
+            **{kwarg: word},
+        )
+    except Exception:  # noqa: BLE001 - the template's verdict is the data
+        return False
+    return True
 
 
 def effort_capability(tokenizer) -> EffortCapability:
@@ -172,6 +181,33 @@ def normalise_effort(effort, field: str = "reasoning_effort") -> str | None:
             param=field,
         )
     return word
+
+
+def read_effort(effort, field: str = "reasoning_effort") -> str | None:
+    """As `normalise_effort`; a word it does not know stays as it was sent, since
+    only the loaded template can tell (`check_effort`)."""
+    try:
+        return normalise_effort(effort, field)
+    except ApiError:
+        if isinstance(effort, str):
+            return effort
+        raise
+
+
+def check_effort(tokenizer, word, field: str = "reasoning_effort") -> None:
+    """The 400 for a word that is neither in the vocabulary nor a level of the
+    loaded template. One that checks no word proves none."""
+    try:
+        normalise_effort(word, field)
+    except ApiError:
+        cap = effort_capability(tokenizer)
+        checks = cap.takes_words and cap.validates
+        if not (checks and _renders(tokenizer, cap.kwarg, word)):
+            raise
+
+
+def is_effort_off(word) -> bool:
+    return word is not None and str(word).lower() in EFFORT_OFF
 
 
 def _rank(word: str) -> int:
@@ -235,18 +271,21 @@ def effort_contradiction(
     return None
 
 
-def server_effort_problem(args: dict) -> str | None:
-    """Why `--chat-template-args` cannot be the switch and effort word of a
-    format that checks the pair (Qwen4): a switch that is no boolean, an
-    unknown word, or a pair that contradicts itself. None when it can."""
-    switch, word = args.get("enable_thinking"), args.get("reasoning_effort")
-    if switch is not None and not isinstance(switch, bool):
-        return "enable_thinking must be true or false"
+def server_args_problem(args: dict, checks_pair: bool = False) -> str | None:
+    """Why `--chat-template-args` cannot be the template arguments of every
+    request; `checks_pair`: the format is built in, has no words of its own, and
+    refuses a switch and an effort word that contradict each other (Qwen4). None
+    when they can."""
     try:
-        normalise_effort(word)
-        return effort_contradiction(switch, word)
+        args = read_template_args(args)
+        if checks_pair:
+            normalise_effort(args.get("reasoning_effort"))
+            return effort_contradiction(
+                args.get("enable_thinking"), args.get("reasoning_effort")
+            )
     except ApiError as e:
         return e.message
+    return None
 
 
 class _Generation(Extension):
@@ -267,6 +306,7 @@ THINKING_ARGS = ("enable_thinking", "thinking", *EFFORT_KWARGS)
 
 
 def _names_read(template: str) -> set[str]:
+    """What a template takes from outside, also where it assigns the name too."""
     return meta.find_undeclared_variables(_JINJA.parse(template))
 
 
@@ -299,7 +339,7 @@ def unread_template_args(
 
 
 def _server_error(problem: str) -> ApiError:
-    # The start refuses these arguments (cli.check_effort_default); a caller that
+    # The start refuses these arguments (cli.check_template_args); a caller that
     # builds the defaults itself still gets the server's error, not the client's.
     return ApiError(f"--chat-template-args: {problem}", status=500, type="server_error")
 
@@ -364,7 +404,7 @@ def settle_effort_switch(
                 raise _server_error(e.message) from None
     else:
         asked = None
-        problem = server_effort_problem(kwargs)
+        problem = server_args_problem(kwargs, checks_pair=True)
         if problem:
             raise _server_error(problem)
         default_switch = kwargs.get("enable_thinking")
@@ -417,6 +457,173 @@ def read_aliases(body: dict) -> dict:
             out["max_reasoning_tokens"] = reasoning["max_tokens"]
     if body.get("enable_thinking") is not None:
         out["enable_thinking"] = read_switch(body["enable_thinking"])
+    return out
+
+
+# Arguments of the renderers that a template reads as variables.
+_VARIABLES = frozenset({"documents", "reasoning_effort"})
+# What the server itself hands a renderer, where that is not the default.
+_PASSED = {
+    "add_generation_prompt": True,
+    "messages": None,
+    "return_dict": False,
+    "tokenize": True,
+    "tools": [],
+}
+
+
+@lru_cache(maxsize=1)
+def render_settings() -> Mapping[str, Any]:
+    """The arguments of `apply_chat_template` that are no variable of a template,
+    each with the value that asks for what the server does anyway. Read from the
+    signatures, so that one a later transformers adds is refused too: some
+    replace the template, cut the prompt or change what comes back. The special
+    tokens are the tokenizer's: an empty one would leave out the begin marker."""
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
+    from transformers.processing_utils import ProcessingKwargs
+    from transformers.tokenization_mistral_common import MistralCommonBackend
+
+    settings: dict[str, Any] = dict.fromkeys(
+        (
+            *PreTrainedTokenizerBase.SPECIAL_TOKENS_ATTRIBUTES,
+            # A processor finds its own settings among the template's arguments.
+            *ProcessingKwargs.__annotations__,
+        )
+    )
+    for renderer in (PreTrainedTokenizerBase, ProcessorMixin, MistralCommonBackend):
+        for p in inspect.signature(renderer.apply_chat_template).parameters.values():
+            if p.kind is not p.VAR_KEYWORD and p.name not in _VARIABLES:
+                settings.setdefault(p.name, None if p.default is p.empty else p.default)
+    return MappingProxyType({**settings, **_PASSED})
+
+
+# The functions a template finds there.
+_FUNCTIONS = ("raise_exception", "strftime_now")
+
+
+def _names_assigned(template: str) -> set[str]:
+    """What a template assigns itself, without a default for a value from outside
+    or a test for being there."""
+    tree = _JINJA.parse(template)
+    asked = [
+        *(t.node for t in tree.find_all(nodes.Test) if t.name.endswith("defined")),
+        *(f.node for f in tree.find_all(nodes.Filter) if f.name in ("default", "d")),
+    ]
+    assigned = {n.name for n in tree.find_all(nodes.Name) if n.ctx != "load"}
+    return assigned - {node.name for node in asked if isinstance(node, nodes.Name)}
+
+
+def template_variables(tokenizer) -> tuple[str, ...]:
+    """The names that the renderer of this tokenizer may read beside the messages,
+    the tools, the effort word and its own settings. Those that its template also
+    assigns come last: few of them have a value from outside."""
+    renderer = getattr(tokenizer, "_chat_template", None)
+    template = getattr(tokenizer, "chat_template", None)
+    read: set[str] = set()
+    assigned: set[str] = set()
+    if callable(renderer):
+        module = inspect.getmodule(renderer)
+        read = {*getattr(module, "VARIABLES", ()), "enable_thinking"}
+    elif isinstance(template, (str, dict)):
+        # Named templates: the tools of a request decide which one renders.
+        for text in template.values() if isinstance(template, dict) else [template]:
+            with contextlib.suppress(TemplateSyntaxError):  # It renders nothing.
+                read |= _names_read(text)
+                assigned |= _names_assigned(text)
+    else:
+        inner = getattr(tokenizer, "_tokenizer", tokenizer)
+        read = set(inspect.signature(inner.apply_chat_template).parameters)
+    own = {*render_settings(), *EFFORT_KWARGS, *_JINJA.globals, *_FUNCTIONS}
+    own |= {"args", "kwargs"}
+    own |= set(getattr(tokenizer, "special_tokens_map", None) or ())
+    return tuple(sorted(read - own, key=lambda name: (name in assigned, name)))
+
+
+def _refuse_setting(name: str, prefix: str) -> ApiError:
+    return ApiError(
+        f"{prefix}{name} is a setting of the renderer, not a variable of "
+        "the chat template",
+        param=prefix.rstrip(".") or None,
+    )
+
+
+def check_server_args(tokenizer, args: dict) -> None:
+    """The error for what `server_args_problem` leaves to the loaded tokenizer."""
+    refuse_own_settings(tokenizer, args)
+    check_effort(tokenizer, args.get("reasoning_effort"))
+
+
+def refuse_own_settings(tokenizer, args: dict, prefix: str = "") -> None:
+    """The 400 for what only the loaded tokenizer tells to be a setting: a special
+    token of its own, and what its renderer keeps for itself."""
+    own = set(getattr(tokenizer, "special_tokens_map", None) or ())
+    own |= prompt_format(tokenizer).own_arguments()
+    renderer = getattr(tokenizer, "_chat_template", None)
+    if callable(renderer):
+        own |= getattr(inspect.getmodule(renderer), "SETTINGS", set())
+    for name, value in args.items():
+        if value is not None and name in own:
+            raise _refuse_setting(name, prefix)
+
+
+def read_template_args(args: dict, prefix: str = "") -> dict:
+    """What a template gets of `args`, its thinking switch and effort word read
+    as the request fields of those names. A 400 for a setting of the renderer;
+    `prefix` is where the arguments stand in the request. Whether an effort word
+    is one, `check_effort` says."""
+    # JSON null is no value: it replaces neither a server default nor an alias.
+    out = {name: value for name, value in args.items() if value is not None}
+    settings = render_settings()
+    for name in [name for name in out if name in settings]:
+        value, usual = out.pop(name), settings[name]
+        # An empty object asks for nothing, as null does.
+        if value != usual and (usual is not None or value != {}):
+            raise _refuse_setting(name, prefix)
+    switches = {
+        name: read_switch(out[name], f"{prefix}{name}")
+        for name in sorted(SWITCH_KWARGS & out.keys())
+    }
+    if len(set(switches.values())) > 1:
+        raise ApiError(
+            f"{prefix}enable_thinking and {prefix}thinking contradict each other; "
+            "send one of them",
+            param=f"{prefix}enable_thinking",
+        )
+    out.update(switches)
+    if "thinking" in switches:
+        out["enable_thinking"] = switches["thinking"]
+    documents = out.get("documents", [])
+    if not isinstance(documents, list) or any(
+        not isinstance(d, dict) for d in documents
+    ):
+        raise ApiError(
+            f"{prefix}documents must be a list of objects",
+            param=prefix.rstrip(".") or None,
+        )
+    # A boolean stands for on or off, as it does in the field of that name.
+    if not isinstance(out.get("reasoning_effort", ""), (str, bool)):
+        raise ApiError(
+            f"{prefix}reasoning_effort must be a word such as low or high, or a "
+            "boolean",
+            param=prefix.rstrip(".") or None,
+        )
+    return out
+
+
+def read_server_args(args: dict) -> dict:
+    """What every render gets of `--chat-template-args`; an effort word for off
+    is the switch, as it is in a request."""
+    try:
+        out = read_template_args(args)
+    except ApiError as e:
+        raise _server_error(e.message) from None
+    if "reasoning_effort" in out:
+        level = read_effort(out["reasoning_effort"])
+        if level is not None:
+            out["reasoning_effort"] = level
+        elif not out.get("enable_thinking"):
+            del out["reasoning_effort"]
+            out["enable_thinking"] = False
     return out
 
 

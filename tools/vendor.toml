@@ -38,6 +38,7 @@ local = [
 ]
 # Upstream files we changed on purpose; a diff anywhere else is an error.
 modified = [
+  "chat_templates/deepseek_v32.py",
   "generate.py",
   "utils.py",
   "tokenizer_utils.py",

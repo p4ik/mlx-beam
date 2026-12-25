@@ -27,7 +27,8 @@ dependencies = [
   # array assigned over releases its node (the quantized KV handover needs it).
   # 0.32.4: the vendored block kernels give MLX's bytes from there on
   # (2026-12-06, M4 Pro: 0 of 414 720 elements differ; 195 734 on 0.32.3).
-  "mlx>=0.32.4; sys_platform == 'darwin'",
+  # 0.32.5: mx.config, for the command buffer limits of the decode.
+  "mlx>=0.32.5; sys_platform == 'darwin'",
   # Carried by the vendored mlx-lm (tokenizers, chat templates, tool parsers).
   "transformers>=5.7,<6",
   # 1.32.0, the oldest looked at: get_cached_repo_tree names missing files offline.
@@ -115,7 +116,7 @@ dev = [
   "pre-commit>=4",
   "import-linter>=2",
   # CPU build of MLX so the tests run on Linux too (Apple silicon stays the reference).
-  "mlx[cpu]>=0.32.4; sys_platform == 'linux'",
+  "mlx[cpu]>=0.32.5; sys_platform == 'linux'",
   # The server tests drive the Responses stream through the SDK's stream helper.
   "openai>=3.6",
   "mlx-beam-vision",

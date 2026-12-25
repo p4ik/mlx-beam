@@ -22,11 +22,9 @@ from mlx_beam.api.chat import (
     Place,
     _normalise_messages,
     _number,
+    ask_thinking,
     completion_details,
-    effort_field,
     parse_sampling,
-    parse_thinking,
-    requested_thinking,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
 from mlx_beam.api.defaults import RequestDefaults
@@ -40,7 +38,9 @@ from mlx_beam.api.errors import (
     text_field,
     unsupported,
 )
-from mlx_beam.api.reasoning import EFFORT_KWARGS, read_aliases
+from mlx_beam.api.fields import RESPONSES, refuse_unserved
+from mlx_beam.api.reasoning import read_aliases
+from mlx_beam.api.roles import SYSTEM_ROLES
 from mlx_beam.api.text import TextAssembler, TextDelta
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -100,6 +100,10 @@ def items_to_messages(
         return messages
     if not isinstance(inp, list):
         raise ApiError("input must be a string or a list of items", param="input")
+    # A system message between a call and its output, which this API does not
+    # forbid, goes behind the outputs: no template writes one between them.
+    held: list[tuple[dict, Place]] = []
+    unanswered: set[str] = set()  # call ids, which can be of any type, as text
     pending_calls: list[dict] = []
     # The items of the pending calls.
     called_by: list[str] = []
@@ -119,12 +123,17 @@ def items_to_messages(
         called_by.clear()
         pending_calls, pending_calls_reasoning = [], ""
 
+    def release() -> None:
+        for message, place in held:
+            messages.append(message)
+            places.append(place)
+        held.clear()
+
     for i, item in enumerate(inp):
         if not isinstance(item, dict):
             raise ApiError(f"input[{i}] must be an object", param="input")
         kind = item.get("type", "message")
         if kind == "message":
-            flush_calls()
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
                 raise ApiError(
@@ -136,17 +145,32 @@ def items_to_messages(
                 "role": role,
                 "content": _content_parts(item.get("content"), f"input[{i}].content"),
             }
+            if role in SYSTEM_ROLES and unanswered:
+                held.append((message, Place(f"input[{i}]")))
+                continue
+            flush_calls()
+            release()
+            unanswered = set()
             if role == "assistant" and pending_reasoning:
                 message["reasoning_content"] = pending_reasoning
                 pending_reasoning = ""
             messages.append(message)
             places.append(Place(f"input[{i}]"))
         elif kind == "function_call":
+            if not pending_calls:
+                # Behind a result a new turn begins: a call that never got its own
+                # holds nothing back any longer.
+                release()
+                unanswered = set()
+            elif held:
+                # What stands in front of the message stays a turn of its own.
+                flush_calls()
             if pending_reasoning:
                 # The block preceded the call: it belongs to that turn.
                 pending_calls_reasoning = pending_reasoning
                 pending_reasoning = ""
             called_by.append(f"input[{i}]")
+            unanswered.add(repr(item.get("call_id")))
             pending_calls.append(
                 {
                     "id": item.get("call_id") or item.get("id") or f"call_{i}",
@@ -178,6 +202,9 @@ def items_to_messages(
                 }
             )
             places.append(Place(f"input[{i}]", parts))
+            unanswered.discard(repr(item.get("call_id")))
+            if not unanswered:
+                release()
         elif kind == "reasoning":
             # The client hands the earlier think block back; a template that
             # reads reasoning_content gets it on the assistant turn that
@@ -193,9 +220,18 @@ def items_to_messages(
             if text:
                 pending_reasoning = text
             continue
+        elif kind == "item_reference":
+            raise ApiError(
+                f"input[{i}]: item_reference is not supported: this server keeps no "
+                "state; send store: false, and a client that sends references sends "
+                "the items themselves",
+                param="input",
+                code="unsupported",
+            )
         else:
             raise unsupported(f"input item type {kind}", "input")
     flush_calls()
+    release()
     if not messages:
         raise ApiError("input is empty", param="input")
     return messages
@@ -233,20 +269,18 @@ def parse_responses_request(
     """`vision` and `images_refused` say how images are served (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    for key in ("previous_response_id", "conversation"):
-        if body.get(key):
+    refuse_unserved(body, RESPONSES)
+    include = body.get("include") or []
+    if not isinstance(include, list):
+        raise ApiError("include must be a list", param="include")
+    for item in include:
+        # The reasoning goes out as text, which a client sends back as it is.
+        if item != "reasoning.encrypted_content":
             raise ApiError(
-                f"{key} is not supported: this server keeps no state, send the full input",
-                param=key,
+                f"include {item!r} is not supported: the response has no such part",
+                param="include",
                 code="unsupported",
             )
-    if body.get("n", 1) not in (None, 1):
-        raise unsupported("n > 1", "n")
-    if body.get("background"):
-        # A background response is a stored one polled later: a service.
-        raise unsupported("background: true", "background")
-    # `store` is accepted either way and answered as `store: false` - the
-    # response object says what this server keeps, which is nothing.
     text_format = object_field(object_field(body, "text"), "format", "text").get("type")
     if text_format not in (None, "text"):
         raise missing_extra("text.format", "structured")
@@ -258,27 +292,11 @@ def parse_responses_request(
     if not isinstance(declared, list):
         raise ApiError("tools must be a list", param="tools")
     tools = _tools_to_chat(declared) if tool_choice != "none" else None
+    bool_field(body, "parallel_tool_calls")
     max_tokens = _number(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
     )
-    template_kwargs: dict[str, Any] = dict(defaults.chat_template_args)
     aliases = read_aliases(body)
-    # A refusal names the surface's field, whichever spelling the word came in.
-    level, thinking = parse_thinking(aliases, effort_field("responses"))
-    if thinking is not None:
-        template_kwargs["enable_thinking"] = thinking
-    if level is not None:
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
-        # A word asks for thinking: it beats a server default that switched
-        # it off (the request is the more specific), not the request's own
-        # enable_thinking.
-        if thinking is None:
-            template_kwargs.pop("enable_thinking", None)
-    elif "reasoning_effort" in aliases:
-        # Effort none: off, and no server-default effort word either.
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     places: list[Place] = []
@@ -298,7 +316,6 @@ def parse_responses_request(
         # so the responder reads no `TextDelta.steps`.
         stop=[],
         tools=tools,
-        reasoning_effort=level,
         max_reasoning_tokens=_number(
             aliases,
             "max_reasoning_tokens",
@@ -310,14 +327,18 @@ def parse_responses_request(
         ),
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
-        template_kwargs=template_kwargs,
         images=images or [],
         surface="responses",
-        thinking_requested=requested_thinking(thinking, level),
-        asked_switch=aliases.get("enable_thinking"),
-        asked_effort=aliases.get("reasoning_effort"),
         text_parts=parts,
         places=places,
+        # A refusal names the surface's field, whichever spelling the word came in.
+        **ask_thinking(
+            body,
+            aliases,
+            defaults,
+            ("enable_thinking", "reasoning.effort"),
+            "responses",
+        ),
     )
     return ResponsesRequest(
         chat=chat,

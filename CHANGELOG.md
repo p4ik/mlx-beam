@@ -6,7 +6,19 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+### Added
+- `/v1/messages` takes a system message inside the conversation, as Claude Code
+  sends it; `/health.template.roles.system_inside` says where the prompt has it
+  ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/health.template.roles.system_measured` counts the variables of the chat
+  template and their combinations with which the server measured these places
+  ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
+  Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+
 ### Changed
+- A system message between a tool call and its result is now a 400 on
+  `/v1/chat/completions` ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - `/health.tools` says in `values_on_lines`, and the start log too, whether the
   template puts each value of a tool call on lines of its own
   ([#134](https://github.com/p4ik/mlx-beam/pull/134))
@@ -36,6 +48,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- Answers are written faster: the server no longer waits for the KV cache after
+  every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
   ([#130](https://github.com/p4ik/mlx-beam/pull/130))
 - `beam serve` stops before it fetches or reads the weights when the model cannot
@@ -69,9 +83,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
 - The manifest that `config.json` names has to be a file inside the package
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
-- In `chat_template_kwargs`, `padding`, `return_tensors` and `tokenizer_kwargs` are
-  now a 400 unless they are off or empty, and so is a number as `reasoning_effort`
-  ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A `repetition_penalty` below 0.01, and `NaN` or `1e999` anywhere in a request,
   are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A tool schema whose `required` or `type` is malformed, `tools` on
@@ -79,8 +90,53 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
+  large: a step sends more work to the GPU at once, and
+  `/health.batching.decode_buffer` names its limits
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
+  `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- Minimum mlx version raised from 0.32.4 to 0.32.5
+  ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- A known field that the server cannot serve, such as `store: true`,
+  `verbosity: low` or `echo` with `logprobs`, is now a 400 with the reason on
+  every API
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- A JSON schema in `output_config.format` or `output_format` on `/v1/messages`,
+  which the answer did not follow, is now a 400, as `response_format` is
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- Tools for a model whose chat template takes none are now a 400, and
+  `/health.capabilities.tools` is `false` there
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `chat_template`, `truncation`, `bos_token` and every other setting of the
+  renderer in `chat_template_kwargs` are now a 400, and in
+  `--chat-template-args` they stop the start
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- An unknown effort word or thinking switch in `chat_template_kwargs` is now a
+  400, and in `--chat-template-args` it stops the start for every model
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- A count with a fraction, such as `max_tokens: 1.9`, is now a 400
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- The log names each request field that the server ignores, once per run
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Fixed
+- gpt-oss never saw a system message inside the conversation, and Qwen3.5,
+  Qwen3.8 and Mistral refused it ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- gpt-oss never saw the second of two system messages at the start, such as
+  `instructions` and a `developer` message on `/v1/responses`, and Qwen3.5
+  refused them ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- Muse Glimmer 30B wrote all tools again behind each further system message
+  ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `enable_thinking: "false"` and `reasoning_effort: "none"` in
+  `chat_template_kwargs` or `--chat-template-args` left thinking on
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `/v1/messages` and `/v1/responses` ignored `chat_template_kwargs`, and
+  `/v1/messages` ignored `output_config.effort` and `thinking.display: omitted`
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `/v1/messages` read a text of `null` as the word None
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 - A penalty window longer than the context, such as
   `presence_context_size: 4294967296`, counts as the whole text, and `true` among
   the token ids of `prompt` is a 400
@@ -188,6 +244,21 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A vision package that does not load was reported as one that is not installed;
   `/health.vision` and the error for an image give the reason
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- With little memory free, a prompt was refused and the prompt cache emptied
+  although the memory was there, in buffers MLX keeps for later
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- A long prompt beside a stream of short ones could be refused as too large for
+  memory
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- While a prompt waited for memory, every answer beside it slowed down to fewer
+  than 20 steps per second
+  ([#142](https://github.com/p4ik/mlx-beam/pull/142))
+- Prompts read at the same time could all be refused as too large for memory,
+  although there was room for each of them alone
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- The KV cache of the last answer stayed in memory until the next request, also
+  where the prompt cache did not keep it
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
 
 ## [0.1.0a13] - 2026-12-19
 

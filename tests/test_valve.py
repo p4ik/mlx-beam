@@ -1,32 +1,57 @@
 """The prefill valve with injected memory readers: it learns bytes per
-token from the calls that move the peak, cuts a call to the width that
-fits under the ceiling, stalls below the narrowest, and lets everything
-through while it knows nothing."""
+token from the peak of each call, cuts a call to the width that fits under
+the ceiling, stalls below the narrowest, and lets everything through while
+it knows nothing."""
 
 import contextlib
+import copy
+import functools
+import gc
+import itertools
+import sys
 import threading
+import time
+import weakref
 
+import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
-from mlx_beam.engine.valve import EMA, GRID, MIN_WIDTH, PrefillValve
+from mlx_beam.engine.core import memory_snapshot
+from mlx_beam.engine.valve import GRID, MIN_WIDTH, PEAK, PrefillValve
 from tests.test_engine import tiny_hybrid
+from tests.test_quantized_kv import tiny_llama
 
 
 class Memory:
-    def __init__(self, active=1_000, peak=1_000, free=10_000, recommended=None):
-        self.active, self.peak, self.free = active, peak, free
+    def __init__(self, active=1_000, peak=1_000, free=10_000, recommended=None, pool=0):
+        self.active, self.peak, self.free, self.pool = active, peak, free, pool
         self.recommended = recommended
+        self.given_back = 0
 
     def valve(self):
         ticks = iter(range(0, 10_000, 2))  # every reading is past the cache's TTL
         return PrefillValve(
             active=lambda: self.active,
             peak=lambda: self.peak,
+            begin_peak=lambda: setattr(self, "peak", 0),
+            pool=lambda: self.pool,
+            give_back=self.give_back,
             free=lambda: self.free,
             recommended=self.recommended,
             clock=lambda: float(next(ticks)),
         )
+
+    def give_back(self):
+        self.free, self.pool = self.free + self.pool, 0
+        self.given_back += 1
+
+    def call(self, valve, tokens, takes):
+        """A prefill call that takes `takes` bytes over what is held."""
+        assert valve.width(tokens) == tokens
+        valve.begin(tokens)
+        self.peak = self.active + takes
+        valve.observe(tokens)
 
 
 def test_learns_from_calls_that_move_the_peak_and_cuts_to_what_fits():
@@ -34,14 +59,16 @@ def test_learns_from_calls_that_move_the_peak_and_cuts_to_what_fits():
     v = mem.valve()
     # Nothing known: the call goes through as asked, and is measured.
     assert v.width(512) == 512
+    v.begin(512)
     mem.peak = 1_000 + 512 * 10  # the call's transient: 10 bytes a token
     v.observe(512)
     assert v.bytes_per_token == 10 and v.samples == 1
-    # A call that does not move the peak teaches nothing.
+    # A call that allocated nothing teaches nothing.
     assert v.width(128) == 128
+    v.begin(128)
     v.observe(128)
     assert v.samples == 1
-    # Ceiling = held + free: room for 100_000 / 10 tokens, more than asked.
+    # Ceiling = held + pool + free: room for 100_000 / 10 tokens, more than asked.
     assert v.width(2048) == 2048 and v.last_ceiling == 101_000
     # Less free memory: 3000 bytes of room fit 300 tokens, on the grid 256.
     mem.free = 3_000
@@ -61,10 +88,10 @@ def test_smoothing_and_unknown_readers():
     # the device's own working set and there would be a ceiling after all.
     mem = Memory(active=0, peak=0, free=None, recommended=0)
     v = mem.valve()
-    v.width(100)
+    v.begin(100)
     mem.peak = 1_000
     v.observe(100)
-    v.width(100)
+    v.begin(100)
     mem.peak = 3_000  # a bigger transient: 30 a token against 10 before
     v.observe(100)
     assert 10 < v.bytes_per_token < 30 and v.samples == 2
@@ -92,6 +119,1486 @@ def test_the_free_memory_of_macos_is_what_vm_stat_can_give(monkeypatch):
     assert valve.free_memory() == (10 + 20 + 3) * 16384
 
 
+GIB, MIB = 2**30, 2**20
+
+
+@pytest.mark.parametrize("tail", [2, 8, 63, 64, 90, 130])
+def test_narrow_calls_that_grow_a_cache_do_not_raise_the_price(tail):
+    """25 follow-ups on a long conversation: of each only the last call teaches,
+    the few tokens left of the prompt, and it takes the 700 MiB of a cache that
+    grows. A new prompt still has room for a full call."""
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    for _ in range(4):
+        mem.call(v, 512, 512 * MIB)
+    for _ in range(25):
+        mem.call(v, tail, 700 * MIB)
+    assert MIB <= v.bytes_per_token < 5 * MIB
+    mem.free = 2600 * MIB
+    assert v.width(512) == 512
+    for _ in range(10):
+        mem.call(v, 512, 512 * MIB)
+    assert v.bytes_per_token == pytest.approx(MIB, rel=0.2)
+    # A full call that does not fit is cut, and stalls below the narrowest.
+    mem.free = 400 * MIB
+    assert v.width(512) in (320, 384)
+    mem.free = 50 * MIB
+    assert v.width(512) is None
+
+
+def test_caches_are_put_together_only_where_they_fit():
+    """Known without a price of a token. The pool counts as free, and goes back
+    when the system has no room beside it."""
+    mem = Memory(active=20 * GIB, free=GIB, recommended=0, pool=GIB)
+    v = mem.valve()
+    assert v.peek(512, beside=3 * GIB) is None and v.peek(512, beside=GIB) == 512
+    assert v.make_room([GIB // 2] * 2) == 2 and mem.given_back == 0
+    assert v.make_room([GIB // 2] * 9) == 4 and mem.given_back == 1
+    assert v.make_room([3 * GIB, 1]) == 0
+    v.bytes_per_token = 1.0 * MIB
+    assert v.peek(512, beside=1500 * MIB) == 512 == v.peek(512)
+    assert v.peek(512, beside=1900 * MIB) == 128
+    assert v.peek(512, beside=2000 * MIB) is None
+
+
+def test_a_prompt_is_cut_further_while_the_room_shrinks():
+    """Two long prompts were read together, 1024 tokens a call. One alone goes
+    on in ever narrower calls, down to the narrowest that fits."""
+    mem = Memory(active=20 * GIB, free=64 * GIB, recommended=0)
+    v = mem.valve()
+    for _ in range(4):
+        mem.call(v, 1024, 2 * GIB)
+    widths = []
+    for free in (1100, 1000, 900, 700, 500, 300, 140):
+        mem.free = free * MIB
+        widths.append(width := v.width(512))
+        v.begin(width)
+        mem.peak = mem.active + width * 2 * MIB
+        v.observe(width)
+    assert widths == [512, 448, 448, 320, 192, 128, 64]
+
+
+def test_a_call_below_the_narrowest_width_gives_a_guess():
+    """The warm-up reads four tokens, the first follow-up after a start can end
+    with two. A token takes no more than that: until a wider call was measured
+    it cuts one short that may not fit, and holds up none."""
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    mem.call(v, 4, 100 * MIB)
+    mem.call(v, 2, 5 * GIB)
+    # Into a buffer that is there already: a new prompt takes more a token.
+    mem.call(v, 8, MIB)
+    assert v.bytes_per_token == 25 * MIB and v.samples == 0
+    assert v.width(512) == 512
+    for free, width in ((GIB * 5, 192), (GIB, 64), (MIB, 64)):
+        mem.free = free
+        assert v.width(512) == v.peek(512) == width
+        assert v.width(20) == 20
+    assert v.stalled_calls == 0
+    # Rows that would join bring caches of a known size.
+    assert v.peek(64, beside=2 * MIB) is None
+    mem.free = 200 * MIB
+    mem.call(v, 64, 64 * MIB)
+    assert v.bytes_per_token == MIB and v.width(512) == 192
+    mem.call(v, 2, 5 * GIB)
+    assert v.bytes_per_token == MIB
+
+
+@pytest.mark.parametrize("in_pool", [50 * MIB, 0])
+def test_a_guess_lets_no_call_through_where_there_is_no_room_at_all(in_pool):
+    """By the last reading everything is taken. The pool goes back and the free
+    memory is read again first; with none left even then no price would help."""
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    mem.call(v, 4, 100 * MIB)
+    v._clock, v._total_cached = lambda: 10.0, (10.0, 20 * GIB)
+    mem.free, mem.pool = 0, in_pool
+    assert v.width(512) == (64 if in_pool else None)
+    assert mem.given_back == bool(in_pool) and v.stalled_calls == (not in_pool)
+    assert v.fits(280) == bool(in_pool)
+
+
+@pytest.mark.parametrize("rows", range(1, 9))
+def test_a_call_cut_on_a_guess_is_measured_however_many_rows_share_it(rows):
+    """3 rows read 63 tokens of a call that was cut to 64. What it took is the
+    price of a token, and a call that does not fit by that stalls."""
+    held, room, calls = 0, 300, []
+    valve = PrefillValve(
+        active=lambda: held,
+        peak=lambda: held + 200 + calls[-1],
+        begin_peak=lambda: None,
+        pool=lambda: 0,
+        give_back=lambda: None,
+        free=lambda: room - held,
+        recommended=0,
+    )
+    begin = valve.begin
+    valve.begin = lambda tokens: calls.append(tokens) or begin(tokens)
+    valve.begin(3)  # the warm-up
+    valve.observe(3)
+    assert valve.samples == 0 and valve.width(512) == MIN_WIDTH
+    calls.clear()
+    gen = BatchGenerator(tiny_llama(), prefill_valve=valve, prefill_batch_size=8)
+    gen.insert([long_prompt(300, n) for n in range(rows)], max_tokens=[1] * rows)
+    for _ in range(4):
+        gen.next()
+        held = sum(map(len, gen._prompt_batch.tokens))
+    gen.close()
+    assert calls == [MIN_WIDTH // rows * rows] and valve.samples == 1
+    assert gen.stalled_calls == 3
+
+
+def test_a_short_call_let_through_on_a_guess_is_the_first_measured():
+    """20 tokens do not fit by the guess and are not cut either. A call that fits by
+    it stays a guess, and so does one of which most rows wait at an image block."""
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    mem.call(v, 4, 100 * MIB)
+    mem.call(v, 20, 40 * MIB)
+    mem.free = 100 * MIB
+    assert v.width(512) == 64
+    v.begin(16)
+    mem.peak = mem.active + 40 * MIB
+    v.observe(16)
+    assert v.samples == 0 and v.bytes_per_token == 25 * MIB
+    mem.call(v, 20, 40 * MIB)
+    assert v.samples == 1 and v.bytes_per_token == 2 * MIB
+
+
+def test_a_short_image_block_let_through_on_a_guess_is_the_first_measured():
+    """It is asked for whole (`fits`), after the round got its width."""
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    mem.call(v, 4, 100 * MIB)
+    mem.free = 100 * MIB
+    assert v.width(2) == 2 and v.fits(20)
+    v.begin(20)
+    mem.peak = mem.active + 40 * MIB
+    v.observe(20)
+    assert v.samples == 1 and v.bytes_per_token == 2 * MIB
+
+
+@pytest.mark.parametrize("prefill_slice", [1, 2, 3, 512])
+def test_the_warm_up_is_a_guess_and_never_waits_for_memory(prefill_slice):
+    """The model alone fills the device. A narrow slice reads the few tokens of the
+    warm-up in several calls, each as wide as any call will be."""
+    from mlx_beam.engine import Engine, EngineDead
+
+    gc.collect()
+    engine, failure = Engine(tiny_llama(), prefill_slice=prefill_slice), None
+    engine.prefill_valve.recommended = 1
+    try:
+        engine.start(timeout=20)
+    except EngineDead as dead:
+        failure = str(dead)
+    finally:
+        engine.stop()
+    assert failure is None
+    valve = engine.prefill_valve
+    assert valve._is_guess and valve.samples == 0 and valve.bytes_per_token > 0
+
+
+def test_a_call_without_tokens_teaches_nothing():
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    for tokens in (-1, 0):
+        v.begin(tokens)
+        mem.peak = mem.active + MIB
+        v.observe(tokens)
+        assert v.bytes_per_token is None
+
+
+def test_the_first_long_prompt_is_read_with_a_guess_from_the_warm_up():
+    """MLX's own memory: nothing else is known then."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    widths = []
+    # An engine that ended before, collected during the warm-up, leaves no price.
+    gc.collect()
+    with Engine(wide_llama()) as engine:
+        valve = engine.prefill_valve
+        assert valve.samples == 0 and (valve.bytes_per_token or 0) > MIB / 64
+        valve._free, valve._total_cached = lambda: MIB, (float("-inf"), None)
+        valve._pool, begin = lambda: 0, valve.begin
+        valve.begin = lambda tokens: widths.append(tokens) or begin(tokens)
+        # The memory is given back once it is known what a token takes.
+        observe = valve.observe
+
+        def learn(tokens):
+            observe(tokens)
+            valve._free = lambda: GIB
+
+        valve.observe = learn
+        answer = engine.submit(GenerationRequest(long_prompt(1200), max_tokens=2))
+        assert len(list(answer)) == 2
+        assert engine.health()["prefill_valve"]["refused"] == 0
+    assert widths[0] == 64 and max(widths) == 512
+
+
+def test_a_call_after_a_higher_peak_is_measured_too():
+    """Every call has a peak of its own."""
+    mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
+    v = mem.valve()
+    mem.call(v, 512, 1024 * MIB)
+    mem.call(v, 512, 512 * MIB)
+    assert v.samples == 2 and MIB < v.bytes_per_token < 2 * MIB
+
+
+class Stalled:
+    """A valve that never finds room: every width is None."""
+
+    stalled_calls = 0
+    shrunk_calls = 0
+    last_width = None
+    last_ceiling = 0
+    recommended = 0
+    bytes_per_token = 1.0
+    samples = 0
+
+    def width(self, wanted):
+        self.stalled_calls += 1
+        return None
+
+    def peek(self, wanted, beside=0):
+        return None
+
+    def fits(self, tokens):
+        return False
+
+    def takes(self, tokens):
+        return tokens
+
+    def make_room(self, sizes):
+        return len(sizes)
+
+    def begin(self, tokens):
+        pass
+
+    def observe(self, tokens):
+        pass
+
+    def describe(self):
+        return {}
+
+    def reading(self):
+        return "nothing free"
+
+    def round(self):
+        return contextlib.nullcontext()  # no memory to read
+
+
+class Told(Stalled):
+    """Lets every call through, and rows join where at most `most` bytes come
+    on top. Notes the tokens of each call it hears of before and after."""
+
+    def __init__(self, most=GIB):
+        self.calls, self.taught, self.most = [], [], most
+
+    def width(self, wanted):
+        return wanted
+
+    def peek(self, wanted, beside=0):
+        return wanted if beside <= self.most else None
+
+    def fits(self, tokens):
+        return True
+
+    def begin(self, tokens):
+        self.calls.append(tokens)
+
+    def observe(self, tokens):
+        self.taught.append(tokens)
+
+
+def wide_llama():
+    """32 KiB of cache a token in 8 layers, far more than a call works with."""
+    from mlx_beam._vendor.mlx_lm.models import llama
+
+    args = dict(hidden_size=64, num_hidden_layers=8, intermediate_size=64)
+    heads = dict(num_attention_heads=8, num_key_value_heads=8, head_dim=64)
+    args = llama.ModelArgs(
+        model_type="llama", rms_norm_eps=1e-5, vocab_size=64, **args, **heads
+    )
+    model = llama.Model(args)
+    mx.eval(model.parameters())
+    return model
+
+
+def long_prompt(n, shift=0):
+    return [1 + (i * 7 + shift) % 60 for i in range(n)]
+
+
+def limited(room):
+    """A valve on a machine with `room` bytes beside what MLX holds now, without
+    what an engine of an earlier test left for the collector."""
+    gc.collect()
+    mx.synchronize()
+    mx.clear_cache()
+    cap, ticks = mx.get_active_memory() + room, iter(range(10**6))
+    return PrefillValve(
+        free=lambda: cap - mx.get_active_memory() - mx.get_cache_memory(),
+        recommended=0,
+        clock=lambda: 2.0 * next(ticks),  # every reading is past the cache's TTL
+    )
+
+
+def peak_of(work):
+    """What `work` takes at most over what is held before it."""
+    mx.synchronize()
+    held = mx.get_active_memory()
+    mx.reset_peak_memory()
+    work()
+    mx.synchronize()
+    return mx.get_peak_memory() - held
+
+
+def test_a_row_joins_others_only_where_their_caches_fit():
+    """Without room for one more the newcomer waits, and the long row goes on
+    alone."""
+    valve = Told(most=0)
+    gen = BatchGenerator(tiny_hybrid(), prefill_valve=valve, prefill_slice=4)
+    (long_,) = gen.insert([list(range(1, 40))], max_tokens=[2])
+    gen.next()
+    (short,) = gen.insert([[7, 8, 9]], max_tokens=[2])
+    done = []
+    while len(done) < 2:
+        done += [r.uid for r in gen.next()[1] if r.finish_reason]
+    gen.close()
+    assert valve.calls == [4] * 9 + [2, 2] == valve.taught
+    assert set(done) == {long_, short}
+
+
+def finished(gen, prompt, **kwargs):
+    """The last response of a prompt that `gen` answers alone."""
+    gen.insert([prompt], max_tokens=[2], **kwargs)
+    while True:
+        for r in gen.next()[1]:
+            if r.finish_reason:
+                return r
+
+
+@pytest.mark.parametrize("cut", [0, 480], ids=["whole", "cut back"])
+@pytest.mark.parametrize("here", [0, 544, 32], ids=["nobody", "longer", "shorter"])
+def test_as_many_rows_come_in_as_their_caches_have_room(here, cut):
+    """Each row gets a cache as long as the longest, of those that are there and
+    those that come. With room for three of them, six follow-ups at once come
+    in by threes, or by twos beside a row that is there: its old buffers go,
+    layer by layer. A cache cut back to its start is as short as what is left."""
+    valve = Told()
+    gen = BatchGenerator(
+        tiny_llama(), prefill_valve=valve, prefill_slice=16, prefill_batch_size=8
+    )
+    told = finished(gen, [1 + i % 40 for i in range(500)])
+    token = sum(c.nbytes for c in told.prompt_cache) // told.prompt_cache[0].offset
+    for c in told.prompt_cache:
+        c.trim(cut)
+    longest, old, layer = told.prompt_cache[0].offset, 0, 0
+    valve.calls.clear()
+    if here:
+        gen.insert([[1 + i % 40 for i in range(here + 160)]], max_tokens=[2])
+        for _ in range(here // 16):
+            gen.next()
+        caches = gen._prompt_batch.prompt_cache
+        old, layer = sum(c.nbytes for c in caches), caches[0].nbytes
+        longest = max(longest, len(gen._prompt_batch.tokens[0]))
+    valve.calls.clear()
+    longest = -(longest + 5) // 256 * -256  # with room for the next call
+    valve.most = 3 * longest * token - old + layer
+    gen.insert(
+        [[5, 6, 7, 8, 9, 3]] * 6,
+        max_tokens=[2] * 6,
+        caches=[copy.deepcopy(told.prompt_cache) for _ in range(6)],
+        all_tokens=[list(told.all_tokens[: len(told.all_tokens) - cut])] * 6,
+    )
+    done = 0
+    for _ in range(100):
+        done += sum(r.finish_reason is not None for r in gen.next()[1])
+    gen.close()
+    assert done == 6 + bool(here)
+    assert valve.calls[0] == 15  # at once, and 3 rows of 5 tokens
+
+
+def test_a_follow_up_without_room_for_its_cache_gets_that_of_older_entries():
+    """The conversation is copied for it. The others go, oldest first and no more
+    than it needs."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    mem = Memory(active=22 * GIB, free=100 * MIB, recommended=0)
+    with Engine(tiny_hybrid(), prefill_slice=64) as engine:
+        said = []
+        for n in range(4):
+            prompt = [n + 1, 7, 11]
+            events = engine.submit(GenerationRequest(prompt, max_tokens=2))
+            said.append(prompt + [e.token for e in events])
+        valve, store = mem.valve(), engine.prefix_store
+        valve.make_room = lambda sizes: PrefillValve.make_room(
+            valve, [250 * MIB] + [0] * (len(sizes) - 1)
+        )
+        evict = store.evict_one
+
+        def evict_one():
+            mem.free += 100 * MIB
+            return evict()
+
+        store.evict_one = evict_one
+        engine.prefill_valve = engine._gen.prefill_valve = valve
+        stream = engine.submit(GenerationRequest(said[1] + [5, 9], max_tokens=2))
+        assert len(list(stream)) == 2 and stream.prompt_cached > 0
+        kept = [store.has(engine.model_key, tokens) for tokens in said]
+        h = engine.health()
+    assert h["prefill_valve"]["refused"] == 0
+    assert h["prompt_cache"]["evicted_for_memory"] == 2
+    # The follow-up is in the place of the conversation it continues.
+    assert kept == [False, False, False, True]
+
+
+def test_a_follow_up_takes_the_place_of_its_own_conversation():
+    """MLX's own memory: there is room for half of the cache. Once the entry of
+    the conversation has gone, each layer's old buffers go as it is copied."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    first = long_prompt(2000)
+    with Engine(wide_llama(), prefill_slice=256) as engine:
+        events = engine.submit(GenerationRequest(first, max_tokens=2))
+        first += [e.token for e in events]
+        room = engine.prefix_store.nbytes // 2
+        assert room > 30 * MIB
+        valve = limited(room)
+        engine.prefill_valve = engine._gen.prefill_valve = valve
+        put, took = engine._gen._put_together, []
+        engine._gen._put_together = lambda: took.append(peak_of(put)) or not (
+            engine._gen._apart
+        )
+        stream = engine.submit(GenerationRequest([*first, 5, 9], max_tokens=2))
+        assert len(list(stream)) == 2 and stream.prompt_cached > 1900
+        h = engine.health()
+    assert h["prefill_valve"]["refused"] == 0
+    assert h["prompt_cache"]["evicted_for_memory"] == 1
+    assert max(took) <= room
+
+
+def test_a_follow_up_whose_cached_prefix_finds_no_room_is_read_from_its_start(caplog):
+    """Its conversation is the only entry. Once that has gone the prompt runs
+    without it: the answer is the one it would have had."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    first, answers = [1, 7, 11], []
+    for has_room in (True, False):
+        with Engine(tiny_hybrid(), prefill_slice=64) as engine:
+            events = engine.submit(GenerationRequest(first, max_tokens=2))
+            prompt = [*first, *(e.token for e in events), 5, 9]
+            valve = Told()
+            valve.make_room = lambda sizes, ok=has_room: ok * len(sizes)
+            engine.prefill_valve = engine._gen.prefill_valve = valve
+            stream = engine.submit(GenerationRequest(prompt, max_tokens=4))
+            answers.append([e.token for e in stream])
+            h = engine.health()
+        assert stream.prompt_cached == (5 if has_room else 0)
+        assert h["prefill_valve"]["refused"] == 0
+    assert answers[0] == answers[1] and len(answers[0]) == 4
+    assert "with 5 tokens prefilled, 5 of them from the prompt cache" in caplog.text
+    assert "found no room for the copy of its cache" in caplog.text
+
+
+@pytest.mark.parametrize("bits", [8, None])
+def test_a_follow_up_that_runs_out_of_room_is_read_from_its_start_where_that_helps(
+    bits, caplog
+):
+    """After calls of its own. While it is read a quantized entry takes its codes
+    beside it at full precision, and from the start it does without them. Any
+    other prompt takes the same again: it is refused."""
+    from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest, KVPolicy
+
+    class Tight(Told):
+        """No room behind the first call of a follow-up."""
+
+        def width(self, wanted):
+            seqs, batch = gen._currently_processing, gen._prompt_batch
+            is_restored = bool(seqs) and len(batch.tokens[0]) > seqs[0][1]
+            return None if is_restored and seqs[0][1] else wanted
+
+    policy = {} if bits is None else {"kv_policy": KVPolicy(bits=bits)}
+    with Engine(tiny_llama(), prefill_slice=64, **policy) as engine:
+        first = long_prompt(300)
+        events = engine.submit(GenerationRequest(first, max_tokens=2))
+        prompt = [*first, *(e.token for e in events), *long_prompt(200, 5)]
+        gen, valve = engine._gen, Tight()
+        engine.prefill_valve = gen.prefill_valve = valve
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=2))
+        if bits is None:
+            with pytest.raises(ContextTooLong, match="366 of it prefilled"):
+                list(stream)
+        else:
+            answer = [e.token for e in stream]
+            assert len(answer) == 2 and stream.prompt_cached == 0
+            with Engine(engine.model, prefill_slice=64, **policy) as fresh:
+                told = fresh.submit(GenerationRequest(prompt, max_tokens=2))
+                assert answer == [e.token for e in told]
+        refused = engine.health()["prefill_valve"]["refused"]
+    assert refused == (bits is None)
+    assert ("read again a prompt with 366 tokens" in caplog.text) == (bits is not None)
+
+
+@pytest.mark.parametrize("at", [1, 1000], ids=["together", "later"])
+def test_prompts_that_do_not_fit_together_run_one_after_the_other(at, caplog):
+    """MLX's own memory, with room for the longest one: of the others the one that
+    has read less starts again when that is done, and nobody comes in before."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    prompts = [long_prompt(3000), long_prompt(2000, 3), long_prompt(900, 5)]
+    model = wide_llama()
+
+    def answers(room):
+        """The others are submitted once `at` tokens of the first are read."""
+        others = []
+        with Engine(model, prefill_slice=128, prompt_concurrency=3) as engine:
+            gen, submit = engine._gen, engine.submit
+            if room is not None:
+                engine.prefill_valve = gen.prefill_valve = limited(room)
+            next_ = gen.next
+
+            def next_and_submit():
+                out, tokens = next_(), gen._prompt_batch.tokens
+                if not others and tokens and len(tokens[0]) >= at:
+                    others.extend(submit(request(p)) for p in prompts[1:])
+                return out
+
+            gen.next = next_and_submit
+            out = [[e.token for e in submit(request(prompts[0]))]]
+            out += [[e.token for e in stream] for stream in others]
+            return out, engine.health()["prefill_valve"]["refused"]
+
+    def request(prompt):
+        return GenerationRequest(prompt, max_tokens=2)
+
+    # 32 KiB a token: the cache of 3000 takes 94 MiB, and a narrow call beside it
+    # 20 more; the first two prompts at their ends take 156.
+    told, _ = answers(None)
+    assert answers(130 * MIB) == (told, 0) and all(len(out) == 2 for out in told)
+    assert 1 <= caplog.text.count("read again") <= 2
+
+
+def test_a_prompt_that_starts_again_is_the_next_and_the_others_read_alone():
+    """Two rows find room for their first call only. The one that read least goes,
+    and nobody comes in its place; then it comes before those that wait."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    gate, order = threading.Event(), []
+
+    class ForOne(Told):
+        def width(self, wanted):
+            assert gate.wait(10), "the gate was never opened"
+            rows = gen._currently_processing
+            if (lengths := [row[2] for row in rows]) not in order[-1:]:
+                order.append(lengths)
+            assert len(order) < 20, "the prompts take each other's place for ever"
+            return None if len(rows) > 1 and rows[-1][1] else wanted
+
+    with Engine(tiny_llama(), prefill_slice=8, prompt_concurrency=2) as engine:
+        gen = engine._gen
+        engine.prefill_valve = gen.prefill_valve = ForOne()
+        requests = [
+            GenerationRequest(long_prompt(n), max_tokens=2) for n in (90, 60, 30)
+        ]
+        streams = [engine.submit(r) for r in requests]
+        gate.set()
+        assert [len(list(s)) for s in streams] == [2, 2, 2]
+    # The first may have come in before the others were there.
+    assert order[order[0] == [90] :] == [[90, 60], [90], [60, 30], [60], [30]]
+
+
+def test_a_follow_up_whose_call_has_no_room_is_not_read_again():
+    """The copy of its cache had room and is made. Read from its start the prompt
+    comes to the same end, after minutes where it is long."""
+    from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
+
+    begun = []
+
+    class Full(Told):
+        """No room for a call once a row holds 250 tokens."""
+
+        def takes(self, tokens):
+            return GIB
+
+        def make_room(self, sizes):
+            return sizes.index(GIB) if GIB in sizes else len(sizes)
+
+        def width(self, wanted):
+            tokens = gen._prompt_batch.tokens
+            return None if tokens and len(tokens[0]) >= 250 else wanted
+
+        def begin(self, tokens):
+            begun.append(tokens)
+
+    with Engine(tiny_llama(), prefill_slice=64) as engine:
+        first = long_prompt(300)
+        said = engine.submit(GenerationRequest(first, max_tokens=2))
+        first += [e.token for e in said]
+        gen = engine._gen
+        engine.prefill_valve = gen.prefill_valve = Full()
+        stream = engine.submit(
+            GenerationRequest(first + long_prompt(100, 5), max_tokens=2)
+        )
+        with pytest.raises(ContextTooLong):
+            list(stream)
+        assert begun == [] and engine.health()["prefill_valve"]["refused"] == 1
+
+
+def test_the_row_with_the_least_to_read_again_starts_again():
+    """MLX's own memory: a follow-up has read as much as the prompt beside it, but
+    would have to read its conversation too, whose entry is gone. Both are there
+    before the first round, else the second waits and nobody has to go."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    with Engine(wide_llama(), prefill_slice=128, prompt_concurrency=2) as engine:
+        first = long_prompt(2000)
+        told = engine.submit(GenerationRequest(first, max_tokens=2))
+        first += [e.token for e in told]
+        read, gate = [], threading.Event()
+        # 32 KiB a token: 47 and 109 MiB once they are read, 219 together.
+        valve = limited(150 * MIB)
+        begin, admit = valve.begin, engine._admit
+        valve.begin = lambda tokens: read.append(tokens) or begin(tokens)
+        engine._admit = lambda *args, **of: gate.wait(10) and admit(*args, **of)
+        engine.prefill_valve = engine._gen.prefill_valve = valve
+        prompts = [long_prompt(1500, 3), first + long_prompt(1500, 5)]
+        streams = [engine.submit(GenerationRequest(p, max_tokens=2)) for p in prompts]
+        gate.set()
+        assert [len(list(stream)) for stream in streams] == [2, 2]
+    assert [stream.restarts for stream in streams] == [1, 0]
+    assert sum(read) < 2 * 1500 + 1500
+
+
+def test_a_follow_up_cancelled_before_its_cache_is_copied_takes_nothing():
+    """Two of one conversation, whose memory the second still holds: what the
+    first gives back is not computed only to be thrown away."""
+
+    class Full(Told):
+        is_full = False
+
+        def make_room(self, sizes):
+            return 0 if self.is_full else len(sizes)
+
+    valve = Full()
+    gen = BatchGenerator(wide_llama(), prefill_valve=valve, prefill_batch_size=1)
+    told = finished(gen, long_prompt(3000))
+    valve.is_full = True
+    uid, _ = gen.insert(
+        [long_prompt(50, 3), long_prompt(50, 5)],
+        max_tokens=[2, 2],
+        caches=[copy.deepcopy(told.prompt_cache) for _ in range(2)],
+        all_tokens=[list(told.all_tokens)] * 2,
+    )
+    del told
+    gen.next()
+    assert gen._apart and gen._prompt_batch.uids == [uid]
+    left = []
+    taken = peak_of(lambda: left.append(gen.remove([uid], return_prompt_caches=True)))
+    gen.close()
+    assert left == [{}] and taken < 8 * MIB
+
+
+def test_a_follow_up_cancelled_after_another_came_in_takes_nothing_either():
+    """The round after it came in was held back, and in the next a second prompt
+    came in, before any call copied the caches."""
+
+    class Shut(Told):
+        def width(self, wanted):
+            return None if gen.stall_streak or len(gen._prompt_batch) > 1 else wanted
+
+    gen = None
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=Shut(), prefill_slice=64, prefill_batch_size=4
+    )
+    told = finished(gen, long_prompt(2000, 3))
+    gen.insert([long_prompt(600)], max_tokens=[2])
+    for _ in range(3):
+        gen.next()
+    (uid,) = gen.insert(
+        [long_prompt(50, 5)],
+        max_tokens=[2],
+        caches=[copy.deepcopy(told.prompt_cache)],
+        all_tokens=[list(told.all_tokens)],
+    )
+    del told
+    gen.next()
+    gen.insert([long_prompt(100, 9)], max_tokens=[2])
+    gen.next()
+    assert gen._apart and len(gen._prompt_batch) == 3
+    left = gen.remove([uid], return_prompt_caches=True)
+    gen.close()
+    assert left == {}
+
+
+def test_a_row_cancelled_while_it_decodes_gives_its_cache_back():
+    """Its prompt was in the prompt cache, so it came in beside a long one and went
+    on to decode at once. The caches of those that are read wait for their copy."""
+    gen = BatchGenerator(
+        tiny_llama(), prefill_valve=Told(), prefill_slice=16, prefill_batch_size=2
+    )
+    told = finished(gen, long_prompt(100, 3))
+    gen.insert([long_prompt(500)], max_tokens=[2])
+    for _ in range(4):
+        gen.next()
+    tokens = list(told.all_tokens)
+    (uid,) = gen.insert(
+        [tokens[-1:]],
+        max_tokens=[50],
+        caches=[copy.deepcopy(told.prompt_cache)],
+        all_tokens=[tokens[:-1]],
+    )
+    written = sum(r.uid == uid for _ in range(2) for r in gen.next()[1])
+    assert written and gen._apart and uid in gen._generation_batch.uids
+    left = gen.remove([uid], return_prompt_caches=True)
+    gen.close()
+    assert uid in left and len(left[uid][1]) >= len(tokens) - 1 + written
+
+
+def test_rows_that_park_before_their_caches_are_copied_leave_no_layer_behind():
+    """What waits for its copy is a layer the next call writes into."""
+    gen = BatchGenerator(tiny_llama(), prefill_slice=16, prefill_batch_size=2)
+    told = finished(gen, [1 + i % 40 for i in range(300)])
+    gen.insert(
+        [[5, 6, 7, 8, 9, 3] * 20, [7, 8, 9, 3, 4, 5] * 20],
+        max_tokens=[2, 2],
+        caches=[copy.deepcopy(told.prompt_cache) for _ in range(2)],
+        all_tokens=[list(told.all_tokens)] * 2,
+    )
+    gen._prompt_batch.extend(gen._make_batch(2))
+    batch = gen._prompt_batch
+    gen._apart = gen._not_copied()
+    for row in (1, 0):
+        gen._park([row])
+    gen._take(1)
+    left = [c for c, _ in gen._apart if not any(c is b for b in batch.prompt_cache)]
+    gen.close()
+    assert len(batch) == 1 and left == []
+
+
+def test_a_row_that_parks_holds_buffers_of_its_own_at_once():
+    """MLX's own memory: until then it would hold the buffers of all rows beside
+    the new ones of those that stay."""
+    gen = BatchGenerator(wide_llama(), prefill_slice=256, prefill_batch_size=3)
+    gen.insert([long_prompt(1500, n) for n in range(3)], max_tokens=[2] * 3)
+    while min(map(len, gen._prompt_batch.tokens), default=0) < 1024:
+        gen.next()
+    mx.synchronize()
+    held = mx.get_active_memory()
+    gen._park([1, 2])
+    mx.synchronize()
+    grown = mx.get_active_memory() - held
+    gen.close()
+    assert grown < MIB
+
+
+def test_prompts_that_wait_give_back_the_caches_they_were_given():
+    """MLX's own memory: two follow-ups wait behind a prompt that needs the memory
+    of their conversation. It goes from the prompt cache and from them; they are
+    read from their start, in their order."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    model, first, answers = wide_llama(), long_prompt(2000), []
+
+    def behind(gate, width, wanted):
+        assert gate.wait(10), "the gate was never opened"
+        return width(wanted)
+
+    # 32 KiB a token: the conversation has 63 MiB, the prompt takes 94. The run
+    # with little room is the first, with nothing of another one held.
+    for room, cached in ((60 * MIB, 0), (GIB, 2002)):
+        gate = threading.Event()
+        with Engine(model, prefill_slice=128, prompt_concurrency=1) as engine:
+            told = engine.submit(GenerationRequest(first, max_tokens=2))
+            follow_up = [*first, *(e.token for e in told)]
+            valve = limited(room)
+            valve.width = functools.partial(behind, gate, valve.width)
+            engine.prefill_valve = engine._gen.prefill_valve = valve
+            streams = [
+                engine.submit(GenerationRequest(p, max_tokens=2))
+                for p in (long_prompt(3000, 3), follow_up + [5], follow_up + [7, 9])
+            ]
+            gate.set()
+            answers.append([[e.token for e in stream] for stream in streams])
+            assert engine.health()["prefill_valve"]["refused"] == 0
+        assert [stream.prompt_cached for stream in streams] == [0, cached, cached]
+    assert answers[0] == answers[1] and all(len(out) == 2 for out in answers[0])
+
+
+def test_an_entry_that_goes_gives_its_memory_back():
+    """MLX's own memory: nothing else holds the cache of the conversation that
+    ended last."""
+    from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
+
+    freed = []
+    with Engine(tiny_llama(), prefill_slice=64) as engine:
+        for n in range(2):
+            prompt = [1 + (n + i) % 40 for i in range(400)]
+            list(engine.submit(GenerationRequest(prompt, max_tokens=2)))
+        store, evict = engine.prefix_store, engine.prefix_store.evict_one
+
+        def evict_one():
+            held, entries = mx.get_active_memory(), store.nbytes
+            is_gone = evict()
+            freed.append((entries - store.nbytes, held - mx.get_active_memory()))
+            return is_gone
+
+        store.evict_one = evict_one
+        engine.prefill_valve = engine._gen.prefill_valve = Stalled()
+        with pytest.raises(ContextTooLong):
+            list(engine.submit(GenerationRequest([50, 3, 9], max_tokens=2)))
+    entries = [(size, gone) for size, gone in freed if size]
+    assert len(entries) == 2 and all(gone >= size for size, gone in entries)
+
+
+def test_an_answer_the_prompt_cache_does_not_keep_holds_no_memory():
+    """MLX's own memory, with nothing to do and no next prompt."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    with Engine(wide_llama(), prefill_slice=256, prompt_cache_bytes=MIB) as engine:
+        gc.collect()
+        before = mx.get_active_memory()
+        request = GenerationRequest(long_prompt(2000), max_tokens=2)
+        assert len(list(engine.submit(request))) == 2
+        assert engine.health()["prompt_cache"]["refused_for_size"] == 1
+        # The last token goes out just before the worker lets go of the cache.
+        ends = time.monotonic() + 5
+        while (held := mx.get_active_memory() - before) > MIB:
+            assert time.monotonic() < ends, f"{held / MIB:.0f} MiB still held"
+            time.sleep(0.01)
+
+
+def test_the_next_prompt_finds_the_memory_of_an_answer_that_was_not_kept():
+    """No entry goes for what nobody needs any more."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    ended = []
+
+    class Held(Told):
+        """No room while the cache of the last answer is there."""
+
+        def width(self, wanted):
+            return None if any(cache() is not None for cache in ended) else wanted
+
+    with Engine(tiny_llama(), prefill_slice=64) as engine:
+        list(engine.submit(GenerationRequest([3, 7, 11], max_tokens=2)))
+        store = engine.prefix_store
+
+        def refuse(model, tokens, cache, **kwargs):
+            ended.extend(map(weakref.ref, cache))
+
+        insert, store.insert = store.insert, refuse
+        list(engine.submit(GenerationRequest(long_prompt(300), max_tokens=2)))
+        store.insert = insert
+        engine.prefill_valve = engine._gen.prefill_valve = Held()
+        list(engine.submit(GenerationRequest([50, 3, 9], max_tokens=2)))
+        assert ended and engine.health()["prompt_cache"]["evicted_for_memory"] == 0
+
+
+def test_caches_go_into_one_buffer_layer_by_layer():
+    """A round that has room for some layers only leaves the others for the next
+    ones, and nobody else comes in meanwhile. The answers are the same."""
+    prompts = [long_prompt(300), long_prompt(40, 3), long_prompt(50, 5)]
+
+    def answers(valve):
+        gen = BatchGenerator(
+            wide_llama_, prefill_valve=valve, prefill_slice=64, prefill_batch_size=2
+        )
+        uids = gen.insert(prompts[:1], max_tokens=[4])
+        gen.next()
+        uids += gen.insert(prompts[1:], max_tokens=[4, 4])
+        tokens, seen = {uid: [] for uid in uids}, []
+        for _ in range(200):
+            for r in gen.next()[1]:
+                tokens[r.uid].append(r.token)
+            seen.append((len(gen._apart), len(gen._prompt_batch)))
+        gen.close()
+        return list(tokens.values()), seen
+
+    class Tight(Told):
+        """No room for all at once, then for three layers, then for none."""
+
+        asked = 0
+
+        def make_room(self, sizes):
+            self.asked += 1
+            return 3 * (self.asked % 3 == 2)
+
+    wide_llama_ = wide_llama()
+    told, _ = answers(Told())
+    out, seen = answers(Tight())
+    assert out == told and all(len(tokens) == 4 for tokens in out)
+    assert [5, 2] in map(list, seen) and [2, 2] in map(list, seen)
+
+
+@pytest.mark.parametrize("block", [None, 100])
+@pytest.mark.parametrize("has_room", [False, True])
+def test_caches_are_copied_in_the_call_only_where_both_have_room(
+    has_room, block, monkeypatch
+):
+    """A call that copies on its way is not told to the valve. One over an image
+    block is as wide as the block."""
+
+    class Room(Told):
+        """At the first question for the caches and the call after them."""
+
+        def __init__(self):
+            super().__init__()
+            self.asked, self.told = [], []
+
+        def make_room(self, sizes):
+            self.asked.append(sizes)
+            return len(sizes) - (len(self.asked) == 1 and not has_room)
+
+        def observe(self, tokens):
+            self.told.append(tokens)
+
+    valve = Room()
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=valve, prefill_slice=64, prefill_batch_size=2
+    )
+    gen.insert([long_prompt(300)], max_tokens=[4])
+    gen.next()
+    valve.told.clear()
+    if block:
+        gen._prompt_batch.block_widths = lambda width, coming=(): (width, block, {})
+    generate = sys.modules[BatchGenerator.__module__]
+    room, own = [], generate._own_buffers
+    monkeypatch.setattr(
+        generate, "_own_buffers", lambda c, n: own(c, n) or room.append(n)
+    )
+    gen.insert([long_prompt(200, 3)], max_tokens=[4])
+    while len(gen._prompt_batch) < 2:
+        gen.next()
+    caches = [c.nbytes for c in gen._prompt_batch.prompt_cache if c.nbytes]
+    gen.close()
+    assert set(room) == {block or 64}
+    first = valve.asked[0]
+    call = 2 * (block or 64)
+    assert len(first) == len(caches) + 1 and first[-1] == valve.takes(call)
+    assert valve.told == ([] if has_room else [call])
+    assert len(valve.asked) == (1 if has_room else 2)
+
+
+def test_a_newcomer_that_goes_before_its_caches_are_copied_leaves_nothing_behind():
+    """Its row came in, not one layer had room, and it is taken out again. The row
+    that stays needs no room for a copy then, and holds its own memory only."""
+
+    class Full(Told):
+        is_full = False
+
+        def make_room(self, sizes):
+            return 0 if self.is_full else len(sizes)
+
+    valve = Full()
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=valve, prefill_slice=64, prefill_batch_size=2
+    )
+    gen.insert([long_prompt(1500)], max_tokens=[4])
+    for _ in range(6):
+        gen.next()
+    mx.synchronize()
+    alone = mx.get_active_memory()
+    (uid,) = gen.insert([long_prompt(200, 3)], max_tokens=[4])
+    valve.is_full = True
+    gen.next()
+    assert gen._apart and len(gen._prompt_batch) == 2 and gen.stalled_calls == 1
+    gen.remove([uid])
+    mx.synchronize()
+    # Room for one more call of 256 tokens at the most.
+    assert mx.get_active_memory() - alone <= 256 * 32 * 1024
+    for _ in range(40):
+        gen.next()
+    stalled, is_done = gen.stalled_calls, not gen._currently_processing
+    gen.close()
+    assert stalled == 1 and is_done
+
+
+@pytest.mark.parametrize("older", [1, 2])
+def test_a_prompt_cancelled_beside_some_that_wait_frees_its_memory_at_once(older):
+    """MLX's own memory, and not one layer has room for all rows. What the cancelled
+    prompt read is not copied to be kept, and those that wait, which would hold it,
+    come in again, in their order. A second older row that has read little stays: its
+    caches are computed with those of all, so one layer goes after the other."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    class Short(Told):
+        """Room for 20 MiB, from the time the last prompts come, and for 100 when
+        rows leave: more than a layer of all rows, less than it takes twice."""
+
+        is_short, room = False, 20 * MIB
+
+        def make_room(self, sizes):
+            if not self.is_short:
+                return len(sizes)
+            return sum(end <= self.room for end in itertools.accumulate(sizes))
+
+    valve, streams, held, peaks, queued = Short(), [], [], [], []
+    with Engine(
+        wide_llama(), prefill_slice=64, prompt_concurrency=5, decode_concurrency=5
+    ) as engine:
+        gen = engine._gen
+        engine.prefill_valve = gen.prefill_valve = valve
+        next_, remove = gen.next, gen.remove
+
+        def submit(*lengths):
+            for n in lengths:
+                request = GenerationRequest(long_prompt(n, n), max_tokens=2)
+                streams.append(engine.submit(request))
+
+        def step():
+            """In the worker, before each round."""
+            read = [len(tokens) for tokens in gen._prompt_batch.tokens or [[]]]
+            if len(streams) < older and read[0] >= 1536:
+                submit(2500)
+            elif len(streams) == older and read[0] >= 1536 and read[-1] >= 64:
+                valve.is_short = True
+                submit(200, 210)
+            elif len(gen.rows_waiting) == 2 and not held:
+                mx.synchronize()
+                held.append(mx.get_active_memory())
+                streams[0].cancel()
+            elif len(held) == 1:
+                mx.synchronize()
+                held.append(mx.get_active_memory())
+                queued.extend(len(seq[1][0]) for seq in gen._unprocessed_sequences)
+                valve.is_short = False
+            return next_()
+
+        def measured(*args, **kwargs):
+            out, valve.room = [], 100 * MIB
+            peaks.append(peak_of(lambda: out.append(remove(*args, **kwargs))))
+            return out[0]
+
+        gen.next, gen.remove = step, measured
+        submit(3000)
+        assert list(streams[0]) == []
+        assert [len(list(stream)) for stream in streams[1:]] == [2] * (older + 1)
+    # 1536 tokens of 32 KiB, with room for another call of 256.
+    assert held[0] - held[1] >= 40 * MIB
+    # A layer takes 93 MiB with its padded rows, all eight at once 512.
+    assert max(peaks) < 128 * MIB
+    assert queued == [199, 209]
+
+
+def test_the_free_memory_is_read_again_once_however_many_layers_are_copied():
+    """`vm_stat` takes some ms. A row that comes back into the empty batch has its
+    own buffers already."""
+    reads = []
+    valve = PrefillValve(
+        free=lambda: reads.append(1) or 1, recommended=0, clock=lambda: 10.0
+    )
+    gen = BatchGenerator(wide_llama(), prefill_slice=256, prefill_batch_size=3)
+    gen.insert([long_prompt(600, n) for n in range(3)], max_tokens=[2] * 3)
+    for _ in range(2):
+        gen.next()
+    valve._total_cached = (10.0, 1)
+    gen.prefill_valve = valve
+    counts = []
+    for work in (
+        lambda: gen._park([1, 2]),
+        lambda: gen._park([0]),
+        lambda: gen._take(0),
+        lambda: gen.remove([gen._parked[0].uids[0]], return_prompt_caches=True),
+    ):
+        reads.clear()
+        work()
+        counts.append(len(reads))
+    gen.close()
+    assert counts == [1, 1, 0, 1]
+
+
+def test_newcomers_that_wait_for_room_wait_on_when_one_of_them_goes():
+    """The copy for those that are left takes room as well, as much as with the one
+    that went: none is made while there is none."""
+
+    class Full(Told):
+        is_full, asked = False, []
+
+        def make_room(self, sizes):
+            self.asked.append(sizes)
+            return 0 if self.is_full else len(sizes)
+
+    valve = Full()
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=valve, prefill_slice=64, prefill_batch_size=3
+    )
+    gen.insert([long_prompt(1500)], max_tokens=[4])
+    for _ in range(6):
+        gen.next()
+    mx.synchronize()
+    alone = mx.get_active_memory()
+    _, uid = gen.insert([long_prompt(200, 3), long_prompt(180, 5)], max_tokens=[4] * 2)
+    valve.is_full = True
+    gen.next()
+    with_all = valve.asked[-1]
+    gen.remove([uid])
+    gen.next()
+    mx.synchronize()
+    assert mx.get_active_memory() - alone <= 256 * 32 * 1024
+    assert valve.asked[-1] == with_all and len(with_all) == 8
+    assert len(gen._prompt_batch) == 2 and gen.stalled_calls == 2
+    valve.is_full, done = False, 0
+    for _ in range(60):
+        done += sum(r.finish_reason is not None for r in gen.next()[1])
+    gen.close()
+    assert done == 2
+
+
+def test_layers_that_were_copied_are_asked_for_again_when_a_row_leaves():
+    """Three of eight had room before the round stalled. One of the two that came in
+    goes: these three are cut in the next copy too, not in the call behind it."""
+
+    class Partly(Told):
+        answers, asked = [], []
+
+        def make_room(self, sizes):
+            self.asked.append(sizes)
+            return self.answers.pop(0) if self.answers else len(sizes)
+
+    valve = Partly()
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=valve, prefill_slice=64, prefill_batch_size=3
+    )
+    gen.insert([long_prompt(1500)], max_tokens=[4])
+    for _ in range(6):
+        gen.next()
+    _, uid = gen.insert([long_prompt(200, 3), long_prompt(180, 5)], max_tokens=[4] * 2)
+    # To all layers in the call, to all now, and to those that are left.
+    valve.answers += [3, 3, 0]
+    gen.next()
+    assert len(gen._apart) == 5 and len(gen.rows_waiting) == 2
+    gen.remove([uid])
+    valve.asked.clear()
+    gen.next()
+    gen.close()
+    *layers, _ = valve.asked[0]
+    # Three rows in the five that wait, two are left in those that were copied.
+    assert len(layers) == 8 and [2 * size for size in layers[3:]] == [
+        3 * size for size in layers[:3] + layers[:2]
+    ]
+
+
+@pytest.mark.parametrize("prompt, room", [(1, 1), (21, 20), (300, 64)])
+def test_new_buffers_have_room_for_the_next_call_only(prompt, room, monkeypatch):
+    """A prompt whose rest is short does not wait for the room of a whole slice."""
+    generate = sys.modules[BatchGenerator.__module__]
+    given, own = set(), generate._own_buffers
+    monkeypatch.setattr(
+        generate, "_own_buffers", lambda c, n: own(c, n) or given.add(n)
+    )
+    gen = BatchGenerator(tiny_llama(), prefill_valve=Told(), prefill_slice=64)
+    gen.insert([long_prompt(prompt)], max_tokens=[2])
+    gen.next()
+    gen.close()
+    assert given == {room}
+
+
+def test_a_prompt_that_starts_again_keeps_its_place_in_the_queue_count():
+    """Between its leaving and its coming back no other request takes it."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    class ForOne(Told):
+        def width(self, wanted):
+            assert len(seen) < 20, "the prompts take each other's place for ever"
+            rows = gen._currently_processing
+            return None if len(rows) > 1 else wanted
+
+    seen = []
+    with Engine(tiny_llama(), prefill_slice=8, prompt_concurrency=2) as engine:
+        gen, insert = engine._gen, engine._gen.insert_segments
+        engine.prefill_valve = gen.prefill_valve = ForOne()
+
+        def counting(*args, **kwargs):
+            seen.append(len(engine._live) + engine._inbox.qsize())
+            return insert(*args, **kwargs)
+
+        gate = threading.Event()
+        fetch = engine.prefix_store.fetch
+        engine.prefix_store.fetch = lambda *a: gate.wait(10) and fetch(*a)
+        streams = [
+            engine.submit(GenerationRequest(long_prompt(n), max_tokens=2))
+            for n in (90, 60)
+        ]
+        gen.insert_segments = counting
+        gate.set()
+        assert [len(list(s)) for s in streams] == [2, 2]
+    # Both come in, and one of them a second time beside the other.
+    assert len(seen) == 3 and seen[2] == 2
+
+
+def test_a_row_that_leaves_to_decode_takes_nothing_from_the_prompt_cache():
+    """The caches of those that stay shrink, so no round waits for room."""
+
+    class Full(Told):
+        """No room for one layer once the rows are together."""
+
+        is_full = False
+
+        def make_room(self, sizes):
+            return 0 if self.is_full else len(sizes)
+
+    valve = Full()
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=valve, prefill_slice=64, prefill_batch_size=2
+    )
+    gen.insert([long_prompt(600), long_prompt(80, 3)], max_tokens=[4, 4])
+    while len(gen._prompt_batch) < 2:
+        gen.next()
+    valve.is_full = True
+    for _ in range(40):
+        gen.next()
+    stalled, is_done = gen.stalled_calls, not gen._currently_processing
+    gen.close()
+    assert not stalled and is_done
+
+
+def test_rows_that_join_or_part_do_not_raise_the_price():
+    """MLX's own memory: the call that copies the caches of all rows on its way
+    teaches nothing, the others beside the long row do."""
+    valve = PrefillValve(free=lambda: 64 * GIB, recommended=0)
+    gen = BatchGenerator(wide_llama(), prefill_valve=valve, prefill_slice=128)
+    gen.insert([long_prompt(3000)], max_tokens=[2])
+    while len((gen._prompt_batch.tokens or [[]])[0]) < 1500:
+        gen.next()
+    alone, before = valve.bytes_per_token, valve.samples
+    took, observe = [], valve.observe
+    valve.observe = lambda tokens: took.append(tokens) or observe(tokens)
+    for n in range(8):
+        gen.insert([long_prompt(140, n)], max_tokens=[2])
+        while gen._unprocessed_sequences or len(gen._prompt_batch) > 1:
+            gen.next()
+    gen.close()
+    # 128 tokens of both rows join them, then 11 of each before the short leaves.
+    assert took == [22] * 8 and valve.samples == before
+    assert valve.bytes_per_token == alone
+
+
+@pytest.mark.parametrize("returned", [False, True])
+def test_the_memory_of_a_row_that_was_removed_is_free_at_once(returned):
+    """MLX's own memory: the rows that stay and the caches that are handed out
+    get buffers of their own layer by layer, not all beside the old ones."""
+    gen = BatchGenerator(wide_llama(), prefill_slice=256, prefill_batch_size=4)
+    prompts = [long_prompt(1000, n) for n in range(4)]
+    uids = gen.insert(prompts, max_tokens=[2] * 4)
+    while min(map(len, gen._prompt_batch.tokens), default=0) < 768:
+        gen.next()
+    mx.synchronize()
+    held, layer = mx.get_active_memory(), gen._prompt_batch.prompt_cache[0].nbytes
+    caches, gen.prefill_valve = {}, limited(5 * layer // 2)
+    took = peak_of(
+        lambda: caches.update(gen.remove(uids[:1], return_prompt_caches=returned))
+    )
+    assert took <= 5 * layer // 2 and len(caches) == returned
+    caches.clear()
+    gen.prefill_valve = None
+    mx.synchronize()
+    assert held - mx.get_active_memory() >= 0.24 * 8 * layer
+    done = 0
+    while done < 3:
+        done += sum(r.finish_reason is not None for r in gen.next()[1])
+    gen.close()
+
+
+def test_a_long_prompt_goes_on_after_narrow_calls_beside_it_took_gigabytes():
+    """Three short prompts each end with a call of 80 tokens that takes 2 GiB, a
+    full one takes 1 MiB a token. With 700 MiB free the long prompt goes on, in
+    calls that are cut, and with 50 MiB it waits."""
+    mem = Memory(active=20 * GIB, free=64 * GIB, recommended=0)
+    valve, calls = mem.valve(), []
+    begin = valve.begin
+
+    def takes(tokens):
+        begin(tokens)
+        calls.append(tokens)
+        mem.peak = mem.active + (tokens * MIB if tokens >= 512 else 2 * GIB)
+
+    valve.begin = takes
+    gen = BatchGenerator(tiny_llama(), prefill_valve=valve, prefill_slice=512)
+    gen.insert([long_prompt(12_000)], max_tokens=[2])
+    for _ in range(4):
+        gen.next()
+    for n in range(3):
+        gen.insert([long_prompt(512 + 41, n)], max_tokens=[2])
+        while calls.count(80) == n:
+            gen.next()
+        while len(gen._generation_batch) or len(gen._prompt_batch) > 1:
+            gen.next()
+    assert calls.count(80) == 3
+    calls.clear()
+    mem.free = 700 * MIB
+    valve.begin = lambda tokens: calls.append(tokens)
+    for _ in range(4):
+        gen.next()
+    assert len(calls) == 4 and all(MIN_WIDTH <= width < 512 for width in calls)
+    mem.free = 50 * MIB
+    gen.next()
+    assert len(calls) == 4 and gen.stalled_calls == 1
+    gen.close()
+
+
+def test_the_estimate_of_a_long_prompt_is_what_its_calls_take():
+    """MLX's own memory: a long prompt alone, read in calls of 256 tokens. The
+    price of a token stays near what the calls took, however long the prompt is,
+    and the peak of /health stays the highest."""
+    model = tiny_llama()
+    PEAK.reset()
+    took, valve = [], PrefillValve(free=lambda: 64 * GIB, recommended=0)
+    observe = valve.observe
+
+    def watched(tokens):
+        took.append((mx.get_peak_memory() - valve._before) / tokens)
+        observe(tokens)
+
+    valve.observe = watched
+    gen = BatchGenerator(model, prefill_valve=valve, prefill_slice=256)
+    gen.insert([[1 + i % 40 for i in range(4000)]], max_tokens=[2])
+    while not gen.next()[1]:
+        pass
+    gen.close()
+    assert len(took) == valve.samples == 16
+    # Loose: under load the peak of a call varies by half.
+    assert took[-1] / 4 < valve.bytes_per_token < 4 * max(took)
+    assert PEAK.highest() >= max(took[:-1]) * 256
+
+
+def test_the_peak_of_health_outlives_that_of_a_call():
+    PEAK.reset()
+    big = mx.zeros((64, MIB), mx.uint8)
+    mx.eval(big)
+    del big
+    PEAK.begin()
+    assert mx.get_peak_memory() < 64 * MIB <= memory_snapshot()["peak"]
+    PEAK.reset()
+    assert memory_snapshot()["peak"] < 64 * MIB
+
+
+def test_the_buffers_mlx_keeps_count_as_free_and_go_back_when_needed():
+    mem = Memory(active=22 * GIB, free=200 * MIB, recommended=0, pool=5 * GIB)
+    v = mem.valve()
+    v.bytes_per_token = 4 * MIB
+    # 40 tokens fit into what the system has free, 512 need the pool: it goes
+    # back for the call that runs, not for the question.
+    assert v.width(512) == v.peek(512) == 512 and mem.given_back == 0
+    v.begin(40)
+    assert mem.given_back == 0
+    v.begin(512)
+    assert mem.given_back == 1
+    assert (mem.pool, mem.free) == (0, 5 * GIB + 200 * MIB)
+    # What the pool held is not counted twice.
+    assert v.width(2048) == 1280
+    # The caches of a row that left are in the pool: the next one has them.
+    mem.active, mem.pool, mem.free = 19 * GIB, 3 * GIB, 200 * MIB
+    assert v.width(512) == 512
+
+
+@pytest.mark.parametrize("free", [14 * GIB, None])
+def test_the_pool_goes_back_under_the_limit_of_the_device_too(free):
+    """The system has room for the call beside it, the device has not; or nobody
+    knows what the system has."""
+    mem = Memory(active=40 * GIB, pool=6 * GIB, free=free, recommended=48 * GIB)
+    mem.give_back = lambda: setattr(mem, "given_back", mem.given_back + 1)
+    v = mem.valve()
+    v.bytes_per_token = 1.0 * GIB
+    v.begin(2)
+    assert mem.given_back == 0
+    v.begin(3)
+    assert mem.given_back == 1
+
+
+def test_a_call_whose_peak_was_reset_teaches_nothing():
+    """`POST /health/reset-peak` comes from another thread, at any time."""
+    v = PrefillValve(free=lambda: GIB)
+    for is_reset in (True, False):
+        v.begin(512)
+        mx.eval(mx.zeros(8 * MIB))
+        if is_reset:
+            PEAK.reset()
+        held = mx.zeros(MIB)
+        mx.eval(held)
+        v.observe(512)
+        assert v.samples == (not is_reset)
+        del held
+
+
+@pytest.mark.parametrize("prefill_slice, narrowest", [(32, 32), (512, MIN_WIDTH)])
+def test_a_slice_below_the_narrowest_width_still_teaches(prefill_slice, narrowest):
+    """With `--prefill-slice 32` every call is that narrow. What is left of a
+    prompt behind them is no price there either."""
+    from mlx_beam.engine import Engine
+
+    v = Engine(tiny_llama(), prefill_slice=prefill_slice).prefill_valve
+    # An engine that ended before, collected during a call, leaves no price.
+    gc.collect()
+    for tokens, samples in ((narrowest - 1, 0), (narrowest, 1), (3, 1)):
+        # The GPU lets go of the buffer of the call before a moment after `eval`.
+        mx.synchronize()
+        v.begin(tokens)
+        mx.eval(mx.zeros(MIB))
+        v.observe(tokens)
+        assert v.samples == samples
+
+
+@pytest.mark.parametrize("ask", ["width", "make_room"])
+def test_the_pool_goes_back_before_anything_is_given_up(ask):
+    """The system may have more once it has the buffers back than the sum says."""
+
+    class Shy(Memory):
+        def give_back(self):
+            self.free += 3 * self.pool
+            self.pool, self.given_back = 0, self.given_back + 1
+
+    mem = Shy(active=20 * GIB, pool=50 * MIB, free=0, recommended=0)
+    v = mem.valve()
+    v.bytes_per_token = 1.0 * MIB
+    with v.round():
+        # A query comes first and has the round's one fresh reading.
+        assert v.peek(128) is None and mem.given_back == 0
+        if ask == "width":
+            assert v.width(128) == 128
+        else:
+            assert v.make_room([100 * MIB, 100 * MIB]) == 1
+    assert mem.given_back == 1 and v.stalled_calls == 0
+
+
+def test_the_codes_kept_for_a_prefix_count_as_memory():
+    """An exact prefill holds them beside the prefix at model precision."""
+    from mlx_beam.engine.kv import KVPolicy, for_prefill, for_store, make_request_cache
+
+    policy = KVPolicy(bits=8, prefill="exact")
+    cache = make_request_cache(tiny_llama(), policy)
+    for layer in cache:
+        layer.update_and_fetch(*[mx.ones((1, 2, 300, 64))] * 2)
+    stored = for_store(cache)
+    restored = for_prefill(stored, policy)
+    plain = sum(c.keys.nbytes + c.values.nbytes for c in restored)
+    codes = sum(c.nbytes for c in stored) * 300 // stored[0].keys[0].shape[2]
+    assert sum(c.nbytes for c in restored) == plain + codes
+    merged = [type(c).merge([c, copy.copy(c)]) for c in restored]
+    assert sum(c.nbytes for c in merged) == 2 * (plain + codes)
+
+
+def test_want_of_room_is_decided_by_a_fresh_reading():
+    """A reading is good for a second. Before a round stalls, and an entry of
+    the prompt cache goes for it, the valve reads again: once a round, for
+    whichever question finds no room first."""
+    for ask in ("peek", "width"):
+        mem = Memory(active=22 * GIB, free=100 * MIB, recommended=0)
+        v = mem.valve()
+        v._clock = lambda: 10.0
+        v.bytes_per_token = 4.0 * MIB
+        assert getattr(v, ask)(512) is None
+        mem.free = 14 * GIB  # another process ended
+        assert getattr(v, ask)(512) == 512
+    readings, free = [], v._free
+    v._free = lambda: readings.append(1) or free()
+    mem.free = 100 * MIB
+    with v.round():
+        assert v.width(8192) is not None and not readings
+        v._total_cached = (10.0, 22 * GIB)
+        assert v.width(4096) is None and v.peek(4096) is None and v.width(512) is None
+    assert len(readings) == 1
+
+
 def test_generator_stalls_the_prefill_round_and_resumes():
     """The generator asks the valve before every prefill call; a stalled
     round prefills nobody, and the request still completes once the valve
@@ -116,34 +1623,6 @@ def test_generator_stalls_the_prefill_round_and_resumes():
             break
     assert len(tokens) == 3 and v.shrunk_calls == 0
     gen.close()
-
-
-class Stalled:
-    """A valve that never finds room: every width is None."""
-
-    stalled_calls = 0
-    shrunk_calls = 0
-    last_width = None
-    last_ceiling = 0
-    recommended = 0
-    bytes_per_token = 1.0
-    samples = 0
-
-    def width(self, wanted):
-        self.stalled_calls += 1
-        return None
-
-    def peek(self, wanted):
-        return None
-
-    def observe(self, tokens):
-        pass
-
-    def describe(self):
-        return {}
-
-    def round(self):
-        return contextlib.nullcontext()  # no memory to read
 
 
 def test_the_query_without_side_effects_answers_as_width_would():
@@ -176,10 +1655,12 @@ def test_a_round_answers_every_query_and_width_from_one_reading():
         mem.active = 3_000  # another thread allocated in between
         assert v.width(256) == 256 and v.peek(256) == 256
         assert v.stalled_calls == 0 and v.shrunk_calls == 0
+        v.begin(256)
         mem.peak = 3_000 + 256 * 20
         v.observe(256)
     # The sample is the peak's rise over the 3_000 held when the call ran.
-    assert v.bytes_per_token == 10 + EMA * (20 - 10) and v.samples == 1
+    assert v.bytes_per_token == 20 and v.samples == 1
+    v.bytes_per_token = 12.5
     # Outside the round every reading is fresh: 560 bytes of room fit no
     # call of the narrowest width.
     assert v.width(256) is None and v.stalled_calls == 1
@@ -191,9 +1672,23 @@ def test_a_round_answers_every_query_and_width_from_one_reading():
     assert v.peek(192) is None  # no reading left behind
 
 
-def test_a_stall_that_cannot_end_evicts_the_store_then_refuses_the_prompt():
+def test_a_round_inside_a_round_is_a_part_of_it():
+    """Rows park in the middle of a round, and their caches are copied in one of its
+    own: the outer one goes on with what it read."""
+    mem = Memory(active=1_000, free=1_000_000, recommended=3_560)
+    v = mem.valve()
+    v.bytes_per_token = 10.0
+    with v.round():
+        with v.round():
+            assert v.peek(256) == 256
+        mem.active = 3_000
+        assert v.width(256) == 256
+    assert v.width(256) is None
+
+
+def test_a_stall_that_cannot_end_evicts_the_store_then_refuses_the_prompt(caplog):
     """Nobody decodes, the valve finds no room: first the store gives up
-    its entries (memory the prefill may have), then the widest prompt is
+    its entries (memory the prefill may have), then the prompt, alone, is
     refused with a 400 instead of holding the worker for ever - and the
     engine goes on serving."""
     from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
@@ -211,6 +1706,7 @@ def test_a_stall_that_cannot_end_evicts_the_store_then_refuses_the_prompt():
                 pass
         h = engine.health()
         assert h["alive"] and h["prefill_valve"]["refused"] == 1
+        assert "refused a prompt" in caplog.text and "nothing free" in caplog.text
         assert engine.prefix_store.describe()["evicted_for_memory"] == 1
         assert engine.prefix_store.describe()["entries"] == 0
         # Room again: the next request runs.
@@ -218,6 +1714,51 @@ def test_a_stall_that_cannot_end_evicts_the_store_then_refuses_the_prompt():
             active=lambda: 0, peak=lambda: 0, free=lambda: None, recommended=0
         )
         assert len(list(engine.submit(GenerationRequest([3, 7], max_tokens=2)))) == 2
+
+
+@pytest.mark.parametrize("entries", [0, 3])
+def test_a_prompt_gets_the_buffer_pool_before_any_entry_goes(entries):
+    """5 GiB in the pool of MLX, 200 MiB free, 4 MiB a token: the prompt runs,
+    nothing stalls, and the prompt cache keeps its entries."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    mem = Memory(active=22 * GIB, free=200 * MIB, recommended=0, pool=5 * GIB)
+    with Engine(tiny_hybrid(), prefill_slice=64) as engine:
+        for n in range(entries):
+            list(engine.submit(GenerationRequest([n + 1, 7, 11], max_tokens=2)))
+        valve = mem.valve()
+        valve.bytes_per_token = 4.0 * MIB
+        engine.prefill_valve = engine._gen.prefill_valve = valve
+        out = list(engine.submit(GenerationRequest(list(range(1, 60)), max_tokens=2)))
+        h = engine.health()
+    assert len(out) == 2 and mem.given_back == 1
+    assert h["prefill_valve"]["refused"] == h["prefill_valve"]["stalled_calls"] == 0
+    assert h["prompt_cache"]["evicted_for_memory"] == 0
+
+
+def test_eviction_ends_as_soon_as_the_prompt_fits(monkeypatch):
+    """Each entry gives 100 MiB to the pool, a prompt of 60 tokens needs 240:
+    with 100 free, two of the four go."""
+    from mlx_beam.engine import Engine, GenerationRequest
+
+    mem = Memory(active=22 * GIB, free=100 * MIB, recommended=0)
+    with Engine(tiny_hybrid(), prefill_slice=64) as engine:
+        for n in range(4):
+            list(engine.submit(GenerationRequest([n + 1, 7, 11], max_tokens=2)))
+        valve = mem.valve()
+        valve.bytes_per_token = 4.0 * MIB
+        evict = engine.prefix_store.evict_one
+
+        def evict_one():
+            mem.active, mem.pool = mem.active - 100 * MIB, mem.pool + 100 * MIB
+            return evict()
+
+        monkeypatch.setattr(engine.prefix_store, "evict_one", evict_one)
+        engine.prefill_valve = engine._gen.prefill_valve = valve
+        out = list(engine.submit(GenerationRequest(list(range(1, 60)), max_tokens=2)))
+        h = engine.health()
+    assert len(out) == 2 and h["prefill_valve"]["refused"] == 0
+    assert h["prompt_cache"]["evicted_for_memory"] == 2
 
 
 class Armed(Stalled):
@@ -245,7 +1786,9 @@ class Armed(Stalled):
         return super().width(wanted)
 
 
-def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefill():
+def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefill(
+    monkeypatch,
+):
     """Rounds stalled beside a decode, or rounds that free a store entry,
     do not count towards the refusal: the refusal comes only after the
     last decode has ended, its entry has been given up, and STALL_ROUNDS
@@ -255,6 +1798,8 @@ def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefil
     from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
     from mlx_beam.engine.core import STALL_ROUNDS
 
+    # A try behind every step, however long the machine takes for one.
+    monkeypatch.setattr("mlx_beam.engine.core.STALL_SLEEP_S", 0)
     model = tiny_hybrid()
     with Engine(model, prefill_slice=2, prompt_concurrency=1) as engine:
         list(engine.submit(GenerationRequest([3, 7, 11], max_tokens=2)))
@@ -282,3 +1827,13 @@ def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefil
     # decoding and the store empty precede the refusal.
     assert all(entries > 0 for _, entries in tail[:-STALL_ROUNDS])
     assert tail[-STALL_ROUNDS:] == [(False, 0)] * STALL_ROUNDS
+
+
+def test_the_log_names_what_a_refusal_rests_on():
+    mem = Memory(active=70 * GIB, free=15 * GIB, pool=5 * GIB, recommended=71 * GIB)
+    v = mem.valve()
+    v.bytes_per_token = 4.0 * MIB
+    assert v.reading() == (
+        "70.00 GiB held, 20.00 GiB free with the buffers MLX keeps, limit of the "
+        "device 71.00 GiB, 4.00 MiB estimated per token"
+    )

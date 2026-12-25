@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -23,3 +24,6 @@ class PromptFormat:
     has_nine_character_ids: bool = False
     # No template names the tool-call parser: the vocabulary's marker does.
     finds_parser_in_vocabulary: bool = False
+    # Names that the renderer reads for itself among the template arguments. A
+    # call, since only a loaded library tells them.
+    own_arguments: Callable[[], frozenset[str]] = frozenset

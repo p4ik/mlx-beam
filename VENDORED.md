@@ -93,16 +93,23 @@ on any token without one. No token was left at top_p 1e-38 on Metal and at
 1e-46 on the CPU (measured 2026-12-05, M4 Pro). Test:
 `test_top_p_always_keeps_the_most_likely_token`.
 
-`cache eval` - `generate.py`, `GenerationBatch._step`: the cache state is
-evaluated after every step (`_cache_arrays`). The per-step cache assignments
-are lazy; each step's array references the previous one, and a live graph
-keeps one Metal buffer per chaining layer per token. Metal counts buffers,
-not bytes: a 48-layer recurrent model died after ~10k generated tokens
-(mlx-lm #1332, #1845, #1871). Synchronous on purpose - measured equal to the
-async variant at 125 ms/step (2026-09-02, M4 Pro, 6.23 vs 6.03 tok/s per
-request); on a machine with much shorter steps the sync may cost 15-25 % and
-the async variant should be measured again. Test:
-`test_a_step_evaluates_the_arrays_of_the_cache`.
+`cache eval` - `generate.py`, `GenerationBatch._step`: every step sends the
+state of the cache (`_cache_arrays`) off with its tokens. The per-step cache
+assignments are lazy; each step's array references the previous one, and a live
+graph keeps one Metal buffer per chaining layer per token. Metal counts
+buffers, not bytes: a 48-layer recurrent model died after ~10k generated tokens
+(mlx-lm #1332, #1845, #1871). In `async_eval`, not waited for: answers of 32 768
+tokens end well with a full, a sliding-window, a recurrent and a quantized cache
+(2026-12-24, M5 Ultra, MLX 0.33.0). MLX copies a cache for a write while the step
+before still reads it: 0.1 GiB more in a step at 30 000 tokens, and still no
+step slower than with the wait. Waiting only before the next step is sent off
+copies nothing, but costs 0.2 to 0.35 ms a step (gpt-oss 20B, Devstral 24B). The
+two evaluations of the speculative batch do the same. What is left of a forward
+when its step returns falls into the wall time of the next one, so
+`BatchGenerator` tells the batch when other work ran in between, and whether
+something may still be on its way, such as the first step of a prompt
+(`GenerationBatch.paused`): the regulator's prices need it. Tests:
+`tests/test_cache_eval.py`.
 
 `row limit` - `generate.py`, `BatchGenerator.__init__` and `_next`:
 `completion_batch_size` holds as it is set, and a prompt is admitted only while
@@ -113,7 +120,6 @@ batch gives no turn to a prefill (`scheduler`): nobody could come in, and the
 round would answer with nothing, which `batch_generate` takes for the end. Tests:
 `test_no_more_rows_than_the_decode_concurrency`,
 `test_a_full_batch_decodes_on_beside_prompts_that_wait`.
-
 `buffer pool` - `generate.py`, `BatchGenerator._trim_pool`: the pool of MLX is
 cleared by the decode step that finds more in it than the KV cache of the batch
 holds, and more than `POOL_FLOOR_PER_ROW` for each row, two at the least. The KV
@@ -124,6 +130,13 @@ tokens. Under speculative decoding a sliding window is built anew in every
 cycle; the cycles use those buffers again and again, so they stay while such
 cycles run (`GenerationBatch.rebuilt_bytes`, `REBUILD_BUFFERS`). Tests:
 `tests/test_buffer_pool.py`.
+
+`decode config` - `generate.py`, `BatchGenerator`: one constructor argument,
+`decode_config`, asked before each decode step, with the bytes of the batch's
+caches, for the MLX configuration that holds while the step runs
+(`mx.config.scoped_update`) and only there. beam sends larger command buffers
+with it for the families whose recipe says so (`engine/decode_buffer.py`).
+Tests: `tests/test_decode_buffers.py`.
 
 `scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
 three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
@@ -137,7 +150,9 @@ current segment, so nobody is padded; (2) every call is at most
 `prefill_slice` tokens wide, so a newcomer waits at most one such call (512 ran
 at 125 tok/s against 114 for 2048); (3) while a prefill shares the worker,
 decode runs for `decode_share` times the last prefill call's wall time and
-hands its tokens back before the next prefill call; a burst also ends when
+hands its tokens back before the next prefill call, which waits for the forward
+the last step sent off (`cache eval`) and so has it in its wall time; a burst
+also ends when
 a row finishes, because its extracted cache is a lazy slice of the batch
 buffers until the caller evaluates it, and every further step would copy
 the whole batch KV instead of writing in place. (4) The width rule has a
@@ -250,20 +265,53 @@ is stored quantized).
 argument, `prefill_valve`, an object asked before every prefill call for
 the width the call may have (`width(tokens)`: the width, or None for no
 call this round), asked what it would answer for a call the scheduler may
-not make (`peek(tokens)`: the same answer, nothing counted and nothing
-recorded - the call grown over an image block, `block width` below) and
-told the call's width afterwards (`observe(tokens)`: the padded width
-times the rows, which is what the call cost), and asked to hold a
-round's answers to one reading of memory (`round()`: a context the
-scheduler opens before the queries that bring a waiting row back and
-closes with the round; `parking` below). The
+not make (`peek(tokens, beside)`: the same answer with `beside` more bytes
+held, nothing counted and nothing recorded - the call of several rows grown
+over an image block, `block width` below, and the call with the next prompts in
+it), asked whether a call that cannot be cut may run (`fits(tokens)`: one row at
+its image block; it may give MLX's buffers back before it says no), told
+the call's width right before it runs (`begin(tokens)`: the padded width
+times the rows, which is what the call costs) and afterwards
+(`observe(tokens)`), asked what a call would take (`takes(tokens)`) and how
+many caches have room (`make_room(sizes)`, next entry), and asked to hold a
+round's answers to one reading of memory (`round()`: a context the scheduler opens before the queries that
+bring a waiting row back and closes with the round; `parking` below). The
 engine hands in `mlx_beam.engine.valve.PrefillValve`, which estimates the
 call's peak from bytes per token learned on this machine and holds it
-under min(recommended working set, held + free), cutting the width or
+under min(recommended working set, held + pool + free), cutting the width or
 stalling the round instead of letting Metal fail. `stalled_calls` counts
 the rounds held back; `stall_streak` counts them in a row and is reset by
-a prefill call that ran, not by the valve's answer. With the argument
-left out nothing changes. Tests: `tests/test_valve.py`.
+a prefill call that ran, not by the valve's answer. After a round held back
+the caller can hold the next one (`hold_prefill(seconds)`): the rows that
+decode go on meanwhile, two steps at the least so that the regulator can
+price one, and a row that ends or is removed ends the wait. With the argument
+left out no call is held back. Tests: `tests/test_valve.py`,
+`tests/test_held_prompt.py`.
+
+`caches of rows that join or leave` - `generate.py`, `_own_buffers`,
+`_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows
+of a prompt batch lie in one buffer a layer. Upstream copies them in the next
+model call, all layers at once: beside a long row that takes gigabytes for a call
+of a few tokens, and until then the memory of a row that left is not free. Where
+the valve has room for that, it stays so, since the copy costs no time beside the
+call. Else the caches are copied before the call, as many layers at a time as have
+room (`make_room(sizes)`), so that their old buffers are free before the next are
+copied. They get room for the next call and no more. Rows that come in wait where
+not one layer has room: the prompt cache can hold the old buffers too, and then an
+entry has to go. Where rows only parted, one layer is copied in any case, since the
+memory of the row that left is free after that alone. Only as many prompts come
+in as fit for the next call. Where the caches grow until there is no room for all,
+the engine takes a row out to start again, and `is_closed` keeps every prompt out
+until the rows that are here are read, those that wait at an image block included.
+A call that copies says nothing about the price of a token, so
+`observe` is not told of it. While rows that came in wait for their copy
+(`rows_waiting`), `remove` hands out no cache of the prompt batch: that would
+make the copy. The buffers of a row that leaves then go only with those rows, so
+the engine has them come in again. The valve is asked for what a layer takes
+with all rows, for that is computed first. The free memory is read again once for all
+layers that are copied one after the other (`round()`). Tests:
+`tests/test_valve.py`,
+`test_rows_that_part_at_a_block_hold_only_their_own_buffers`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
 `_infer_structural_markers`, `_infer_tool_parser`, `load`,
@@ -357,12 +405,14 @@ for the wrapper `tests/test_layout.py`
 `block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
 decides
 the width of a prefill call first (shortest segment, step, slice, then
-`width()`); only then do the block rules apply, through the prompt
+`width()`, asked for no more than up to the next block's start); only then do
+the block rules apply, through the prompt
 batch's `block_widths`: the call is cut back to the first block start a
 row would reach into, and the cut width grows to the end of every block a
 row then stands in - the fixpoint over all rows, since one row's growth
 can reach into a block of a row visited before it. A grown call runs only
-when the valve has room for it (`peek`, `prefill valve` above); otherwise
+when the valve has room for it (`peek`, for one row `fits`, `prefill valve`
+above); otherwise
 the rows that force the growth - rows standing at a block start whose
 block is longer than the cut width - wait (`parking` below) and the rest
 run at the cut width. The valve after the block rules would narrow the
@@ -384,8 +434,9 @@ different positions. Test: `tests/test_vision_core.py`
 `parking` - `generate.py`, `BatchGenerator`: a fourth place for a row
 beside the backlog, the prompt batch and the generation batch. A row whose
 image block does not fit beside the others under the valve's ceiling
-leaves the prompt batch (`split`) for the lot (`_parked`, with its
-`_currently_processing` entries beside it) and comes back (`extend`) when
+leaves the prompt batch for the lot (`_parked`, a list of batches of one row,
+with their `_currently_processing` entries beside it: in one buffer every row
+would take what the longest takes) and comes back (`extend`) when
 nothing else prefills - the prompt batch is empty, or holds only the row a
 block stall left there. The lot is a queue in arrival order: its head
 comes back as soon as it fits alone, asked with `peek` what the round asks
@@ -405,8 +456,9 @@ its call does not, is held and counted towards the refusal the same way,
 but refused with the valve's message and left out of `block_stalls`): the
 round counts `stalled_calls` and `stall_streak` like a valve stall,
 `block_stalls` as well, and the engine relieves it as it relieves a valve
-stall (store eviction, waiting while something decodes, refusal after the
-stall rounds) - but only rounds in which the stall row heads the queue and
+stall (store eviction, waiting while something decodes, and after the stall
+rounds a row that starts again, or the refusal of one that is alone) - but only
+rounds in which the stall row heads the queue and
 no query saw room count towards the refusal; any other stall row joins the
 back of the queue the next round. Admission pauses while the lot holds
 rows or the last round was a block stall (`scheduler`, rule 5). When all
@@ -414,7 +466,7 @@ rows of a call force the growth, the first in batch order that fits alone
 runs alone and the others park; when none fits, the first stays alone: a
 block stall. A finished prompt is handed over before a row is brought
 back. The lot's rows are known to `_find_uids` (stage 3), `extract_cache`,
-`remove` and `prompt_cache_nbytes`; the batch `split` makes is never
+`remove` and `prompt_cache_nbytes`; a batch in the lot is never
 prefilled itself (`_copy` carries the base class's fields only), rows
 return into the prompt batch through `extend`. Counted for /health:
 `block_stalls`, `parked_rows`, and the rows parked now. Tests:
@@ -902,6 +954,21 @@ files and encodes itself, and `mlx_beam.renderer.choose` hands its loader in und
 Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
 (`test_no_code_of_the_checkpoint_runs_at_load`,
 `test_a_start_with_remote_code_allowed_runs_none_of_it`).
+
+`return_dict` - `tokenizer_utils.py`, `TokenizerWrapper.apply_chat_template`: a
+true `return_dict` is a `ValueError`. Upstream sets it to false, so a caller
+that asked for a dict got ids. Test: `tests/test_request_fields.py`
+(`test_the_wrapper_refuses_an_output_it_does_not_give`).
+
+`renderer settings` - `chat_templates/deepseek_v32.py`,
+`apply_chat_template`: an argument of `encode_messages` that is no variable of
+the template is a `ValueError`. Upstream passes every one on, so a request's
+`chat_template_kwargs` could leave out the begin marker
+(`add_default_bos_token`) or put turns in front of the conversation
+(`context`). A renderer names its variables in `VARIABLES` and the rest in
+`SETTINGS`, which the start and the API refuse too. Test:
+`tests/test_request_fields.py`
+(`test_a_renderer_in_python_takes_its_variables_alone`).
 
 `qwen4 positions` - `models/qwen4_exp/layers.py` (`Positions`, `QSAIndexer`,
 `Attention`, `DecoderLayer`) and `models/qwen4_exp/model.py`

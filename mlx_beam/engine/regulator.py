@@ -19,8 +19,11 @@ time it parks again without a depth that won in between (from 128 to 512
 steps). A park ends with no price from before it.
 A depth never measured is priced from the plain step and the head's share
 of it. The first cycle of a (width, depth) runs shapes no cycle ran before:
-its time is held apart until the second replaces it. A cycle right after a
-plain step is no price either: it can wait for work that step sent off.
+its time is held apart until the second replaces it.
+A plain step sends its forward off, and what is left of it when the step
+returns falls into the next one. So a step is a price only behind one of its
+kind: a plain step after a cycle can be too cheap, and a cycle after a plain
+step too dear.
 
 The regulator picks the depth of one part, `applies_to` (the draft head);
 rows another part drafted (a lookup, on its own depth, with a gate of its
@@ -66,6 +69,8 @@ PROBE_CYCLES = 4
 # Cycles between one measured plain step, so the cost the cycles are held
 # against is the plain step at the current context, not the warm-up's.
 PLAIN_EVERY = 64
+# Plain steps in a row to measure it: the first is behind no plain step.
+PLAIN_STEPS = 2
 # Steps of a width after which the head's own price beside a copy is due
 # again (placeholder: the depth probe's cadence).
 PRICE_EVERY = 32
@@ -114,10 +119,15 @@ class Regulator:
         # (width, depth) -> the step of the head's last cycle alone there
         # that booked no sample.
         self._missed_at: dict[tuple[int, int], int] = {}
-        # Whether the last step was a plain one, of any width.
-        self._after_plain = False
+        # Per width: the steps chosen while the plain step has no price.
+        self._unpriced: dict[int, int] = defaultdict(int)
+        # Per width: a price of the plain step fell due and did not come yet.
+        self._is_due: dict[int, bool] = defaultdict(bool)
         # Per width: the rows the head drafted for in its last cycle alone.
         self._drafted: dict[int, int] = {}
+        # The width of the plain step whose forward is still on its way; 0:
+        # other work may be, the first step of a prompt among it.
+        self._sent_off: int | None = None
         # Per width: the cycles left of a probe, and why depth 0 was chosen.
         self._probing: dict[int, int] = defaultdict(int)
         self._why: dict[int, str | None] = {}
@@ -203,6 +213,14 @@ class Regulator:
         self._why[width] = why
         return k
 
+    def _measures_plain(self, width: int, at: int) -> bool:
+        """Whether step `at` since a price of the plain step fell due is a plain
+        one: PLAIN_STEPS in a row, and the next where other work parted them."""
+        if at == 0:
+            self._is_due[width] = True
+        is_next = self._is_due[width] and self._sent_off == width
+        return 0 <= at < PLAIN_STEPS or (at == PLAIN_STEPS and is_next)
+
     def choose(self, width: int) -> tuple[int, bool]:
         """(depth, plain) for the next step of `width` rows. `plain`: a
         measured plain step is due - the first at a width, the price every
@@ -218,7 +236,14 @@ class Regulator:
         if self.parked[width]:
             return self._chosen(width, 0, PARKED), False
         if width not in self.plain_cost:
-            return self._chosen(width, 0, MEASURED), True
+            tries = self._unpriced[width] % PLAIN_EVERY
+            self._unpriced[width] += 1
+            if self._measures_plain(width, tries):
+                return self._chosen(width, 0, MEASURED), True
+            # Other work runs behind every step, so no two plain ones follow
+            # each other and none is a price: the drafts run without it.
+            depth = 0 if self.applies_to is None else self.cap
+            return self._chosen(width, depth), False
         if self.applies_to is None:
             return self._chosen(width, 0), False
         self._cycles[width] += 1
@@ -231,15 +256,16 @@ class Regulator:
                 self._probing[width] = PROBE_CYCLES - 1
                 return self._chosen(width, self._best(width)), False
             # Where a lookup drafts at depth 0, the price comes from here.
-            due = cycles % PROBE_EVERY == PROBE_EVERY // 2
+            due = self._measures_plain(width, cycles % PROBE_EVERY - PROBE_EVERY // 2)
             return self._chosen(width, 0, FASTER), due
-        if cycles % PLAIN_EVERY == 0:
+        if cycles >= PLAIN_STEPS and self._measures_plain(width, cycles % PLAIN_EVERY):
             return self._chosen(width, 0, MEASURED), True
         best = self._best(width)
         if cycles % PROBE_EVERY == 0:
             neighbours = [k for k in (best - 1, best + 1) if 1 <= k <= self.cap]
             if neighbours:
-                # Every second probe is due at a plain step, so count by those.
+                # Every second probe is due at a plain step, so count by those: a
+                # cycle behind one is no price.
                 best = neighbours[(cycles // PLAIN_EVERY) % len(neighbours)]
         return self._chosen(width, best), False
 
@@ -287,9 +313,15 @@ class Regulator:
         if self._cycles[width] > 0:
             self._cycles[width] -= 1
 
-    def unmeasured_step(self) -> None:
-        """A plain step ran that this regulator did not see."""
-        self._after_plain = True
+    def unmeasured_plain(self, width: int) -> None:
+        """A plain step of `width` rows ran that this regulator did not time."""
+        self._sent_off = width
+
+    def paused(self, is_idle: bool = True) -> None:
+        """Other work came after the last step. `is_idle`: nothing is on its
+        way any more; else the next step may wait for something, and is no
+        price."""
+        self._sent_off = None if is_idle else 0
 
     def reset(self) -> None:
         """Forget what the warm-up measured, at every width: its cycles ran
@@ -307,8 +339,9 @@ class Regulator:
         self._samples = {}
         self._sampled_at = {}
         self._missed_at = {}
-        self._after_plain = False
+        self._unpriced.clear()
         self._drafted = {}
+        self._sent_off = None
         self._why = {}
         self.depth = {}
         # Without a part to regulate no depth is chosen: 0, not the cap.
@@ -324,6 +357,7 @@ class Regulator:
             self.sources,
             self._mixed,
             self._probing,
+            self._is_due,
         ):
             per_width.clear()
         self.tokens_saved = 0
@@ -367,13 +401,13 @@ class Regulator:
         shared = any(kind not in (None, self.applies_to) for kind in sources)
         if shared and self.applies_to is not None and self.applies_to in sources:
             self._mixed[width] = True
-        after_plain, self._after_plain = self._after_plain, False
+        waited, self._sent_off = self._sent_off is not None, None
         cold = False
         key = (width, k)
         if self.measure and k > 0:
             if shared:
                 self._book(self.copy_cost, self._copy_cold, key, seconds)
-            elif not after_plain or key not in self.cycle_cost:
+            elif not waited or key not in self.cycle_cost:
                 cold = self._book(self.cycle_cost, self._cold, key, seconds)
                 if not cold:
                     samples = self._samples.setdefault(key, deque(maxlen=PRICE_SAMPLES))
@@ -427,14 +461,18 @@ class Regulator:
         return False
 
     def observe_plain(self, width: int, seconds: float) -> None:
-        """A plain step of `width` rows took `seconds`; while the width is
-        parked it also counts the cooldown down."""
-        if self.measure:
+        """A plain step of `width` rows took `seconds`, its price if one of the
+        same width came right before it; while the width is parked it also
+        counts the cooldown down."""
+        waited, self._sent_off = self._sent_off == width, width
+        if waited:
+            self._is_due[width] = False
+        if self.measure and waited:
+            self._unpriced[width] = 0
             old = self.plain_cost.get(width)
             self.plain_cost[width] = (
                 seconds if old is None else old + EMA * (seconds - old)
             )
-        self._after_plain = True
         self.tick(width)
 
     def _park(self, width: int) -> None:
