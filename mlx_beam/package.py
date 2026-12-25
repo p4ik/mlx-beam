@@ -6,6 +6,11 @@ a plain MLX checkpoint and every reader falls back to its own defaults.
 Two fields say who reads a package right: `version`, the definition it was
 built by, and `compatible_from`, the oldest version a reader has to know for
 it. Each version is fixed, a field more is a new one.
+
+The block `mlx_beam` says which mlx-beam serves it, whatever the version:
+`runs_from`, the first that serves it right, `full_from`, the first that does
+all it names, a `note` on what an older one lacks, and `choices`, how beam works
+best with it (choice.py). What is not known is null.
 """
 
 from __future__ import annotations
@@ -17,12 +22,17 @@ from pathlib import Path, PurePosixPath
 from posixpath import normpath
 from typing import Any
 
-from mlx_beam.foreign_text import one_line
+from packaging.version import Version
+
+from mlx_beam import __version__
+from mlx_beam.choice import Choices
+from mlx_beam.foreign_text import one_line, shown
 
 FORMAT = "beam"
 # The versions of the layout that are read here, oldest first.
 VERSIONS = (2,)
 GENERATION_CONFIG = "generation_config.json"
+BLOCK = "mlx_beam"
 # Characters of a package's own note in the log (placeholder).
 MAX_NOTE = 500
 
@@ -54,18 +64,25 @@ def file_inside(name: object, where: str) -> str:
     return name
 
 
-def read_manifest(model_path: Path) -> dict[str, Any] | None:
-    """The manifest config.json points at, or None for a plain checkpoint.
-    ValueError for a package of a version that is not read right here. A key
-    that points nowhere is an error too: the package claims a layout it does
-    not have."""
+def manifest_name(model_path: Path) -> str | None:
+    """The manifest's file as config.json names it; None for a plain checkpoint."""
     config_file = model_path / "config.json"
     if not config_file.is_file():
         return None
     extras = read_object(config_file).get("extras")
     if not isinstance(extras, dict) or extras.get("manifest") is None:
         return None
-    name = file_inside(extras["manifest"], "config.json: extras.manifest")
+    return file_inside(extras["manifest"], "config.json: extras.manifest")
+
+
+def read_manifest(model_path: Path) -> dict[str, Any] | None:
+    """The manifest config.json points at, or None for a plain checkpoint.
+    ValueError for a package that this mlx-beam does not read or serve right. A
+    key that points nowhere is an error too: the package claims a layout it
+    does not have."""
+    name = manifest_name(model_path)
+    if name is None:
+        return None
     file = model_path / name
     # Not Path.is_file, which raises for a long name before Python 3.14.
     if not isfile(file):
@@ -75,6 +92,12 @@ def read_manifest(model_path: Path) -> dict[str, Any] | None:
     manifest = read_object(file)
     # First: a version that is not known may keep its parts elsewhere.
     _check_version(manifest, file)
+    needed = _needs_newer(manifest, "runs_from")
+    if needed is not None and _is_a_release():
+        raise ValueError(
+            f"the package runs from mlx-beam {needed} on, and this is {__version__}; "
+            f"update mlx-beam{_note(manifest)}"
+        )
     if not isinstance(manifest.get("parts"), dict):
         raise ValueError(f"{file} is not a package manifest (no parts object)")
     return manifest
@@ -103,32 +126,141 @@ def _check_version(manifest: dict[str, Any], file: Path) -> None:
     if type(needed) is int and needed <= newest:
         return
     needs = needed if type(needed) is int else version
+    try:
+        release = _needs_newer(manifest, "runs_from")
+    except ValueError:
+        release = None
     raise ValueError(
         f"the package has layout version {version} and needs an mlx-beam that reads "
-        f"version {needs}; this one reads version {newest}, so update mlx-beam"
-        + _own_words(manifest, "incompatible")
+        f"version {needs}; this one, {__version__}, reads version {newest}, so update "
+        "mlx-beam"
+        + (f" to {release} or newer" if release is not None else "")
+        + _note(manifest)
     )
+
+
+def _is_a_release() -> bool:
+    """Whether this is a published version, an alpha included. The number of any
+    other build does not tell what it can do: after 0.1.0 it is 0.1.1.devN,
+    whatever release comes next."""
+    this = Version(__version__)
+    return this.dev is None and this.local is None
+
+
+def _this_release() -> Version:
+    """The release this mlx-beam counts as. A development build counts as the one
+    its number leads to, though it sorts before that."""
+    return Version(__version__.partition(".dev")[0])
+
+
+def _needs_newer(manifest: dict[str, Any], field: str) -> Version | None:
+    """The version of mlx-beam that `field` of the block names, when this one is
+    older. ValueError for one that cannot be read."""
+    block = manifest.get(BLOCK)
+    if block is None:
+        return None
+    if not isinstance(block, dict):
+        raise ValueError(f"the manifest's {BLOCK} is no object")
+    text = block.get(field)
+    if text is None:
+        return None
+    try:
+        named = Version(text) if isinstance(text, str) else None
+    except ValueError:
+        named = None
+    if named is None:
+        raise ValueError(
+            f"the manifest's {BLOCK}.{field} is {shown(text)}, no version of mlx-beam"
+        )
+    return named if _this_release() < named else None
 
 
 def describe_version(manifest: dict[str, Any]) -> str:
-    """The layout version for the log of the start; of a package newer than
-    this mlx-beam also what the package says is missing here."""
     version, newest = manifest["version"], VERSIONS[-1]
-    if version <= newest:
-        return f"layout version {version}"
+    read_as = f", read as version {newest}" if version > newest else ""
+    return f"layout version {version}{read_as}"
+
+
+def choices(manifest: dict[str, Any] | None) -> Choices:
+    """The choices of this start, with what the package names for them."""
+    return Choices(((manifest or {}).get(BLOCK) or {}).get("choices"))
+
+
+def doubts(manifest: dict[str, Any]) -> list[str]:
+    """Why the versions leave open whether all of the package works here."""
+    version, newest = manifest["version"], VERSIONS[-1]
+    found = []
+    if version > newest:
+        found.append(
+            f"the package is built for a newer mlx-beam: {__version__} reads layout "
+            f"version {version} as version {newest} and may not use all of it"
+        )
+    if early := _too_early(manifest):
+        # Said once: `describe` says it with the version that does all.
+        found.append(early + ("" if _in_full(manifest) else _note(manifest)))
+    return [one_line(text) for text in found]
+
+
+def _too_early(manifest: dict[str, Any]) -> str | None:
+    """That the package calls this development build too old; a release stops there."""
+    needed = _needs_newer(manifest, "runs_from")
+    if needed is None:
+        return None
     return (
-        f"layout version {version}, read as version {newest}"
-        f"{_own_words(manifest, 'compatible')}"
+        f"the package runs from mlx-beam {needed} on, and this is {__version__}, a "
+        "development build that may not have what it needs"
     )
 
 
-def _own_words(manifest: dict[str, Any], kind: str) -> str:
-    """What the package tells an mlx-beam older than itself, as an addition to a
-    message: `compatible` to one that loads it, `incompatible` to one that does
-    not."""
-    notes = manifest.get("notes")
-    older = notes.get("older_versions") if isinstance(notes, dict) else None
-    text = older.get(kind) if isinstance(older, dict) else None
+def _in_full(manifest: dict[str, Any]) -> str | None:
+    """From when on mlx-beam does all that the package names, when this one is older.
+    A version that cannot be read says nothing here; `describe` reports it."""
+    try:
+        full = _needs_newer(manifest, "full_from")
+    except ValueError:
+        return None
+    if full is None:
+        return None
+    return (
+        f"mlx-beam does all that the package names from {full} on, and this is "
+        f"{__version__}"
+    )
+
+
+def behind_a_refusal(manifest: dict[str, Any] | None) -> str:
+    """What to add wherever the start stops: an mlx-beam that the package names, or was
+    built for, may do what this one cannot."""
+    if manifest is None:
+        return ""
+    newer = _in_full(manifest) or _too_early(manifest)
+    if newer is None and manifest["version"] > VERSIONS[-1]:
+        newer = "the package is built for a newer mlx-beam"
+    return f"; {newer}{_note(manifest)}" if newer else ""
+
+
+def describe(manifest: dict[str, Any], made: Choices) -> dict[str, Any]:
+    """The layout version of a package and, once the choices are made, what of it
+    this mlx-beam does not know or cannot do, or may not, each with the reason."""
+    unused = [*doubts(manifest), *made.missed]
+    if unknown := one_line(", ".join(made.unknown()), MAX_NOTE):
+        unused.append(f"choices: mlx-beam {__version__} does not know {unknown}")
+    try:
+        _needs_newer(manifest, "full_from")
+    except ValueError as e:
+        unused.append(str(e))
+    if newer := _in_full(manifest):
+        unused.append(newer + _note(manifest))
+    return {
+        "layout_version": manifest["version"],
+        "not_used": [one_line(text) for text in unused],
+    }
+
+
+def _note(manifest: dict[str, Any]) -> str:
+    """The package's own words on what needs a newer mlx-beam, as an addition to a
+    message."""
+    block = manifest.get(BLOCK)
+    text = block.get("note") if isinstance(block, dict) else None
     if not isinstance(text, str):
         return ""
     line = one_line(text, MAX_NOTE)
@@ -200,17 +332,32 @@ def generation_config_error(file: Path, reason: str) -> ValueError:
 
 
 def check_end_tokens(model_path: Path, vocab_size: int | None) -> None:
-    """ValueError for an end token of generation_config.json that is no id of a
-    model with this vocabulary; None: the size is not known."""
-    ends = _end_tokens(read_generation_config(model_path))
+    """ValueError for an end token that is no id of a model with this vocabulary;
+    None: the size is not known. The loader takes the end tokens of
+    generation_config.json, else those of config.json."""
+    file, error = model_path / GENERATION_CONFIG, generation_config_error
+    values = read_generation_config(model_path)
+    if not _end_tokens(values):
+        file, error = model_path / "config.json", _config_error
+        values = read_object(file)
+        try:
+            _check_ids(values, file)
+        except ValueError as e:
+            raise error(file, str(e)) from None
+    ends = _end_tokens(values)
     beyond = [end for end in ends if vocab_size is not None and end >= vocab_size]
     if beyond:
-        file = model_path / GENERATION_CONFIG
-        raise generation_config_error(
+        raise error(
             file,
             f"{file}: eos_token_id {beyond[0]} is no token id of this model, whose "
             f"vocabulary has {vocab_size}",
         )
+
+
+def _config_error(file: Path, reason: str) -> ValueError:
+    return ValueError(
+        f"{reason}; correct it, or name the end tokens in {GENERATION_CONFIG}"
+    )
 
 
 def _end_tokens(values: dict[str, Any]) -> list[Any]:
@@ -220,17 +367,21 @@ def _end_tokens(values: dict[str, Any]) -> list[Any]:
     return ends if isinstance(ends, list) else [ends]
 
 
-def _read_generation_values(file: Path) -> dict[str, Any]:
-    if not file.is_file():
-        # A folder, or a pipe, which would wait for a writer.
-        raise ValueError(f"{file} is no file")
-    values = read_object(file)
+def _check_ids(values: dict[str, Any], file: Path) -> None:
     # `type`, since True is an int as well.
     if any(type(end) is not int or end < 0 for end in _end_tokens(values)):
         raise ValueError(
             f"{file}: eos_token_id is {values['eos_token_id']!r}, not a token id or a "
             "list of them"
         )
+
+
+def _read_generation_values(file: Path) -> dict[str, Any]:
+    if not file.is_file():
+        # A folder, or a pipe, which would wait for a writer.
+        raise ValueError(f"{file} is no file")
+    values = read_object(file)
+    _check_ids(values, file)
     sampled = values.get("do_sample")
     if sampled is not None and not isinstance(sampled, bool):
         raise ValueError(f"{file}: do_sample is {sampled!r}, not true or false")

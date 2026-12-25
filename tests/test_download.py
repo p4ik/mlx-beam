@@ -15,10 +15,13 @@ from stat import S_ISREG
 import mlx.core as mx
 import pytest
 from huggingface_hub import constants
-from huggingface_hub.errors import IncompleteSnapshotError
+from huggingface_hub.errors import (
+    CachedRepoTreeNotFoundError,
+    IncompleteSnapshotError,
+)
 from mlx.utils import tree_flatten
 
-from mlx_beam import cli, download, modalities
+from mlx_beam import cli, download, modalities, package
 from mlx_beam._vendor.mlx_lm import utils
 from tests.hub import FIRST, SECOND, Hub, serving
 from tests.stub_tokenizer import StubTokenizer
@@ -271,7 +274,36 @@ def test_a_package_this_model_cannot_serve_fetches_nothing(hub, start, monkeypat
     assert IMAGES not in fetched(hub)
 
 
-def test_a_complete_checkpoint_is_not_asked_for_again(hub, start):
+def test_a_package_for_a_newer_beam_stops_before_the_rest_is_fetched(
+    hub, start, monkeypatch
+):
+    """Its manifest is all that is needed beside config.json, not what the name of
+    the manifest can mean as a pattern."""
+    monkeypatch.setattr(package, "__version__", "0.2.0")
+    fill(hub, manifest=True)
+    config = {**TINY_LLAMA, "extras": {"manifest": "extras/manifest*.json"}}
+    manifest = {**MANIFEST_HEAD, "parts": {}, "mlx_beam": {"runs_from": "0.3.0"}}
+    hub.put("config.json", config)
+    hub.put("extras/manifest*.json", manifest)
+    assert "runs from mlx-beam 0.3.0 on" in start()
+    assert hub.sent == ["config.json", "extras/manifest*.json"]
+
+
+def test_a_manifest_that_is_a_folder_fetches_none_of_it(hub, start, monkeypatch):
+    """Without a listing the library would take the name for all that is in it."""
+
+    def no_listing(*args, **kwargs):
+        raise CachedRepoTreeNotFoundError
+
+    monkeypatch.setattr(download, "get_cached_repo_tree", no_listing)
+    hub.put("config.json", {**TINY_LLAMA, "extras": {"manifest": "mtp/"}})
+    assert "extras.manifest is 'mtp/', not a file name" in start()
+    assert hub.sent == ["config.json"]
+
+
+@pytest.mark.parametrize("manifest", [False, True], ids=["plain", "package"])
+def test_a_complete_checkpoint_is_not_asked_for_again(hub, start, manifest):
+    fill(hub, manifest=manifest)
     at_the_weights(start)
     before = hub.requests
     hub.sent.clear()

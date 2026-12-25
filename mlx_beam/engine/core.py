@@ -29,9 +29,10 @@ from mlx_beam._vendor.mlx_lm.generate import (
     StopSequences,
 )
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
+from mlx_beam.choice import Choice
 from mlx_beam.engine import exact, persist
 from mlx_beam.engine.arrays import materialize
-from mlx_beam.engine.decode_buffer import DecodeBuffers
+from mlx_beam.engine.decode_buffer import MLX, DecodeBuffers
 from mlx_beam.engine.kv import (
     KVPolicy,
     describe_caches,
@@ -83,7 +84,6 @@ from mlx_beam.engine.thinking import (
     outside_budget,
 )
 from mlx_beam.engine.valve import MIN_WIDTH, PEAK, PrefillValve
-from mlx_beam.families import DecodeBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +233,7 @@ class Engine:
         prefill_step_size: int = 2048,
         prefill_slice: int = 512,
         decode_share: float = 0.5,
-        decode_buffer: DecodeBuffer | None = None,
+        decode_buffer: Choice = MLX,
         prompt_cache_size: int = 16,
         prompt_cache_bytes: int | None = None,
         checkpoint_stride: int = 2048,

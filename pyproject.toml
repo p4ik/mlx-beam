@@ -36,6 +36,8 @@ dependencies = [
   # transformers renders chat templates on 3.1; TemplateError is read as a verdict.
   "jinja2>=3.1",
   "numpy",
+  # Compares the version of mlx-beam a package names; transformers brings it too.
+  "packaging",
   "regex",
   "sentencepiece",
   "protobuf",
@@ -148,7 +150,7 @@ layers = [
   "engine",
   "_vendor",
   "mlx_kernels : families : tool_schema : package",
-  "foreign_text",
+  "choice : foreign_text",
 ]
 exhaustive = true
 exhaustive_ignores = ["_version"]

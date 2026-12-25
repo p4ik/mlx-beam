@@ -455,6 +455,7 @@ def test_a_flag_without_its_partner_stops_the_start(start, tmp_path, idle, partn
 def test_a_flag_that_asks_for_what_is_so_anyway_starts(start):
     assert start("--exact-verify", "off") == "weights"
     assert start("--kv-prefill", "exact") == "weights"
+    assert start("--kv-prefill", "auto") == "weights"
     assert start("--max-draft-tokens", "3") == "weights"
     assert "--draft-model" in start("--max-draft-tokens", "5")
 
@@ -651,6 +652,30 @@ def test_an_end_token_beyond_the_vocabulary_stops_the_start(start):
         assert f"/{GENERATION}: eos_token_id {size} is no token id of this" in said
         assert f"has {size}{WAY_OUT}" in said
     assert start(files={GENERATION: {"eos_token_id": size - 1}}) == "weights"
+
+
+@pytest.mark.parametrize(
+    "ends, said",
+    [
+        ("</s>", "eos_token_id is '</s>', not a token id"),
+        ([2, None], "eos_token_id is [2, None], not a token id"),
+        (True, "eos_token_id is True, not a token id"),
+        (-1, "eos_token_id is -1, not a token id"),
+        ([2, LLAMA["vocab_size"]], "is no token id of this model"),
+    ],
+)
+def test_an_end_token_of_the_config_that_is_none_stops_the_start(start, ends, said):
+    """Unless the generation config names others, which come first."""
+    config = {**LLAMA, "eos_token_id": ends}
+    refused = start(config=config)
+    assert "/config.json: eos_token_id " in refused and said in refused
+    assert f"; correct it, or name the end tokens in {GENERATION}" in refused
+    assert start(config=config, files={GENERATION: {"eos_token_id": 2}}) == "weights"
+
+
+def test_end_tokens_of_the_config_that_are_some_or_none_start(start):
+    for ends in (None, [], 0, 2, [2, LLAMA["vocab_size"] - 1]):
+        assert start(config={**LLAMA, "eos_token_id": ends}) == "weights"
 
 
 @pytest.mark.parametrize(

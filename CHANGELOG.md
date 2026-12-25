@@ -7,6 +7,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ## [Unreleased]
 
 ### Added
+- A package can name in its manifest how beam works best with its model, such as the
+  size of its GPU work; `/health.package` says what beam cannot follow
+  ([#160](https://github.com/p4ik/mlx-beam/pull/160))
 - `/v1/messages` takes a system message inside the conversation, as Claude Code
   sends it; `/health.template.roles.system_inside` says where the prompt has it
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
@@ -119,6 +122,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `beam serve` stops when it cannot read the model's `generation_config.json`, or
   when an end token in it is no token of the model
   ([#138](https://github.com/p4ik/mlx-beam/pull/138))
+- `beam serve` stops when an end token in `config.json` is no token id of the model,
+  and names the entry
+  ([#160](https://github.com/p4ik/mlx-beam/pull/160))
 - The server does not start when its own limits refuse every chat request that names
   none, such as `--min-response-tokens 512` on gpt-oss without
   `--max-completion-tokens` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
@@ -157,6 +163,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
 - The manifest that `config.json` names has to be a file inside the package
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
+- A package that needs a newer mlx-beam stops the start with the version to update
+  to; where only a part is missing, the log says so
+  ([#160](https://github.com/p4ik/mlx-beam/pull/160))
+- `--kv-prefill` takes `auto`, its default: what the package measured, else `exact`; a
+  measured mode that beam does not know no longer stops the start
+  ([#160](https://github.com/p4ik/mlx-beam/pull/160))
 - A `repetition_penalty` below 0.01, and `NaN` or `1e999` anywhere in a request,
   are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A tool schema whose `required` or `type` is malformed, `tools` on

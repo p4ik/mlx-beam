@@ -1,5 +1,5 @@
-"""The limits of a GPU command buffer: those of the model family while a decode
-step runs over a KV cache that is not too large for them, else MLX's."""
+"""The limits of a GPU command buffer: those of the model family or its package
+while a decode step runs over a KV cache that is not too large for them, else MLX's."""
 
 from contextlib import contextmanager
 from dataclasses import replace
@@ -9,8 +9,9 @@ import pytest
 
 from mlx_beam import families
 from mlx_beam._vendor.mlx_lm.generate import GenerationBatch
+from mlx_beam.choice import Choice
 from mlx_beam.engine import Engine, GenerationRequest
-from mlx_beam.engine.decode_buffer import LIMITS, DecodeBuffers
+from mlx_beam.engine.decode_buffer import LIMITS, MOST, DecodeBuffers, read_limits
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.speculative import SpeculativeGenerationBatch
 from tests.test_engine import collect, tiny_hybrid
@@ -24,7 +25,8 @@ from tests.test_speculative import (
 )
 
 OURS = (210, 220)
-FAMILY = families.DecodeBuffer(operations=210, elements=220, kv_bytes=1 << 30)
+BUFFER = families.DecodeBuffer(operations=210, elements=220, kv_bytes=1 << 30)
+FAMILY = Choice(BUFFER, "model family")
 
 
 @pytest.fixture(autouse=True)
@@ -144,8 +146,8 @@ def test_a_larger_cache_gets_the_limits_of_mlx(monkeypatch):
         collect(engine.submit(GenerationRequest([3, 7, 11, 5], max_tokens=2)))
         [(_, entry)] = engine.prefix_store.entries()
         token = entry.nbytes // entry.length
-    family = replace(FAMILY, kv_bytes=256 * token)
-    with Engine(model, decode_buffer=family) as engine:
+    family = replace(BUFFER, kv_bytes=256 * token)
+    with Engine(model, decode_buffer=replace(FAMILY, value=family)) as engine:
         calls.clear()
         collect(engine.submit(GenerationRequest([3, 7, 11, 5], max_tokens=300)))
         assert described(engine) == [(None, "mlx")] * 2
@@ -162,11 +164,11 @@ def test_a_larger_cache_gets_the_limits_of_mlx(monkeypatch):
         collect(engine.submit(GenerationRequest([9, 7, 11, 5], max_tokens=5)))
         assert described(engine) == [(210, "model family"), (220, "model family")]
         told = engine.health()["batching"]["decode_buffer"]
-        assert told["family_up_to_kv_bytes"] == family.kv_bytes
+        assert told["up_to_kv_bytes"] == family.kv_bytes
 
 
 def test_a_limit_from_the_environment_stands(monkeypatch):
-    """At any size, also where the family names the other one only."""
+    """At any size, also where it is set for one of the two only."""
     ops, elements = LIMITS
     monkeypatch.setenv(ops, "77")
     buffers = DecodeBuffers(FAMILY)
@@ -174,14 +176,60 @@ def test_a_limit_from_the_environment_stands(monkeypatch):
     assert buffers.describe() == {
         ops: {"value": 77, "source": "environment"},
         elements: {"value": 220, "source": "model family"},
-        "family_up_to_kv_bytes": 1 << 30,
+        "up_to_kv_bytes": 1 << 30,
     }
     assert buffers((1 << 30) + 1) == {}
     assert buffers.describe()[ops] == {"value": 77, "source": "environment"}
-    assert DecodeBuffers(None).is_mlx
+    assert DecodeBuffers().is_mlx
     monkeypatch.setenv(elements, "88")
     buffers = DecodeBuffers(FAMILY)
-    assert buffers.is_mlx and buffers.describe()["family_up_to_kv_bytes"] is None
+    assert buffers.is_mlx and buffers.describe()["up_to_kv_bytes"] is None
+
+
+NAMED = {"operations": 110, "elements": 120, "kv_bytes": 1 << 30}
+
+
+def test_the_limits_of_a_package_are_named_as_its():
+    buffers = DecodeBuffers(Choice(read_limits(NAMED), "manifest"))
+    assert buffers(1 << 30) == dict(zip(LIMITS, (110, 120), strict=True))
+    assert {buffers.describe()[name]["source"] for name in LIMITS} == {"manifest"}
+    assert read_limits({**NAMED, "kv_bytes": 0}).kv_bytes == 0
+
+
+@pytest.mark.parametrize(
+    "named, said",
+    [
+        (200, "needs operations, elements, kv_bytes"),
+        ([1, 2, 3], "needs operations"),
+        ({}, "needs operations"),
+        ({**NAMED, "devices": ["M5"]}, "and nothing else"),
+        ({**NAMED, "operations": "200"}, "operations must be a whole number from 1"),
+        ({**NAMED, "operations": 0}, "operations must be a whole number from 1"),
+        ({**NAMED, "elements": True}, "elements must be a whole number from 1"),
+        ({**NAMED, "kv_bytes": 1.5}, "kv_bytes must be a whole number from 0"),
+        ({**NAMED, "kv_bytes": -1}, "kv_bytes must be a whole number from 0"),
+    ],
+)
+def test_what_a_package_names_and_is_no_pair_of_limits_is_refused(named, said):
+    with pytest.raises(ValueError, match=said):
+        read_limits(named)
+
+
+@pytest.mark.parametrize(
+    "name, most", [("operations", 200), ("elements", 200), ("kv_bytes", 5191499776)]
+)
+def test_a_package_names_no_more_than_was_measured(name, most):
+    assert getattr(read_limits({**NAMED, name: most}), name) == most
+    for value in (most + 1, 10**4000):
+        with pytest.raises(ValueError, match=f"{name} is above {most}, the most that"):
+            read_limits({**NAMED, name: value})
+
+
+def test_no_family_has_more_than_a_package_may_name():
+    """Else a package could not name what its own family has."""
+    for kind in ("qwen4_moe", "glm4_moe_lite"):
+        limits = families.by_model_type(kind).decode_buffer
+        assert all(getattr(limits, n) <= getattr(MOST, n) for n in NAMED)
 
 
 @pytest.mark.parametrize("text", ["", "abc", "100abc", "1_000", "-1", "2147483648"])
@@ -190,7 +238,7 @@ def test_a_limit_that_mlx_reads_as_another_number_is_refused(text, monkeypatch):
     monkeypatch.setenv(LIMITS[1], text)
     said = None
     try:
-        DecodeBuffers(None)
+        DecodeBuffers()
     except ValueError as error:
         said = str(error)
     assert said == f"{LIMITS[1]} must be a whole number below 2**31, not {text!r}"

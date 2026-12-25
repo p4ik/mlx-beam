@@ -276,6 +276,7 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
     hash), not to another profile and not over a flag or the file's own word."""
     import logging
 
+    from mlx_beam.choice import Choices
     from mlx_beam.cli import kv_policy_from_args, policy_with_package_prefill
     from mlx_beam.package import sha256_of
 
@@ -304,24 +305,28 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
             }
         )
     )
-    log = logging.getLogger("beam-test")
+
+    def served(args, folder=pkg):
+        log, choices = logging.getLogger("beam-test"), Choices()
+        policy = kv_policy_from_args(args)
+        return policy_with_package_prefill(policy, args, folder, log, choices)
 
     args = serve_args("--kv-bits", "8", "--kv-config", str(listed))
-    policy = policy_with_package_prefill(kv_policy_from_args(args), args, pkg, log)
+    policy = served(args)
     assert (policy.prefill, policy.prefill_source) == ("quantized", "manifest")
 
     # The same bytes under another path are the same profile.
     copy = tmp_path / "elsewhere.json"
     copy.write_text(listed.read_text())
     args = serve_args("--kv-bits", "8", "--kv-config", str(copy))
-    policy = policy_with_package_prefill(kv_policy_from_args(args), args, pkg, log)
+    policy = served(args)
     assert (policy.prefill, policy.prefill_source) == ("quantized", "manifest")
 
     # The package's file edited in place is not the measured profile: the
     # manifest carries a hash, and the hash decides, not the path.
     listed.write_text('[{"layer_idx": 3, "bits": 8, "group_size": 64}]')
     args = serve_args("--kv-bits", "8", "--kv-config", str(listed))
-    policy = policy_with_package_prefill(kv_policy_from_args(args), args, pkg, log)
+    policy = served(args)
     assert (policy.prefill, policy.prefill_source) == ("exact", "default")
     listed.write_text('[{"layer_idx": 3, "bits": 4, "group_size": 64}]')
 
@@ -329,10 +334,10 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
     other = tmp_path / "other.json"
     other.write_text('[{"layer_idx": 5, "bits": 8, "group_size": 64}]')
     args = serve_args("--kv-bits", "8", "--kv-config", str(other))
-    policy = policy_with_package_prefill(kv_policy_from_args(args), args, pkg, log)
+    policy = served(args)
     assert (policy.prefill, policy.prefill_source) == ("exact", "default")
     args = serve_args("--kv-config", str(listed), "--kv-prefill", "exact")
-    policy = policy_with_package_prefill(kv_policy_from_args(args), args, pkg, log)
+    policy = served(args)
     assert (policy.prefill, policy.prefill_source) == ("exact", "flag")
 
     # A plain checkpoint has no manifest; nothing changes.
@@ -340,7 +345,7 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
     plain.mkdir()
     (plain / "config.json").write_text('{"model_type": "llama"}')
     args = serve_args("--kv-config", str(listed))
-    policy = policy_with_package_prefill(kv_policy_from_args(args), args, plain, log)
+    policy = served(args, plain)
     assert (policy.prefill, policy.prefill_source) == ("exact", "default")
 
 
@@ -503,9 +508,12 @@ def test_serve_hands_the_familys_buffer_limits_to_the_engine(
         port = str(free.getsockname()[1])
     with pytest.raises(Built) as built:
         main(["serve", "--model", str(tmp_path), "--port", port])
-    family = families.by_model_type(config["model_type"])
-    assert built.value.args == (family.decode_buffer if has_limits else None,)
-    assert (built.value.args[0] is not None) == has_limits
+    [choice] = built.value.args
+    if has_limits:
+        limits = families.by_model_type(config["model_type"]).decode_buffer
+        assert (choice.value, choice.source) == (limits, "model family")
+    else:
+        assert (choice.value, choice.source) == (None, "mlx")
 
 
 def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
