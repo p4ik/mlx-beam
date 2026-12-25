@@ -436,7 +436,7 @@ class ThinkOffStubTokenizer(StubTokenizer):
         )
         if add_generation_prompt and kw.get("enable_thinking") is False:
             ids += [THINK_START, THINK_END]
-        return ids if tokenize else self.decode(ids)
+        return ids if tokenize else self.as_text(tools, ids)
 
 
 def test_the_last_user_turn_is_a_boundary_when_the_prompt_end_is_not():

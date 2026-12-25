@@ -26,7 +26,7 @@ from mlx_beam import cli, renderer, server
 from mlx_beam._vendor.mlx_lm import tokenizer_utils, utils
 from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_beam._vendor.mlx_lm.tool_parsers import mistral
-from mlx_beam.api import chat, messages, responses, roles
+from mlx_beam.api import chat, messages, responses, roles, tool_support
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, logprob_entry
@@ -34,6 +34,7 @@ from mlx_beam.chat_formats import mistral_common
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.server import Served
+from tests.stub_tokenizer import names
 from tests.test_api import word_tokenizer
 from tests.test_families import FakeHF
 from tests.test_quantized_kv import TINY_LLAMA, tiny_llama
@@ -86,7 +87,9 @@ class MistralCommonBackend:
         return [100 + (ord(c) % 50) for c in text]
 
     def decode(self, ids, **kw):
-        return " ".join(str(i) for i in ids)
+        # One id stands for all tools, so their names come from the last render.
+        tools = self.calls[-1]["tools"] if self.calls else None
+        return names(tools) + " ".join(str(i) for i in ids)
 
     def apply_chat_template(
         self,
@@ -252,6 +255,26 @@ def tekken(tekken_folder):
     tok = tokenizer_utils.load(tekken_folder, {"mistral_format": True})
     mistral_common.install_tool_parser(tok)
     return tok
+
+
+def test_the_tools_are_seen_in_a_prompt_that_is_ids(tekken, monkeypatch):
+    from transformers import tokenization_mistral_common as backend
+
+    warned = []
+    monkeypatch.setattr(backend.logger, "warning", lambda text, *_: warned.append(text))
+    text = {"type": "text", "text": "2+2?"}
+    turns = [{"role": "user", "content": "2+2?"}]
+    with_image = [{"role": "user", "content": [text, {"type": "image"}]}]
+    assert tool_support.takes_tools(tekken)
+    assert tool_support._shows(tekken, turns, TOOLS * 2, {}) is True
+    # The text path takes no image, so a word stands for it.
+    assert tool_support._shows(tekken, with_image, TOOLS, {}) is None
+    words = tool_support._without_images(with_image)
+    assert tool_support._shows(tekken, words, TOOLS, {}) is True
+    # For a text the library warns on every call, and no operator can change it.
+    body = {"messages": turns, "tools": TOOLS}
+    assert chat.build_prompt(tekken, chat.parse_chat_request(body, "m"))
+    assert warned == []
 
 
 def _started(folder, monkeypatch, *flags, tokenizer=None, code=0):

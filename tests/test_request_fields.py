@@ -348,6 +348,7 @@ def test_an_unserved_part_of_a_response_is_refused(server):
 @pytest.mark.parametrize(
     "url, option, value",
     [
+        (CHAT, "defer_loading", True),
         (MESSAGES, "input_examples", [{"a": "b"}]),
         (MESSAGES, "defer_loading", True),
         (RESPONSES, "defer_loading", True),
@@ -361,6 +362,20 @@ def test_an_option_of_a_tool_that_the_server_cannot_serve_is_refused(
     message = refusal(server, url, {**BODIES[url], "tools": [tool]})
     named, _, reason = message.partition(" is not supported: ")
     assert named.split(":")[0] == f"tools[0].{option}" and reason
+
+
+@pytest.mark.parametrize("url", [CHAT, RESPONSES])
+@pytest.mark.parametrize("option", ["defer_loading", "strict"])
+def test_a_tool_in_the_form_of_chat_has_the_same_rules(server, url, option, caplog):
+    tool = {"type": "function", "function": {**FUNCTION, option: True}}
+    status, out = post(server, url, {**BODIES[url], "tools": [tool]})
+    if option == "strict":
+        assert status == 200
+        assert '"tools[].function.strict" is ignored' in caplog.text
+    else:
+        assert status == 400
+        said = f"tools[0].function.{option}: true is not supported: "
+        assert out["error"]["message"].startswith(said)
 
 
 @pytest.mark.parametrize(
@@ -453,6 +468,80 @@ def test_tools_for_a_model_that_takes_none_are_refused(serve, url, template, par
     assert post(server, url, {**body, "tool_choice": none})[0] == 200
     assert post(server, url, {**body, "tools": []})[0] == 200
     assert server.served.capabilities()["tools"] is False
+
+
+LEAVES_OUT = {
+    "an option": ("hide_tools is not defined", {"hide_tools": True}, 1),
+    "a later turn": ("messages | length < 3", {}, 3),
+    "an effort": ("reasoning_effort != 'low'", {"reasoning_effort": "low"}, 1),
+}
+
+
+@pytest.mark.parametrize("url", WITH_A_TEMPLATE)
+@pytest.mark.parametrize("case", LEAVES_OUT)
+def test_tools_that_the_prompt_of_this_request_leaves_out_are_refused(serve, url, case):
+    """The template writes them for the plainest conversation."""
+    shown, kwargs, count = LEAVES_OUT[case]
+    tok = tokenizer(TURNS + "{% if " + shown + " %}" + TOOLS + "{% endif %}" + THINK)
+    server = serve(tok)
+    assert server.served.capabilities()["tools"] is True
+    offered = {**BODIES[url], "tools": OFFERED[url]}
+    assert post(server, url, offered)[0] == 200
+    # The conversation has the definition too, and still the model lacks the tool.
+    quoted = {"role": "user", "content": json.dumps(OFFERED[CHAT])}
+    turns = [quoted, {"role": "assistant", "content": "hi"}, quoted][:count]
+    body = {**offered, "input" if url == RESPONSES else "messages": turns}
+    if kwargs:
+        body["chat_template_kwargs"] = kwargs
+    message = refusal(server, url, body)
+    assert "leaves the tools out of this conversation" in message
+    del body["tools"]
+    assert post(server, url, body)[0] == 200
+
+
+def test_a_template_that_leaves_out_one_of_the_tools_is_refused(serve):
+    some = "{% for t in tools or [] if not t.function.hidden %}{{ t | tojson }}"
+    server = serve(tokenizer(TURNS + some + "{% endfor %}" + THINK))
+    one, other = OFFERED[CHAT][0], {**FUNCTION, "name": "hi", "hidden": True}
+    body = {**BODIES[CHAT], "tools": [one]}
+    assert post(server, CHAT, body)[0] == 200
+    body["tools"] = [one, {"type": "function", "function": other}]
+    assert "leaves the tools out" in refusal(server, CHAT, body)
+
+
+AN_IMAGE = '{% if \'"type": "image"\' in messages | tojson %}'
+
+
+@pytest.mark.parametrize(
+    "front, shown",
+    [
+        ("", AN_IMAGE + "{% else %}" + TOOLS + "{% endif %}"),
+        # As a renderer in code, which takes an image only with its pixels.
+        (
+            AN_IMAGE + "{{ raise_exception('text only') }}{% endif %}",
+            "{% if hide_tools is not defined %}" + TOOLS + "{% endif %}",
+        ),
+    ],
+    ids=["for an image", "by an option"],
+)
+def test_tools_that_a_prompt_with_an_image_leaves_out_are_refused(front, shown):
+    from tests.stub_tokenizer import StubTokenizer
+    from tests.test_vision_core import FakeFrontend
+
+    tok = tokenizer(front + TURNS + shown + THINK)
+    frontend = FakeFrontend(StubTokenizer())
+    url = {"url": "data:image/png;base64,iVBORw0KGgo="}
+    parts = [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": url}]
+    body = {"messages": [{"role": "user", "content": parts}], "tools": OFFERED[CHAT]}
+    if front:
+        req = chat.parse_chat_request(body, "m", vision=True)
+        assert chat.build_prompt(tok, req, frontend)
+        body["chat_template_kwargs"] = {"hide_tools": True}
+    builds = frontend.builds
+    req = chat.parse_chat_request(body, "m", vision=True)
+    with pytest.raises(ApiError, match="leaves the tools out") as refused:
+        chat.build_prompt(tok, req, frontend)
+    assert refused.value.param == "tools" and frontend.builds == builds
 
 
 def test_tools_that_a_template_writes_into_the_system_message_need_one(serve):
@@ -787,6 +876,28 @@ def test_a_word_a_template_refuses_in_its_own_words_finds_the_next_level():
         )
 
 
+PICKY = (
+    "{% if tools and reasoning_effort in ['low', 'medium'] %}"
+    "{{ raise_exception('no such reasoning effort') }}{% endif %}"
+)
+
+
+def test_a_word_that_a_template_refuses_only_beside_tools_finds_the_next_level():
+    """The levels are read without tools, so the prompt itself is tried again."""
+    tok, offered = tokenizer(TURNS + TOOLS + PICKY + THINK), OFFERED[CHAT]
+    assert " low <think>" in prompt(tok, CHAT, reasoning_effort="low")
+    asked = {"tools": offered, "reasoning_effort": "low"}
+    req = chat.parse_chat_request({**BODIES[CHAT], **asked}, "m")
+    ids = chat.build_prompt(tok, req)
+    assert req.template_kwargs["reasoning_effort"] == "minimal"
+    minimal = {"tools": offered, "reasoning_effort": "minimal"}
+    assert tok.decode(ids) == prompt(tok, CHAT, **minimal)
+    # The level that renders has to show the tools too.
+    shown = "{% if reasoning_effort != 'minimal' %}" + TOOLS + "{% endif %}"
+    with pytest.raises(ApiError, match="leaves the tools out"):
+        prompt(tokenizer(TURNS + shown + PICKY + THINK), CHAT, **asked)
+
+
 def test_a_switch_reaches_an_image_prompt_under_both_names():
     from tests.stub_tokenizer import StubTokenizer
     from tests.test_vision_core import FakeFrontend
@@ -1063,6 +1174,28 @@ def test_a_field_of_an_item_that_changes_nothing_is_named(path, field, value, us
     said = ".".join(["input[]", *(f"{name}[]" for name in path), field])
     assert noted(RESPONSES, field, value, *path) == [said]
     assert noted(RESPONSES, field, usual, *path) == []
+
+
+EMPTY = [{}, {"content": []}, {"content": [{"type": "reasoning_text", "text": ""}]}]
+
+
+@pytest.mark.parametrize("empty", EMPTY, ids=str)
+def test_a_reasoning_item_without_a_text_is_named(server, empty, caplog):
+    from mlx_beam.api import fields
+
+    item = {"type": "reasoning", "id": "x", "summary": [], **empty}
+    answer = {"role": "assistant", "content": "hi"}
+    body = {**BODIES[RESPONSES], "input": [*USER, item, answer, *USER]}
+    assert post(server, RESPONSES, body)[0] == 200
+    said = "\n".join(named(caplog))
+    assert '"input[]" is ignored: a reasoning item without a text' in said
+    # With a text it is read, and a sealed one is named by its field.
+    read = {"content": [{"type": "reasoning_text", "text": "hi"}]}
+    sealed = {"encrypted_content": "x"}
+    for held, names in ((read, []), (sealed, ["input[].encrypted_content"])):
+        body["input"][1] = {**item, **held}
+        ignored = fields.ignored_fields(body, fields.RESPONSES)
+        assert [name for name, _ in ignored] == names
 
 
 def test_the_reasoning_of_another_server_is_served_and_named(server, caplog):

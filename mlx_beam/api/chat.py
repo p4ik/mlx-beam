@@ -787,10 +787,16 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         kwargs["tools"] = tool_support.for_template(tokenizer, req.tools)
 
     messages = _template_messages(tokenizer, req)
-    if req.tools:
-        why = why_no_tools(tokenizer, messages, kwargs["tools"], req.template_kwargs)
-        if why is not None:
-            raise ApiError(why, param="tools", code="unsupported")
+
+    def check_tools() -> None:
+        if req.tools:
+            why = why_no_tools(
+                tokenizer, messages, kwargs["tools"], req.template_kwargs
+            )
+            if why is not None:
+                raise ApiError(why, param="tools", code="unsupported")
+
+    check_tools()
 
     def render(add_generation_prompt=True, **extra):
         if req.images:
@@ -830,6 +836,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
                     raise _refusal(e2, req, rejected) from None
                 continue
             req.template_kwargs[effort_kwarg] = candidate
+            check_tools()  # Nothing rendered with the first word.
             break
         if tokens is None:
             if req.images:

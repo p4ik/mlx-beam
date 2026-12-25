@@ -1841,7 +1841,7 @@ def test_a_past_tool_call_renders_through_the_deepseek_renderer():
 
         def apply_chat_template(self, messages, tokenize=True, **kwargs):
             self.text = deepseek_v32.apply_chat_template(messages, **kwargs)
-            return list(range(len(self.text)))
+            return list(range(len(self.text))) if tokenize else self.text
 
     call = {"name": "weather", "arguments": '{"city": "Paris"}'}
     body = {

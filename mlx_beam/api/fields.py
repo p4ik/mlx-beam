@@ -71,13 +71,26 @@ class _Signature(Ignored):
         return value == "" or isinstance(value, str) and value.startswith(SIGNED)
 
 
+class _NoReasoning(Ignored):
+    """Of an input item: reasoning without a text, where no field of it that is
+    named says so."""
+
+    def passes(self, value: dict) -> bool:
+        if value.get("type") != "reasoning" or value.get("summary"):
+            return True
+        parts = value.get("content")
+        parts = parts if isinstance(parts, list) else ()
+        has_text = any(p.get("text") for p in parts if isinstance(p, dict))
+        return has_text or value.get("encrypted_content") is not None
+
+
 # The type of a hosted tool that agents offer on their own.
 LEFT_OUT = "web_search"
 
 # None: read by the parser, or without effect on the answer. A table stands for
-# an object, a list with one table for a list of objects. A second entry of the list
-# has the tables of the objects whose `type` it names.
-Table = dict[str, "_Unserved | Table | list[Table | dict[str, Table]] | None"]
+# an object, a list for a list of objects: first their table, behind it the tables of
+# the objects whose `type` they name, and the rules for an object as a whole.
+Table = dict[str, "_Unserved | Table | list[Table | dict[str, Table] | Ignored] | None"]
 
 # In a table: every other name reaches the parser or the chat template.
 _REST: Table = {"*": None}
@@ -174,7 +187,14 @@ CHAT: Table = {
     **SAMPLING,
     **_LIMITS,
     **_THINKING,
-    "tools": [{**_REST, "function": {**_REST, "strict": _STRICT}}],
+    "tools": [
+        {
+            **_REST,
+            # A tool without `function` is read as the function itself.
+            "defer_loading": _DEFERRED,
+            "function": {**_REST, "defer_loading": _DEFERRED, "strict": _STRICT},
+        }
+    ],
     "messages": [
         {
             **_REST,
@@ -225,22 +245,20 @@ COMPLETIONS: Table = {
     "stream_options": {"include_usage": None, "include_obfuscation": _NO_PADDING},
 }
 
-_RESPONSES_FUNCTION: Table = {
-    "type": None,
+_FUNCTION: Table = {
     "name": None,
     "description": None,
     "parameters": None,
-    "function": {
-        "name": None,
-        "description": None,
-        "parameters": None,
-        "input_schema": None,
-        "strict": _STRICT,
-    },
     "allowed_callers": _CALLERS,
     "defer_loading": _DEFERRED,
     "output_schema": Refused("write the schema into the description", ({},)),
     "strict": _STRICT,
+}
+_RESPONSES_FUNCTION: Table = {
+    "type": None,
+    **_FUNCTION,
+    # The form of /v1/chat/completions, which the parser takes too.
+    "function": {**_FUNCTION, "input_schema": None},
 }
 # The parser refuses every other type.
 _RESPONSES_TOOLS: dict[str, Table] = {
@@ -291,7 +309,11 @@ RESPONSES: Table = {
     **_LIMITS,
     **_THINKING,
     "tools": [_RESPONSES_FUNCTION, _RESPONSES_TOOLS],
-    "input": [_RESPONSES_ITEM, {"function_call": _RESPONSES_CALL}],
+    "input": [
+        _RESPONSES_ITEM,
+        {"function_call": _RESPONSES_CALL},
+        _NoReasoning("a reasoning item without a text tells the model nothing"),
+    ],
     "instructions": None,
     "max_output_tokens": None,
     # The parser refuses every other part. Agents ask for this one on their own.
@@ -564,6 +586,11 @@ def ignored_fields(
         elif isinstance(rule, list):
             for item in value if isinstance(value, list) else ():
                 if isinstance(item, dict):
+                    yield from (
+                        (f"{path}[]", r.why)
+                        for r in rule[1:]
+                        if isinstance(r, Ignored) and r.ignores(item)
+                    )
                     yield from ignored_fields(item, _table_of(item, rule), f"{path}[].")
         elif isinstance(rule, dict) and isinstance(value, dict):
             yield from ignored_fields(value, rule, f"{path}.")
