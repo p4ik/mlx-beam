@@ -1609,6 +1609,31 @@ def test_the_key_color_of_a_png_is_white_and_no_other(depth, channels):
         assert np.array_equal(np.array(frontend.decode_image(image)), shown), key
 
 
+GREYS_AND_ALPHAS = {
+    "for each color": (bytes([0, 128, 255]), [255, 128, 2, 3]),
+    "for more colors than a palette has": (bytes([0, 128] * 200), [0, 1, 2, 3]),
+    "one color, behind the last": (b"\xff" * 256 + b"\0", [0, 1, 2, 3]),
+}
+
+
+@pytest.mark.parametrize("kind", list(GREYS_AND_ALPHAS))
+def test_the_transparency_of_a_palette(kind):
+    """The four darkest greys. Browsers show the picture without a transparency that
+    is longer than a palette can be, so one such file ends no conversation."""
+    alphas, shown = GREYS_AND_ALPHAS[kind]
+    image = Image(
+        b"\x89PNG\r\n\x1a\n"
+        + written(
+            (b"IHDR", struct.pack(">IIBBBBB", 4, 1, 8, 3, 0, 0, 0)),
+            (b"PLTE", bytes(v for v in range(256) for _ in range(3))),
+            (b"tRNS", alphas),
+            (b"IDAT", zlib.compress(bytes([0, 0, 1, 2, 3]))),
+            (b"IEND", b""),
+        )
+    )
+    assert np.array(frontend.decode_image(image))[0, :, 0].tolist() == shown
+
+
 STORED = {
     2: PILImage.Transpose.FLIP_LEFT_RIGHT,
     3: PILImage.Transpose.ROTATE_180,

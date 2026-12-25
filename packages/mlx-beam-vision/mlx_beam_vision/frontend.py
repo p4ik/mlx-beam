@@ -410,7 +410,12 @@ def _png_in_8_bit(pil: ImageFile, data: bytes) -> Picture:
         if key is not None:
             grey.paste(255, None, PILImage.fromarray(np.asarray(pil) == key))
         return grey
-    if pil.mode == "L" and key is not None:
+    if pil.mode == "P" and key is not None:
+        last = key if isinstance(key, int) else len(key) - 1
+        if last > 255:
+            # No palette has so many colors: Pillow stops, libpng takes it as opaque.
+            del pil.info["transparency"]
+    elif pil.mode == "L" and key is not None:
         most = 2**depth - 1
         pil.info["transparency"] = (key & most) * (255 // most)
     elif pil.mode == "RGB" and key is not None and depth == 16:
