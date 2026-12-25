@@ -655,6 +655,23 @@ def test_a_pull_request_takes_one_mac_and_main_runs_every_python(event, tests):
         assert _told(job["runs-on"], values) == runner, python
 
 
+@pytest.mark.parametrize(
+    ("event", "ref", "is_run"),
+    [
+        ("pull_request", "refs/pull/1/merge", True),
+        ("push", "refs/heads/main", True),
+        ("push", "refs/heads/fix/a", False),
+    ],
+)
+def test_the_linux_check_has_its_name_only_where_it_runs(event, ref, is_run):
+    # Both runs of a branch report on the same commit, and the check of the pull
+    # request does not exist until its parts are done.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    values = {"github.event_name": event, "github.ref": ref}
+    name = _told(jobs["test-linux"]["name"], values)
+    assert (name == "test-linux") is is_run
+
+
 # What `needs.<job>.result` can be.
 RESULTS = ("success", "failure", "cancelled", "skipped")
 

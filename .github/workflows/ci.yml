@@ -230,7 +230,11 @@ jobs:
 
   test-linux:
     # The check that main requires, for all parts. A skipped job would pass it, so
-    # this one runs also when a part or the whole run is cancelled.
+    # this one runs also when a part or the whole run is cancelled. The push of a
+    # branch skips it under another name, or that would pass while the parts run.
+    name: >-
+      ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      && 'test-linux' || 'test-linux (only on pull requests and main)' }}
     needs: [changes, test-linux-part]
     if: >-
       always()
