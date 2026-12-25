@@ -89,6 +89,24 @@ def _is_followed(schema: Any, followed: set[str]) -> bool:
     return is_known and _TYPE_KEYS.isdisjoint(schema)
 
 
+def has_malformed_type(schema: Any) -> bool:
+    """Whether the schema or a branch of it has a `type` that is no name: a call
+    would be checked as if it allowed any."""
+    pending = [schema]
+    while pending:
+        schema = pending.pop()
+        if isinstance(schema, dict):
+            named = schema.get("type")
+            names = named if isinstance(named, list) else [named]
+            # YAML reads the name `null` as null.
+            if any(name is not None and not isinstance(name, str) for name in names):
+                return True
+            for union in _UNIONS:
+                branches = schema.get(union)
+                pending += branches if isinstance(branches, list) else []
+    return False
+
+
 def _has_reference(schema: Any) -> bool:
     """Whether the schema or a branch of it refers to another one."""
     pending = [schema]

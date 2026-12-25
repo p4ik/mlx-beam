@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mlx_beam.api import turns
+from mlx_beam.api.characters import whole
 from mlx_beam.api.chat import (
     DEFAULTS,
     ChatRequest,
@@ -61,6 +62,11 @@ class ResponsesRequest:
     names: ToolNames = field(default_factory=ToolNames)
     instructions: str | None = None
     tool_choice: str = "auto"
+
+    def __post_init__(self) -> None:
+        # The answer repeats these, and a strict JSON parser takes no half.
+        self.instructions = whole(self.instructions)
+        self.metadata, self.tools = whole(self.metadata), whole(self.tools)
 
 
 def _content_parts(content: Any, where: str):
@@ -251,7 +257,8 @@ def items_to_messages(
                 # as serialized base64.
                 output = _content_parts(output, f"input[{i}].output")
             elif not isinstance(output, str):
-                output = json.dumps(output)
+                # As text, so that no character reaches the model as an escape.
+                output = json.dumps(output, ensure_ascii=False)
             messages.append(
                 {
                     "role": "tool",

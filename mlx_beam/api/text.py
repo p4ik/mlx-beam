@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from mlx_beam import renderer
 from mlx_beam.api import repair
-from mlx_beam.api.errors import encode_text
+from mlx_beam.api.characters import encode_text
 from mlx_beam.api.text_state_machine import TextStateMachine
 from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent

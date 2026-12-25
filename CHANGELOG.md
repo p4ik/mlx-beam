@@ -164,7 +164,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A tool schema whose `required` or `type` is malformed, `tools` on
   `/v1/responses` that is no list, such as `{}`, and JSON nested deeper than 1000
-  levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+  levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136),
+  [#158](https://github.com/p4ik/mlx-beam/pull/158))
 - A `function` in a tool on `/v1/responses` that is no object is now a 400
   ([#149](https://github.com/p4ik/mlx-beam/pull/149))
 - A tool on `/v1/responses` that the server cannot offer, such as one of the type
@@ -173,6 +174,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/v1/responses`: `error.code` of a failed response is now a code of OpenAI's, such
   as `server_error`, the `error` event keeps the server's own, and `sequence_number`
   begins with 0 ([#149](https://github.com/p4ik/mlx-beam/pull/149))
+- `/v1/responses`: an object as the output of a tool reaches the model as it is
+  written, `ä` and not `\u00e4` ([#158](https://github.com/p4ik/mlx-beam/pull/158))
+- Half of an emoji in `prompt`, a stop string, the name of a tool or
+  `chat_template_kwargs` is now a 400 on every model
+  ([#158](https://github.com/p4ik/mlx-beam/pull/158))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
@@ -207,6 +213,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Fixed
+- A tool result cut inside an emoji made every later request of the conversation a
+  400; the model now reads U+FFFD in its place
+  ([#158](https://github.com/p4ik/mlx-beam/pull/158))
 - Gemma 4 ignored an effort word in a request with an image, and an image added to
   a conversation made the server read all of it again
   ([#144](https://github.com/p4ik/mlx-beam/pull/144))

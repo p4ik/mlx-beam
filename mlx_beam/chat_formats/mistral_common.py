@@ -100,9 +100,7 @@ def _needs_mapping(value) -> bool:
 
 def _digest_id(original: str) -> str:
     # Base62 of SHA-256, most significant digit first, cut to nine.
-    # An id cut inside an emoji still pairs a call with its result.
-    data = original.encode("utf-8", "surrogatepass")
-    n = int.from_bytes(hashlib.sha256(data).digest(), "big")
+    n = int.from_bytes(hashlib.sha256(original.encode()).digest(), "big")
     digits = ""
     while n:
         n, r = divmod(n, 62)

@@ -355,7 +355,8 @@ def test_a_signature_is_read_only_where_this_server_wrote_it():
         return parsed.get("reasoning_content", "")
 
     ours = messages._sign("half of \ud83d")
-    assert reasoning({"thinking": "", "signature": ours}) == "half of \ud83d"
+    # Read as anywhere in a conversation.
+    assert reasoning({"thinking": "", "signature": ours}) == "half of \ufffd"
     assert reasoning({"thinking": "w5", "signature": ours}) == "w5"
     # The block of another server: nothing of it can be read.
     assert reasoning({"thinking": "", "signature": "EqQBCgIYAhIM"}) == ""

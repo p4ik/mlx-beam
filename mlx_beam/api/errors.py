@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-import re
 from typing import Any
 
 from mlx_beam.modalities import NOT_INSTALLED
+from mlx_beam.tool_schema import has_malformed_type
 
 # The server's own longest refusal has 386 characters (2026-12-24, M5 Ultra, over
 # the test suite): only a quoted value makes one longer.
@@ -16,18 +16,16 @@ MAX_MESSAGE = 1000
 # levels in a request's thread (2026-12-24, M5 Ultra, Python 3.15).
 MAX_NESTING = 1000
 
-# JSON joins the two halves of a pair, so a half in a string stands alone.
-_SURROGATE = re.compile("[\ud800-\udfff]")
-
 
 def shortened(text: str) -> str:
     """A message without the middle of a long one: the field a refusal names
-    stands ahead of the quoted value, what it may be behind it."""
-    if len(text) <= MAX_MESSAGE:
-        return text
-    half = MAX_MESSAGE // 2
-    cut = len(text) - 2 * half
-    return f"{text[:half]} ... [{cut} characters left out] ... {text[-half:]}"
+    stands ahead of the quoted value, what it may be behind it. Half of a character
+    in that value is U+FFFD: a strict reader of JSON would not take the error."""
+    if len(text) > MAX_MESSAGE:
+        half = MAX_MESSAGE // 2
+        cut = len(text) - 2 * half
+        text = f"{text[:half]} ... [{cut} characters left out] ... {text[-half:]}"
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 class ApiError(Exception):
@@ -161,40 +159,16 @@ def check_schema(schema: Any, where: str) -> None:
     checked by. Any other odd part declares nothing."""
     if not isinstance(schema, dict):
         return
-    required = schema.get("required") or []
-    if not isinstance(required, list) or any(not isinstance(k, str) for k in required):
+    required = schema.get("required")
+    # Some proxies write an empty list as an empty object.
+    if required not in (None, {}) and (
+        not isinstance(required, list) or any(not isinstance(k, str) for k in required)
+    ):
         raise ApiError(f"{where}.required must be a list of names", param="tools")
     properties = schema.get("properties")
     for key, declared in properties.items() if isinstance(properties, dict) else ():
-        # A schema may also be `true`.
-        kinds = declared.get("type") if isinstance(declared, dict) else None
-        kinds = kinds if isinstance(kinds, list) else [kinds]
-        if any(isinstance(kind, (dict, list)) for kind in kinds):
+        if has_malformed_type(declared):
             raise ApiError(
-                f"{where}.properties.{key}.type must be a type name or a list of them",
+                f"{where}.properties.{key}: type must be a type name or a list of them",
                 param="tools",
             )
-
-
-def holds_half_a_character(text: str) -> bool:
-    """Whether the text has one half of a surrogate pair alone, as a string cut
-    inside an emoji has; most tokenizers cannot read it."""
-    return _SURROGATE.search(text) is not None
-
-
-def half_a_character(field: str) -> ApiError:
-    return ApiError(
-        f"{field} holds half of a character (an unpaired surrogate such as "
-        "\\ud83d); send the whole character or leave it out",
-        param=field,
-    )
-
-
-def encode_text(tokenizer, text: str, param: str, **kwargs) -> list[int]:
-    """The ids of a string the client sent under `param`."""
-    try:
-        return list(tokenizer.encode(text, **kwargs))
-    except (TypeError, UnicodeEncodeError):
-        if not holds_half_a_character(text):
-            raise
-        raise half_a_character(param) from None

@@ -773,6 +773,7 @@ class Handler(BaseHTTPRequestHandler):
         if req.unread_images:
             why = no_vision(self.served.vision_refused).message
             noted.note_unread_images(endpoint, why)
+        noted.note_replaced(endpoint, req.replaced)
 
     def _chat(self, body: dict) -> None:
         self._check_model(body)
