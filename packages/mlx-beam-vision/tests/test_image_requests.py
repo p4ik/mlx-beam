@@ -797,7 +797,23 @@ def test_what_goes_into_the_tower_is_let_go_before_the_next_image(monkeypatch):
 def _failing(front, monkeypatch, nth, then=lambda: None) -> list:
     """The GPU fails with the features of the nth image; `then` is what the tower does
     for each one behind it. The list has an entry for each image in the tower."""
-    calls = []
+    calls, early = [], []
+    start, wait = mx.async_eval, mx.eval
+
+    def started(*arrays):
+        # A quick failure comes out here; a wait reports it, as it does a slow one.
+        try:
+            start(*arrays)
+        except RuntimeError as e:
+            early.append(e)
+
+    def waited(*arrays):
+        if early:
+            raise early.pop()
+        wait(*arrays)
+
+    monkeypatch.setattr(mx, "async_eval", started)
+    monkeypatch.setattr(mx, "eval", waited)
 
     def encode(pixels, grids):
         calls.append(1)
@@ -826,7 +842,7 @@ def test_an_image_that_fails_while_it_is_computed_is_not_kept(met, nth, monkeypa
     first. A tower that reads an array back for the next image is told of this one's."""
     front = _front("qwen3_vl")
     reads_back = met == "by the next image"
-    then = (lambda: mx.ones(4).sum().item()) if reads_back else lambda: None
+    then = (lambda: mx.eval(mx.ones(4).sum())) if reads_back else lambda: None
     calls = _failing(front, monkeypatch, nth, then)
     images = [saved(picture(900, 900, seed)) for seed in range(2)]
     built = front.build(ask(2), images, {})

@@ -452,10 +452,7 @@ def _run_the_pr_text_step(
         "github.actor": actor,
     }
     script = tmp_path / "step.sh"
-    script.write_text(
-        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
-        "utf-8",
-    )
+    script.write_text(_filled(step["run"], values), "utf-8")
     event = tmp_path / "event.json"
     event.write_text(json.dumps({"pull_request": pull_request}), "utf-8")
     env = {
@@ -589,7 +586,7 @@ ON_PR_OR_MAIN = "github.event_name == 'pull_request' || github.ref == 'refs/head
 
 @pytest.mark.parametrize(
     "job, output",
-    [("lint", "lint"), ("test-linux", "tests"), ("build", "build")],
+    [("lint", "lint"), ("test-linux-part", "tests"), ("build", "build")],
 )
 def test_a_job_skips_only_on_a_result_of_the_changes_job(job, output):
     # A skipped job passes a required check: a failed or missing result of
@@ -610,21 +607,22 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
     # A job skipped as a whole reports one check without the matrix values,
     # and the required checks name each value: the matrix must run.
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
-    matrices = {
-        name: job["strategy"]["matrix"]
-        for name, job in jobs.items()
-        if "matrix" in job.get("strategy", {})
-    }
+    job = jobs["test-apple-silicon"]
     # The required checks on main name these values.
-    assert matrices == {"test-apple-silicon": {"python": ["3.12", "3.14"]}}
-    for name in matrices:
-        job = jobs[name]
-        assert "needs.changes" not in job.get("if", ""), name
-        condition = " ".join(job["if"].split())
-        assert condition == f"!cancelled() && ({ON_PR_OR_MAIN})", name
-        assert job["needs"] == "changes", name
-        steps = job["steps"]
-        assert all(step.get("if") == "env.RUNS == 'true'" for step in steps), name
+    assert job["strategy"]["matrix"] == {"python": ["3.12", "3.14"]}
+    condition = " ".join(job["if"].split())
+    assert condition == f"!cancelled() && ({ON_PR_OR_MAIN})"
+    assert job["needs"] == "changes"
+    assert all(step.get("if") == "env.RUNS == 'true'" for step in job["steps"])
+
+
+def test_a_red_job_of_a_matrix_does_not_cancel_the_others():
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    matrices = {
+        name: job["strategy"] for name, job in jobs.items() if "strategy" in job
+    }
+    assert matrices.keys() == {"test-apple-silicon", "test-linux-part"}
+    assert all(strategy["fail-fast"] is False for strategy in matrices.values())
 
 
 def _told(expression, values):
@@ -638,20 +636,107 @@ def _told(expression, values):
 
 
 @pytest.mark.parametrize("tests", ["true", "false", ""], ids=["code", "docs", "none"])
-@pytest.mark.parametrize("python", ["3.12", "3.14"])
 @pytest.mark.parametrize("event", ["pull_request", "push"])
-def test_a_pull_request_takes_one_mac_and_main_runs_every_python(event, python, tests):
+def test_a_pull_request_takes_one_mac_and_main_runs_every_python(event, tests):
     # No result of `changes` runs the tests, and skipped steps need no Mac.
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
     job = jobs["test-apple-silicon"]
+    pythons = job["strategy"]["matrix"]["python"]
+    newest = max(pythons, key=lambda version: [int(n) for n in version.split(".")])
+    for python in pythons:
+        values = {
+            "needs.changes.outputs.tests": tests,
+            "github.event_name": event,
+            "matrix.python": python,
+        }
+        runs = tests != "false" and (event == "push" or python == newest)
+        assert _told(job["env"]["RUNS"], values) is runs, python
+        runner = "macos-15" if runs else "ubuntu-latest"
+        assert _told(job["runs-on"], values) == runner, python
+
+
+@pytest.mark.parametrize(
+    ("event", "ref", "is_run"),
+    [
+        ("pull_request", "refs/pull/1/merge", True),
+        ("push", "refs/heads/main", True),
+        ("push", "refs/heads/fix/a", False),
+    ],
+)
+def test_the_linux_check_has_its_name_only_where_it_runs(event, ref, is_run):
+    # Both runs of a branch report on the same commit, and the check of the pull
+    # request does not exist until its parts are done.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    values = {"github.event_name": event, "github.ref": ref}
+    name = _told(jobs["test-linux"]["name"], values)
+    assert (name == "test-linux") is is_run
+
+
+# What `needs.<job>.result` can be.
+RESULTS = ("success", "failure", "cancelled", "skipped")
+
+
+@pytest.mark.parametrize("tests", ["true", "false", ""], ids=["code", "docs", "none"])
+@pytest.mark.parametrize("parts", RESULTS)
+@pytest.mark.parametrize("changes", RESULTS)
+def test_the_linux_check_is_green_only_when_every_part_passed(changes, parts, tests):
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    job = jobs["test-linux"]
+    assert job["needs"] == ["changes", "test-linux-part"]
+    # A skipped job passes the check. Without always() this one would be skipped
+    # behind a part that failed and in a run that was cancelled.
+    assert " ".join(job["if"].split()) == f"always() && ({ON_PR_OR_MAIN})"
+    [step] = job["steps"]
     values = {
+        "needs.changes.result": changes,
         "needs.changes.outputs.tests": tests,
-        "github.event_name": event,
-        "matrix.python": python,
+        "needs.test-linux-part.result": parts,
     }
-    runs = tests != "false" and (event == "push" or python == "3.14")
-    assert _told(job["env"]["RUNS"], values) is runs
-    assert _told(job["runs-on"], values) == ("macos-15" if runs else "ubuntu-latest")
+    passed = _told(step["env"]["PASSED"], values)
+    is_untested = parts == "skipped" and tests == "false"
+    assert passed is (changes == "success" and (parts == "success" or is_untested))
+    # The runner writes a boolean in lower case.
+    env = {"PATH": os.environ["PATH"], "PASSED": str(passed).lower()}
+    ended = subprocess.run(["bash", "-e", "-c", step["run"]], env=env)
+    assert (ended.returncode == 0) is passed
+    for name in ("test-linux", "test-linux-part"):
+        assert "continue-on-error" not in str(jobs[name]), name
+
+
+def test_each_test_runs_in_one_part_of_the_linux_job(tmp_path):
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    job = jobs["test-linux-part"]
+    [step] = [step for step in job["steps"] if "pytest" in step.get("run", "")]
+    parts = job["strategy"]["matrix"]["part"]
+    conftest = Path(__file__).with_name("conftest.py").read_text("utf-8")
+    (tmp_path / "conftest.py").write_text(conftest, "utf-8")
+    # The set has another order in each process.
+    (tmp_path / "test_many.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('letter', set('abcdefghijk'))\n"
+        "def test_a_letter(letter): pass\n",
+        "utf-8",
+    )
+
+    def collected(part):
+        values = {"matrix.part": str(part), "strategy.job-total": str(len(parts))}
+        told = _filled(step["env"]["TESTS_PART"], values)
+        ended = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "--collect-only", "."],
+            cwd=tmp_path,
+            env={**os.environ, "TESTS_PART": told, "PYTHONHASHSEED": str(part)},
+            capture_output=True,
+            text=True,
+        )
+        names = re.findall(r"^test_many\.py::.*", ended.stdout, flags=re.M)
+        return names, ended.returncode
+
+    ran = [collected(part) for part in parts]
+    assert [(len(names), code) for names, code in ran] == [(4, 0), (4, 0), (3, 0)]
+    assert len({name for names, _ in ran for name in names}) == 11
+    # A part that is none ends in an error, not in a run without tests.
+    _, code = collected(len(parts) + 1)
+    assert code == pytest.ExitCode.USAGE_ERROR
 
 
 def test_the_macs_of_main_have_one_queue_and_pull_requests_do_not_wait_in_it():
@@ -678,6 +763,11 @@ def test_the_macs_of_main_have_one_queue_and_pull_requests_do_not_wait_in_it():
     assert len(set(others)) == 6
 
 
+def _filled(text, values):
+    """A text of a workflow with its expressions replaced by their values."""
+    return re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], text)
+
+
 def _run_the_changes_step(tmp_path, cwd, event, base="", head=""):
     """The outputs the changes step writes, run as the runner runs it."""
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
@@ -688,10 +778,7 @@ def _run_the_changes_step(tmp_path, cwd, event, base="", head=""):
         "github.event.pull_request.head.sha": head,
     }
     script = tmp_path / "step.sh"
-    script.write_text(
-        re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: values[m[1]], step["run"]),
-        "utf-8",
-    )
+    script.write_text(_filled(step["run"], values), "utf-8")
     output = tmp_path / "output"
     env = {
         "PATH": os.environ["PATH"],
