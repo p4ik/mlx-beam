@@ -82,6 +82,9 @@ GPT_OSS = Family(
         calls_via_label=True,
         tool_namespace="functions.",
         forced_close="<|end|><|start|>assistant<|channel|>final<|message|>",
+        close_before_recipient="<|end|><|start|>assistant",
+        # For the user in Harmony, but reasoning here: 3 of 3 (2026-12-25, M5 Ultra).
+        reasoning_behind_close=("commentary",),
         frame="<|start|>assistant",
         structural=("<|start|>assistant", "<|end|>"),
         reasoning_keys=({"channel": "analysis"},),

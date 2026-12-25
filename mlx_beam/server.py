@@ -176,6 +176,9 @@ class Served:
         markers = t.think_markers
         if not markers.start:
             return {"family": None}
+        close = with_tools = list(getattr(t, "think_close_tokens", None) or ())
+        if markers.close_before_recipient:
+            with_tools = list(chat.reasoning_limits(t, [], None, tools=True).close)
         return {
             "family": markers.name,
             # How a request switches the block off: the template's kwarg, or
@@ -188,7 +191,8 @@ class Served:
             "end": markers.end,
             "openers": list(markers.openers),
             "label_end": markers.label_end,
-            "close_tokens": list(getattr(t, "think_close_tokens", None) or ()),
+            "close_tokens": close,
+            "close_tokens_with_tools": with_tools,
         }
 
     def tool_markers(self) -> dict:

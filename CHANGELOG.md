@@ -16,6 +16,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.template.roles.system_measured` counts the variables of the chat
   template and their combinations with which the server measured these places
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/health.reasoning.close_tokens_with_tools` shows what ends the reasoning at a
+  spent budget when the request has tools
+  ([#182](https://github.com/p4ik/mlx-beam/pull/182))
 - `/health.template` says how earlier turns come back: where text in front of a
   tool call goes, what becomes of reasoning, and which edits of the chat template
   are active
@@ -445,6 +448,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#115](https://github.com/p4ik/mlx-beam/pull/115))
 - GLM: of several tool calls in one JSON list only the first reached the client
   ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- gpt-oss and Muse: once the reasoning budget was spent, the model could not call
+  a tool and guessed instead
+  ([#182](https://github.com/p4ik/mlx-beam/pull/182))
 - Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
   was written without speculative decoding
   ([#116](https://github.com/p4ik/mlx-beam/pull/116))

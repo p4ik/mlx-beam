@@ -61,6 +61,12 @@ class Markers:
     # What the budget writes to end the block and open the answer; None: a
     # line break, `end` and a blank line.
     forced_close: str | None = None
+    # What it writes instead with tools on offer: up to the head of the next
+    # message, where the model itself names the recipient. None: `forced_close`.
+    close_before_recipient: str | None = None
+    # The channels that are reasoning right behind `close_before_recipient`, and
+    # nowhere else, when they name no recipient.
+    reasoning_behind_close: tuple[str, ...] = ()
     # The marker that begins an assistant message.
     frame: str | None = None
     # The markers of a message, cut from the answer.
