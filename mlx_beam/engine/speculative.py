@@ -60,7 +60,12 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchKVCache,
     BatchRotatingKVCache,
 )
-from mlx_beam.engine.exact import exact_forward, kernels_gap, stock_projections
+from mlx_beam.engine.exact import (
+    exact_forward,
+    fused_gap,
+    kernels_gap,
+    stock_projections,
+)
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
 from mlx_beam.engine.regulator import MEASURED, PROBE_EVERY, Regulator
@@ -616,7 +621,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         self._inner, self._lm_head, _ = trunk(model)
         # A batch bound outside the engine meets the start's check too.
         if self.speculator is not None and self.speculator.mode == "kernels":
-            gap = kernels_gap(text_model(model).args)
+            gap = kernels_gap(text_model(model).args) or fused_gap(model)
             if gap is not None:
                 raise RuntimeError(f"--exact-verify kernels: {gap}")
             if stock_projections(model):

@@ -329,8 +329,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "batch, with no check at start; a model whose attention takes a "
         "sparse path these kernels do not reach is refused at start. On "
         "Metal the kernels do not always compute bit-equal to one-token "
-        "forwards. Under each mode a model whose recurrent layers cannot take "
-        "a verify block back is refused at start",
+        "forwards. A model with blocks in fused kernels (/health.kernels) is "
+        "refused once it is loaded. Under each mode a model whose recurrent "
+        "layers cannot take a verify block back is refused at start",
     )
     spec.add_argument(
         "--max-draft-tokens",
