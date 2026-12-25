@@ -280,9 +280,11 @@ its image block; it may give MLX's buffers back before it says no), told
 the call's width right before it runs (`begin(tokens)`: the padded width
 times the rows, which is what the call costs) and afterwards
 (`observe(tokens)`), told before each of these how many tokens the cache holds
-before the call (`context`, the longest row's times the rows) and over how many
-rows it goes (`batch_rows`; both set in `_tell_valve`: what a call takes goes by
-them), asked how many calls it has measured (`samples`, for the reason in
+before the call (`context`, the longest row's times the rows), over how many rows it
+goes (`batch_rows`) and what the buffers of the caches take new in a call of so many
+tokens (`grows`, a function from `_growth`: a buffer without room is copied into a
+longer one, in steps of 256 tokens, and both are there for a moment; all three set in
+`_tell_valve`), asked how many calls it has measured (`samples`, for the reason in
 `last_prefill`), what a call would take (`takes(tokens)`) and how
 many caches have room (`make_room(sizes)`, next entry), and asked to hold a
 round's answers to one reading of memory (`round()`: a context the scheduler opens before the queries that

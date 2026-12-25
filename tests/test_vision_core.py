@@ -2321,6 +2321,106 @@ def test_a_row_that_waits_is_asked_for_no_more_than_up_to_its_next_block():
     gen.close()
 
 
+@pytest.mark.parametrize("longer", [256, 300])
+def test_the_block_of_one_row_is_asked_for_with_its_own_buffers(longer):
+    """Two rows read 60 tokens and stand before blocks that do not fit together. The
+    first runs alone, in the buffers it has once the other waits. The padding before a
+    shorter row is gone then, which moves where its tokens and its buffers end."""
+    from tests.test_valve import follow_up, new_buffers
+
+    room, asked, ran, model = Room(300), [], [], gemma_with_blocks()
+    room.grows, fits, begin = lambda tokens: -1, room.fits, room.begin
+    room.fits = lambda n: asked.append((n, room.grows(n))) or fits(n)
+
+    def watched(tokens):
+        caches = gen._prompt_batch.prompt_cache
+        ran.append((tokens, caches, [c.nbytes for c in caches]))
+        begin(tokens)
+
+    room.begin = watched
+    spans = {0: [block(256, 512)], 1: [block(longer, longer + 260, 1)]}
+    gen = BatchGenerator(
+        model,
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=60,
+        prefill_slice=60,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    rows = [
+        follow_up(model, prompt_of(700, 3 * i), end - 60)
+        for i, end in enumerate((256, longer))
+    ]
+    segments, caches, tokens = (list(part) for part in zip(*rows, strict=True))
+    gen.insert_segments(segments, [1, 1], caches=caches, all_tokens=tokens)
+    for _ in range(2):
+        gen.next()
+    assert parked(gen) == [1] and [tokens for tokens, *_ in ran] == [120, 256]
+    _, caches, before = ran[1]
+    [(need, grows)] = set(asked)
+    assert need == 256 and 0 < grows == new_buffers(caches, before)
+    gen.close()
+
+
+def test_the_buffers_of_a_row_that_waits_are_not_reckoned_for_the_call():
+    """Two rows at 256, one of them before a block that has no room: the other runs
+    alone, and only its buffers grow."""
+    from tests.test_valve import new_buffers
+
+    room, reckoned = Room(100), []
+    room.grows, begin = lambda tokens: -1, room.begin
+
+    def watched(tokens):
+        caches = gen._prompt_batch.prompt_cache
+        reckoned.append((room.grows(tokens), caches, [c.nbytes for c in caches]))
+        begin(tokens)
+
+    room.begin = watched
+    spans = {0: [block(256, 400)]}
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=64,
+        prefill_slice=64,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(500), prompt_of(500, shift=3)], max_tokens=[1, 1])
+    while not parked(gen):
+        gen.next()
+    grows, caches, before = reckoned[-1]
+    # The sliding windows are full: they do not get longer.
+    assert len(caches[-1].keys) == 1 and 0 < grows == new_buffers(caches, before)
+    gen.close()
+
+
+def test_a_row_that_waits_is_asked_for_with_buffers_of_its_own():
+    """Of two rows at 256 one waits before its block. Whether it could run alone goes
+    by its own cache, whose buffer is full: nobody else is read then."""
+    asked, room = [], Room(100)
+    room.grows, peek = lambda tokens: -1, room.peek
+    room.peek = lambda *a: asked.append(room.grows(1)) or peek(*a)
+    spans = {0: [block(256, 400)]}
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=64,
+        prefill_slice=64,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(500), prompt_of(258, shift=3)], max_tokens=[1, 1])
+    while not parked(gen):
+        gen.next()
+    (batch,), (seq,) = gen._parked, gen._parked_processing
+    kept, gen._prompt_batch.prompt_cache = gen._prompt_batch.prompt_cache, []
+    asked.clear()
+    gen._fits_alone(batch, seq)
+    gen._prompt_batch.prompt_cache = kept
+    gen.close()
+    assert asked and asked[0] > 0
+
+
 def test_a_long_row_that_parks_makes_those_that_wait_no_longer():
     """A waits at its block with 64 tokens read. T goes on alone to its own block
     and parks behind A: each keeps a cache as long as what it has read."""

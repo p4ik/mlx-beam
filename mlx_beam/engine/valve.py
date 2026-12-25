@@ -149,6 +149,11 @@ class _Call(NamedTuple):
         part *= min(1.0, self.rows / other.rows)
         return part * min(1.0, other.cached / self.cached) if is_tried else part
 
+    def least(self, other: _Call, *, is_tried: bool) -> float:
+        """The same for a call that may be wider: then it takes no less than this."""
+        narrower = other._replace(tokens=min(other.tokens, self.tokens))
+        return self.share(narrower, is_tried=is_tried)
+
 
 class PrefillValve:
     def __init__(
@@ -180,6 +185,9 @@ class PrefillValve:
         # their number: the scheduler says it before it asks.
         self.context = 0
         self.batch_rows = 1
+        # What the buffers of these rows take new in a call of so many tokens. The
+        # scheduler reckons it, for a buffer grows only now and then.
+        self.grows: Callable[[int], int] = lambda tokens: 0
         # None: ask the device; 0: known to be unknown (nothing to hold
         # against on that side, the free reading alone decides).
         if recommended is None:
@@ -209,6 +217,8 @@ class PrefillValve:
         # between them does not change it.
         self._total_cached: tuple[float, int | None] = (float("-inf"), None)
         self._before: int | None = None
+        # What of the call that runs now is for buffers that grow.
+        self._grown, self._least = 0, 0.0
         # What is held, read once by `round()` for every decision of the
         # round; None between rounds, when every decision reads anew.
         self._round_held: int | None = None
@@ -288,7 +298,7 @@ class PrefillValve:
         if ceiling is None:
             return wanted
         room = ceiling - held - beside
-        if self.bytes_per_token is None:
+        if self._knows_nothing(wanted):
             return None if beside and room < 0 else wanted
         if self.takes(wanted) <= room:
             return wanted
@@ -296,14 +306,19 @@ class PrefillValve:
         if width >= MIN_WIDTH:
             return width
         narrowest = min(wanted, MIN_WIDTH)
+        room -= self.grows(narrowest)
         return narrowest if 0 < room >= self._share(narrowest) else None
+
+    def _knows_nothing(self, tokens: int) -> bool:
+        """Whether no call told what a token takes, and no buffer grows."""
+        return self.bytes_per_token is None and not self.grows(tokens)
 
     def width(self, wanted: int) -> int | None:
         """The width the next call may have: `wanted` when its estimated
         peak fits under the ceiling, a narrower width on the grid when it
         does not, None when not even the narrowest fits (stall)."""
         self._let_through = 0
-        if self.bytes_per_token is None or wanted <= 0:
+        if wanted <= 0 or self._knows_nothing(wanted):
             self.last_width = wanted
             return wanted
         width = self._allowed(wanted, 0, self.ceiling(), self._held())
@@ -327,7 +342,7 @@ class PrefillValve:
         """What `width` would answer now, with `beside` more bytes held, nothing
         counted and nothing recorded: the scheduler asks this for a call it may
         not make (a call grown over an image block, rows that would join)."""
-        if not beside and (wanted <= 0 or self.bytes_per_token is None):
+        if not beside and (wanted <= 0 or self._knows_nothing(wanted)):
             return wanted
         width = self._allowed(wanted, beside, self._ceiling(), self._held())
         if width != wanted and self._may_read_anew():
@@ -344,9 +359,9 @@ class PrefillValve:
                 break
             ceiling = self._ceiling(anew)
             width = self._allowed(tokens, 0, ceiling, self._held())
+            least = self._share(tokens, is_tried=False) + self.grows(tokens)
             if width is not None and (
-                width >= tokens
-                or self._share(tokens, is_tried=False) <= ceiling - self._held()
+                width >= tokens or least <= ceiling - self._held()
             ):
                 self._let_through = 0 if self._surely_fits(tokens) else tokens
                 return True
@@ -372,25 +387,32 @@ class PrefillValve:
         return 0
 
     def takes(self, tokens: int) -> int:
-        """The most a call of `tokens` takes by the measured calls, 0 while nothing
-        is known, and for a call that reads nothing."""
-        if not self._measured or not tokens:
-            return int(tokens * (self.bytes_per_token or 0))
-        call = self._call(tokens)
-        return int(self._nearest(call).most(call))
+        """The most a call of `tokens` takes by the measured calls and what the caches
+        grow by, 0 for one that reads nothing."""
+        most = tokens * (self.bytes_per_token or 0)
+        if self._measured and tokens:
+            call = self._call(tokens)
+            most = self._nearest(call).most(call)
+        return int(most) + self.grows(tokens)
 
     def _share(self, tokens: int, is_tried: bool = True) -> float:
         """What a call of `tokens` takes by its share of the call that `takes` goes by,
-        and no less than the last one that was tried so. 0 for a guess."""
+        and no less than the last one that was tried so. 0 for a guess. What the caches
+        grow by comes on top: that is known."""
         if not self._measured:
-            return 0.0 if self._is_guess else self.takes(tokens)
+            return 0.0 if self._is_guess else tokens * (self.bytes_per_token or 0)
         call = self._call(tokens)
         share = self._nearest(call).share(call, is_tried=is_tried)
         if self._tried is None:
             return share
-        # Of a wider call it says no more than that.
-        tried = call._replace(tokens=min(tokens, self._tried.tokens))
-        return max(share, self._tried.share(tried, is_tried=is_tried))
+        return max(share, self._tried.least(call, is_tried=is_tried))
+
+    def _at_least(self, tokens: int) -> float:
+        """What a call of `tokens` takes at the least by the one that `takes` goes by."""
+        if not self._measured:
+            return 0.0
+        call = self._call(tokens)
+        return self._nearest(call).least(call, is_tried=True)
 
     def _call(self, tokens: int) -> _Call:
         """The call of `tokens` that is asked for."""
@@ -434,6 +456,10 @@ class PrefillValve:
         self._estimate = self.takes(tokens)
         self._free_pool(self._estimate)
         self._is_tried = not self._surely_fits(tokens)
+        self._grown = self.grows(tokens)
+        # What is left of a call without its buffers can be next to nothing, where it gave
+        # memory back meanwhile: half of what its like took counts (placeholder).
+        self._least = self._at_least(tokens) / 2 if self._grown else 0.0
 
     def observe(self, tokens: int) -> None:
         """The call of `tokens` ran: its peak over what was held before is what
@@ -451,9 +477,13 @@ class PrefillValve:
             if self.bytes_per_token is None:
                 self.bytes_per_token, self._is_guess = took / tokens, True
             return
-        self._bytes_per_token, self._is_guess = took / tokens, False
+        # What the buffers took is reckoned anew for the next call.
+        rest = max(took - self._grown, self._least)
+        if rest <= 0:
+            return
+        self._bytes_per_token, self._is_guess = rest / tokens, False
         self.last_call = {"tokens": tokens, "estimated": self._estimate, "took": took}
-        call = self._call(tokens)._replace(took=took)
+        call = self._call(tokens)._replace(took=rest)
         size = (tokens - 1).bit_length(), (call.cached - 1).bit_length(), call.rows
         alike = self._measured.setdefault(size, deque(maxlen=LAST_CALLS))
         alike.append(call)
