@@ -1344,6 +1344,7 @@ def record_rounds(monkeypatch, room):
                         if r.end_of_prompt
                     ],
                     calls=len(room.calls()) - before,
+                    load=room.engine._running_and_waiting(),
                     streak=self.stall_streak,
                     block_stall=getattr(self, "block_stall", None),
                     decoding=len(self._generation_batch) > 0,
@@ -1644,6 +1645,9 @@ def test_a_block_that_fits_alone_waits_for_the_text_row_and_runs_after_it(
     assert v["stalled_rounds"] == 0 and v["parked_rows"] == 1 and v["parked"] == 0
     handover = [r for r in rounds if "text" in r["ended"]]
     assert len(handover) == 1 and handover[0]["calls"] == 0
+    # The row that waits is queued, until the text row is done.
+    beside = [r["load"] for r in rounds[: rounds.index(handover[0]) + 1]]
+    assert set(beside) == {(1, 1)} and rounds[-1]["load"] == (1, 0)
 
 
 @pytest.mark.parametrize("a_first", [True, False])

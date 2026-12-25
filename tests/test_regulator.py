@@ -562,6 +562,52 @@ def test_losses_park_and_the_cooldown_doubles_until_a_win():
     assert reg.cooldown[1] == COOLDOWN_MAX
 
 
+def test_a_part_that_drafts_less_than_asked_gets_a_price_at_the_depth_asked():
+    """It hands out one draft whatever it is asked. The position after it adds
+    no token, so a deeper choice is worth no more, and where the cycles lose
+    the plain step runs."""
+    for seconds, wins in ((0.012, True), (0.020, False)):
+        reg = Regulator(3)
+        depths = []
+        for n in range(1000):
+            k, _due = reg.choose(1)
+            depths.append(k)
+            if k == 0:
+                reg.observe_plain(1, 0.010)
+            else:
+                held = n % 2
+                refused = [not held]
+                reg.observe_cycle(1, k, [held], seconds, refused, ["mtp"], [1], True)
+        assert (depths.count(0) < 100) == wins and (depths.count(0) > 800) != wins
+        assert reg.expected_committed(3) < 1.7
+
+
+def test_a_row_its_limit_ended_gives_no_verdict_on_a_shorter_draft():
+    """Two of three drafts asked for came and one was committed: the second
+    was never compared, the third never handed out."""
+    reg = loaded(costs={3: 1.2})
+    reg.observe_cycle(1, 3, [1], 1.2, [False], ["mtp"], [2], True)
+    assert reg._seen == [1, 0, 0]
+    reg.observe_cycle(1, 3, [2], 1.2, [False], ["mtp"], [2], True)
+    assert reg._seen == [2, 1, 1] and reg.acceptance[2] == pytest.approx(0.7 * 15 / 16)
+    # Beside a copy k is the block, so nobody knows what the head was asked for.
+    reg = loaded(costs={3: 1.2}, width=2)
+    reg.observe_cycle(2, 16, [16, 1], 1.2, [False] * 2, ["lookup", "mtp"], [16, 1])
+    assert reg._seen == [1, 0, 0]
+    # Nor of a part on its own depth, whose longest draft k is.
+    reg = loaded(costs={3: 1.2}, width=2)
+    reg.observe_cycle(2, 3, [3, 1], 1.2, [False] * 2, ["mtp"] * 2, [3, 1])
+    assert reg._seen == [2, 1, 1]
+
+
+def test_a_shorter_draft_that_wins_ends_the_doubling_of_the_pause():
+    """Two tokens in 1.1 plain steps, at the depth that was asked for."""
+    reg = loaded(costs={3: 1.1})
+    reg._next_cooldown[1] = 4 * COOLDOWN_MIN
+    reg.observe_cycle(1, 3, [1], 1.1, [False], ["mtp"], [1], True)
+    assert reg._next_cooldown[1] == COOLDOWN_MIN
+
+
 def test_a_neighbour_is_probed_now_and_then():
     reg = loaded(costs={1: 1.06, 2: 1.12, 3: 1.18})
     depths = [reg.choose(1)[0] for _ in range(2 * PROBE_EVERY)]

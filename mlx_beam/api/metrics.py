@@ -1,5 +1,6 @@
 """`/metrics` in Prometheus' text exposition format, from the same counters
-`/health` reports: nothing is measured twice. Counters never fall (the
+`/health` reports: nothing is measured twice. Counters never fall, not even
+when the worker ends, and count the work of the warm-up too (the
 generator's, the store's, the repair ladder's, the speculator's); gauges
 are the moment's values (memory, rows in flight, the queue). Our names
 carry the `mlx_beam_` prefix; the four names dashboards built for vLLM
@@ -57,7 +58,9 @@ def render(health: dict, model: str) -> str:
     metric(
         "mlx_beam_requests_queued",
         "gauge",
-        "Requests waiting for admission.",
+        "Requests whose prompt waits for its turn to be read, those parked at an image "
+        "block too, none of them in flight; can exceed --max-queued, which limits "
+        "those without a slot.",
         health.get("queued"),
     )
     metric(
@@ -70,13 +73,14 @@ def render(health: dict, model: str) -> str:
     metric(
         "mlx_beam_prompt_tokens_total",
         "counter",
-        "Prompt tokens prefilled.",
+        "Prompt tokens prefilled, the warm-up's included, without the last of each "
+        "prompt: it starts the decoding.",
         counters.get("prompt_tokens"),
     )
     metric(
         "mlx_beam_generation_tokens_total",
         "counter",
-        "Tokens generated.",
+        "Tokens generated, the warm-up's included.",
         counters.get("generation_tokens"),
     )
     metric(
@@ -152,8 +156,7 @@ def render(health: dict, model: str) -> str:
             {"rung": rung},
         )
     spec = health.get("speculative")
-    # Rendered only while a proposer runs.
-    if spec and spec.get("active"):
+    if spec:
         metric(
             "mlx_beam_speculative_cycles_total",
             "counter",
@@ -178,6 +181,8 @@ def render(health: dict, model: str) -> str:
             "Draft tokens accepted and committed.",
             spec.get("accepted"),
         )
+    # The state of the regulator is one only while a proposer runs.
+    if spec and spec.get("active"):
         metric(
             "mlx_beam_speculative_depth",
             "gauge",

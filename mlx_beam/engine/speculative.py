@@ -120,6 +120,10 @@ class Speculator:
         # Rows over all cycles: a cycle of B rows commits B tokens before
         # any draft holds.
         self.row_cycles = 0
+        # Of the part that drafts as deep as asked: the longest draft so far, and
+        # whether one was shorter than it was asked for.
+        self.deepest = 0
+        self.fell_short = False
         # Batch width -> the same counters for steps of that width.
         self.by_width: dict[int, dict] = {}
 
@@ -223,11 +227,12 @@ class Speculator:
         reg = self.regulator.describe()
         reasons = {w: why for w, why in reg["reason"].items() if why}
         proposer = self.proposer.describe()
-        # A part that drafts as deep as asked runs at the cap at most, whatever
-        # depth it was built with; a part on its own depth keeps its own.
+        # A part that drafts as deep as asked goes to the cap, whatever depth it
+        # was built with, unless it once handed out less than it was asked for. A
+        # part on its own depth keeps its own.
         for part in (proposer, *proposer.get("proposers", ())):
             if self._capped and part.get("kind") == self._capped and "depth" in part:
-                part["depth"] = self.cap
+                part["depth"] = self.deepest if self.fell_short else self.cap
         return {
             "active": True,
             "proposer": proposer,
@@ -684,16 +689,14 @@ class SpeculativeGenerationBatch(GenerationBatch):
         inputs = inputs.tolist()
         for sti, ti in zip(self.tokens, inputs, strict=True):
             sti.append(ti)
-        if self.speculator is not None:
-            self.speculator.count_plain(len(self.uids))
-            if before is not None:
-                # The pair this step went through, so the proposer's
-                # history stays in step: the state before it, the token fed. A
-                # slice of the batch's tokens would wait for the step sent off.
-                for e, uid in enumerate(self.uids):
-                    self.speculator.proposer.follow(
-                        uid, before[e : e + 1], mx.array(inputs[e : e + 1])
-                    )
+        if self.speculator is not None and before is not None:
+            # The pair this step went through, so the proposer's
+            # history stays in step: the state before it, the token fed. A
+            # slice of the batch's tokens would wait for the step sent off.
+            for e, uid in enumerate(self.uids):
+                self.speculator.proposer.follow(
+                    uid, before[e : e + 1], mx.array(inputs[e : e + 1])
+                )
         return inputs, self._current_logprobs
 
     # -- batch bookkeeping -----------------------------------------------------
@@ -753,6 +756,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         width. `tic`: when the cycle began that came to nothing before it, since
         the search for drafts waits for the step before."""
         self._plain_run += 1
+        self.speculator.count_plain(width)
         tic = time.perf_counter() if tic is None else tic
         out = super().next()
         self.speculator.regulator.observe_plain(width, time.perf_counter() - tic)
@@ -762,6 +766,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         if not self._may_cycle():
             self._plain_run += 1
             if self.speculator is not None:
+                self.speculator.count_plain(len(self.uids))
                 self.speculator.regulator.unmeasured_plain(len(self.uids))
             return super().next()
         spec = self.speculator
@@ -788,25 +793,27 @@ class SpeculativeGenerationBatch(GenerationBatch):
         finally:
             if alone:
                 spec.proposer.regulated_only = False
-        # A shallower block is booked at its own depth: nothing at k.
-        if alone and (cycle is None or max(cycle[1]) != k):
-            spec.regulator.price_missed(width, k)
         if cycle is None:
+            if alone:
+                spec.regulator.price_missed(width, k)
             if k:
                 spec.regulator.skipped(width)
             return self._plain(width, tic)
         # Position by position a cycle is so many plain steps.
         self._plain_run = self._plain_run + 1 if spec.mode == "positions" else 0
         responses, lengths, accepted, rejected, sources = cycle
-        # The block as it ran: the longest draft, not the depth asked for.
+        # Booked at the depth that was chosen, also where the part handed out
+        # less; with a draft in it that nobody asked for at the block that ran.
+        is_chosen = spec._capped is not None and set(sources) <= {None, spec._capped}
         spec.regulator.observe_cycle(
             width,
-            max(lengths),
+            k if is_chosen else max(lengths),
             accepted,
             time.perf_counter() - tic,
             rejected,
             sources,
             lengths,
+            is_chosen,
         )
         if k == 0:
             # No plain step was taken, the park counts down all the same.
@@ -967,11 +974,15 @@ class SpeculativeGenerationBatch(GenerationBatch):
         sources = [
             spec.source(uid) if d else None for uid, d in zip(uids, drafts, strict=True)
         ]
-        # A proposer may draft fewer than asked, or more: the block is as
-        # deep as the longest draft.
+        # A proposer may draft fewer than asked, or on its own depth: the block
+        # is as deep as the longest draft.
         depth = max(len(d) for d in drafts)
         if depth == 0:
             return None
+        for d, kind in zip(drafts, sources, strict=True):
+            if kind == spec._capped:
+                spec.deepest = max(spec.deepest, len(d))
+                spec.fell_short |= len(d) < k
         if spec.mode == "positions":
             return (*self._cycle_by_position(y_l[0], lp_y[0], drafts[0]), sources)
         for i, uid in enumerate(uids):
@@ -1040,12 +1051,15 @@ class SpeculativeGenerationBatch(GenerationBatch):
         return out, [len(d) for d in drafts], accepted, rejected, sources
 
     def _cleared(self, uid: int, drafts: list[int], cleared: int) -> list[int]:
-        """A row's drafts as far as they may run: under an exact mode no
-        wider than `max_width` (the block verify takes them whole),
-        and past the `cleared` drafts the row was asked for only while its
-        processors hold still - never cut below them, the proposer has taken
-        the row's token."""
+        """A row's drafts as far as they may run: no more than the `cleared`
+        it was asked for where the regulator picks the depth, which it could
+        not measure otherwise. Those of a part on its own depth: under an exact
+        mode no wider than `max_width` (the block verify takes them whole),
+        and past `cleared` only while the row's processors hold still - never
+        cut below them, the proposer has taken the row's token."""
         spec = self.speculator
+        if spec._capped is not None and spec.source(uid) == spec._capped:
+            return drafts[:cleared]
         n = len(drafts) if spec.mode == "block" else min(len(drafts), spec.max_width)
         while n > cleared and not spec.eligible(uid, 1 + n):
             n -= 1

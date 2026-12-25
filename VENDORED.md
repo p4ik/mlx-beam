@@ -123,6 +123,12 @@ cycle; the cycles use those buffers again and again, so they stay while such
 cycles run (`GenerationBatch.rebuilt_bytes`, `REBUILD_BUFFERS`). Tests:
 `tests/test_buffer_pool.py`.
 
+`close after a refusal` - `generate.py`, `BatchGenerator.close`: it reads the
+wired limit with a default. Upstream's `__del__` raises an `AttributeError`
+where the constructor raised before it set the limit, as with a batch class
+that refuses the model
+(`test_a_generator_that_was_refused_ends_without_an_error`).
+
 `decode config` - `generate.py`, `BatchGenerator`: one constructor argument,
 `decode_config`, asked before each decode step, with the bytes of the batch's
 caches, for the MLX configuration that holds while the step runs
