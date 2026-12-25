@@ -77,9 +77,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#143](https://github.com/p4ik/mlx-beam/pull/143))
 - Answers are written faster: the server no longer waits for the KV cache after
   every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
-- With `--stream-ngram-table`, prompts are read faster, most of all when the table's
-  rows are not in the file cache of macOS yet
-  ([#145](https://github.com/p4ik/mlx-beam/pull/145))
+- With `--stream-ngram-table`, prompts are read and answers are written faster, most
+  of all when the table's rows are not in the file cache of macOS yet
+  ([#145](https://github.com/p4ik/mlx-beam/pull/145),
+  [#147](https://github.com/p4ik/mlx-beam/pull/147))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
   ([#130](https://github.com/p4ik/mlx-beam/pull/130))
 - `beam serve` stops before it fetches or reads the weights when the model cannot

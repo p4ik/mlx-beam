@@ -1469,6 +1469,15 @@ def serve(args) -> int:
             table["layout"],
             table["files"],
         )
+        late = table["late_rows"]
+        log.info(
+            "n-gram rows of a decode step: %s",
+            (
+                "a kernel waits for them while they are read"
+                if late["wait"] == "kernel"
+                else f"read before the step is sent off ({late['reason']})"
+            ),
+        )
     try:
         proposer = proposer_from_args(args, model, model_path, log, loaded_head)
     except (OSError, KeyError, RuntimeError, ValueError) as e:

@@ -1463,6 +1463,10 @@ class GenerationBatch:
         prompt_cache: Optional[List[Any]]
         all_tokens: Optional[List[int]]
 
+    # Told after a step is sent off, for a model that gets rows from disk while
+    # the step runs (VENDORED.md, late rows).
+    late_rows = None
+
     def __init__(
         self,
         model: nn.Module,
@@ -1591,6 +1595,8 @@ class GenerationBatch:
             token_context,
             _cache_arrays(self.prompt_cache),
         )
+        if self.late_rows is not None:
+            self.late_rows.fed()
 
         # Eval the current tokens and current logprobs. After that also add
         # them to self.tokens so that it always represents the tokens contained

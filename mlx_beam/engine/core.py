@@ -20,7 +20,11 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, StopSequences
+from mlx_beam._vendor.mlx_lm.generate import (
+    BatchGenerator,
+    GenerationBatch,
+    StopSequences,
+)
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
 from mlx_beam.engine import exact, persist
 from mlx_beam.engine.arrays import materialize
@@ -247,7 +251,8 @@ class Engine:
         # Parts of the model read from the checkpoint's files as it runs, by
         # name: each reports itself to /health and is closed with the worker.
         self.streamed = dict(streamed or {})
-        # The one that reads for a prefill call and the next before they run.
+        # The one that reads for a prefill call before it runs and for a decode step
+        # while it does.
         self._ahead = next(
             (part for part in self.streamed.values() if hasattr(part, "prefill")), None
         )
@@ -1304,6 +1309,7 @@ class Engine:
             # extract runs before any mutation, so the plain remove is safe.
             partial = {}
             gen.remove(uids)
+        self._check_rows()
         self._let_go_of_rows(gen)
         for u, stream in zip(uids, streams, strict=True):
             covered, checkpoints = self._bookkeeping.pop(u, (0, {}))
@@ -1346,6 +1352,12 @@ class Engine:
         if self._ahead is None or gen._currently_processing or gen._parked:
             return
         self._ahead.let_go()
+
+    def _check_rows(self) -> None:
+        """Before a cache goes to the store, or a check of the start counts: the
+        forwards on their way may go on without their rows."""
+        if self._ahead is not None:
+            self._ahead.check()
 
     def _on_step(self, step) -> None:
         """One decode step's responses, from inside the generator before the
@@ -1732,6 +1744,12 @@ class Engine:
             if self.speculator is not None or self.image_capabilities["position_ids"]
             else None
         )
+        if self._ahead is not None:
+            batch_class = type(
+                "LateRowsBatch",
+                (batch_class or GenerationBatch,),
+                {"late_rows": self._ahead},
+            )
         gen = None
         lock_fd = None
         clean = False
@@ -1750,7 +1768,12 @@ class Engine:
                 **self._gen_args,
             )
             self._gen = gen
-            self._warmup(gen)
+            try:
+                self._warmup(gen)
+            finally:
+                # Its checks compare what forwards compute. When one had no rows, that
+                # is the reason, not what the check says.
+                self._check_rows()
             if self._stop.is_set():
                 return  # the caller stopped waiting for the start
             if self._persist is not None:
@@ -1807,6 +1830,7 @@ class Engine:
                         # the next request can already find the entry. A
                         # store that fails costs that entry, not the engine:
                         # the token still goes out, health counts the loss.
+                        self._check_rows()
                         _, checkpoints = self._bookkeeping.pop(r.uid, (0, {}))
                         self._stride.pop(r.uid, None)
                         try:

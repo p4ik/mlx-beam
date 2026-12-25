@@ -4,6 +4,7 @@ forward, with the same bits as the table held in memory."""
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -16,6 +17,7 @@ import numpy as np
 
 from mlx_beam import families
 from mlx_beam.engine.arrays import reachable
+from mlx_beam.engine.late_rows import LateRows
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.read_ahead import ReadAhead, Wave
 from mlx_beam.engine.records import (
@@ -86,6 +88,22 @@ class NGramTable:
         out = table[mx.array(inverse.astype(np.uint32))]
         return out.reshape(*shape[:-1], shape[-1] * self.dims)
 
+    def embed_words(self, parts: list[mx.array], shape: tuple[int, ...]) -> mx.array:
+        """The embeddings of `shape` (..., heads) rows: the codes, scales and biases
+        of every row in turn, as the words that lie in the files."""
+        count = math.prod(shape)
+        _, dtype = _FLOATS[self.scales_dtype]
+        codes, scales, biases = parts
+        out = mx.dequantize(
+            codes.reshape(count, -1),
+            scales=scales.view(dtype).reshape(count, -1),
+            biases=biases.view(dtype).reshape(count, -1),
+            group_size=self.group_size,
+            bits=self.bits,
+            mode="affine",
+        )
+        return out.reshape(*shape[:-1], shape[-1] * self.dims)
+
 
 def _floats(raw: np.ndarray, layout: str, dtype) -> mx.array:
     values = raw.view(layout)
@@ -129,12 +147,20 @@ class StreamedNGramEmbedding(nn.Module):
         self._hash = resident
         self._table = table
         self._ahead = ReadAhead(table.records)
+        self._late = LateRows(table.records, table.offsets)
         self._call: _Call | None = None
 
-    def __call__(self, ids: mx.array, cache=None) -> mx.array:
+    def __call__(
+        self, ids: mx.array, cache=None, hidden: mx.array | None = None
+    ) -> mx.array:
         rows = self._hash(ids, cache)
         call = self._call
+        if call is None and hidden is not None and self._late.takes(ids.size):
+            # Here no kernel waits: `fed` came back for the step before.
+            self._table.records.keep_awake()
+            return self._table.embed_words(self._late(rows, hidden), rows.shape)
         if call is None:
+            self._late.had_rows()
             return self._table(rows)
         if call.rows.shape[:2] != ids.shape:
             raise RuntimeError(_NOT_ITS_ROWS)
@@ -238,7 +264,20 @@ class NGramStream:
             "held_bytes": self.held_bytes,
             "open_files": self.reader.open_files,
             "ahead_bytes": self.ahead_bytes,
+            "late_rows": self._describe_late(),
             **asdict(total),
+        }
+
+    def _describe_late(self) -> dict:
+        """Where a decode step waits for its rows, and how long it did."""
+        late = [e._late for e in self.embeddings.values()]
+        gap = next((rows.gap for rows in late if rows.gap is not None), None)
+        return {
+            "wait": "kernel" if gap is None else "host",
+            "reason": gap,
+            "forwards": sum(rows.forwards for rows in late),
+            "read_first": sum(rows.read_first for rows in late),
+            "looks": sum(rows.looks for rows in late),
         }
 
     @property
@@ -275,9 +314,20 @@ class NGramStream:
             for embedding in self.embeddings.values():
                 embedding.end()
 
+    def fed(self) -> None:
+        """After a decode step is sent off (`LateRows.fed`)."""
+        for embedding in self.embeddings.values():
+            embedding._late.fed()
+
+    def check(self) -> None:
+        """Before a token or a cache of the last step is used (`LateRows.check`)."""
+        for embedding in self.embeddings.values():
+            embedding._late.check()
+
     def close(self) -> None:
         for embedding in self.embeddings.values():
             embedding._ahead.close()
+            embedding._late.close()
         self.reader.close()
 
 

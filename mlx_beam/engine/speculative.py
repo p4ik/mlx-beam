@@ -685,6 +685,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
             token_context,
             _cache_arrays(self.prompt_cache),
         )
+        if self.late_rows is not None:
+            self.late_rows.fed()
         mx.eval(inputs, self._current_logprobs)
         inputs = inputs.tolist()
         for sti, ti in zip(self.tokens, inputs, strict=True):
@@ -1076,6 +1078,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
         told what held. `sampled[i][j]` and `logprobs[i]` at position j, j
         in 0..m, are row i's; `logprobs[i]` is a list of rows or (1, n, V)."""
         spec = self.speculator
+        if self.late_rows is not None:
+            self.late_rows.check()
         uids = list(self.uids)
         next_tokens, next_logprobs, slots, keep = [], [], [], []
         for i, uid in enumerate(uids):

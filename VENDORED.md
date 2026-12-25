@@ -295,6 +295,16 @@ the prefill as the widest call reads. The engine reads the rows of an n-gram tab
 this one runs. With the argument left out nothing is called. Tests:
 `tests/test_qwen4_ngram.py` (`test_a_prompt_is_read_from_disk_beside_the_worker`).
 
+`late rows` - `generate.py`, `GenerationBatch.late_rows` and `_step`;
+`models/qwen4_exp/layers.py`, `PLELayer.__call__` and `NGramEmbedding.__call__`: a
+batch class may name an object that is told (`fed()`) after each step is sent off. The
+engine names the n-gram table on disk: a kernel in the step waits for the rows, and
+the thread that reads them needs Python's lock, which the loop would keep while it
+builds the next step. The layer hands its input to the embedding, so that the kernel
+waits behind the layers before it (`engine/late_rows.py`,
+`mlx_kernels/wait_for_host.py`). Without such an object nothing is called, and the
+table in memory does not read the argument. Tests: `tests/test_late_rows.py`.
+
 `caches of rows that join or leave` - `generate.py`, `_own_buffers`,
 `_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows
 of a prompt batch lie in one buffer a layer. Upstream copies them in the next

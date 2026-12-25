@@ -10,6 +10,7 @@ import errno
 import functools
 import glob
 import json
+import math
 import os
 import queue
 import random
@@ -971,6 +972,35 @@ def slowed_reads(monkeypatch, thread: str) -> tuple[threading.Event, threading.E
     return waits, go
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the kernel runs on Metal")
+def test_a_step_is_sent_off_before_its_rows_are_read(checkpoints, monkeypatch):
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    cache = make_prompt_cache(model)
+    mx.eval(model(mx.array([prompt_of(40, 21)]), cache=cache))
+    is_sent, came_after = threading.Event(), []
+    # No page to keep the disk awake.
+    monkeypatch.setattr(records, "PAUSE_S", math.inf, raising=False)
+    monkeypatch.setattr(stream.reader, "_disk_at", 0.0, raising=False)
+
+    def after_the_step(read):
+        def reading(*args):
+            came_after.append(is_sent.wait(2))
+            is_sent.set()  # one wait in vain is enough
+            return read(*args)
+
+        return reading
+
+    monkeypatch.setattr(os, "preadv", after_the_step(os.preadv))
+    if (libc := getattr(records, "_LIBC", None)) is not None:
+        monkeypatch.setattr(libc, "pread", after_the_step(libc.pread))
+    logits = model(mx.array([[5]]), cache=cache)
+    mx.async_eval(logits)
+    is_sent.set()
+    mx.eval(logits)
+    stream.close()
+    assert came_after and all(came_after)
+
+
 def test_a_client_that_leaves_while_its_rows_are_read_harms_nobody(
     checkpoints, monkeypatch
 ):
@@ -1275,6 +1305,9 @@ def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
     table = started["model"].model.layers[1].ple.ple_embedding
     assert type(table) is ngram.StreamedNGramEmbedding
     assert re.search(r"n-gram table on disk: \d+ rows, .* in 8 row shards", caplog.text)
+    # The mode and, where no kernel can wait, the reason.
+    modes = r"a kernel waits for them|read before the step is sent off \(.+\)"
+    assert re.search(f"n-gram rows of a decode step: ({modes})", caplog.text)
     with pytest.raises(Past):
         cli.main(argv)
     assert type(started["model"].model.layers[1].ple.ple_embedding) is NGramEmbedding
