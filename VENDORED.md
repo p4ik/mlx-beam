@@ -368,8 +368,9 @@ the control tokens of the vocabulary, and the wrapper hands them out as
 `think_markers`: the family's name, every opener, what the label says and
 whether the tool call comes through it. Beside them it has the close a budget
 forces as tokens (`think_close_tokens`: the end marker plus the answer's
-opener, since neither family closes the block on its own) and the parser's
-name (`tool_parser_type`). Two
+opener, since neither family closes the block on its own; with tools on offer
+the budget forces the recipe's `close_before_recipient` in its place) and the
+parser's name (`tool_parser_type`). Two
 parsers of ours in `tool_parsers/`: `harmony.py`
 (JSON body after the header; the tool is the one the header has as its
 recipient) and `atem.py` (the `<atem:invoke>` block,

@@ -79,6 +79,7 @@ from mlx_beam.api.text import (
     eos_sequences,
     initial_state,
     logprob_entry,
+    reasons_behind_close,
     route_label,
     token_bytes,
     xtc_special_ids,
@@ -88,6 +89,7 @@ from mlx_beam.chat_formats.mistral_common import mistral_tool_call_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 from mlx_beam.engine.thinking import (
     ContextTooLong,
+    NextHead,
     ReasoningLimits,
     budget,
     close_cost,
@@ -1590,8 +1592,9 @@ def reasoning_limits(
     goes_on: bool = False,
 ) -> ReasoningLimits | None:
     """The think markers as ids and the budget; None for a model without.
-    `tools`: the request offers tools, as the text assembler is told; `goes_on`:
-    the prompt ends in the answer's text."""
+    `tools`: the request offers tools, as the text assembler is told; a model
+    that names the recipient of its messages then does so behind a spent
+    budget too. `goes_on`: the prompt ends in the answer's text."""
     if not getattr(tokenizer, "has_thinking", False):
         return None
     start = tuple(getattr(tokenizer, "think_start_tokens", None) or ())
@@ -1609,7 +1612,7 @@ def reasoning_limits(
     label = tuple(getattr(tokenizer, "reasoning_label_tokens", None) or ())
     label_end = tuple(getattr(tokenizer, "think_label_end_tokens", None) or ())
     labels: tuple[tuple[int, ...], ...] = ()
-    verdict = head_may_open = None
+    verdict = verdict_behind_close = head_may_open = None
     frame: tuple[int, ...] = ()
     at_frame = False
     opener_counted = True
@@ -1638,6 +1641,8 @@ def reasoning_limits(
                     return False
                 return route_label(tokenizer, text[len(rest) :]) == "reasoning"
 
+            verdict_behind_close = verdict
+
             def head_may_open(ids: tuple[int, ...]) -> bool:
                 text = head_text(ids)
                 return text.startswith(rest) or rest.startswith(text)
@@ -1657,7 +1662,8 @@ def reasoning_limits(
         )
         labels = (label,) + ((spaced,) if spaced and spaced != label else ())
 
-        def verdict(ids: tuple[int, ...], ahead: tuple[int, ...] = ()) -> bool:
+        def read_head(ids: tuple[int, ...], ahead: tuple[int, ...]) -> tuple[str, str]:
+            """The label and its opener, as `route_label` takes them."""
             text, opener = tokenizer.decode(list(ids)), ""
             before = tokenizer.decode(list(ahead)) if ahead else ""
             to = (markers.recipient_opener or "").strip()
@@ -1665,7 +1671,15 @@ def reasoning_limits(
                 # The recipient opened the head, as the assembler reads it.
                 opener = markers.recipient_opener
                 text = before.strip()[len(to) :] + markers.start + text
-            return route_label(tokenizer, text, opener) == "reasoning"
+            return text, opener
+
+        def verdict(ids: tuple[int, ...], ahead: tuple[int, ...] = ()) -> bool:
+            return route_label(tokenizer, *read_head(ids, ahead)) == "reasoning"
+
+        def verdict_behind_close(
+            ids: tuple[int, ...], ahead: tuple[int, ...] = ()
+        ) -> bool:
+            return reasons_behind_close(tokenizer, *read_head(ids, ahead))
 
     else:
         label_end = ()
@@ -1691,6 +1705,21 @@ def reasoning_limits(
         # The condition under which the text automaton leaves a block at
         # the tool opener (make_state_machine).
         tool_start = tuple(getattr(tokenizer, "tool_call_start_tokens", None) or ())
+    next_head = None
+    if tools and label_end and markers.close_before_recipient:
+        names = (markers.reasoning_label, *markers.reasoning_behind_close)
+        heads = [
+            tokenizer.encode(markers.start + name, add_special_tokens=False)
+            for name in names
+        ]
+        next_head = NextHead(
+            reasons=verdict_behind_close,
+            close=close,
+            tokens=max(map(len, heads)) + len(label_end),
+        )
+        close = tuple(
+            tokenizer.encode(markers.close_before_recipient, add_special_tokens=False)
+        )
 
     is_plain = not (label_end or markers.label_end)
     call: tuple[tuple[int, ...], ...] = ((), ())
@@ -1725,6 +1754,7 @@ def reasoning_limits(
         call_end=call[1],
         head=prompt_head,
         utf8=utf8_table(tokenizer),
+        next_head=next_head,
     )
 
 
