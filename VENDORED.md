@@ -286,6 +286,15 @@ price one, and a row that ends or is removed ends the wait. With the argument
 left out no call is held back. Tests: `tests/test_valve.py`,
 `tests/test_held_prompt.py`.
 
+`prefill scope` - `generate.py`, `BatchGenerator._prefill_round` and
+`_scope_of`: one constructor argument, `prefill_scope`, a function that gives a
+context for each prefill call and is called right before it. It gets, for each row,
+the tokens before the call, those of the call, and as many of those that follow in
+the prefill as the widest call reads. The engine reads the rows of an n-gram table on disk in it
+(`engine/ngram_table.py`): those of the call at once, those of the next call while
+this one runs. With the argument left out nothing is called. Tests:
+`tests/test_qwen4_ngram.py` (`test_a_prompt_is_read_from_disk_beside_the_worker`).
+
 `caches of rows that join or leave` - `generate.py`, `_own_buffers`,
 `_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows
 of a prompt batch lie in one buffer a layer. Upstream copies them in the next

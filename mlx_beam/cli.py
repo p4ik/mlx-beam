@@ -410,10 +410,10 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     memory.add_argument(
         "--stream-ngram-table",
         action="store_true",
-        help="read the n-gram table of a Qwen4 MoE checkpoint from its files on "
-        "every forward instead of holding it in memory: only the rows of the "
-        "tokens at hand are read and dequantized as the resident table does, "
-        "with the same result bit for bit; the page cache is the only cache. "
+        help="read the n-gram table of a Qwen4 MoE checkpoint from its files "
+        "instead of holding it in memory: only the rows of the tokens at hand and "
+        "of the next part of a prompt are read, and they are dequantized as the "
+        "resident table does, with the same result bit for bit. "
         "A checkpoint without such a table, or with one the reader cannot "
         "stream, stops the start; /health.streamed reports the reads",
     )

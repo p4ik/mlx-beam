@@ -133,8 +133,11 @@ class PrefillValve:
         recommended: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         narrowest: int = MIN_WIDTH,
+        outside: Callable[[], int] = lambda: 0,
     ):
+        # What MLX holds, and what is held beside it and MLX does not count.
         self._active = active
+        self._outside = outside
         self._peak = peak
         self._begin_peak = begin_peak
         self._pool = pool
@@ -181,7 +184,7 @@ class PrefillValve:
             # What macOS calls inactive of the pool counts twice: none of 16 GiB,
             # idle for 20 s once 3.1 of 8 (2026-12-24, M5 Ultra 96 GiB).
             free = self._free()
-            value = None if free is None else self._active() + self._pool() + free
+            value = None if free is None else self._in_use() + self._pool() + free
             self._total_cached = (now, value)
         return value
 
@@ -195,7 +198,7 @@ class PrefillValve:
         if self._round_held is not None:
             yield
             return
-        self._round_held = self._active()
+        self._round_held = self._in_use()
         self._read_anew = self._read_for_copies = False
         try:
             yield
@@ -203,8 +206,11 @@ class PrefillValve:
             self._round_held = None
             self._read_anew = self._read_for_copies = False
 
+    def _in_use(self) -> int:
+        return self._active() + self._outside()
+
     def _held(self) -> int:
-        return self._active() if self._round_held is None else self._round_held
+        return self._in_use() if self._round_held is None else self._round_held
 
     def ceiling(self, anew: bool = False) -> int | None:
         """min(recommended working set, held + pool + free); None when neither
@@ -302,7 +308,7 @@ class PrefillValve:
             ceiling = self._ceiling(anew)
             n = len(ends)
             if ceiling is not None:
-                n = bisect_right(ends, ceiling - self._active())
+                n = bisect_right(ends, ceiling - self._in_use())
             if n:
                 self._free_pool(ends[n - 1])
                 return n
@@ -315,7 +321,7 @@ class PrefillValve:
 
     def _free_pool(self, size: float) -> None:
         pool, ceiling = self._pool(), self._ceiling()
-        if pool and ceiling is not None and size > ceiling - self._active() - pool:
+        if pool and ceiling is not None and size > ceiling - self._in_use() - pool:
             self._give_back()
 
     def _empty_pool(self) -> bool:
@@ -377,7 +383,7 @@ class PrefillValve:
 
     def reading(self) -> str:
         """What a decision rests on now, for the log."""
-        held, total, limit = self._active(), self._total(), self.recommended
+        held, total, limit = self._in_use(), self._total(), self.recommended
         parts = [f"{held / 2**30:.2f} GiB held"]
         if total is not None:
             free = f"{(total - held) / 2**30:.2f} GiB free"

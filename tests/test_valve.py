@@ -27,7 +27,7 @@ class Memory:
     def __init__(self, active=1_000, peak=1_000, free=10_000, recommended=None, pool=0):
         self.active, self.peak, self.free, self.pool = active, peak, free, pool
         self.recommended = recommended
-        self.given_back = 0
+        self.given_back = self.outside = 0
 
     def valve(self):
         ticks = iter(range(0, 10_000, 2))  # every reading is past the cache's TTL
@@ -40,6 +40,7 @@ class Memory:
             free=lambda: self.free,
             recommended=self.recommended,
             clock=lambda: float(next(ticks)),
+            outside=lambda: self.outside,
         )
 
     def give_back(self):
@@ -81,6 +82,20 @@ def test_learns_from_calls_that_move_the_peak_and_cuts_to_what_fits():
     mem.free = 1_000_000
     v.recommended = 1_000 + 640 * 10
     assert v.width(2048) == 640 // GRID * GRID
+
+
+def test_what_is_held_beside_mlx_takes_room_but_is_no_price_of_a_token():
+    mem = Memory(active=1_000, free=10**6, recommended=1_000 + 640 * 10)
+    v = mem.valve()
+    mem.outside = 128 * 10
+    mem.call(v, 512, takes=512 * 10)
+    assert v.bytes_per_token == 10
+    assert v.width(2048) == v.peek(2048) == 512
+    with v.round():
+        assert v.width(2048) == 512
+    assert v.make_room([512 * 10]) == 1 and v.make_room([513 * 10]) == 0
+    mem.outside = 0
+    assert v.width(2048) == 640
 
 
 def test_smoothing_and_unknown_readers():

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import mlx.core as mx
@@ -15,6 +17,7 @@ import numpy as np
 from mlx_beam import families
 from mlx_beam.engine.arrays import reachable
 from mlx_beam.engine.layout import text_model
+from mlx_beam.engine.read_ahead import ReadAhead, Wave
 from mlx_beam.engine.records import (
     ReadStats,
     RecordGroup,
@@ -64,7 +67,13 @@ class NGramTable:
         """(..., heads) rows, each local to its head -> (..., heads * dims)."""
         # Converting to NumPy evaluates the hash: the ids reach the host here.
         local = np.array(rows, copy=True).astype(np.int64, copy=False)
-        (w, s, b), inverse = self.records.read(local + self.offsets)
+        parts, inverse = self.records.read(local + self.offsets)
+        return self.embed(parts, inverse, local.shape)
+
+    def embed(self, parts, inverse: np.ndarray, shape: tuple[int, ...]) -> mx.array:
+        """The embeddings of `shape` (..., heads) rows: codes, scales and biases of
+        distinct rows, and the place of each row in them."""
+        w, s, b = parts
         raw, dtype = _FLOATS[self.scales_dtype]
         table = mx.dequantize(
             mx.array(w.view("<u4").astype(np.uint32, copy=False)),
@@ -75,7 +84,7 @@ class NGramTable:
             mode="affine",
         )
         out = table[mx.array(inverse.astype(np.uint32))]
-        return out.reshape(*local.shape[:-1], local.shape[-1] * self.dims)
+        return out.reshape(*shape[:-1], shape[-1] * self.dims)
 
 
 def _floats(raw: np.ndarray, layout: str, dtype) -> mx.array:
@@ -83,6 +92,29 @@ def _floats(raw: np.ndarray, layout: str, dtype) -> mx.array:
     if dtype == mx.bfloat16:
         return mx.array(values.astype(np.uint16, copy=False)).view(mx.bfloat16)
     return mx.array(values.astype(values.dtype.newbyteorder("="), copy=False))
+
+
+_NOT_ITS_ROWS = "the n-gram rows read for a prompt are not those of its tokens"
+
+# Of one row of a prefill call: the tokens before it, its own, and those that follow.
+CallRow = tuple[Sequence[int], Sequence[int], Sequence[int]]
+
+
+@dataclass
+class _Call:
+    """A prefill call before it runs: its tokens are on the host, so its rows
+    are known without a wait for the GPU."""
+
+    # (rows of the batch, tokens, heads), local to their heads.
+    rows: np.ndarray
+    wave: Wave
+    places: np.ndarray
+    # Of the numbers of its rows and of the next call's, and of their places.
+    nbytes: int
+    # No prefill call follows.
+    is_last: bool
+    # Whether the model hashed its tokens to the same rows; None until it ran.
+    is_right: mx.array | None = None
 
 
 class StreamedNGramEmbedding(nn.Module):
@@ -96,17 +128,87 @@ class StreamedNGramEmbedding(nn.Module):
         resident.ngram_embedding = [_HeadRows() for _ in resident.ngram_embedding]
         self._hash = resident
         self._table = table
+        self._ahead = ReadAhead(table.records)
+        self._call: _Call | None = None
 
     def __call__(self, ids: mx.array, cache=None) -> mx.array:
-        return self._table(self._hash(ids, cache))
+        rows = self._hash(ids, cache)
+        call = self._call
+        if call is None:
+            return self._table(rows)
+        if call.rows.shape[:2] != ids.shape:
+            raise RuntimeError(_NOT_ITS_ROWS)
+        parts, places = self._ahead.take(call.wave), call.places
+        is_mine = np.zeros(len(parts[0]), dtype=bool)
+        is_mine[places] = True
+        if not is_mine.all():
+            # The wave has rows of later calls: they are not dequantized.
+            places = (np.cumsum(is_mine) - 1)[places]
+            parts = [part[is_mine] for part in parts]
+        out = self._table.embed(parts, places.reshape(-1), call.rows.shape)
+        call.is_right = mx.array_equal(rows, mx.array(call.rows))
+        return mx.depends(out, call.is_right)
+
+    def begin(self, rows: Sequence[CallRow]) -> None:
+        """Read the table's rows for a prefill call and for what follows it."""
+        n = self._hash.ngram_size - 1
+        width = max(len(now) for _, now, _ in rows)
+        # The layer turns padding into EOS.
+        padded = [
+            [*now, *[self.eos_token_id] * (width - len(now))] for _, now, _ in rows
+        ]
+        now = [
+            (before[-n:], own) for (before, _, _), own in zip(rows, padded, strict=True)
+        ]
+        then = [([*before[-n:], *own][-n:], after) for before, own, after in rows]
+        local = self._rows_of([*now, *then])
+        offsets = self._table.offsets
+        call = local[: len(rows) * width]
+        wave, places = self._ahead.want(
+            (call + offsets).reshape(-1), (local[len(call) :] + offsets).reshape(-1)
+        )
+        self._call = _Call(
+            call.reshape(len(rows), width, -1),
+            wave,
+            places,
+            local.nbytes + places.nbytes,
+            is_last=not any(after for _, _, after in rows),
+        )
+
+    def check(self) -> None:
+        """RuntimeError when the call got other rows than its tokens have."""
+        is_right = self._call.is_right
+        if is_right is not None and not is_right.item():
+            raise RuntimeError(_NOT_ITS_ROWS)
+
+    def end(self) -> None:
+        call, self._call = self._call, None
+        if call is not None and call.is_last:
+            self._ahead.let_go()
+
+    def _rows_of(self, sequences) -> np.ndarray:
+        """(tokens, heads) rows, local to their heads, of the tokens of each (tokens
+        before, tokens), one sequence after the other."""
+        n = self._hash.ngram_size - 1
+        flat, is_asked = [], []
+        for before, tokens in sequences:
+            flat += [*[self.eos_token_id] * (n - len(before)), *before, *tokens]
+            is_asked += [False] * n + [True] * len(tokens)
+        # On the CPU: the GPU can still be busy with a decode step.
+        with mx.stream(mx.cpu):
+            rows = np.array(self._hash(mx.array([flat])))
+        return rows[0, np.array(is_asked)].astype(np.int64, copy=False)
 
 
 class NGramStream:
     """What `stream_tables` set up: health and the file descriptors."""
 
-    def __init__(self, reader: RecordReader, tables: dict, layout: str, groups: int):
+    def __init__(
+        self, reader: RecordReader, embeddings: dict, layout: str, groups: int
+    ):
         self.reader = reader
-        self.tables = tables
+        self.embeddings = embeddings
+        self.tables = {layer: e._table for layer, e in embeddings.items()}
         self.layout = layout
         self.groups = groups
         # What the engine's evaluation walk reaches under the streamed
@@ -135,10 +237,47 @@ class NGramStream:
             "held_arrays": self.held_arrays,
             "held_bytes": self.held_bytes,
             "open_files": self.reader.open_files,
+            "ahead_bytes": self.ahead_bytes,
             **asdict(total),
         }
 
+    @property
+    def ahead_bytes(self) -> int:
+        """What the rows take that are read before the model asks for them, with all
+        that belongs to it."""
+        embeddings = self.embeddings.values()
+        calls = [call for e in embeddings if (call := e._call) is not None]
+        waves = sum(e._ahead.nbytes for e in embeddings)
+        return waves + sum(call.nbytes for call in calls)
+
+    def let_go(self) -> None:
+        """No prompt is read any more: ends the reading and frees the rows."""
+        for embedding in self.embeddings.values():
+            embedding._ahead.let_go()
+
+    def give_back(self, seconds: float) -> None:
+        """The prompts go on without the rows read ahead (`ReadAhead.give_back`)."""
+        for embedding in self.embeddings.values():
+            embedding._ahead.give_back(seconds)
+
+    @contextmanager
+    def prefill(self, rows: Sequence[CallRow]) -> Iterator[None]:
+        """Holds while the model reads the `rows` of a prefill call: the table's
+        rows are read for the whole call at once, and those of the tokens that
+        follow while the GPU works on the call."""
+        try:
+            for embedding in self.embeddings.values():
+                embedding.begin(rows)
+            yield
+            for embedding in self.embeddings.values():
+                embedding.check()
+        finally:
+            for embedding in self.embeddings.values():
+                embedding.end()
+
     def close(self) -> None:
+        for embedding in self.embeddings.values():
+            embedding._ahead.close()
         self.reader.close()
 
 
@@ -208,7 +347,7 @@ def _check_scale(index: TensorIndex, reader: RecordReader, name: str) -> None:
     if t.dtype not in _FLOATS or t.shape != (1,):
         raise ValueError(f"{name} is {t.dtype} {list(t.shape)}, not one float")
     out = np.empty((1, t.nbytes), dtype=np.uint8)
-    reader.read([(t.records(), np.array([0]), out)])
+    reader.read([(t.records(), np.array([0]), out, np.array([0]))])
     raw, _ = _FLOATS[t.dtype]
     value = out.view(raw)[0, 0]
     if t.dtype == "BF16":
@@ -368,10 +507,11 @@ def stream_tables(model, model_path: str | Path) -> NGramStream:
     )
     for layer, ple in ples.items():
         ple.ple_embedding = StreamedNGramEmbedding(ple.ple_embedding, tables[layer])
+    embeddings = {layer: ple.ple_embedding for layer, ple in ples.items()}
     # The checks' descriptors go back; the first wave opens what it reads.
     reader.close()
     layout = layouts.pop() if len(layouts) == 1 else "mixed"
-    stream = NGramStream(reader, tables, layout, groups_total)
+    stream = NGramStream(reader, embeddings, layout, groups_total)
     # The engine evaluates every array it reaches, also through private names.
     held = reachable(*(ple.ple_embedding for ple in ples.values()))
     hashing = {

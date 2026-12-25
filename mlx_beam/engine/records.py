@@ -3,10 +3,16 @@ model runs: the rows of a table, or the experts of a stacked expert tensor."""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
+import mmap
 import os
-from collections.abc import Sequence
+import struct
+import sys
+import threading
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -32,8 +38,18 @@ ITEMSIZE = {
 }
 
 
+# macOS: F_RDADVISE of <sys/fcntl.h>, which Python's fcntl does not name, and its
+# struct radvisory (offset, count).
+_F_RDADVISE = 44
+_RADVISORY = struct.Struct("@qi4x")
+
+
 class ReadError(RuntimeError):
     """Records could not be read as the index describes them."""
+
+
+class ReadStopped(Exception):
+    """Nobody waits for the records any more."""
 
 
 @dataclass(frozen=True)
@@ -157,25 +173,75 @@ def _tensor(name: str, entry, path: Path, start: int, size: int) -> Tensor:
     return Tensor(name, path, dtype, shape, start + begin, nbytes)
 
 
+# The records of a source to read, ascending, the array they go to, and their rows
+# in it, which ascend as well.
+Part = tuple[RecordSource, np.ndarray, np.ndarray, np.ndarray]
+
+
+def _by_place(parts: Sequence[Part]) -> list[Part]:
+    """By file and offset: every file is read forward."""
+    return sorted(parts, key=lambda part: (str(part[0].path), part[0].offset))
+
+
+def _runs(
+    src: RecordSource, idx: np.ndarray, rows: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Runs that are consecutive in the file and in the array are one read each:
+    where they begin and end in the file, and where they begin in the array."""
+    is_cut = (np.diff(idx) != 1) | (np.diff(rows) != 1)
+    first = np.concatenate(([0], np.flatnonzero(is_cut) + 1))
+    last = np.concatenate((first[1:], [idx.size])) - 1
+    begin = src.offset + idx[first] * src.stride
+    end = src.offset + (idx[last] + 1) * src.stride
+    return begin, end, rows[first] * src.stride
+
+
+def _will_need(fd: int, offset: int, size: int) -> None:
+    if sys.platform == "darwin":
+        # The count is an int: 1 GiB at a time.
+        for at in range(offset, offset + size, 1 << 30):
+            count = min(offset + size - at, 1 << 30)
+            fcntl.fcntl(fd, _F_RDADVISE, _RADVISORY.pack(at, count))
+    else:
+        os.posix_fadvise(fd, offset, size, os.POSIX_FADV_WILLNEED)
+
+
 class RecordReader:
     """Reads records from the files of one index. ReadError, before a byte
     of it is read, for a file that is not the one the index read (device,
     inode, size, modification time) or has changed since; ReadError too for
     one that changes during a wave. `close` gives the descriptors back; a
-    later read opens them again."""
+    later read opens them again. Two threads may read."""
 
     def __init__(self, index: TensorIndex):
         self.files = dict(index.files)
         self._fds: dict[Path, int] = {}
+        self._opening = threading.Lock()
+        self._users, self._closes = 0, False
+
+    @contextlib.contextmanager
+    def in_use(self) -> Iterator[None]:
+        """In here the descriptors stay, also when somebody else calls `close`: the
+        system would give the number of a closed one to the next file opened."""
+        with self._opening:
+            self._users += 1
+        try:
+            yield
+        finally:
+            with self._opening:
+                self._users -= 1
+                self._close_unused()
 
     @property
     def open_files(self) -> int:
         return len(self._fds)
 
     def _fd(self, path: Path) -> int:
-        fd = self._fds.get(path)
-        if fd is not None:
-            return fd
+        with self._opening:
+            fd = self._fds.get(path)
+            return self._open(path) if fd is None else fd
+
+    def _open(self, path: Path) -> int:
         if path not in self.files:
             raise ReadError(f"{path} is not a file of the index")
         try:
@@ -200,52 +266,83 @@ class RecordReader:
             if st.st_mtime_ns != mtime:
                 raise ReadError(f"{path.name} was modified since the index read it")
 
-    def read(self, parts: Sequence[tuple[RecordSource, np.ndarray, np.ndarray]]) -> int:
-        """For each (source, record numbers, out): the records, ascending and
-        without repeats, into `out`, a C-contiguous (n, stride) uint8 array.
-        Returns the number of reads it took."""
-        runs = []
-        for k, (src, idx, out) in enumerate(parts):
-            idx = np.asarray(idx, dtype=np.int64)
+    def advise(self, parts: Sequence[Part], stop: threading.Event) -> None:
+        """Ask the system to load the pages of `parts` into its cache and do not
+        wait for them: the SSD reads many at a time, `read` one after the other."""
+        for src, idx, _, rows in _by_place(parts):
+            begin, end, _ = _runs(src, idx, rows)
+            first, last = begin // mmap.PAGESIZE, (end - 1) // mmap.PAGESIZE
+            # Pages side by side are one call.
+            is_apart = first[1:] > last[:-1] + 1
+            first = first[np.concatenate(([True], is_apart))] * mmap.PAGESIZE
+            size = (last[np.concatenate((is_apart, [True]))] + 1) * mmap.PAGESIZE
+            fd = self._fd(src.path)
+            # Advice that fails is no error: `read` reports what is wrong.
+            with contextlib.suppress(OSError):
+                for offset, stretch in zip(
+                    first.tolist(), (size - first).tolist(), strict=True
+                ):
+                    if stop.is_set():
+                        raise ReadStopped
+                    _will_need(fd, offset, stretch)
+
+    def read(self, parts: Sequence[Part], stop: threading.Event | None = None) -> int:
+        """For each (source, record numbers, out, rows): the records, ascending and
+        without repeats, into those rows of `out`, a C-contiguous (n, stride) uint8
+        array. Returns the number of reads it took; ReadStopped once `stop` is
+        set."""
+        for src, idx, out, rows in parts:
             if idx.size > 1 and not (np.diff(idx) > 0).all():
                 raise ValueError("record numbers must ascend without repeats")
-            if out.shape != (idx.size, src.stride) or not out.flags.c_contiguous:
+            if out.shape[1:] != (src.stride,) or not out.flags.c_contiguous:
                 raise ValueError("out must be a C-contiguous (n, stride) array")
+            if rows.size != idx.size or (rows.size and rows[-1] >= len(out)):
+                raise ValueError("every record needs a row of out")
             if idx.size and (idx[0] < 0 or idx[-1] >= src.count):
                 raise ReadError(
                     f"{src.path.name}: records {int(idx[0])}..{int(idx[-1])} are "
                     f"not all within the {src.count} at offset {src.offset}"
                 )
-            if not idx.size:
-                continue
-            # Runs of consecutive records are one read each.
-            cut = np.flatnonzero(np.diff(idx) != 1) + 1
-            first = np.concatenate(([0], cut)).tolist()
-            last = np.concatenate((cut, [idx.size])).tolist()
-            for a, b in zip(first, last, strict=True):
-                runs.append((src.path, src.offset + int(idx[a]) * src.stride, k, a, b))
-        runs.sort(key=lambda r: (str(r[0]), r[1]))
-        paths = sorted({r[0] for r in runs})
+        parts = [part for part in _by_place(parts) if part[1].size]
+        paths = sorted({part[0].path for part in parts})
         self._unchanged(paths)
-        for path, offset, k, a, b in runs:
-            view = memoryview(parts[k][2][a:b]).cast("B")
-            try:
-                got = os.preadv(self._fd(path), [view], offset)
-            except OSError as e:
-                raise ReadError(f"{path.name}: read at {offset} failed ({e})") from e
-            if got != len(view):
-                raise ReadError(
-                    f"{path.name}: short read at {offset}, {got} of {len(view)} bytes"
-                )
+        reads = 0
+        for src, idx, out, rows in parts:
+            fd, view = self._fd(src.path), memoryview(out).cast("B")
+            begin, end, at = _runs(src, idx, rows)
+            reads += at.size
+            for offset, size, a in zip(
+                begin.tolist(), (end - begin).tolist(), at.tolist(), strict=True
+            ):
+                if stop is not None and stop.is_set():
+                    raise ReadStopped
+                try:
+                    got = os.preadv(fd, [view[a : a + size]], offset)
+                except OSError as e:
+                    raise ReadError(
+                        f"{src.path.name}: read at {offset} failed ({e})"
+                    ) from e
+                if got != size:
+                    raise ReadError(
+                        f"{src.path.name}: short read at {offset}, {got} of {size} "
+                        "bytes"
+                    )
         # Again after the reads: a write during the wave changes the
         # modification time.
         self._unchanged(paths)
-        return len(runs)
+        return reads
 
     def close(self) -> None:
-        fds, self._fds = self._fds, {}
-        for fd in fds.values():
-            os.close(fd)
+        """At once, or when the last who is in `in_use` leaves."""
+        with self._opening:
+            self._closes = True
+            self._close_unused()
+
+    def _close_unused(self) -> None:
+        if self._closes and not self._users:
+            fds, self._fds, self._closes = self._fds, {}, False
+            for fd in fds.values():
+                os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -256,12 +353,16 @@ class ReadStats:
     reads: int = 0
     bytes_read: int = 0
     read_errors: int = 0
+    # Waves read before the model asked for them, and how long prefill calls
+    # waited for theirs.
+    ahead_waves: int = 0
+    ahead_wait_us: int = 0
 
 
 class Records:
     """Groups laid end to end: record `i` is record `i - start` of the
-    group whose range holds it. `stats` is written only by the thread that
-    reads, one frozen value per wave: another thread reads it whole."""
+    group whose range holds it. `stats` is one frozen value: whoever reads it
+    has the numbers of whole waves."""
 
     def __init__(self, reader: RecordReader, groups: Sequence[RecordGroup]):
         if not groups:
@@ -276,6 +377,7 @@ class Records:
         self.groups = tuple(groups)
         self.starts = np.cumsum([0] + [g.count for g in groups], dtype=np.int64)
         self.stats = ReadStats()
+        self._counting = threading.Lock()
 
     @property
     def count(self) -> int:
@@ -285,39 +387,67 @@ class Records:
     def nbytes(self) -> int:
         return sum(s.stride * s.count for g in self.groups for s in g.sources)
 
+    def count_up(self, **more: int) -> None:
+        with self._counting:
+            self.stats = replace(
+                self.stats, **{k: getattr(self.stats, k) + n for k, n in more.items()}
+            )
+
     def read(self, rows: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
         """(one array of the distinct rows per source of a group, in
         ascending row order; for each entry of `rows` its place in them).
         Each distinct row is read once."""
         rows = np.asarray(rows, dtype=np.int64).reshape(-1)
-        stats = self.stats
-        try:
-            unique, inverse = np.unique(rows, return_inverse=True)
-            if unique.size and (unique[0] < 0 or unique[-1] >= self.count):
-                bad = int(unique[0] if unique[0] < 0 else unique[-1])
-                raise ReadError(f"row {bad} is outside the {self.count} rows")
-            # `unique` ascends, so each group's rows are one slice of it.
-            group = np.searchsorted(self.starts, unique, side="right") - 1
-            local = unique - self.starts[group]
-            present = np.unique(group)
-            lo = np.searchsorted(group, present, side="left").tolist()
-            hi = np.searchsorted(group, present, side="right").tolist()
-            out = [np.empty((unique.size, w), dtype=np.uint8) for w in self.strides]
-            parts = [
-                (src, local[a:b], out[m][a:b])
-                for g, a, b in zip(present.tolist(), lo, hi, strict=True)
-                for m, src in enumerate(self.groups[g].sources)
-            ]
-            reads = self.reader.read(parts)
-        except ReadError:
-            self.stats = replace(stats, read_errors=stats.read_errors + 1)
-            raise
-        self.stats = replace(
-            stats,
-            waves=stats.waves + 1,
-            rows_asked=stats.rows_asked + rows.size,
-            rows_read=stats.rows_read + unique.size,
-            reads=stats.reads + reads,
-            bytes_read=stats.bytes_read + sum(c.nbytes for c in out),
-        )
+        unique, inverse = np.unique(rows, return_inverse=True)
+        out = self.new_arrays(unique.size)
+        self.read_into(out, np.arange(unique.size), unique)
+        self.count_up(rows_asked=rows.size)
         return out, inverse.reshape(-1)
+
+    def new_arrays(self, count: int) -> list[np.ndarray]:
+        """One array per source of a group for `count` rows, with no values yet."""
+        return [np.empty((count, w), dtype=np.uint8) for w in self.strides]
+
+    def read_into(
+        self,
+        out: list[np.ndarray],
+        places: np.ndarray,
+        unique: np.ndarray,
+        stop: threading.Event | None = None,
+    ) -> None:
+        """The rows `unique` into `places` of `out`; both ascend without repeats.
+        With `stop` as one large wave: the system is asked for all pages first, and
+        ReadStopped ends it once `stop` is set."""
+        try:
+            parts = self._parts(unique, out, places)
+            with self.reader.in_use():
+                if stop is not None:
+                    self.reader.advise(parts, stop)
+                reads = self.reader.read(parts, stop)
+        except ReadError:
+            self.count_up(read_errors=1)
+            raise
+        self.count_up(
+            waves=1,
+            rows_read=unique.size,
+            reads=reads,
+            bytes_read=unique.size * sum(self.strides),
+        )
+
+    def _parts(
+        self, unique: np.ndarray, out: list[np.ndarray], places: np.ndarray
+    ) -> list[Part]:
+        if unique.size and (unique[0] < 0 or unique[-1] >= self.count):
+            bad = int(unique[0] if unique[0] < 0 else unique[-1])
+            raise ReadError(f"row {bad} is outside the {self.count} rows")
+        # `unique` ascends, so each group's rows are one slice of it.
+        group = np.searchsorted(self.starts, unique, side="right") - 1
+        local = unique - self.starts[group]
+        present = np.unique(group)
+        lo = np.searchsorted(group, present, side="left").tolist()
+        hi = np.searchsorted(group, present, side="right").tolist()
+        return [
+            (src, local[a:b], out[m], places[a:b])
+            for g, a, b in zip(present.tolist(), lo, hi, strict=True)
+            for m, src in enumerate(self.groups[g].sources)
+        ]
