@@ -314,6 +314,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss never saw the second of two system messages at the start, such as
   `instructions` and a `developer` message on `/v1/responses`, and Qwen3.5
   refused them ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- Mistral and Devstral checkpoints with a `tekken.json` saw photos as the camera
+  stores them, often lying on their side
+  ([#188](https://github.com/p4ik/mlx-beam/pull/188))
+- Transparent parts of an image, also those of a palette or a key color, are white
+  for the model; it saw the color stored below them, often black
+  ([#188](https://github.com/p4ik/mlx-beam/pull/188))
+- PNGs in 16-bit grey, such as some scans, arrived as a white picture
+  ([#188](https://github.com/p4ik/mlx-beam/pull/188))
 - Muse Glimmer 30B wrote all tools again behind each further system message
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - gpt-oss: an answer with reasoning, a note to the user and a tool call was a 400

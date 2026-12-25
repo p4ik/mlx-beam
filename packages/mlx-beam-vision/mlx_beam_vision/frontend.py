@@ -6,6 +6,7 @@ spans the prefill embeds. Nothing here touches the language model."""
 
 from __future__ import annotations
 
+import functools
 import io
 import logging
 import re
@@ -80,7 +81,7 @@ ORDINARY_SIZE = (256, 256)
 
 # The largest image decoded, in pixels: from here on Pillow, which the reference
 # opens images with, warns of a decompression bomb. One of this size takes up to
-# 2.9 GiB on its way to the tower (2026-12-24, M5 Ultra).
+# 3.1 GiB on its way to the tower (2026-12-24, M5 Ultra).
 MAX_IMAGE_PIXELS = 89_478_485
 
 
@@ -317,40 +318,150 @@ def _header(image: Image) -> tuple[tuple[int, int], Picture]:
     return size, pil
 
 
-def image_size(image: Image, upright: bool = True) -> tuple[int, int]:
-    """(height, width) as `decode_image` gives the image, from its header."""
+# How a picture is turned that has this orientation in its EXIF data, by Pillow's
+# names of the ways.
+TURNS = {
+    2: "FLIP_LEFT_RIGHT",
+    3: "ROTATE_180",
+    4: "FLIP_TOP_BOTTOM",
+    5: "TRANSPOSE",
+    6: "ROTATE_270",
+    7: "TRANSVERSE",
+    8: "ROTATE_90",
+}
+
+
+def _orientation(pil: Picture) -> int:
+    """As the file says how it is held; 1, as it is stored, where that cannot be
+    read: the picture itself may still be whole."""
     from PIL import ExifTags
     from PIL import Image as PILImage
 
     try:
-        (w, h), pil = _header(image)
         # Not `pil.getexif()`: a PNG's decodes the pixels to look behind them.
         exif = PILImage.Image.getexif(pil)
+        return exif.get(ExifTags.Base.Orientation, 1)
+    except MemoryError:
+        raise
+    except Exception as e:  # noqa: BLE001 - the bytes are the client's
+        logger.debug("the orientation of an image cannot be read: %r", e)
+        return 1
+
+
+def image_size(image: Image) -> tuple[int, int]:
+    """(height, width) as `decode_image` gives the image, from its header."""
+    try:
+        (w, h), pil = _header(image)
     except Unreadable:
         raise
     except Exception as e:  # noqa: BLE001 - the bytes are the client's
         raise _unreadable(image, e) from None
-    sideways = upright and exif.get(ExifTags.Base.Orientation) in (5, 6, 7, 8)
-    return (w, h) if sideways else (h, w)
+    return (w, h) if _orientation(pil) in (5, 6, 7, 8) else (h, w)
 
 
-def decode_image(image: Image, upright: bool = True) -> ImageFile:
-    """The image's pixels, of an animated one the first frame's; `upright`
-    turns it as its EXIF orientation says (a phone's photo is stored as the
-    sensor saw it)."""
-    from PIL import ImageOps
+# What `decode_image` makes of a file. /health shows it, and a prompt stored on
+# disk names it: with another text here, an old entry with an image is not used.
+AS_SEEN = "upright, on white, in 8 bit"
+
+
+def decode_image(image: Image) -> Picture:
+    """The image as a person sees it, in RGB: upright (a phone's photo is stored
+    as the sensor saw it), what is transparent on white, of an animated one the
+    first frame. The same for every family: transformers turns an image that it
+    loads itself, mistral-common does not; both put white behind a picture that
+    they are given, but not for each kind of transparency, nor in each version
+    of transformers."""
+    from PIL import Image as PILImage
 
     pil = _open(image)
     try:
         pil.load()
-        if upright:
-            ImageOps.exif_transpose(pil, in_place=True)
     except Exception as e:  # noqa: BLE001 - the bytes are the client's
         raise _unreadable(image, e) from None
-    if (pil.height, pil.width) != image_size(image, upright):
+    turn = TURNS.get(_orientation(pil))
+    # What fails from here on is no fault of the file: its pixels are read.
+    if pil.format == "PNG":
+        pil = _png_in_8_bit(pil, image.data)
+    picture = _on_white(pil)
+    if turn is not None:
+        picture = picture.transpose(PILImage.Transpose[turn])
+    # A processor that turns an image itself finds nothing left to turn it by.
+    picture.info.clear()
+    if (picture.height, picture.width) != image_size(image):
         # The prompt has the tokens and the positions of the other size.
         raise Unreadable("the image decodes to another size than its header has")
+    return picture
+
+
+def _png_in_8_bit(pil: ImageFile, data: bytes) -> Picture:
+    """A decoded PNG with its transparent color, if it names one, as its pixels
+    have it. Pillow gives the pixels 8 bit, except 16-bit grey, and leaves that
+    color as the file writes it."""
+    import numpy as np
+    from PIL import Image as PILImage
+    from PIL import ImageChops
+
+    depth, key = data[24], pil.info.get("transparency")
+    if pil.mode in ("I", "I;16"):
+        # Else the 8-bit picture has it too, and it means another grey there.
+        pil.info.pop("transparency", None)
+        # The upper byte. A conversion alone makes each value above 255 white.
+        grey = pil.point(lambda value: value * (1 / 256)).convert("L")
+        if key is not None:
+            grey.paste(255, None, PILImage.fromarray(np.asarray(pil) == key))
+        return grey
+    if pil.mode == "P" and key is not None:
+        last = key if isinstance(key, int) else len(key) - 1
+        if last > 255:
+            # No palette has so many colors: Pillow stops, libpng takes it as opaque.
+            del pil.info["transparency"]
+    elif pil.mode == "L" and key is not None:
+        most = 2**depth - 1
+        pil.info["transparency"] = (key & most) * (255 // most)
+    elif pil.mode == "RGB" and key is not None and depth == 16:
+        is_key = ImageChops.darker(
+            _where(pil, [value >> 8 for value in key]),
+            _where(_lower_bytes(data), [value & 0xFF for value in key]),
+        )
+        del pil.info["transparency"]
+        pil.putalpha(ImageChops.invert(is_key))
     return pil
+
+
+def _where(pil: Picture, color: list[int]) -> Picture:
+    """255 where a picture has exactly this color, else 0."""
+    from PIL import ImageChops
+
+    bands = [
+        band.point([255 * (value == wanted) for value in range(256)])
+        for band, wanted in zip(pil.split(), color, strict=True)
+    ]
+    return functools.reduce(ImageChops.darker, bands)
+
+
+def _lower_bytes(data: bytes) -> Picture:
+    """The lower byte of each value of a PNG in 16-bit RGB; Pillow keeps the upper
+    one. Read as little endian, it takes the other byte."""
+    from PIL import Image as PILImage
+
+    pil = PILImage.open(io.BytesIO(data), formats=("PNG",))
+    ((decoder, box, offset, _),) = pil.tile
+    pil.tile = [(decoder, box, offset, "RGB;16L")]
+    pil.load()
+    return pil
+
+
+def _on_white(pil: Picture) -> Picture:
+    """`pil` in RGB, what is transparent on white."""
+    from PIL import Image as PILImage
+
+    if "transparency" not in pil.info and "A" not in pil.getbands():
+        return pil if pil.mode == "RGB" else pil.convert("RGB")
+    if pil.mode != "RGBA":
+        pil = pil.convert("RGBA")
+    page = PILImage.new("RGB", pil.size, "white")
+    page.paste(pil, (0, 0), pil)
+    return page
 
 
 def _pieces(
@@ -492,7 +603,6 @@ def _by_size(
     images: Sequence[Image],
     lay_out: Callable[[tuple[int, int]], Layout],
     most: int,
-    upright: bool = True,
 ) -> list[Layout]:
     """What `lay_out` makes of each image's (height, width), asked once per size.
     Ends with the image whose tokens are above `most`."""
@@ -501,7 +611,7 @@ def _by_size(
     layouts, total = [], 0
     for n, image in enumerate(images, 1):
         try:
-            size = image_size(image, upright)
+            size = image_size(image)
             if size not in by_size:
                 by_size[size] = lay_out(size)
         except Unreadable as e:
@@ -926,8 +1036,6 @@ class VisionFrontend:
                 images,
                 lambda size: (_rows(encoder, *size), None),
                 most,
-                # mistral-common reads no EXIF orientation.
-                upright=False,
             )
             expansions = [placeholders for placeholders, _ in layouts]
         with _client_stage("renderer"):
@@ -1085,8 +1193,7 @@ class VisionFrontend:
         trained with: by the processor, or by mistral-common for a tekken
         checkpoint."""
         family = families.module_for(self.family)
-        # mistral-common reads no EXIF orientation.
-        picture = decode_image(image, upright=self.renderer is None)
+        picture = decode_image(image)
         if self.renderer is not None:
             from mistral_common.protocol.instruct.chunk import ImageChunk
 
@@ -1099,9 +1206,7 @@ class VisionFrontend:
         else:
             processor = self.processor if self.native is None else self.image_processor
             with _pixel_stage("processor"):
-                processed = processor(
-                    images=[picture.convert("RGB")], return_tensors="np"
-                )
+                processed = processor(images=[picture], return_tensors="np")
         source = "processor's output" if self.renderer is None else "renderer's output"
         with _engine_stage(source):
             inputs = family.pixel_inputs(processed)
@@ -1118,6 +1223,7 @@ class VisionFrontend:
             # The checkpoint's own, or built from the model when it ships no
             # preprocessor_config.json - then with where each setting came from.
             "processor": self.processor_info,
+            "images": AS_SEEN,
             "chat_template": (
                 "server"
                 if self.chat_template is not None
