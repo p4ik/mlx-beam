@@ -133,7 +133,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--exact-verify kernels` stops the start for DeepSeek-V3, GLM-4.7-Flash and other
   models with latent attention (MLA): the exact kernels do not reach it
   ([#172](https://github.com/p4ik/mlx-beam/pull/172))
-  ([#180](https://github.com/p4ik/mlx-beam/pull/180))
 - GLM-4.7-Flash reads long prompts with much less memory, and faster on an M5
   ([#180](https://github.com/p4ik/mlx-beam/pull/180))
 - On an M5, models with latent attention (MLA) check drafts and read the short rest of
