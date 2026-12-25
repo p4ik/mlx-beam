@@ -330,8 +330,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "where the block forward differs from one-token forwards; 'kernels' "
         "runs that forward through projections and attention that keep "
         "single-row arithmetic for a block (vendored from mlx-vlm), in every "
-        "batch, with no check at start; a model whose attention takes a "
-        "sparse path these kernels do not reach is refused at start. On "
+        "batch, with no measurement at start; a model whose attention these "
+        "kernels do not reach is refused at start: one with a sparse path or with "
+        "a latent for all heads (MLA: DeepSeek-V3, GLM-4.7-Flash and others). On "
         "Metal the kernels do not always compute bit-equal to one-token "
         "forwards. Under each mode a model whose recurrent layers cannot take "
         "a verify block back is refused at start",

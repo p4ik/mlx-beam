@@ -32,3 +32,5 @@ class ModelArgs(BaseModelArgs):
     attention_bias: bool = False
     mlp_bias: bool = False
     tie_word_embeddings: bool = True
+    # The cache holds keys and values of each head, made from the latent.
+    caches_latent = False

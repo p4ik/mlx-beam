@@ -33,3 +33,5 @@ class ModelArgs(BaseModelArgs):
     rope_traditional: bool = False
     rope_scaling: Optional[Dict[str, Union[str, float]]] = None
     tie_word_embeddings: bool = False
+    # The cache holds keys and values of each head, made from the latent.
+    caches_latent = False

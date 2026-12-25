@@ -3263,8 +3263,8 @@ def verify_rows(layer, x, keep: list[int], masked: bool):
     """Five tokens of prefill, a four-token verify over one row per entry
     of `keep`, rolled back to that row's count: the cache, the stash it
     rolled back from and the state the verify's forward left. `masked`
-    runs the layer the way a batch prefilled together does - with a mask
-    array, all true in the decode."""
+    runs the layer with a mask array, all true in the decode, as rows with
+    padding have it."""
     rows = len(keep)
     cache = ArraysCache(2, left_padding=[0] * rows) if masked else ArraysCache(2)
     mx.eval(layer(x[:, :5], mask=cache.make_mask(5), cache=cache))
@@ -3773,8 +3773,8 @@ def test_width_check_reports_the_probe_and_the_kernel_path():
 def test_width_check_at_one_and_two_rows(rows):
     """At one row and at two the check holds the block to steps of as many
     rows, on both ways a batch comes to its caches: rows that were filled
-    alone (the recurrent layers run without a mask) and rows prefilled
-    together (with one)."""
+    alone and rows prefilled together. Neither has padding, so the recurrent
+    layers run without a mask."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13, 17, 19, 23, 29]
     checked = width_check(model, KVPolicy(), prompt, 4, rows=rows)
@@ -3801,8 +3801,8 @@ def test_width_check_at_one_and_two_rows(rows):
         return [c for c in caches if isinstance(c, ArraysCache)]
 
     assert recurrent("packed") and recurrent("masked")
-    assert all(c.make_mask(1) is None for c in recurrent("packed"))
-    assert all(c.make_mask(1) is not None for c in recurrent("masked"))
+    for way in ("packed", "masked"):
+        assert all(c.make_mask(1) is None for c in recurrent(way))
 
 
 TINY_DSA = dict(
@@ -3882,7 +3882,7 @@ def test_kernels_stop_the_start_where_a_block_can_leave_the_switch(monkeypatch):
 def test_the_config_and_the_loaded_model_meet_the_same_coverage(tmp_path, name):
     """The start reads the coverage of the exact kernels from config.json,
     the engine and a batch from the loaded model, with one function: each
-    finds the sparse path the model's attention takes, and only that."""
+    finds what the model's attention does beside the switch, and only that."""
     from types import SimpleNamespace
 
     from mlx_beam._vendor.mlx_lm.models import qwen4_exp
@@ -3913,21 +3913,28 @@ def test_the_config_and_the_loaded_model_meet_the_same_coverage(tmp_path, name):
     }
     assert bool(taken) is sparse
     gap = exact.kernels_gap(text_model(model).args)
-    assert (gap is not None) is sparse
     (tmp_path / "config.json").write_text(json.dumps(config))
     args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
-    if not sparse:
+    if name == "qwen35":
+        assert gap is None
         check_kernels_coverage(tmp_path, args)
         return
-    assert all(flag in gap for flag in taken)
+    # A dense DSA model still has a latent that its heads share.
+    assert gap is not None and all(flag in gap for flag in taken)
+    assert ("one latent" in gap) is not sparse
     with pytest.raises(StartupError) as refused:
         check_kernels_coverage(tmp_path, args)
     assert gap in str(refused.value) and "positions" not in str(refused.value)
 
 
 def test_kernels_are_granted_where_the_sparse_path_is_off():
+    from mlx_beam._vendor.mlx_lm.models import qwen4_exp
+    from tests.test_layout import QWEN4_EXP
+
+    text = dict(QWEN4_EXP["text_config"], sparse_attention=False)
+    config = dict(QWEN4_EXP, text_config=text)
     with run_speculative(
-        tiny_dsa(sparse_prefill=False),
+        qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(config)),
         OracleProposer(lambda call: 0),
         exact_verify="kernels",
     ) as engine:

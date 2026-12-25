@@ -596,6 +596,9 @@ class RotatingKVCache(_BaseCache):
 
 
 class ArraysCache(_BaseCache):
+    # The rows of a batch that holds no array yet.
+    _new_rows = 1
+
     def __init__(self, size, left_padding: Optional[List[int]] = None):
         self.cache = [None] * size
         self.left_padding = mx.array(left_padding) if left_padding else None
@@ -611,7 +614,7 @@ class ArraysCache(_BaseCache):
         elif self.lengths is not None:
             return self.lengths.size
         else:
-            return 1
+            return self._new_rows
 
     def __setitem__(self, idx, value):
         self.cache[idx] = value
@@ -631,6 +634,7 @@ class ArraysCache(_BaseCache):
         """
         In-place filter to keep just the given indices in the cache.
         """
+        self._new_rows = len(batch_indices)
         self.cache = [c[batch_indices] if c is not None else None for c in self.cache]
         if self.left_padding is not None:
             self.left_padding = self.left_padding[batch_indices]
@@ -667,6 +671,7 @@ class ArraysCache(_BaseCache):
         self.cache = [cat(c, o) for c, o in zip(self.cache, other.cache)]
         self.left_padding = cat(self.left_padding, other.left_padding)
         self.lengths = cat(self.lengths, other.lengths)
+        self._new_rows = a_batch + b_batch
 
     def extract(self, idx):
         cache = ArraysCache(len(self.cache))
@@ -707,7 +712,9 @@ class ArraysCache(_BaseCache):
 
         # All caches are empty so return early
         if all(c.empty() for c in caches):
-            cache.left_padding = mx.array([0] * B)
+            # No row has padding: a mask would only keep the recurrent layers from
+            # their fast kernels.
+            cache._new_rows = B
             return cache
 
         for e in range(n_state):

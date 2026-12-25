@@ -670,9 +670,15 @@ A model whose configuration turns on a sparse flag (`sparse_prefill`,
 `sparse_attention`) is refused under `--exact-verify kernels` at start
 (`mlx_beam.engine.exact.kernels_gap`): the server reads the flags from
 `config.json` before the download, the engine from the loaded model. No
-local change in the attention classes. Tests:
+local change in the attention classes. A model with latent attention
+(`kv_lora_rank`) is refused too: a block and a single token read the latent that
+its heads share in different ways. `models/deepseek_v2/config.py`,
+`models/minicpm3/config.py` and `models/youtu_llm/config.py` say
+`caches_latent = False` in `ModelArgs`: these expand the latent for each head
+before the cache, and their attention goes through the switch. Tests:
 `test_kernels_stop_the_start_where_a_block_can_leave_the_switch`,
-`test_the_config_and_the_loaded_model_meet_the_same_coverage`.
+`test_the_config_and_the_loaded_model_meet_the_same_coverage`,
+`test_kernels_refuse_a_latent_that_the_heads_share`.
 
 `recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
 `models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute
@@ -798,6 +804,16 @@ reads the same as before; a restore point and the prompt cache hold no more, and
 valve measures what a call takes and not what it gives back meanwhile. Tests:
 `test_a_wide_call_leaves_no_more_than_the_window_in_the_cache`,
 `test_a_window_without_what_is_beyond_it_goes_on_as_before` (`tests/test_valve.py`).
+
+`batch of new caches` - `models/cache.py`, `ArraysCache` (`merge`, `filter`,
+`extend`, `batch_size`): a batch of empty caches keeps the number of its rows and no
+padding. Upstream gives each row a left
+padding of 0, so every call of a new request carries a mask that hides nothing, and
+the recurrent layers take the kernels for masks in place of the packed one. Tests:
+`test_a_batch_of_new_arrays_caches_masks_nothing`,
+`test_a_row_with_padding_brings_the_mask_back`,
+`test_a_padded_call_after_one_without_a_mask_leaves_each_row_its_own`,
+`test_rows_that_join_and_leave_give_the_tokens_they_give_alone`.
 
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in

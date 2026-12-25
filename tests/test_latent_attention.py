@@ -5,6 +5,7 @@ values of each head."""
 
 import ast
 import importlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,8 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     make_prompt_cache,
 )
+from mlx_beam.cli import StartupError, check_kernels_coverage
+from mlx_beam.engine.exact import kernels_gap
 
 MOE = dict(
     vocab_size=64,
@@ -345,6 +348,36 @@ def test_the_blocks_are_summed_in_float32():
     weights = mx.zeros((2, 1, 4, 3 * block.SUM_BLOCK), mx.bfloat16)
     values = mx.zeros((2, 1, 3 * block.SUM_BLOCK, 8), mx.bfloat16)
     assert block._weighted_sum(weights, values).dtype == mx.float32
+
+
+def test_kernels_refuse_a_latent_that_the_heads_share(tmp_path):
+    """Read from config.json, for every package: one that makes keys and values of
+    each head for its cache is not refused, its attention goes through the switch."""
+    folder, refused, granted = Path(models.__file__).parent, [], []
+    for file in sorted(folder.glob("*/config.py")):
+        if "kv_lora_rank" not in file.read_text():
+            continue
+        name = file.parent.name
+        args = importlib.import_module(f"{models.__name__}.{name}").ModelArgs
+        args = SimpleNamespace(caches_latent=getattr(args, "caches_latent", True))
+        assert kernels_gap(args) is None  # Kimi K3 without this attention
+        args.kv_lora_rank = 16
+        (refused if kernels_gap(args) else granted).append(name)
+    expands = [
+        file.parent.name
+        for file in sorted(folder.glob("*/layers.py"))
+        if "self.kv_b_proj" in file.read_text()
+    ]
+    assert granted == expands
+    assert set(CONFIGS) < set(refused)
+    for name in CONFIGS:
+        config = dict(CONFIGS[name], model_type=name)
+        if name in ("deepseek_v32", "glm_moe_dsa"):
+            config["sparse_prefill"] = False
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        flags = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+        with pytest.raises(StartupError, match=f"{name}.*one latent"):
+            check_kernels_coverage(tmp_path, flags)
 
 
 def test_every_package_with_a_latent_shared_by_the_heads_uses_the_block():

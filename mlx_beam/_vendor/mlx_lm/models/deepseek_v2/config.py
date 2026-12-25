@@ -39,3 +39,5 @@ class ModelArgs(BaseModelArgs):
     rope_theta: float = 10000.0
     rope_scaling: Dict = None
     attention_bias: bool = False
+    # The cache holds keys and values of each head, made from the latent.
+    caches_latent = False
