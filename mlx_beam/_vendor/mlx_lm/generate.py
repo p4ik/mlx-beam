@@ -2378,6 +2378,9 @@ class BatchGenerator:
                 return self._stalled(prompt_responses, generation_responses)
             if allowed < asked * rows:
                 width, reason = max(1, allowed // rows), "memory has no room for more"
+                if not self.prefill_valve.samples:
+                    # The guess of the warm-up is too high; one call corrects it.
+                    reason = "no call has been measured yet"
         full = min(widest, self.prefill_slice)
         if max(remaining) >= full and width < full // 4:
             uids = self._prompt_batch.uids

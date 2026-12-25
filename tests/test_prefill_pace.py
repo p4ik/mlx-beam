@@ -371,11 +371,18 @@ def test_a_queue_is_read_no_slower_than_with_a_set_slice(monkeypatch):
     assert taken["auto"] < taken["set"]
 
 
+@pytest.mark.parametrize(
+    ("measured", "reason"),
+    [(1, "memory has no room for more"), (0, "no call has been measured yet")],
+)
 @pytest.mark.parametrize("prompts", [1, 2])
-def test_health_names_memory_as_the_reason_where_the_valve_cuts(prompts):
-    """What the last call read of each prompt, not the size the time allows."""
+def test_health_names_the_reason_where_the_valve_cuts(prompts, measured, reason):
+    """What the last call read of each prompt, not the size the time allows. Before a
+    call is measured the valve goes by a guess, and there can be room for more."""
 
     class Narrow(Told):
+        samples = measured
+
         def width(self, wanted):
             return min(wanted, 640)
 
@@ -396,7 +403,7 @@ def test_health_names_memory_as_the_reason_where_the_valve_cuts(prompts):
     assert told[1] == {
         "tokens": 640 // prompts,
         "rows": prompts,
-        "reason": "memory has no room for more",
+        "reason": reason,
     }
     assert told[-1]["reason"] == "the prompt has no more up to its next boundary"
 
