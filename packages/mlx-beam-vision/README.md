@@ -31,10 +31,17 @@ An image is a PNG, JPEG, GIF (its first frame) or WebP, by its content and not b
 the media type the request names. It takes the size and the tokens the checkpoint's
 processor gives it, which its header is enough for: a request that does not fit in
 the context is refused before an image is decoded, and `count_tokens` refuses images
-that do not fit by themselves. The images are decoded and encoded one at a time, for
+that do not fit by themselves. It decodes none, so it is an estimate for a file
+whose damage shows only then. The images are decoded and encoded one at a time, for
 the whole server, so their pixels take the memory of one. The features of all of
 them stay until the answer is done. An image above 89 megapixels is refused, and so
 are files that take very long to decode.
+
+In a user message an image that cannot be read is a 400 with the reason. In a tool
+result a note with the reason takes its place, so the session of an agent goes on and
+the model can ask for the image in another form. The same note stands for every image
+in a tool result where the model's prompt format takes none there, as Devstral's.
+Images that do not fit in the context are a 400 in both.
 
 The package installs torch and torchvision: the processors transformers
 ships for these families (the template rendering and the image-to-patches
