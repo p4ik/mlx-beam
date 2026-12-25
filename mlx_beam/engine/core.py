@@ -15,6 +15,8 @@ import time
 import traceback
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from functools import partial
+from itertools import pairwise
 from typing import Any
 
 import mlx.core as mx
@@ -23,6 +25,7 @@ import mlx.nn as nn
 from mlx_beam._vendor.mlx_lm.generate import (
     BatchGenerator,
     GenerationBatch,
+    PromptStart,
     StopSequences,
 )
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
@@ -41,6 +44,7 @@ from mlx_beam.engine.kv import (
 from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.prefix import (
     HEAD,
+    Hit,
     PrefixStore,
     recurrent_layers,
     snapshot_window,
@@ -375,6 +379,7 @@ class Engine:
             max_entries=prompt_cache_size,
             max_bytes=prompt_cache_bytes if prompt_cache_bytes else 1 << 63,
         )
+        self.prefix_store.queue = self._queue
         # The store on disk: None without a directory. The identity names
         # the model files, the mlx and mlx-beam versions, the vision
         # frontend and the draft head; the worker derives the namespace.
@@ -1091,34 +1096,17 @@ class Engine:
             return self._admitting
 
     def _admit(self, gen: BatchGenerator, stream: ResultStream) -> None:
+        """Into the queue; what the prompt goes on from is looked up as it comes in
+        (`_start_of`)."""
         req = stream.request
         try:
-            hit = self.prefix_store.fetch(self.model_key, req.cache_key)
-            if hit is None:
-                cache, covered, carried = (
-                    make_request_cache(self.model, self.kv_policy),
-                    0,
-                    {},
-                )
-            else:
-                cache, covered, carried = hit.cache, hit.covered, hit.checkpoints
-                # The store keeps layers quantized; an exact prefill wants
-                # them back at model precision for the tokens it adds.
-                cache = for_prefill(cache, self.kv_policy)
-            rest = list(req.tokens[covered:])
-            # Segments end where a checkpoint is wanted; the generator reports
-            # each end, and the last token always stands alone.
-            cuts = sorted(
-                {b - covered for b in req.boundaries if covered < b < len(req.tokens)}
-            )
-            segments, start = [], 0
-            for c in cuts:
-                segments.append(rest[start:c])
-                start = c
-            segments.append(rest[start:])
+            # Whoever reads the queue takes the key from here: a digest or a token
+            # that is none ends this request, not the worker.
+            hash(tuple(req.cache_key))
             stop = StopSequences(req.stop_sequences or None)
             processors = _logits_processors(req.sampling)
             sampler = self._samplers.get(req.sampling)
+            coupling = self._coupling_of(req.sampling, sampler)
             thinking = None
             if req.reasoning is not None:
                 # The tracker always runs, for the flags; it touches the
@@ -1128,11 +1116,10 @@ class Engine:
                 )
                 if stream.reasoning_cap is not None:
                     processors = [*processors, thinking]
-            (uid,) = gen.insert_segments(
-                segments=[segments],
+            (uid,) = gen.insert(
+                [list(req.tokens)],
                 max_tokens=[stream.completion_cap],
-                caches=[cache],
-                all_tokens=[list(req.tokens[:covered])],
+                caches=[[]],
                 samplers=[sampler],
                 logits_processors=[processors],
                 stop_sequences=[stop],
@@ -1140,8 +1127,6 @@ class Engine:
         except Exception as e:  # noqa: BLE001 - one bad request, not the worker
             stream.put(e)
             return
-        stream.prompt_cached = covered
-        stream.put(PromptProgress(0, len(rest), covered))
         # The handler threads count `_live` under the lock (admission,
         # health); the worker changes it under the same lock.
         with self._lock:
@@ -1151,46 +1136,89 @@ class Engine:
             self._spans[uid] = tuple(req.spans)
         if req.positions is not None:
             self._positions[uid] = (mx.array(req.positions), req.rope_delta)
+        if thinking is not None:
+            self._budgets[uid] = thinking
+        if self.speculator is not None:
+            self._spec_coupling[uid] = coupling
+
+    def _coupling_of(self, p: SamplingParams, sampler: Any) -> SeededSampler | None:
+        """What a verify cycle draws with: a greedy row is verified by argmax; a
+        sampled one draws under keys per position, through the seeded sampler it
+        has anyway or one seeded here - the plain steps of an unseeded row keep
+        the shared sampler, its draws inside a cycle come from the engine's own
+        stream, both exact draws from the same distribution."""
+        if self.speculator is None or is_greedy(p):
+            return None
+        if isinstance(sampler, SeededSampler):
+            return sampler
+        # A host draw: mx.random.randint is int32 and cannot reach 2**62.
+        return SeededSampler(p, seed=secrets.randbits(62))
+
+    def _queue(self) -> list[tuple[int, Any, list[int]]]:
+        """The prompts that wait, as the prompt cache asks for them."""
+        waiting = () if self._gen is None else self._gen._unprocessed_sequences
+        return [
+            (uid, self.model_key, self._live[uid].request.cache_key)
+            for uid, *_ in waiting
+            if uid in self._live
+        ]
+
+    def _start_of(self, uid: int) -> PromptStart | None:
+        """What a prompt that could come in goes on from, by what the prompt cache
+        has now. None ends its request, not the worker."""
+        req = self._live[uid].request
+        try:
+            hit = self.prefix_store.fetch(self.model_key, req.cache_key)
+            if hit is None:
+                cache, covered = make_request_cache(self.model, self.kv_policy), 0
+            else:
+                # The store keeps layers quantized; an exact prefill wants
+                # them back at model precision for the tokens it adds.
+                cache, covered = for_prefill(hit.cache, self.kv_policy), hit.covered
+            # Segments end where a checkpoint is wanted; the generator reports
+            # each end, and the last token always stands alone.
+            n = len(req.tokens)
+            ends = {b for b in req.boundaries if covered < b < n}
+            ends = [covered, *sorted(ends), n]
+            segments = [list(req.tokens[a:b]) for a, b in pairwise(ends)]
+        except Exception as e:  # noqa: BLE001 - one bad request, not the worker
+            self._fail_waiting(uid, e)
+            return None
+        begin = partial(self._start, uid, hit)
+        return PromptStart(segments, cache, list(req.tokens[:covered]), begin)
+
+    def _start(self, uid: int, hit: Hit | None) -> bool:
+        """The prompt comes in; False when it cannot, which ends its request."""
+        stream = self._live[uid]
+        tokens = stream.request.tokens
+        covered, carried = (0, {}) if hit is None else (hit.covered, hit.checkpoints)
+        if self.speculator is not None:
+            # The head's history over the prompt: resumed from the store
+            # when it has one at the position the prefill starts, primed
+            # over the rest by the prefill. The tokens are the whole
+            # prompt, the covered prefix included.
+            history = carried.get(covered, {}).get(HEAD)
+            try:
+                self._begin(uid, list(tokens), history, covered)
+            except Exception as e:  # noqa: BLE001 - this row's, not the worker's
+                self._fail_waiting(uid, e)
+                return False
+        self.prefix_store.took(self.model_key, hit)
         # Copies of the store's own checkpoint dicts: a sidecar written into
         # a row's checkpoints must never land in the entry it came from.
         self._bookkeeping[uid] = (covered, {p: dict(c) for p, c in carried.items()})
         self._stride[uid] = []
-        if thinking is not None:
-            self._budgets[uid] = thinking
-        if self.speculator is not None:
-            # A greedy row is verified by argmax; a sampled one draws under
-            # keys per position, through the seeded sampler it has anyway
-            # or one seeded here - the plain steps of an unseeded row keep
-            # the shared sampler, its draws inside a cycle come from the
-            # engine's own stream, both exact draws from the same
-            # distribution.
-            p = req.sampling
-            try:
-                if is_greedy(p):
-                    coupling = None
-                elif isinstance(sampler, SeededSampler):
-                    coupling = sampler
-                else:
-                    # A host draw: mx.random.randint is int32 and cannot reach 2**62.
-                    coupling = SeededSampler(p, seed=secrets.randbits(62))
-                self._spec_coupling[uid] = coupling
-                # The head's history over the prompt: resumed from the store
-                # when it has one at the position the prefill starts, primed
-                # over the rest by the prefill. The tokens are the whole
-                # prompt, the covered prefix included.
-                self._begin(
-                    uid, list(req.tokens), carried.get(covered, {}).get(HEAD), covered
-                )
-            except Exception as e:  # noqa: BLE001 - this row's, not the worker's
-                # Admitted a moment ago: take it back before anything runs.
-                with self._lock:
-                    self._live.pop(uid, None)
-                stream.put(e)
-                gen.remove([uid])
-                self._bookkeeping.pop(uid, None)
-                self._stride.pop(uid, None)
-                self._budgets.pop(uid, None)
-                self._forget_row(uid)
+        stream.prompt_cached = covered
+        stream.put(PromptProgress(0, len(tokens) - covered, covered))
+        return True
+
+    def _fail_waiting(self, uid: int, error: Exception) -> None:
+        """A prompt that cannot start ends with `error`; the scheduler drops it."""
+        with self._lock:
+            stream = self._live.pop(uid)
+        self._budgets.pop(uid, None)
+        self._forget_row(uid)
+        stream.put(error)
 
     def _checkpoint(
         self, gen: BatchGenerator, uid: int, position: int, windows: bool = True
@@ -1390,10 +1418,9 @@ class Engine:
         tokens = self._store_key(s.request, list(r.all_tokens))
         self._head_checkpoint(r.uid, checkpoints, len(tokens))
         if s.request.system_end:
-            # The system block as its own entry: evicted after every
-            # conversation, so the expensive prefix survives a full
-            # turnover of the store. Before the conversation, which must fit
-            # beside it.
+            # The system block as its own entry, so that the expensive prefix
+            # outlives the conversations behind it (`PrefixStore._drop_one` says
+            # what goes first). Before the conversation, which must fit beside it.
             self.prefix_store.insert_prefix(
                 self.model_key,
                 tokens,
@@ -1415,13 +1442,12 @@ class Engine:
         can be read again, or one store entry goes (memory the prefill may have),
         or the prompt is held while something decodes (its finish frees memory),
         and only a round with none of them counts and lets the worker sleep. After
-        STALL_ROUNDS such rounds the prompts that wait give back the caches they
-        were given; then the prefilling row with the least to read again starts
-        again when the others are done, each before any does twice. A row alone
-        starts again where that takes less: without the copy of its cached prefix,
-        which is larger while a prompt is read when the entry is quantized. Else it
-        is refused with a 400 rather than holding every prompt behind it for ever.
-        A block stall counts only when it says so (`counts`)."""
+        STALL_ROUNDS such rounds the prefilling row with the least to read again
+        starts again when the others are done, each before any does twice. A row
+        alone starts again where that takes less: without the copy of its cached
+        prefix, which is larger while a prompt is read when the entry is quantized.
+        Else it is refused with a 400 rather than holding every prompt behind it for
+        ever. A block stall counts only when it says so (`counts`)."""
         if self._ahead is not None and self._ahead.ahead_bytes:
             gen.stall_streak = 0
             has_answers = len(gen._generation_batch) > 0
@@ -1445,14 +1471,8 @@ class Engine:
         if gen.stall_streak < STALL_ROUNDS:
             time.sleep(STALL_SLEEP_S)
             return
-        batch, waiting = gen._prompt_batch, gen._unprocessed_sequences
+        batch = gen._prompt_batch
         if not batch.uids:
-            return
-        if any(cache.nbytes for seq in waiting for cache in seq[3]):
-            # Entries that went, and the prompts that wait still hold them.
-            for uid in [seq[0] for seq in waiting]:
-                self._read_again(gen, uid)
-            gen.stall_streak = 0
             return
         # A row that waits at an image block holds its cache as well.
         parked = zip(gen._parked, gen._parked_processing, strict=True)
@@ -1524,7 +1544,7 @@ class Engine:
         waiting.rotate(len(waiting) - before)
 
     def _read_again(self, gen: BatchGenerator, uid: int) -> None:
-        """A prompt goes back to the queue with a cache as `fetch` gives it now.
+        """A prompt goes back to the queue, without the cache it was read into.
         All the while it counts as waiting: nobody is admitted in its place."""
         with self._lock:
             stream = self._admitting = self._live.pop(uid, None)
@@ -1766,6 +1786,7 @@ class Engine:
                 prompt_batch=self._prompt_batch_class(),
                 prefill_valve=self.prefill_valve,
                 prefill_scope=None if self._ahead is None else self._ahead.prefill,
+                start_of=self._start_of,
                 **self._gen_args,
             )
             self._gen = gen

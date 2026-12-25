@@ -17,6 +17,7 @@ from tests.test_speculative import (
     submit_together,
     tiny_qwen35,
 )
+from tests.test_valve import Told
 
 
 def counters(health):
@@ -191,13 +192,13 @@ def test_a_request_whose_draft_history_fails_is_never_in_flight():
 
     engine = run_speculative(tiny_qwen35(), Failing(lambda call: 0))
     with engine:
-        remove = engine._gen.remove
+        forget = engine._forget_row
 
-        def removing(uids):
-            remove(uids)
+        def forgetting(uid):
+            forget(uid)
             seen.append(load_of(engine.health()))
 
-        engine._gen.remove = removing
+        engine._forget_row = forgetting
         stream = engine.submit(GenerationRequest([3, 7, 11], max_tokens=2))
         with pytest.raises(ValueError, match="no history"):
             collect(stream)
@@ -222,29 +223,29 @@ def test_a_prompt_that_starts_again_counts_once():
     assert seen == [(1, 0), (0, 1)]
 
 
-def test_a_prompt_that_waits_and_gives_its_cache_back_still_waits():
-    """It is read from the prompt cache anew, beside a row that decodes."""
-    seen = []
-    with Engine(tiny_llama(), decode_concurrency=1, prompt_concurrency=1) as engine:
+def test_a_prompt_that_is_looked_up_and_has_no_room_still_waits():
+    """Beside a row that is read it asks the prompt cache in every round, and its
+    cache does not fit. At each of these moments every request counts once."""
+    seen, start = [], [3 + i % 50 for i in range(100)]
+    with Engine(tiny_llama(), prefill_slice=16, prompt_concurrency=2) as engine:
+        collect(engine.submit(GenerationRequest(start, max_tokens=2)))
+        engine.prefill_valve = engine._gen.prefill_valve = Told(most=0)
         fetch = engine.prefix_store.fetch
 
-        def look(gen):
-            if gen._unprocessed_sequences and not seen:
+        def looking(*args):
+            seen.append(load_of(engine.health()))
+            return fetch(*args)
 
-                def looking(*args):
-                    seen.append(load_of(engine.health()))
-                    return fetch(*args)
-
-                engine.prefix_store.fetch = looking
-                engine._read_again(gen, gen._unprocessed_sequences[0][0])
-                engine.prefix_store.fetch = fetch
-                seen.append(load_of(engine.health()))
-
-        after_every_round(engine, look)
-        requests = [GenerationRequest([3 + i, 7, 11], max_tokens=4) for i in range(3)]
+        engine.prefix_store.fetch = looking
+        requests = [
+            GenerationRequest([61] * 200, max_tokens=2),
+            GenerationRequest([*start, 60], max_tokens=2),
+        ]
         answers = [collect(s) for s in submit_together(engine, requests)]
-    assert [len(a) for a in answers] == [4, 4, 4]
-    assert seen == [(1, 2), (1, 2)]
+    assert [len(a) for a in answers] == [2, 2]
+    # Both are asked at first; then the one that is left asks alone.
+    assert seen[:2] == [(0, 2), (0, 2)]
+    assert seen.count((1, 1)) > 5 and set(seen[2:]) <= {(1, 1), (0, 1)}
 
 
 def test_requests_that_leave_together_are_never_in_flight_for_that():

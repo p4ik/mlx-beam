@@ -150,7 +150,7 @@ class _Row:
     def __init__(self):
         self.ctx: list[int] = []
         # n-gram -> its newest start positions in ctx; built at the row's
-        # first draft, so a row that waits for a slot holds its tokens only.
+        # first draft, so a row that is still read holds its tokens only.
         self.index: dict[tuple[int, ...], deque] | None = None
         # The end of the next n-gram to index.
         self.indexed = 0

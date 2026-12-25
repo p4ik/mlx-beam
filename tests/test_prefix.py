@@ -6,6 +6,7 @@ for."""
 
 import json
 import logging
+import random
 import sys
 import time
 
@@ -79,8 +80,261 @@ def test_plain_model_cuts_anywhere():
     assert hit.covered == 9
     hit = store.fetch("m", list(range(12)))  # shorter: whole entry
     assert hit.kind == "shorter" and hit.covered == 10
-    assert store.fetch("m", [42, 43]) is None
-    assert store.describe()["hits"] == 3 and store.describe()["lookups"] == 4
+    miss = store.fetch("m", [42, 43])
+    assert miss is None and store.describe()["lookups"] == 0
+    # A lookup counts once a prompt starts from it.
+    for start in (hit, miss):
+        store.took("m", start)
+    counts = store.describe()
+    assert counts["lookups"] == 2 and counts["hits"] == 1
+    assert counts["tokens_found"] == counts["tokens_restored"] == 10
+
+
+@pytest.mark.parametrize("starts", [False, True])
+def test_an_entry_a_prompt_starts_from_goes_after_the_others(starts):
+    """A lookup for a prompt that waits on leaves the order as it is."""
+    store = PrefixStore(max_entries=2)
+    for first in (1, 2):
+        store.insert("m", [first] * 4, kv_of(4))
+    hit = store.fetch("m", [1] * 4 + [9])
+    if starts:
+        store.took("m", hit)
+    store.insert("m", [3] * 4, kv_of(4))
+    assert [key[0] for key, _ in store.entries()] == [3, 1 if starts else 2]
+
+
+def queued(store, *prompts):
+    """The prompts wait in this order."""
+    store.queue = lambda: [(tuple(p), "m", p) for p in prompts]
+
+
+def test_what_the_queue_starts_from_is_evicted_last():
+    """First what no prompt needs, by its last use; then what is needed last. Short
+    of memory all of it goes."""
+    store = PrefixStore()
+    talks = [[n] * 4 for n in range(6)]
+    for talk in talks:
+        store.insert("m", talk, kv_of(4))
+    queued(store, talks[1] + [9], talks[4] + [9], talks[0] + [9], talks[1] + [8])
+    gone = []
+    while store.evict_one():
+        left = [key for key, _ in store.entries()]
+        gone += [talk[0] for talk in talks if talk not in left and talk[0] not in gone]
+    assert gone == [2, 3, 5, 0, 4, 1] and store.nbytes == 0
+
+
+def test_an_entry_that_the_queue_needs_stays_within_the_limits_only():
+    """A new entry gives way where every other one is needed."""
+    store = PrefixStore(max_entries=3, max_bytes=16 << 10)
+    talks = [[n] * 4 for n in range(5)]
+    for talk in talks[:3]:
+        store.insert("m", talk, kv_of(4))
+    queued(store, *(talk + [9] for talk in talks[:3]))
+    store.insert("m", talks[3], kv_of(4))
+    assert {key[0] for key, _ in store.entries()} == {0, 1, 2}
+    # 6 KiB of a conversation that goes on: 14 of 16 with the others.
+    store.insert("m", talks[0] + [9, 9], kv_of(6))
+    assert len(store) == 3 and store.nbytes == 14 << 10
+    # 10 more do not fit beside them: the one goes that is needed last, and its turn.
+    store.insert("m", [7] * 4, kv_of(4), cache_type="system")
+    assert len(store) <= 3 and store.nbytes <= 16 << 10
+
+
+def test_a_system_entry_that_the_queue_needs_stays_when_a_talk_goes_on_from_it():
+    store = PrefixStore()
+    system, talk = [1, 2, 3, 4], [1, 2, 3, 4, 5, 6]
+    store.insert("m", system, kv_of(4), cache_type="system")
+    store.insert("m", talk, kv_of(6))
+    queued(store, system + [9], talk + [7])
+    assert store.evict_one()
+    assert [key for key, _ in store.entries()] == [system]
+
+
+def test_an_eviction_looks_up_only_whom_it_concerns():
+    """Thirty prompts wait behind one system prompt, each with a talk of its own."""
+    store = PrefixStore(max_entries=30)
+    system = [1, 2, 3, 4]
+    best, searches = store._best, []
+    store._best = lambda *a: searches.append(a) or best(*a)
+    talks = [system + [n] * 4 for n in range(10, 70)]
+    queued(store, *(talk + [9] for talk in talks[:30]))
+    for talk in talks[:30]:
+        store.insert("m", talk, kv_of(8))
+    assert not searches
+    # Longer than what the prompts share with their own talks.
+    store.insert("m", talks[30] * 2, kv_of(16))
+    assert len(searches) == 30
+    for talk in talks[31:]:
+        store.insert("m", talk * 2, kv_of(16))
+    # The new talks went again, which concerns nobody in the queue.
+    assert len(searches) == 30 and len(store) == 30
+
+
+class Token(int):
+    """Counts how often two of them are compared that are not the same object."""
+
+    compared = 0
+    __hash__ = int.__hash__
+
+    def __eq__(self, other):
+        Token.compared += 1
+        return int(self) == int(other)
+
+
+def test_a_long_start_that_all_share_is_not_compared_for_each_that_waits():
+    """Neither when an entry comes and another goes, nor when a talk goes on."""
+
+    def talk(*own):
+        return [Token(n) for n in (*range(500), *own)]
+
+    def compared(waiting):
+        store = PrefixStore(max_entries=4)
+        for n in range(4):
+            store.insert("m", talk(600 + n, 1), kv_of(502))
+        queued(store, *(talk(700 + n, 1) for n in range(waiting)))
+        store.insert("m", talk(610, 1), kv_of(502))
+        Token.compared = 0
+        store.insert("m", talk(611, 1), kv_of(502))
+        for key in [key for key, _ in store.entries()]:
+            store.insert("m", talk(*key[500:], 2), kv_of(503))
+        store.insert("m", talk(612, 1, 2), kv_of(503))
+        return Token.compared
+
+    few, many = compared(5), compared(45)
+    assert many - few < 500, f"{many - few} more comparisons for 40 more prompts"
+
+
+@pytest.mark.parametrize("last", [[7], [7, 7, 7], [7, 7, 7, 7]])
+def test_the_queue_needs_the_entry_that_a_search_finds(last):
+    """A new entry on a branch of its own shares as much with the prompt as the one it
+    needs. The shorter of the two is found, of equals the new one, and it stays; here
+    it saves the state at the third token."""
+    store = PrefixStore(max_entries=1)
+    prompt = [1, 2, 3, 9]
+    old, new = [1, 2, 3, 8, 8, 8], [1, 2, 3, *last]
+    queued(store, prompt, prompt + [9])
+    store.insert("m", old, _hybrid_caches(6), {2: _snap(2.0)})
+    assert list(store._needed().values()) == [0]
+    best, searches = store._best, []
+    store._best = lambda *a: searches.append(a) or best(*a)
+    store.insert("m", new, _hybrid_caches(len(new)), {3: _snap(3.0)})
+    is_found = len(new) <= len(old)
+    assert [key for key, _ in store.entries()] == [new if is_found else old]
+    assert store.fetch("m", prompt).covered == (3 if is_found else 2)
+    # What is known of the prompts told it, without another search.
+    assert len(searches) == 1
+
+
+def test_the_queue_does_not_need_a_new_entry_that_cannot_be_cut_back():
+    """A search finds that one, which has no restore point, and nothing behind it."""
+    store, prompt = PrefixStore(), [1, 2, 3, 9]
+    queued(store, prompt)
+    store.insert("m", [1, 2, 3, 8, 8, 8], _hybrid_caches(6), {2: _snap(2.0)})
+    assert len(store._needed()) == 1
+    store.insert("m", [1, 2, 3, 7], _hybrid_caches(4))
+    assert store.fetch("m", prompt) is None and store._needed() == {}
+
+
+def test_an_empty_store_asks_nothing_of_the_queue():
+    """Short of memory it is asked for an entry again and again."""
+    store = PrefixStore()
+    store.queue = lambda: pytest.fail("the queue was read")
+    assert not store.evict_one()
+
+
+def test_a_surplus_system_entry_goes_that_the_queue_can_spare():
+    """Not the one used longest ago, which a new chat waits for."""
+    store = PrefixStore(max_entries=8)
+    assert store.system_cap == 2
+    systems = [[n] * 4 for n in range(3)]
+    queued(store, systems[0] + [9])
+    for system in systems:
+        store.insert("m", system, kv_of(4), cache_type="system")
+    assert {key[0] for key, _ in store.entries()} == {0, 2}
+
+
+@pytest.mark.parametrize("more", [[7, 7], []], ids=["goes on", "comes again"])
+def test_a_talk_that_goes_on_takes_over_the_prompts_of_its_last_turn(more):
+    """Nobody is looked up again, though all share more with it than with others. So
+    it is when the same prompt gets the same answer."""
+    store = PrefixStore(max_entries=2)
+    talk = [1, 2, 3, 4, 5, 6]
+    best, searches = store._best, []
+    store._best = lambda *a: searches.append(a) or best(*a)
+    store.insert("m", talk, kv_of(6))
+    store.insert("m", [8, 8], kv_of(2))
+    queued(store, *([1, 2, 3, 4, n] for n in range(20, 30)))
+    store.insert("m", [9, 9], kv_of(2))
+    assert len(searches) == 10
+    store.insert("m", talk + more, kv_of(6 + len(more)))
+    store.insert("m", [7, 7], kv_of(2))
+    assert len(searches) == 10
+    assert talk + more in [key for key, _ in store.entries()]
+
+
+def test_a_talk_that_comes_again_without_a_restore_point_leaves_its_prompts():
+    """They start from the system block then, and that stays for them."""
+    store = PrefixStore()
+    system, talk = list(range(4)), [*range(6), 50, 51]
+    store.insert("m", system, _hybrid_caches(4), cache_type="system")
+    store.insert("m", talk, _hybrid_caches(8), {5: _snap(5.0)})
+    prompt = [*range(6), 60, 61]
+    queued(store, prompt)
+    assert list(store._needed()) == [id(key) for key, _ in store.entries()][1:]
+    store.insert("m", list(talk), _hybrid_caches(8))
+    assert store.evict_one()
+    assert [key for key, _ in store.entries()] == [system]
+    assert store.fetch("m", prompt).covered == 4
+
+
+def test_a_prompt_needs_the_entry_it_can_be_cut_back_to():
+    """The longest one is of no use to it: a state has no restore point there."""
+    store = PrefixStore()
+    store.insert("m", list(range(4)), _hybrid_caches(4), cache_type="system")
+    store.insert("m", [*range(6), 50, 51], _hybrid_caches(8))
+    prompt = [*range(6), 60, 61]
+    queued(store, prompt)
+    assert store.fetch("m", prompt).covered == 4
+    assert store.evict_one() and store.fetch("m", prompt).covered == 4
+
+
+@pytest.mark.parametrize("is_hybrid", [False, True])
+def test_the_queue_is_known_without_a_search_for_all_at_each_eviction(is_hybrid):
+    """Random talks that come, wait, go on and part: what is remembered of a prompt
+    is what a search finds, and few are searched for."""
+    rng = random.Random(1)
+    store = PrefixStore(max_entries=8)
+    best, searches = store._best, []
+    store._best = lambda *a: searches.append(a) or best(*a)
+    waiting, came, known = [], 0, [[1]]
+    store.queue = lambda: waiting
+    for _ in range(600):
+        action = rng.choice(["ask", "ask", "answer", "evict"])
+        start = rng.choice(known[-12:])
+        key = start[: rng.randint(1, len(start))] + rng.choices(range(3), k=3)
+        if action == "ask" and len(waiting) < 20:
+            came += 1
+            waiting.append((came, "m", key))
+        elif action == "answer":
+            if waiting:
+                key = waiting.pop(0)[2] + rng.choices(range(3), k=2)
+            known.append(key)
+            make = _hybrid_caches if is_hybrid else kv_of
+            points = {n: _snap(1.0) for n in (len(key) // 2,) if n and is_hybrid}
+            store.insert("m", key, make(len(key)), points)
+        elif action == "evict":
+            store.evict_one()
+        assert len(store) <= 8
+        asked = len(searches)
+        needed = store._needed()
+        del searches[asked:]
+        store._needs, kept = {}, store._needs
+        for number, _, tokens in waiting:
+            found = best("m", tokens)
+            assert kept[number].shared == (found[2] if found else 0)
+            assert found is None or id(kept[number].key) in needed
+        store._needs = kept
+    assert len(searches) < 3 * came
 
 
 def test_hybrid_needs_a_checkpoint():
@@ -420,20 +674,45 @@ def test_a_store_with_one_place_keeps_the_conversation(build):
     model = build()
     system = [2, 6, 1, 14]
     first = system + [7, 3]
-    with Engine(model, prompt_cache_size=1) as engine:
+    with (
+        Engine(model, prompt_cache_size=0) as cold,
+        Engine(model, prompt_cache_size=1) as engine,
+    ):
         for _ in range(2):
-            out, _ = run(engine, first, 2, [len(system)], len(system))
+            out, _ = run(engine, first, 8, [len(system)], len(system))
+            assert out == run(cold, first, 8)[0]
             assert engine.prefix_store.describe()["by_type"] == {
                 "assistant": 1,
                 "system": 0,
             }
             turn = first + out + [5, 4]
             bounds = [len(system), len(first)]
-            _, cached = run(engine, turn, 2, bounds, len(system))
-            assert cached >= len(first)
+            out, cached = run(engine, turn, 8, bounds, len(system))
+            assert cached >= len(first) and out == run(cold, turn, 8)[0]
             other = system + [9, 9]
-            _, cached = run(engine, other, 2, [len(system)], len(system))
-            assert cached == len(system)
+            out, cached = run(engine, other, 8, [len(system)], len(system))
+            assert cached == len(system) and out == run(cold, other, 8)[0]
+
+
+def test_a_store_with_one_place_takes_no_system_block_alone():
+    """Not where the budget has no room for the conversation, and not by an insert,
+    which leaves the conversation as it is."""
+    prompt, system = [2, 6, 1, 14] * 10, 4
+    with Engine(tiny_llama()) as engine:
+        run(engine, prompt, 2, system_end=system)
+        sizes = {e.cache_type: e.nbytes for _, e in engine.prefix_store.entries()}
+    assert sizes["system"] < sizes["assistant"]
+    budget = (sizes["system"] + sizes["assistant"]) // 2
+    kw = {"prompt_cache_size": 1, "prompt_cache_bytes": budget}
+    with Engine(tiny_llama(), **kw) as engine:
+        run(engine, prompt, 2, system_end=system)
+        assert engine.prefix_store.stats.refused_for_size == 1
+        assert len(engine.prefix_store) == engine.prefix_store.nbytes == 0
+    store = PrefixStore(max_entries=1)
+    store.insert("m", [1, 2, 3, 4], kv_of(4))
+    before = store.describe()
+    assert not store.insert("m", [1, 2, 3, 4], kv_of(4), cache_type="system")
+    assert store.describe() == before
 
 
 def test_a_store_with_one_place_loads_the_conversation(tmp_path):
@@ -704,7 +983,9 @@ def test_an_entry_that_was_used_stays_before_one_that_was_not():
     used, unused = [1, 2, 3], [4, 5, 6]
     for tokens in (used, unused):
         store.insert("m", tokens, kv_of(3))
-    assert store.fetch("m", [*used, 10]).covered == 3
+    hit = store.fetch("m", [*used, 10])
+    assert hit.covered == 3
+    store.took("m", hit)
     store.insert("m", [7, 8, 9], kv_of(3))
     assert store.has("m", used) and not store.has("m", unused)
 
@@ -915,7 +1196,9 @@ def test_a_cancelled_prefill_is_stored_under_the_positions_it_computed():
 
     model = tiny_llama()
     engine = Engine(model, prefill_slice=4)
-    gen = BatchGenerator(model, prefill_slice=4, prefill_step_size=4)
+    gen = BatchGenerator(
+        model, prefill_slice=4, prefill_step_size=4, start_of=engine._start_of
+    )
     prompt = [2, 6, 1, 2, 7, 3, 5, 4, 3, 3, 6, 7, 1, 2, 6, 5]
     stream = ResultStream(
         GenerationRequest(prompt, max_tokens=4), engine._request_cancel

@@ -1742,6 +1742,28 @@ class BlockStall:
     at_block: bool = True
 
 
+@dataclass
+class PromptStart:
+    """What a prompt that waited without a cache goes on from (VENDORED.md, late
+    start)."""
+
+    # What is left to read.
+    segments: List[List[int]]
+    cache: List[Any]
+    # The tokens the cache holds.
+    tokens: List[int]
+    # Called once the prompt comes in; False: it cannot, and goes.
+    begin: Callable[[], bool]
+
+
+def _last_token_alone(segments):
+    """The segments that have tokens, the last token in one of its own."""
+    segments = [segment for segment in segments if segment]
+    if segments and len(segments[-1]) != 1:
+        segments[-1:] = [segments[-1][:-1], segments[-1][-1:]]
+    return segments
+
+
 class BatchGenerator:
     """
     A batch generator implements continuous batching.
@@ -1774,6 +1796,7 @@ class BatchGenerator:
         prompt_batch=None,
         prefill_valve=None,
         prefill_scope=None,
+        start_of=None,
     ):
         self.model = model
         self.max_tokens = max_tokens
@@ -1789,6 +1812,10 @@ class BatchGenerator:
         # Gives a context that holds while a prefill call runs, for its tokens and
         # those that follow; VENDORED.md, prefill scope.
         self.prefill_scope = prefill_scope
+        # Asked with its uid for the PromptStart of a prompt inserted with an
+        # empty cache list, each time it could come in: one that waits holds no
+        # cache. None: the prompt goes (VENDORED.md, late start).
+        self.start_of = start_of
         self.sampler = sampler or greedy_sampler
         self.logits_processors = logits_processors or []
         self.uid_count = 0
@@ -1849,7 +1876,7 @@ class BatchGenerator:
         # caller reads it to relieve a stall that would never end by itself.
         self.stall_streak = 0
         # Until then rows decode without a round between their steps
-        # (`hold_prefill`).
+        # (`hold_prefill`). 0 once a prefill call ran or a row left.
         self._held_until = 0.0
         # Rows whose image block does not fit beside the others wait here,
         # a queue in arrival order, with their _currently_processing
@@ -1971,14 +1998,11 @@ class BatchGenerator:
             logits_processors,
             stop_sequences,
         ):
-            seq = [segment for segment in seq if segment]
+            seq = _last_token_alone(seq)
             if not seq:
                 raise ValueError(f"Sequence {uid} has an empty prompt.")
             if m <= 0:
                 raise ValueError(f"Sequence {uid}'s max_tokens must be > 0.")
-            if len(seq[-1]) != 1:
-                seq.append(seq[-1][-1:])
-                seq[-2] = seq[-2][:-1]
             if c is None:
                 c = make_prompt_cache(self.model, self.max_kv_size)
             pending.append((uid, seq, m, c, at, s, lp, sm))
@@ -2208,13 +2232,18 @@ class BatchGenerator:
             # Rows wait for an image block to fit: a newcomer would push
             # them behind itself again, for as long as newcomers arrive.
             n = 0
+        if self._held_until and self._currently_processing:
+            # The rows here had no room for their call or for the copy of their
+            # caches. Nobody can join them before they had it, and a look at who waits
+            # takes time.
+            n = 0
         waiting = len(self._currently_processing)
         self.is_closed = self.is_closed and (waiting > 0 or bool(self._parked))
         if self.is_closed:
             n = 0
         if not self._put_together():
             return self._stalled(prompt_responses, generation_responses)
-        n = self._room_to_join(n)
+        n = self._come_in(n)
         if n > 0:
             here = len(self._prompt_batch)
             self._prompt_batch.extend(self._make_batch(n))
@@ -2391,6 +2420,7 @@ class BatchGenerator:
         self._counters.prompt_time += toc - tic
         self._last_prefill_s = toc - tic
         self.stall_streak = 0
+        self._held_until = 0.0
         if guarded:
             # Counted when the guarded call ran, for /health.
             self.starved_calls += 1
@@ -2466,21 +2496,42 @@ class BatchGenerator:
             return widest
         return max(widest, widths(widest, [(seq[0], len(seq[4])) for seq in coming])[1])
 
-    def _room_to_join(self, n):
-        """How many of the next `n` prompts may come in: all rows then lie in one
+    def _come_in(self, n):
+        """How many of the next `n` prompts come in. Those without a cache get one
+        for the question whether there is room, and give it back when they have to
+        wait on. All stay in the queue, and count as waiting, until that is settled."""
+        waiting, coming = self._unprocessed_sequences, []
+        asked = list(itertools.islice(waiting, max(n, 0)))
+        for seq in asked:
+            if seq[3]:
+                coming.append((seq, seq, lambda: True))
+            elif (start := self.start_of(seq[0])) is not None:
+                rest = _last_token_alone(start.segments)
+                ready = (seq[0], rest, seq[2], start.cache, start.tokens, *seq[5:])
+                coming.append((seq, ready, start.begin))
+        n = self._room_to_join([ready for _, ready, _ in coming])
+        come = [ready for _, ready, begin in coming[:n] if begin()]
+        back = [seq for seq, _, _ in coming[n:]]
+        behind = itertools.islice(waiting, len(asked), None)
+        self._unprocessed_sequences = deque([*come, *back, *behind])
+        return len(come)
+
+    def _room_to_join(self, coming):
+        """How many of the prompts `coming` may come in: all rows then lie in one
         buffer a layer, each as long as the longest. The others wait, and the
         rows here go on. A prompt with nobody before it comes in, so that room
         is made for it or it is refused."""
+        n = len(coming)
         if self.prefill_valve is None:
             return n
         here = self._prompt_batch.prompt_cache
         old, layer = sum(c.nbytes for c in here), max((c.nbytes for c in here), default=0)
-        rows, waiting = len(self._prompt_batch), self._unprocessed_sequences
+        rows = len(self._prompt_batch)
         with self.prefill_valve.round():
             while n > (0 if rows else 1):
                 # The batch as it would be: its shapes, nothing is computed.
-                come = _merge_caches([waiting[i][3] for i in range(n)])
-                call = self._next_width([waiting[i] for i in range(n)])
+                come = _merge_caches([seq[3] for seq in coming[:n]])
+                call = self._next_width(coming[:n])
                 together = _extend_cache(copy.deepcopy(here), come)
                 for cache in together:
                     _own_buffers(cache, call)

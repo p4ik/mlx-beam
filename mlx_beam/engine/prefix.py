@@ -19,8 +19,9 @@ from __future__ import annotations
 import copy
 import logging
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 
@@ -31,13 +32,14 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     CacheList,
     RotatingKVCache,
 )
-from mlx_beam.engine.token_trie import TokenTrie
+from mlx_beam.engine.token_trie import TokenTrie, shared_tokens
 
 logger = logging.getLogger(__name__)
 
 # Bytes of a recurrent snapshot are counted like cache bytes.
 # Eviction order: assistant entries (one per finished turn) go before the
-# system entries (one per conversation, kept under their own cap).
+# system entries (one per conversation, kept under their own cap). What a prompt
+# in the queue starts from goes after all others.
 _ORDER = ("assistant", "system")
 
 
@@ -161,6 +163,9 @@ class Entry:
 
 @dataclass
 class Hit:
+    # The key of the entry, and how many tokens it shares with the prompt.
+    key: list[int]
+    shared: int
     cache: list[Any]
     # tokens the restored cache already covers; the rest needs a prefill
     covered: int
@@ -168,6 +173,14 @@ class Hit:
     # the entry's checkpoints at or before ``covered``, still valid - and
     # for a recurrent model always one at ``covered`` itself
     checkpoints: dict[int, dict] = field(default_factory=dict)
+
+
+class _Need(NamedTuple):
+    """What a prompt in the queue would start from now: the key of the entry, None
+    without one, and how many tokens it shares."""
+
+    key: list[int] | None
+    shared: int
 
 
 @dataclass
@@ -196,23 +209,28 @@ def usable_points(cache: list[Any], checkpoints: dict[int, dict]) -> list[int]:
     return sorted(p for p, snap in checkpoints.items() if all(i in snap for i in need))
 
 
-def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
-    """Cut a restored cache to the last usable boundary at or before target.
-
-    Returns the position the cache now stands at, or -1 when no boundary
-    works (a recurrent layer without a checkpoint at or before target).
-    """
+def last_boundary(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
+    """The last position at or before target that a cache can be cut back to, or
+    -1 when no boundary works (a recurrent layer without a checkpoint there)."""
     if target >= entry_len:
         return entry_len
+    held = {*recurrent_layers(cache), *stuck_layers(cache)}
+    if not all(c.is_trimmable() for i, c in enumerate(cache) if i not in held):
+        return -1
+    if not held:
+        return target
+    points = usable_points(cache, checkpoints)
+    return max((p for p in points if p <= target), default=-1)
+
+
+def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
+    """Cut a restored cache to its `last_boundary`, the position it then stands
+    at. At -1 it stays as it is."""
+    pos = last_boundary(cache, entry_len, target, checkpoints)
+    if pos in (-1, entry_len):
+        return pos
     rec = recurrent_layers(cache)
     stuck = stuck_layers(cache)
-    if rec or stuck:
-        usable = [p for p in usable_points(cache, checkpoints) if p <= target]
-        if not usable:
-            return -1
-        pos = max(usable)
-    else:
-        pos = target
     for i, c in enumerate(cache):
         if i in rec:
             c.cache = [
@@ -221,8 +239,6 @@ def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
         elif i in stuck:
             restore_window(c, checkpoints[pos][i])
         else:
-            if not c.is_trimmable():
-                return -1
             c.trim(entry_len - pos)
     return pos
 
@@ -235,6 +251,14 @@ class PrefixStore:
         self._lru: dict[str, deque] = {k: deque() for k in _ORDER}
         self._nbytes = 0
         self.stats = StoreStats()
+        # The prompts that wait, in the order they come in: a number of its own, the
+        # model and the key of each. What they start from is evicted last.
+        self.queue: Callable[[], Iterable[tuple[int, Any, list[int]]]] = lambda: ()
+        # By that number. A prompt is looked up again only after a change that can
+        # give it another entry: with 100 in the queue that share a start of 128,000
+        # tokens an insert that evicts takes 5 ms, and 110 with a search for all
+        # (2026-12-24, M5 Ultra).
+        self._needs: dict[int, _Need] = {}
 
     def __len__(self) -> int:
         return sum(len(q) for q in self._lru.values())
@@ -247,44 +271,59 @@ class PrefixStore:
 
     def fetch(self, model: Any, tokens: list[int]) -> Hit | None:
         """A deep copy of the best entry, cut back so at least one token of
-        ``tokens`` remains to prefill; None on a miss."""
-        self.stats.lookups += 1
+        ``tokens`` remains to prefill; None on a miss. Nothing counts and no entry
+        moves in the eviction order before the prompt starts (`took`)."""
+        found = self._best(model, tokens)
+        if found is None:
+            return None
+        key, entry, shared, target = found
+        cache = copy.deepcopy(entry.cache)
+        pos = cut_back(cache, entry.length, target, entry.checkpoints)
+        carried = {p: s for p, s in entry.checkpoints.items() if p <= pos}
+        stateful = checkpoint_layers(cache)
+        if stateful and pos == entry.length:
+            # Restored whole: the entry's end state is the restore point
+            # this request stands on. Carried along (shared, not copied),
+            # it survives the entry being replaced or evicted before the
+            # request finishes. A head sidecar already there stays.
+            end = dict(carried.get(pos, {}))
+            for i in stateful:
+                if i not in end:
+                    end[i] = (
+                        entry.cache[i].cache
+                        if isinstance(entry.cache[i], ArraysCache)
+                        else snapshot_window(entry.cache[i])
+                    )
+            carried[pos] = end
+        if len(key) == len(tokens):
+            kind = "exact"
+        elif len(key) < len(tokens):
+            kind = "shorter"
+        else:
+            kind = "longer"
+        return Hit(key, shared, cache, pos, kind, carried)
+
+    def _best(self, model, tokens) -> tuple[list[int], Entry, int, int] | None:
+        """The entry a prompt starts from: its key, the entry, the tokens it shares
+        and those of them it may cover. Nothing is copied."""
         want = len(tokens) - 1  # the generator needs one token to start
         # An entry that cannot be cut back to a usable boundary yields to the next.
         for key, entry, shared in self._trie.search(model, tokens):
             target = min(shared, want)
-            cache = copy.deepcopy(entry.cache)
-            pos = cut_back(cache, entry.length, target, entry.checkpoints)
-            if pos <= 0:
-                continue
-            self._touch(model, key, entry.cache_type)
-            self.stats.hits += 1
-            self.stats.tokens_found += shared
-            self.stats.tokens_restored += pos
-            carried = {p: s for p, s in entry.checkpoints.items() if p <= pos}
-            stateful = checkpoint_layers(cache)
-            if stateful and pos == entry.length:
-                # Restored whole: the entry's end state is the restore point
-                # this request stands on. Carried along (shared, not copied),
-                # it survives the entry being replaced or evicted before the
-                # request finishes. A head sidecar already there stays.
-                end = dict(carried.get(pos, {}))
-                for i in stateful:
-                    if i not in end:
-                        end[i] = (
-                            entry.cache[i].cache
-                            if isinstance(entry.cache[i], ArraysCache)
-                            else snapshot_window(entry.cache[i])
-                        )
-                carried[pos] = end
-            if len(key) == len(tokens):
-                kind = "exact"
-            elif len(key) < len(tokens):
-                kind = "shorter"
-            else:
-                kind = "longer"
-            return Hit(cache, pos, kind, carried)
+            at = last_boundary(entry.cache, entry.length, target, entry.checkpoints)
+            if at > 0:
+                return key, entry, shared, target
         return None
+
+    def took(self, model: Any, hit: Hit | None) -> None:
+        """A prompt starts from what `fetch` gave for it."""
+        self.stats.lookups += 1
+        if hit is None:
+            return
+        self._touch(hit.key)
+        self.stats.hits += 1
+        self.stats.tokens_found += hit.shared
+        self.stats.tokens_restored += hit.covered
 
     # -- insert and eviction ------------------------------------------------
 
@@ -300,8 +339,11 @@ class PrefixStore:
     ) -> bool:
         """Takes a finished cache in, in place of the entries it continues.
         `resume_at`: see `GenerationRequest`.
-        Returns False for one that the budget has no room for even alone, which
-        leaves every other entry as it is."""
+        Returns False for one that the budget has no room for even alone, and for a
+        system entry without a place in the store: every other entry stays as it
+        is."""
+        if cache_type == "system" and not self.system_cap:
+            return False
         entry = Entry(
             cache, len(tokens), dict(checkpoints or {}), cache_type, file=file
         )
@@ -324,9 +366,13 @@ class PrefixStore:
         # extract() hands out lazy slices of the batch buffers; evaluated
         # here they own their bytes and the batch can be released.
         mx.eval(*_cache_arrays(cache))
-        prev = self._trie.add(model, tokens, entry)
-        if prev is not None:
-            self._forget(model, tokens, prev)
+        tokens, prev = self._trie.add(model, tokens, entry)
+        if prev is None:
+            self._changed(tokens, new=entry)
+        else:
+            # Its own heir where it can be cut back to all points of the one before.
+            is_heir = prev.checkpoints.keys() <= entry.checkpoints.keys()
+            self._forget(tokens, prev, heir=tokens if is_heir else None)
         self._nbytes += entry.nbytes
         self._lru[cache_type].append((model, tokens))
         # Prefixes this entry can be cut back to are redundant copies - except
@@ -335,9 +381,10 @@ class PrefixStore:
         cuttable = all(
             c.is_trimmable() for i, c in enumerate(cache) if i not in stateful
         )
-        for prefix_len, old in self._trie.pop_prefixes(model, tokens):
+        for prefix, old in self._trie.pop_prefixes(model, tokens):
+            prefix_len = len(prefix)
             if old.cache_type == "system" or not cuttable:
-                self._trie.add(model, tokens[:prefix_len], old)  # keep it
+                self._trie.add(model, prefix, old)  # keep it
                 continue
             if stateful:
                 # Whatever the old entry could restore, the new one can too:
@@ -363,8 +410,7 @@ class PrefixStore:
                     ):
                         entry.add_checkpoint(position, snap)
                         self._nbytes += size
-            self._nbytes -= old.nbytes
-            self._remove_lru(model, tokens[:prefix_len])
+            self._forget(prefix, old, heir=tokens)
         self._evict()
         return True
 
@@ -398,25 +444,69 @@ class PrefixStore:
         kept = {p: s for p, s in checkpoints.items() if p <= upto}
         return self.insert(model, tokens[:upto], copy_, kept, cache_type)
 
-    def _touch(self, model, key, cache_type) -> None:
-        q = self._lru[cache_type]
-        try:
-            q.remove((model, key))
-        except ValueError:
-            return
-        q.append((model, key))
+    # A key is told by the list the trie keeps: two that are as long and begin alike
+    # would be compared over all of that, for each entry and each prompt.
 
-    def _forget(self, model, key, entry) -> None:
+    def _touch(self, key) -> None:
+        for kind, q in self._lru.items():
+            used = [e for e in q if e[1] is key]
+            self._lru[kind] = deque([e for e in q if e[1] is not key] + used)
+
+    def _forget(self, key, entry, heir=None) -> None:
+        """An entry has left the trie; `heir` is the key that goes on from it."""
         self._nbytes -= entry.nbytes
-        self._remove_lru(model, key)
+        for kind, q in self._lru.items():
+            self._lru[kind] = deque(e for e in q if e[1] is not key)
+        self._changed(key, heir)
 
-    def _remove_lru(self, model, key) -> None:
-        for q in self._lru.values():
-            try:
-                q.remove((model, key))
-                return
-            except ValueError:
-                pass
+    def _changed(self, key, heir=None, new: Entry | None = None) -> None:
+        """An entry came (`new`) or went. A prompt has to be looked up again where it
+        started from that one, or can share more with it: where both go on with the
+        same token behind what the prompt shares now. The heir of an entry takes over
+        its prompts, since it can do all that the entry could. So does a new one that
+        shares as much and is not longer: a search takes the shorter one, and of equals
+        the one on the newer branch, which nearly always is the new one."""
+        kept, starts = {}, {}
+        for number, _, tokens in self.queue() if self._needs else ():
+            need = self._needs.get(number)
+            if need is None:
+                continue
+            n = need.shared
+            if need.key is key:
+                if heir is not None:
+                    kept[number] = _Need(heir, n)
+            elif n < min(len(key), len(tokens)) and key[n] == tokens[n]:
+                continue
+            elif new is None or need.key is None or not n <= len(key) <= len(need.key):
+                kept[number] = need
+            else:
+                # Once for all prompts that start from one entry at one place: they are
+                # compared over all of it.
+                target = min(n, len(tokens) - 1)
+                case = id(need.key), n, target
+                if case not in starts:
+                    starts[case] = need.key
+                    if shared_tokens(key, need.key) >= n:
+                        points = new.checkpoints
+                        at = last_boundary(new.cache, new.length, target, points)
+                        starts[case] = key if at > 0 else None
+                if starts[case] is not None:
+                    kept[number] = _Need(starts[case], n)
+        self._needs = kept
+
+    def _needed(self) -> dict[int, int]:
+        """By the `id` of its key, how many prompts come in before the first that
+        starts from an entry."""
+        needs, places = {}, {}
+        for place, (number, model, tokens) in enumerate(self.queue()):
+            if (need := self._needs.get(number)) is None:
+                found = self._best(model, tokens)
+                need = _Need(found[0], found[2]) if found else _Need(None, 0)
+            needs[number] = need
+            if need.key is not None:
+                places.setdefault(id(need.key), place)
+        self._needs = needs
+        return places
 
     @property
     def system_cap(self) -> int:
@@ -425,36 +515,34 @@ class PrefixStore:
         place is for the conversation, which holds its system block too."""
         return max(1, self.max_entries // 4) if self.max_entries > 1 else 0
 
-    def _pop_victim(self):
-        # Assistant entries go first, then system; within a type the least
-        # recently used (surplus system entries went in _evict already).
-        for kind in _ORDER:
-            if self._lru[kind]:
-                return self._lru[kind].popleft()
-        return None
+    def _drop_one(self, kinds: tuple[str, ...] = _ORDER) -> bool:
+        """The entry goes that the queue can spare: one that no prompt there starts
+        from, else the one that is needed last. Among those that can go, assistant
+        entries before system ones, and within a type the least recently used."""
+        entries = [entry for kind in kinds for entry in self._lru[kind]]
+        if not entries:
+            return False
+        needed = self._needed()
+        spare = (entry for entry in entries if id(entry[1]) not in needed)
+        victim = next(spare, None) or max(entries, key=lambda e: needed[id(e[1])])
+        self._forget(victim[1], self._trie.pop(*victim))
+        return True
 
     def evict_one(self) -> bool:
         """Drop the entry the eviction order names next, whatever the
         budgets say - the memory a stalled prefill needs. False when the
         store is empty."""
-        victim = self._pop_victim()
-        if victim is None:
+        if not self._drop_one():
             return False
-        model, key = victim
-        self._nbytes -= self._trie.pop(model, key).nbytes
         self.stats.evicted_for_memory += 1
         return True
 
     def _evict(self) -> None:
         while len(self._lru["system"]) > self.system_cap:
-            model, key = self._lru["system"].popleft()
-            self._nbytes -= self._trie.pop(model, key).nbytes
+            self._drop_one(("system",))
         while len(self) > self.max_entries or self._nbytes > self.max_bytes:
-            victim = self._pop_victim()
-            if victim is None:
+            if not self._drop_one():
                 return
-            model, key = victim
-            self._nbytes -= self._trie.pop(model, key).nbytes
 
     def entries(self):
         """(key, entry) in the order a save writes them: system entries,

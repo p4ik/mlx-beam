@@ -906,10 +906,10 @@ def test_a_row_that_parks_holds_buffers_of_its_own_at_once():
     assert grown < MIB
 
 
-def test_prompts_that_wait_give_back_the_caches_they_were_given():
+def test_prompts_that_wait_hold_no_memory_that_the_one_before_them_needs():
     """MLX's own memory: two follow-ups wait behind a prompt that needs the memory
-    of their conversation. It goes from the prompt cache and from them; they are
-    read from their start, in their order."""
+    of their conversation. It goes from the prompt cache; they are read from their
+    start, in their order."""
     from mlx_beam.engine import Engine, GenerationRequest
 
     model, first, answers = wide_llama(), long_prompt(2000), []
@@ -1311,6 +1311,7 @@ def test_new_buffers_have_room_for_the_next_call_only(prompt, room, monkeypatch)
 def test_a_prompt_that_starts_again_keeps_its_place_in_the_queue_count():
     """Between its leaving and its coming back no other request takes it."""
     from mlx_beam.engine import Engine, GenerationRequest
+    from tests.test_speculative import submit_together
 
     class ForOne(Told):
         def width(self, wanted):
@@ -1327,15 +1328,9 @@ def test_a_prompt_that_starts_again_keeps_its_place_in_the_queue_count():
             seen.append(engine._open)
             return insert(*args, **kwargs)
 
-        gate = threading.Event()
-        fetch = engine.prefix_store.fetch
-        engine.prefix_store.fetch = lambda *a: gate.wait(10) and fetch(*a)
-        streams = [
-            engine.submit(GenerationRequest(long_prompt(n), max_tokens=2))
-            for n in (90, 60)
-        ]
         gen.insert_segments = counting
-        gate.set()
+        prompts = [GenerationRequest(long_prompt(n), max_tokens=2) for n in (90, 60)]
+        streams = submit_together(engine, prompts)
         assert [len(list(s)) for s in streams] == [2, 2]
     # Both come in, and one of them a second time beside the other.
     assert len(seen) == 3 and seen[2] == 2

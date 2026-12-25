@@ -290,7 +290,8 @@ the rounds held back; `stall_streak` counts them in a row and is reset by
 a prefill call that ran, not by the valve's answer. After a round held back
 the caller can hold the next one (`hold_prefill(seconds)`): the rows that
 decode go on meanwhile, two steps at the least so that the regulator can
-price one, and a row that ends or is removed ends the wait. With the argument
+price one, and a row that ends or is removed ends the wait. Until a call ran or
+a row left, no prompt of the queue is asked to join the one held back. With the argument
 left out no call is held back. Tests: `tests/test_valve.py`,
 `tests/test_held_prompt.py`.
 
@@ -337,6 +338,19 @@ with all rows, for that is computed first. The free memory is read again once fo
 layers that are copied one after the other (`round()`). Tests:
 `tests/test_valve.py`,
 `test_rows_that_part_at_a_block_hold_only_their_own_buffers`.
+
+`late start` - `generate.py`, `BatchGenerator._come_in`, `PromptStart`: one
+constructor argument, `start_of`. A prompt inserted with an empty cache list waits
+without one. Each time it could come in, `start_of(uid)` gives what it goes on
+from: its cache, the tokens in it and the segments left to read. When there is no
+room for it, it gives all that back and waits on; when it comes in, `begin` is
+called, and the engine counts the lookup. Until then it stands in the queue, where
+the engine counts it as waiting. Upstream takes the cache at the
+insert: a prompt that waits then never gets what others leave in the prompt cache
+in the meantime, and holds the memory of an entry that was to go for want of room.
+`start_of` returns None, or `begin` False, for a prompt that cannot start: it goes,
+and the next one comes in. A prompt inserted with a cache keeps it, as upstream.
+Tests: `tests/test_waiting_prompts.py`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
 `_infer_structural_markers`, `_infer_tool_parser`, `load`,

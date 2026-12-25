@@ -89,8 +89,9 @@ class GenerationRequest:
     # Where the next turn is expected to go back to, for an entry with room for
     # one checkpoint only. None: to the end of the prompt.
     resume_at: int | None = None
-    # Where the system block ends; the store keeps that prefix as its own
-    # entry, evicted after every conversation entry.
+    # Where the system block ends: other chats behind it start from there. The
+    # store keeps that prefix as an entry of its own where it has a place for one
+    # (`PrefixStore.system_cap`).
     system_end: int | None = None
     # How many of the most likely tokens each event reports (0: none).
     top_logprobs: int = 0

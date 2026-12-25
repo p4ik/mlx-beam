@@ -44,7 +44,7 @@ from tests import test_qwen4_images as images
 from tests.hub import FIRST, SECOND, Hub, serving
 from tests.test_model_classes import SYSTEM, A, B, collect
 from tests.test_qwen4_moe import MOE, PROMPT, TABLE, as_checkpoint, packing
-from tests.test_speculative import FixedDraftProposer
+from tests.test_speculative import FixedDraftProposer, submit_together
 
 # The CPU always; Metal where there is one. Nothing here is skipped on a
 # machine without Metal.
@@ -930,6 +930,35 @@ def test_a_prompt_that_starts_again_gets_its_rows(checkpoints):
             answers.append([collect(row) for row in asked])
             assert again
     assert answers[0] == answers[1]
+
+
+@pytest.mark.parametrize("slots", [1, 3])
+def test_prompts_that_waited_get_the_rows_from_where_they_start(checkpoints, slots):
+    """They learn where that is as they come in, from what the others left in the
+    prompt cache, and some come in beside a prompt that is read."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    start = prompt_of(150, 30)
+    requests = [
+        GenerationRequest(
+            [*start, *prompt_of(40 + 37 * i, 31 + i)],
+            max_tokens=4,
+            boundaries=[len(start)],
+            system_end=len(start),
+        )
+        for i in range(8)
+    ]
+    answers = []
+    for m, part in ((resident, None), (model, stream)):
+        kw = dict(decode_concurrency=slots, prompt_concurrency=min(slots, 2))
+        with small_calls(m, part, **kw) as engine:
+            waited = submit_together(engine, requests)
+            answers.append([collect(row) for row in waited])
+        cached = [row.prompt_cached for row in waited]
+        assert set(cached) == {0, len(start)} and cached.count(0) <= slots
+    assert answers[0] == answers[1]
+    assert stream.describe()["ahead_waves"] > 0 and stream.ahead_bytes == 0
 
 
 def test_rejected_drafts_leave_the_next_prompt_its_rows(checkpoints):

@@ -30,7 +30,7 @@ class _Node(Generic[Value]):
     value: Value | None = None
 
 
-def _shared(run: list[int], tokens: list[int], start: int) -> int:
+def shared_tokens(run: list[int], tokens: list[int], start: int = 0) -> int:
     """How many tokens of `run` stand in `tokens` from `start` on."""
     end = min(len(run), len(tokens) - start)
     for i in range(0, end, BLOCK):
@@ -56,7 +56,7 @@ class TokenTrie(Generic[Value]):
             node = nodes[-1].children.get(tokens[depth])
             if node is None:
                 break
-            shared = _shared(node.run, tokens, depth)
+            shared = shared_tokens(node.run, tokens, depth)
             depth += shared
             if shared < len(node.run):
                 return nodes, node, depth
@@ -69,8 +69,11 @@ class TokenTrie(Generic[Value]):
             raise KeyError(f"no key of these {len(tokens)} tokens")
         return nodes
 
-    def add(self, model: Hashable, tokens: list[int], value: Value) -> Value | None:
-        """Returns the value the key had before."""
+    def add(
+        self, model: Hashable, tokens: list[int], value: Value
+    ) -> tuple[list[int], Value | None]:
+        """Returns the key as it is kept, the same list as long as it is there, and
+        the value it had before."""
         nodes, inside, depth = self._way(model, tokens)
         node = nodes[-1]
         if inside is not None:
@@ -85,8 +88,10 @@ class TokenTrie(Generic[Value]):
             node.children[tokens[depth]] = leaf = _Node(tokens[depth:])
             node = leaf
         before = node.value
-        node.key, node.value = tokens, value
-        return before
+        if node.key is None:
+            node.key = tokens
+        node.value = value
+        return node.key, before
 
     def get(self, model: Hashable, tokens: list[int]) -> Value:
         """Raises KeyError for a key that is not there, as `pop` does."""
@@ -97,13 +102,13 @@ class TokenTrie(Generic[Value]):
 
     def pop_prefixes(
         self, model: Hashable, tokens: list[int]
-    ) -> list[tuple[int, Value]]:
-        """Takes out the keys that the key `tokens` goes on from: the length and
-        the value of each, the shortest first."""
+    ) -> list[tuple[list[int], Value]]:
+        """Takes out the keys that the key `tokens` goes on from: each with its
+        value, the shortest first."""
         nodes = self._way_to_key(model, tokens)
         # From the end, where a node that goes changes no node above it.
         found = [
-            (len(nodes[i].key), self._take(nodes[: i + 1]))
+            (nodes[i].key, self._take(nodes[: i + 1]))
             for i in range(len(nodes) - 2, -1, -1)
             if nodes[i].key is not None
         ]

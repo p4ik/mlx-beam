@@ -898,10 +898,10 @@ def test_index_cost_at_long_prompts():
     )
 
 
-def test_waiting_rows_hold_no_index_before_they_decode():
-    """Long prompts admitted together into a batch of one row: a row's index
-    is built at its first draft, so the rows that wait for the slot hold
-    their tokens and no index."""
+def test_a_row_holds_no_index_before_it_decodes():
+    """Three long prompts at once into a batch of two rows: a row's index is
+    built at its first draft, so the one that is read beside another holds its
+    tokens and no index, and the one that waits for a slot nothing."""
     rng = random.Random(1)
     prompts = [[rng.randrange(1, 64) for _ in range(480)] for _ in range(3)]
     lookup = LookupProposer(3, 16)
@@ -909,16 +909,17 @@ def test_waiting_rows_hold_no_index_before_they_decode():
         tiny_qwen35(),
         proposer=lookup,
         max_draft_tokens=3,
-        decode_concurrency=1,
+        decode_concurrency=2,
         prompt_concurrency=1,
+        prefill_slice=64,
     )
-    asked, early, waiting = set(), [], []
+    asked, early, read = set(), [], []
     propose = lookup.propose
 
     def proposing(uid, *args, **kwargs):
         indexed = {u for u, row in lookup._rows.items() if row.index}
         early.append(indexed - asked)
-        waiting.append(len(set(lookup._rows) - asked - {uid}))
+        read.append(len(set(lookup._rows) - asked - {uid}))
         asked.add(uid)
         return propose(uid, *args, **kwargs)
 
@@ -927,7 +928,7 @@ def test_waiting_rows_hold_no_index_before_they_decode():
         requests = [GenerationRequest(p, max_tokens=8) for p in prompts]
         for s in submit_together(engine, requests):
             collect(s)
-    assert len(asked) == 3 and max(waiting) == 2
+    assert len(asked) == 3 and max(read) == 1
     assert not any(early)
 
 
