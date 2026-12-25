@@ -629,6 +629,35 @@ def ladder_of(module, tools):
     )
 
 
+def test_each_call_of_an_answer_has_an_id_of_its_own():
+    """Kimi K2 counts its calls and can begin again; the result of a call names the
+    call by its id alone."""
+
+    def written(*ids):
+        begin, rest = "<|tool_call_begin|>", '<|tool_call_argument_begin|>{"x": 1}'
+        return "".join(f"{begin}functions.{i}{rest}<|tool_call_end|>" for i in ids)
+
+    # One that stands once keeps its id, also behind one that needs another.
+    blocks = [(written("f:0", "f:0", "f:1"), True), (written("g:3", "f:0"), True)]
+    calls, rest = ladder_of(kimi_k2, None)(blocks)
+    assert rest == []
+    assert [c["id"] for c in calls] == [
+        *("functions.f:0", "functions.f:2", "functions.f:1"),
+        *("functions.g:3", "functions.f:4"),
+    ]
+
+
+@pytest.mark.parametrize("written", ['"a"', "5", '{"b": 1}', "null"])
+def test_an_id_without_a_number_is_replaced_where_it_is_taken(written):
+    """As is one that is no string, which the APIs do not have."""
+    text = f'{{"name": "f", "arguments": {{}}, "id": {written}}}'
+    calls, rest = ladder_of(json_tools, None)([(text, True), (text, True)])
+    ids = [c["id"] for c in calls]
+    assert rest == [] and len({*ids}) == 2
+    own = [i for i in ids if i.startswith("call_")]
+    assert len(own) == (1 if written == '"a"' else 2)
+
+
 def dialect_of(module):
     """The name of a parser module, or of the parser a tokenizer has."""
     named = getattr(module, "tool_parser_type", None)
