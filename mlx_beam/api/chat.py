@@ -16,7 +16,7 @@ from typing import Any
 
 from jinja2.exceptions import TemplateError
 
-from mlx_beam.api import turns
+from mlx_beam.api import tool_support, turns
 from mlx_beam.api.defaults import (
     MIN_REPETITION_PENALTY,
     RequestDefaults,
@@ -413,6 +413,9 @@ def _normalise_tool_call(tc: Any, where: str, arguments: str) -> dict:
     if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
         raise ApiError(f"{where} needs a function", param=field_of(where))
     tc = dict(tc)
+    # The server's own note on a call it sent: a template that writes the whole call
+    # would show it to the model.
+    tc.pop("repair_actions", None)
     fn = dict(tc["function"])
     args = fn.get("arguments")
     if args is None or args == "":
@@ -763,11 +766,11 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             _refuse_taken_names(tokenizer, req.tools)
         except TemplateError as e:  # no Jinja, so it renders nothing
             raise _refusal(e, req, rejected) from None
-        kwargs["tools"] = req.tools
+        kwargs["tools"] = tool_support.for_template(tokenizer, req.tools)
 
     messages = _template_messages(tokenizer, req)
     if req.tools:
-        why = why_no_tools(tokenizer, messages, req.tools, req.template_kwargs)
+        why = why_no_tools(tokenizer, messages, kwargs["tools"], req.template_kwargs)
         if why is not None:
             raise ApiError(why, param="tools", code="unsupported")
 
@@ -1099,7 +1102,7 @@ def boundaries_and_system_end(
     without a system message)."""
     kwargs = dict(req.template_kwargs)
     if req.tools:
-        kwargs["tools"] = req.tools
+        kwargs["tools"] = tool_support.for_template(tokenizer, req.tools)
     messages = _template_messages(tokenizer, req)
     ends: set[int] = set()
 

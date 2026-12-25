@@ -41,6 +41,7 @@ from mlx_beam.api.errors import (
 )
 from mlx_beam.api.fields import RESPONSES, refuse_unserved
 from mlx_beam.api.reasoning import read_aliases
+from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import SYSTEM_ROLES
 from mlx_beam.api.text import TextAssembler, TextDelta
 from mlx_beam.engine.request import GenerationRequest
@@ -290,6 +291,21 @@ def items_to_messages(
     return messages
 
 
+_TOOL_FIELDS = ("name", "description", "parameters", "strict")
+
+
+def _function_of(tool: dict) -> dict:
+    """The function of a tool, whose fields stand in it or in `function`, for the
+    template and the answer: without nulls and in one order, since a template may write
+    it as JSON. So the tools of an answer give the same prompt again."""
+    nested = tool.get("function")
+    given = {**nested} if isinstance(nested, dict) else {}
+    if given.get("input_schema") and not given.get("parameters"):
+        given["parameters"] = given["input_schema"]  # as schema_for reads it
+    given |= {k: v for k, v in tool.items() if v is not None}
+    return {k: given[k] for k in _TOOL_FIELDS if given.get(k) is not None}
+
+
 def _tools_to_chat(tools: list) -> list[dict] | None:
     if not tools:
         return None
@@ -300,16 +316,25 @@ def _tools_to_chat(tools: list) -> list[dict] | None:
             raise ApiError(
                 f"unsupported tool type {kind!r}", param="tools", code="unsupported"
             )
-        fn = {
-            k: t[k] for k in ("name", "description", "parameters", "strict") if k in t
-        }
-        if "function" in t and isinstance(t["function"], dict):
-            fn = {**t["function"], **fn}
-        key = schema_key(fn)
-        nested = "" if key == "parameters" and key in t else ".function"
-        check_schema(fn.get(key), f"tools[{i}]{nested}.{key}")
+        fn = _function_of(t)
+        key = "parameters"
+        if t.get(key) is None:
+            key = f"function.{schema_key(t.get('function') or {})}"
+        check_schema(fn.get("parameters"), f"tools[{i}].{key}")
         out.append({"type": "function", "function": fn})
     return out
+
+
+def _as_answered(tool: Any) -> Any:
+    """A function tool as the response repeats it, with the fields its type requires;
+    a tool of another type as it came."""
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        return tool
+    nested = tool.get("function")
+    if isinstance(nested, dict):
+        own = {k: v for k, v in tool.items() if k != "function"}
+        tool = {**own, **_function_of(tool)}
+    return {"parameters": None, "strict": None, **tool}
 
 
 def parse_responses_request(
@@ -398,7 +423,7 @@ def parse_responses_request(
         instructions=body.get("instructions") or None,
         tool_choice=tool_choice,
         metadata=object_field(body, "metadata"),
-        tools=declared,
+        tools=[_as_answered(tool) for tool in declared],
     )
 
 
@@ -413,6 +438,15 @@ def to_generation_request(
     return chat_to_generation_request(
         tokenizer, req.chat, defaults, max_context, frontend=frontend
     )
+
+
+def _failure(err: ApiError) -> dict:
+    """The error of a failed response. The reference has a fixed set of codes; the one
+    for a full context is not in it, but OpenAI sends it and clients act on it."""
+    code = "server_error" if err.status >= 500 else "invalid_prompt"
+    if err.code == "context_length_exceeded":
+        code = err.code
+    return {"code": code, "message": err.message}
 
 
 class ResponsesResponder:
@@ -442,6 +476,7 @@ class ResponsesResponder:
         self._seq = 0
         self._cached = 0
         self._output: list[dict] = []
+        self._repairs: list[dict] = []
         self._index = -1
         self._current: str | None = None  # "reasoning" or "message" while open
         # Every opened item has its own id and text; the model may return
@@ -450,8 +485,9 @@ class ResponsesResponder:
         self._item_text = ""
 
     def _ev(self, kind: str, **data) -> dict:
+        event = {"type": kind, "sequence_number": self._seq, **data}
         self._seq += 1
-        return {"type": kind, "sequence_number": self._seq, **data}
+        return event
 
     def _response(
         self,
@@ -465,6 +501,7 @@ class ResponsesResponder:
         out = {
             "id": self.id,
             "object": "response",
+            "access_programs": None,
             "created_at": self.created,
             "status": status,
             "model": self.req.chat.model,
@@ -487,9 +524,15 @@ class ResponsesResponder:
                 "input_tokens": self.prompt_len,
                 "output_tokens": self.assembler.tokens,
                 "total_tokens": self.prompt_len + self.assembler.tokens,
-                "input_tokens_details": {"cached_tokens": cached},
+                # Writes to the cache are not counted apart, as on /v1/messages.
+                "input_tokens_details": {
+                    "cached_tokens": cached,
+                    "cache_write_tokens": 0,
+                },
                 "output_tokens_details": completion_details(self.assembler),
             }
+        if self._repairs:
+            out["repair_actions"] = self._repairs
         return out
 
     def complete(self, events, cached: int) -> dict:
@@ -515,14 +558,19 @@ class ResponsesResponder:
 
     def close_current(self, cut: bool = False) -> Iterator[dict]:
         """The done events of the open item, which then joins the output;
-        `cut` marks a message the length limit or a failure ended."""
+        `cut` marks an item the length limit or a failure ended."""
         index, item_id, item_text = self._index, self._item_id, self._item_text
+        if self._current == "reasoning" and not self.assembler.is_in_reasoning:
+            cut = False  # its end marker was the last that the model wrote
+        status = "incomplete" if cut else "completed"
         if self._current == "reasoning":
+            part = {"type": "reasoning_text", "text": item_text}
             item = {
                 "id": item_id,
                 "type": "reasoning",
+                "status": status,
                 "summary": [],
-                "content": [{"type": "reasoning_text", "text": item_text}],
+                "content": [part],
             }
             yield self._ev(
                 "response.reasoning_text.done",
@@ -531,6 +579,13 @@ class ResponsesResponder:
                 content_index=0,
                 text=item_text,
             )
+            yield self._ev(
+                "response.content_part.done",
+                item_id=item_id,
+                output_index=index,
+                content_index=0,
+                part=part,
+            )
             yield self._ev("response.output_item.done", output_index=index, item=item)
             self._output.append(item)
         elif self._current == "message":
@@ -538,7 +593,7 @@ class ResponsesResponder:
             item = {
                 "id": item_id,
                 "type": "message",
-                "status": "incomplete" if cut else "completed",
+                "status": status,
                 "role": "assistant",
                 "content": [part],
             }
@@ -568,18 +623,15 @@ class ResponsesResponder:
         a client's stream helper takes nothing before response.created."""
         events = list(self.opened(self._cached)) if self._seq == 0 else []
         events += self.close_current(cut=True)
-        code = err.code or err.type
         events.append(
             self._ev(
                 "response.failed",
                 response=self._response(
-                    "failed",
-                    self._output,
-                    self._cached,
-                    error={"code": code, "message": err.message},
+                    "failed", self._output, self._cached, error=_failure(err)
                 ),
             )
         )
+        code = err.code or err.type
         events.append(
             self._ev("error", code=code, message=err.message, param=err.param)
         )
@@ -613,9 +665,17 @@ class ResponsesResponder:
                         item={
                             "id": self._item_id,
                             "type": "reasoning",
+                            "status": "in_progress",
                             "summary": [],
                             "content": [],
                         },
+                    )
+                    yield self._ev(
+                        "response.content_part.added",
+                        item_id=self._item_id,
+                        output_index=self._index,
+                        content_index=0,
+                        part={"type": "reasoning_text", "text": ""},
                     )
                 total.reasoning += d.reasoning
                 self._item_text += d.reasoning
@@ -637,10 +697,18 @@ class ResponsesResponder:
                     "name": tc["function"]["name"],
                     "arguments": tc["function"]["arguments"],
                 }
+                self._repairs += repairs_of(tc, "call_id")
                 yield self._ev(
                     "response.output_item.added",
                     output_index=self._index,
                     item={**item, "status": "in_progress", "arguments": ""},
+                )
+                # In one piece: a call is sent once it is checked against its schema.
+                yield self._ev(
+                    "response.function_call_arguments.delta",
+                    item_id=item["id"],
+                    output_index=self._index,
+                    delta=item["arguments"],
                 )
                 yield self._ev(
                     "response.function_call_arguments.done",

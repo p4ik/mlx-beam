@@ -333,7 +333,7 @@ START = {
     "cache_read_input_tokens": 0,
     "cache_creation_input_tokens": 0,
 }
-# The streams of one short turn before the server had any event for a wait.
+# The streams of one short turn in which nothing waits.
 AS_BEFORE = {
     CHAT: [
         (None, {"role": "assistant", "reasoning": "w10 "}),
@@ -373,10 +373,13 @@ AS_BEFORE = {
         ("response.created", 0),
         ("response.in_progress", 0),
         ("response.output_item.added", None),
+        ("response.content_part.added", None),
         ("response.reasoning_text.delta", "w10 "),
         ("response.reasoning_text.done", None),
+        ("response.content_part.done", None),
         ("response.output_item.done", None),
         ("response.output_item.added", None),
+        ("response.function_call_arguments.delta", '{"words": "w21"}'),
         ("response.function_call_arguments.done", None),
         ("response.output_item.done", None),
         ("response.output_item.added", None),
@@ -523,11 +526,12 @@ def test_a_responses_client_gets_the_lifecycle_and_then_keepalives(streamed):
     ]
     assert kinds.count("response.created") == 1
     numbers = [p["sequence_number"] for _, p in out]
-    assert numbers == list(range(1, len(out) + 1))
+    assert numbers == list(range(len(out)))
     # The cache is read after the wait: null until then, as OpenAI sends it.
     usage = [p["response"]["usage"] for _, p in out if "response" in p]
     assert usage[:2] == [None, None]
-    assert usage[2]["input_tokens_details"] == {"cached_tokens": 2}
+    details = {"cached_tokens": 2, "cache_write_tokens": 0}
+    assert usage[2]["input_tokens_details"] == details
 
 
 def test_a_messages_client_gets_pings_and_an_event_before_it_gives_up(streamed):

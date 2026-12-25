@@ -14,10 +14,15 @@ anything else fails the rung. What each rung did is the call's
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
+from mlx_beam.api.errors import shortened
+from mlx_beam.api.fields import MAX_NAME
 from mlx_beam.tool_schema import HeldTexts, allowed_types, read_number
+
+logger = logging.getLogger(__name__)
 
 # Counters since start, for /health.tools.repairs.
 STATS = {"strict": 0, "repaired": 0, "coerced": 0, "failed": 0}
@@ -269,3 +274,26 @@ def _loads_repaired(text: str) -> Any:
         return json.loads(repair_json_text(text))
     except json.JSONDecodeError:
         return None
+
+
+def log_repairs(calls: list[dict]) -> None:
+    """One line for each repaired call. The model can write its id, and the client the
+    names, so their length is bounded."""
+    for call in calls:
+        if "repair_actions" in call:
+            logger.info(
+                "tool call %.*r to %.*r repaired: %s",
+                MAX_NAME,
+                call["id"],
+                MAX_NAME,
+                call["function"]["name"],
+                shortened(str(call["repair_actions"])),
+            )
+
+
+def repairs_of(call: dict, id_field: str) -> list[dict]:
+    """What was repaired in a call, for a field of the answer that names the call in
+    `id_field`. A client sends the call itself back, maybe to a server that refuses a
+    field it does not know."""
+    actions = call.get("repair_actions")
+    return [{id_field: call["id"], "actions": actions}] if actions else []

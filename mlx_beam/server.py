@@ -570,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
     def _fail(self, err: ApiError) -> None:
         """An error before the headers is a status; inside a stream it is the
         last event, since the 200 is already on the wire - a responder that
-        ends its own stream (Responses) does so with its lifecycle events."""
+        ends its own stream does so with its events."""
         if not self._streaming:
             self._send_error(err)
             return

@@ -578,7 +578,7 @@ def test_responses_stream_has_the_item_and_part_events():
         "message",
         "function_call",
     ]
-    assert [e["sequence_number"] for e in evs] == list(range(1, len(evs) + 1))
+    assert [e["sequence_number"] for e in evs] == list(range(len(evs)))
 
 
 def texts(asm, evs):
