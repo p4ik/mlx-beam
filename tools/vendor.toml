@@ -134,7 +134,8 @@ local = [
 ]
 # base.py holds three pieces of upstream's models/base.py, nothing else;
 # qwen3_vl/vision.py takes the Qwen3-VL-MoE type names and the dense
-# _vision name too (the package's VENDORED.md).
+# _vision name too, and lays its graph out without reading arrays back (the
+# package's VENDORED.md).
 modified = ["base.py", "qwen3_vl/vision.py"]
 
 [parts.mlx-vlm-vision.files]

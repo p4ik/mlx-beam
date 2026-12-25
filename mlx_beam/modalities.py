@@ -151,12 +151,13 @@ class Frontend(Protocol):
         self, built: Built, proceed: Callable[[], object] = lambda: None
     ) -> list[ImageSpan]:
         """The spans of a built prompt: its images decoded, prepared and
-        encoded by the tower one at a time, so the pixels in memory are one
-        image's, however many there are. `proceed` is called when the turn of
-        an image has come, ahead of its decoding; what it raises ends the work
-        and is passed on as it is. An image that cannot be decoded raises
-        `UnreadableImages`: one of `by_user` at once, others in one when the rest is
-        encoded. Else it raises as `build` does."""
+        encoded by the tower a few at a time, so the pixels in memory are
+        bounded, however many there are. The features of an image do not depend
+        on the others: a cache may have them from another request. `proceed` is
+        called when the turn of an image has come, ahead of its decoding; what
+        it raises ends the work and is passed on as it is. An image that cannot be
+        decoded raises `UnreadableImages`: one of `by_user` at once, others in one
+        when the rest is encoded. Else it raises as `build` does."""
 
     def describe(self) -> dict: ...
 

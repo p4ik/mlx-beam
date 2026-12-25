@@ -41,6 +41,57 @@ def qwen_pixels(grid):
     return np.random.RandomState(n).randn(n, 3 * 2 * 14 * 14).astype(np.float32)
 
 
+def read_backs(work) -> int:
+    """How often `work` makes Python values of an array: each is a wait for the
+    GPU when the array is not computed yet."""
+    seen, tool, on = [], 4, sys.monitoring
+
+    def called(code, offset, callee, first):
+        name = getattr(callee, "__name__", "")
+        if isinstance(first, mx.array) and name in ("tolist", "item", "int", "float"):
+            seen.append(name)
+
+    on.use_tool_id(tool, "read-backs")
+    try:
+        on.register_callback(tool, on.events.CALL, called)
+        on.set_events(tool, on.events.CALL)
+        work()
+    finally:
+        on.set_events(tool, on.events.NO_EVENTS)
+        on.free_tool_id(tool)
+    return len(seen)
+
+
+def test_the_tower_is_laid_out_without_reading_an_array_back():
+    """Only the grids are read, which are there from the start: as often for many
+    images and layers as for one."""
+
+    def laid_out(depth, images):
+        config = {**QWEN, "vision_config": {**QWEN["vision_config"], "depth": depth}}
+        tower = qwen3_vl.Tower(config, None, dtype=mx.float32)
+        grids = [(1, 4, 4 + 2 * i) for i in range(images)]
+        pixels = mx.array(np.concatenate([qwen_pixels(grid) for grid in grids]))
+        thw = mx.array(grids)
+        return read_backs(lambda: tower.encode(pixels, thw))
+
+    assert laid_out(depth=1, images=1) > 0  # it counts
+    assert laid_out(depth=5, images=1) == laid_out(depth=1, images=1)
+    assert laid_out(depth=1, images=5) == laid_out(depth=1, images=1)
+
+
+def test_neither_images_nor_frames_of_one_call_attend_to_each_other():
+    tower = qwen3_vl.Tower(QWEN, None, dtype=mx.float32)
+    grids = [(1, 4, 4), (2, 2, 6), (1, 6, 4)]
+    pixels = [qwen_pixels(grid) for grid in grids]
+    together = tower.encode(mx.array(np.concatenate(pixels)), mx.array(grids))
+    for image, (t, h, w), got in zip(pixels, grids, together, strict=True):
+        frames = [
+            tower.encode(mx.array(frame), mx.array([(1, h, w)]))[0].features
+            for frame in np.split(image, t)
+        ]
+        assert mx.allclose(got.features, mx.concatenate(frames), atol=1e-5)
+
+
 def test_the_frontend_names_the_commit_the_vendor_tool_compares_with():
     """/health.vision and the identity of a stored image entry carry the
     pin of the tower code, the one `tools/vendor.toml` holds."""
