@@ -60,6 +60,11 @@ class ResponsesRequest:
     instructions: str | None = None
     tool_choice: str = "auto"
 
+    def __post_init__(self) -> None:
+        # The answer repeats these, and a strict JSON parser takes no half.
+        self.instructions = whole(self.instructions)
+        self.metadata, self.tools = whole(self.metadata), whole(self.tools)
+
 
 def _content_parts(content: Any, where: str):
     """The content of a message or of a tool's output as the chat path takes it:
@@ -428,11 +433,10 @@ def parse_responses_request(
     return ResponsesRequest(
         chat=chat,
         stream=chat.stream,
-        # The answer repeats these, and a strict JSON parser takes no half.
-        instructions=whole(body.get("instructions") or None),
+        instructions=body.get("instructions") or None,
         tool_choice=tool_choice,
-        metadata=whole(object_field(body, "metadata")),
-        tools=whole([_as_answered(tool) for tool in declared]),
+        metadata=object_field(body, "metadata"),
+        tools=[_as_answered(tool) for tool in declared],
     )
 
 
