@@ -645,9 +645,15 @@ A model whose configuration turns on a sparse flag (`sparse_prefill`,
 `sparse_attention`) is refused under `--exact-verify kernels` at start
 (`mlx_beam.engine.exact.kernels_gap`): the server reads the flags from
 `config.json` before the download, the engine from the loaded model. No
-local change in the attention classes. Tests:
+local change in the attention classes. A model with latent attention
+(`kv_lora_rank`) is refused too: a block and a single token read the latent that
+its heads share in different ways. `models/deepseek_v2/config.py`,
+`models/minicpm3/config.py` and `models/youtu_llm/config.py` say
+`caches_latent = False` in `ModelArgs`: these expand the latent for each head
+before the cache, and their attention goes through the switch. Tests:
 `test_kernels_stop_the_start_where_a_block_can_leave_the_switch`,
-`test_the_config_and_the_loaded_model_meet_the_same_coverage`.
+`test_the_config_and_the_loaded_model_meet_the_same_coverage`,
+`test_kernels_refuse_a_latent_that_the_heads_share`.
 
 `recurrent stash` - `models/qwen3_5/layers.py`, `GatedDeltaNet.__call__`;
 `models/qwen3_next/layers.py`, `Qwen3NextGatedDeltaNet.__call__`: when the layer's cache carries a `stash` attribute

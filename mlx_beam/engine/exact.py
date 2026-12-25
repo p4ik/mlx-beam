@@ -18,8 +18,8 @@ around it, both switched on per forward with `exact_forward()`:
 
 The engine does not measure at start whether the result is bit-equal to
 single forwards on this machine; the tests hold the kernels to it. A model
-whose attention has a sparse path the switch does not reach is refused
-(`kernels_gap`).
+whose attention has a sparse path, or a latent that all heads share, is
+refused: the switch does not reach it (`kernels_gap`).
 """
 
 from __future__ import annotations
@@ -163,6 +163,13 @@ def kernels_gap(args) -> str | None:
                 f"its attention takes a sparse path ({flag}) from a context "
                 "length on, which the exact kernels do not reach"
             )
+    # `caches_latent` is of the class: only one that expands the latent for each
+    # head before the cache says that it does not hold it.
+    if getattr(args, "kv_lora_rank", None) and getattr(args, "caches_latent", True):
+        return (
+            "all heads of its attention read one latent (MLA), a block in another "
+            "way than one token, which the exact kernels do not reach"
+        )
     return None
 
 
