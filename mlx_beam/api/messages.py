@@ -45,6 +45,7 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import MESSAGES, SIGNED, refuse_unserved
+from mlx_beam.api.image_note import NOTED_CHARS, with_notes
 from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import says_something
 from mlx_beam.api.text import TextAssembler
@@ -117,10 +118,11 @@ def _text_blocks(content: Any, where: str) -> str | list[dict]:
     return out
 
 
-def _result_content(content: Any, where: str):
+def _result_content(content: Any, where: str, vision: bool):
     """A tool result's content as the chat path takes it: text, or the
     parts, which `_normalise_messages` folds (text) or decodes (an image a
-    screenshot tool took, rendered in the tool's turn)."""
+    screenshot tool took, rendered in the tool's turn). Without `vision` a
+    note takes the place of an image, whatever its source is."""
     if content is None or isinstance(content, str):
         return content or ""
     if not isinstance(content, list):
@@ -134,7 +136,8 @@ def _result_content(content: Any, where: str):
             text = text_field(block, "text", f"{where}[{j}]")
             parts.append({"type": "text", "text": text})
         elif kind == "image":
-            parts.append(_image_part(block, f"{where}[{j}]"))
+            place = f"{where}[{j}]"
+            parts.append(_image_part(block, place) if vision else _unread_image(block))
         else:
             raise ApiError(f"{where}[{j}] has an unsupported block type {kind!r}")
     return parts
@@ -163,7 +166,19 @@ def _image_part(block: dict, where: str) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{media};base64,{data}"}}
 
 
-def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
+def _unread_image(block: dict) -> dict:
+    """The image as the note needs it (image_note), which checks its type alone."""
+    source = block.get("source")
+    source = source if isinstance(source, dict) else {}
+    media, data = (
+        value if isinstance(value, str) else ""
+        for value in (source.get("media_type"), source.get("data"))
+    )
+    url = f"data:{media};base64,{data[:NOTED_CHARS]}"
+    return {"type": "image_url", "image_url": url}
+
+
+def _convert_message(m: Any, i: int, places: list[Place], vision: bool) -> list[dict]:
     """One Anthropic message into the OpenAI-shaped messages the chat path
     renders: text and thinking stay with the turn, tool_use becomes the
     turn's tool_calls, each tool_result its own tool message. `places` gets
@@ -279,7 +294,9 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
                 {
                     "role": "tool",
                     "tool_call_id": str(block.get("tool_use_id") or ""),
-                    "content": _result_content(block.get("content"), f"{here}.content"),
+                    "content": _result_content(
+                        block.get("content"), f"{here}.content", vision
+                    ),
                 }
             )
             places.append(Place(here))
@@ -388,7 +405,8 @@ def parse_messages_request(
 ) -> MessagesRequest:
     """`vision` says a frontend serves images: image blocks are decoded
     and kept; without one an image block is a 400 (as for chat, with
-    `images_refused` as the reason when there is one)."""
+    `images_refused` as the reason when there is one). In a tool result a note
+    takes its place."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     refuse_unserved(body, MESSAGES)
@@ -415,7 +433,7 @@ def parse_messages_request(
         raise ApiError("messages must be a non-empty list", param="messages")
     _check_system_places(raw)
     for i, m in enumerate(raw):
-        messages.extend(_convert_message(m, i, places))
+        messages.extend(_convert_message(m, i, places, vision))
     tools = _tools_to_chat(body.get("tools"))
     choice = body.get("tool_choice")
     if isinstance(choice, dict):
@@ -463,6 +481,9 @@ def parse_messages_request(
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     order = turns.take_parts(messages)
+    unread = 0
+    if images is None:
+        messages, unread = with_notes(messages, lambda i, j: places[i].part(j))
     chat = ChatRequest(
         messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
@@ -473,6 +494,7 @@ def parse_messages_request(
         tools=tools,
         max_reasoning_tokens=max_reasoning,
         images=images or [],
+        unread_images=unread,
         surface="messages",
         text_parts=parts,
         turns=order,

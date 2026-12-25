@@ -40,6 +40,7 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import RESPONSES, refuse_unserved
+from mlx_beam.api.image_note import with_notes
 from mlx_beam.api.reasoning import read_aliases
 from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import SYSTEM_ROLES
@@ -60,9 +61,10 @@ class ResponsesRequest:
 
 
 def _content_parts(content: Any, where: str):
-    """A message's content as the chat path takes it: text, or the list of
-    parts, which `_normalise_messages` folds (text) or decodes (an image,
-    refused without a frontend). `where`: its place, for an error."""
+    """The content of a message or of a tool's output as the chat path takes it:
+    text, or the list of parts, which `_normalise_messages` folds (text) or
+    decodes (an image). Without a frontend an image is refused, but in an output
+    a note takes its place. `where`: its place, for an error."""
     if content is None or isinstance(content, str):
         return content
     if not isinstance(content, list):
@@ -389,6 +391,9 @@ def parse_responses_request(
     places: list[Place] = []
     messages = items_to_messages(body.get("input"), body.get("instructions"), places)
     order = turns.take_parts(messages)
+    unread = 0
+    if images is None:
+        messages, unread = with_notes(messages, lambda i, j: places[i].part(j))
     chat = ChatRequest(
         messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
@@ -403,6 +408,7 @@ def parse_responses_request(
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         images=images or [],
+        unread_images=unread,
         surface="responses",
         text_parts=parts,
         turns=order,

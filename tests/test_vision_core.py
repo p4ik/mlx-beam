@@ -453,10 +453,8 @@ def test_served_reports_the_frontend_and_the_registry_finds_a_provider():
             model, None, {"model_type": "qwen3_5"}, tok
         )
         assert found.name == "fake" and why is None
-        assert modalities.load_frontend(model, None, {"model_type": "llama"}, tok) == (
-            None,
-            None,
-        )
+        found, why = modalities.load_frontend(model, None, {"model_type": "llama"}, tok)
+        assert found is None and why.startswith("no installed vision package serves")
     finally:
         modalities._registered.remove(Provider)
 
@@ -982,10 +980,10 @@ def test_images_in_tool_results_reach_the_frontend():
         {"type": "text", "text": "taken"},
         {"type": "image"},
     ]
-    # Without the vision extra the image is refused as everywhere else.
-    with pytest.raises(ApiError) as exc:
-        messages.parse_messages_request(body, "m")
-    assert exc.value.code == "extra_not_installed"
+    # Without the vision extra a note stands there (test_image_note).
+    req = messages.parse_messages_request(body, "m")
+    assert req.chat.images == [] and req.chat.unread_images == 1
+    assert req.chat.messages[-1]["content"].startswith("taken[There was an image")
 
 
 class Picky(FakeFrontend):

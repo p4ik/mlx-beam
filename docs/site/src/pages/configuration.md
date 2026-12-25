@@ -171,6 +171,7 @@ A field that the API of the endpoint has and the server cannot serve is a 400 wi
 | `n` or `best_of` above 1, `suffix` | 400: one answer per request, and no inserted text |
 | `response_format`, `text.format`, `output_config.format` or `output_format` other than `text` | 400: structured output is an extra |
 | `defer_loading: true` of a tool | 400: there is no tool search |
+| An image, where the server reads none | In a tool result a note with its type stands in its place, and the log says why; on `/v1/chat/completions` that is an image in a `tool` message. An image in a user message is a 400, also when it comes from a tool. |
 | `echo` with `logprobs` | 400: no log probabilities for the prompt |
 | `store: true`, `background: true`, `previous_response_id`, `conversation`, `thread`, an `item_reference` in `input` | 400: the server keeps no state. With `store: false`, a client sends the items in place of references. |
 | `service_tier` or `speed` other than the standard one | 400: one tier for every request |

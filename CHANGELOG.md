@@ -131,6 +131,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   without a place for images it is a 400; `--chat-template-args` for the
   processor's stop the start
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- An image in a tool result is no longer a 400 on a server that reads no images: the
+  model gets a note in its place
+  ([#151](https://github.com/p4ik/mlx-beam/pull/151))
+- `/health.vision` is no longer `null` where the vision package is missing or does
+  not serve the checkpoint: it has the reason, as has the error for an image
+  ([#151](https://github.com/p4ik/mlx-beam/pull/151))
 - `--allowed-origins`, `--allowed-hosts` and `--api-key` refuse a value that no
   request can match. Write an origin as `https://app.example`, without a slash at
   the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
