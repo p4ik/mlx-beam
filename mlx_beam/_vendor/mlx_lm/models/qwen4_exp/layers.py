@@ -17,7 +17,7 @@ from mlx_beam._vendor.mlx_lm.models.mrope import (
     mrope_section_of,
 )
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
-from mlx_beam.mlx_kernels import residual_streams, routed_experts
+from mlx_beam.mlx_kernels import gated_delta_net, residual_streams, routed_experts
 from mlx_beam.mlx_kernels.residual_streams import Strengths
 
 __all__ = [
@@ -140,12 +140,59 @@ class GatedDeltaNet(nn.Module):
         )
         self.out_proj = nn.Linear(self.value_dim, d, bias=False)
 
+    def _parts(self) -> gated_delta_net.Net:
+        return gated_delta_net.Net(
+            qkv=self.in_proj_qkv,
+            gate=self.in_proj_z,
+            beta=self.in_proj_b,
+            decay=self.in_proj_a,
+            back=self.out_proj,
+            taps=self.conv1d.weight,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            norm=self.norm.weight,
+            norm_eps=self.norm.eps,
+            is_gate_silu=self.norm.activation != "sigmoid",
+            key_heads=self.n_k,
+            key_width=self.dk,
+            heads=self.n_v,
+            value_width=self.dv,
+        )
+
+    @cached_property
+    def net_gap(self) -> str | None:
+        """Why the net runs step by step; None: a call of few tokens takes the
+        kernels. Read once, when the weights are in place."""
+        return gated_delta_net.gap(self._parts())
+
+    def _in_kernels(
+        self, x: mx.array, mask: mx.array | None, cache: Any | None
+    ) -> mx.array:
+        step = gated_delta_net.gated_delta_net(
+            self._parts(),
+            x,
+            history=None if cache is None else cache[0],
+            state=None if cache is None else cache[1],
+            valid=mask,
+            lengths=None if cache is None else cache.lengths,
+        )
+        if cache is not None:
+            if getattr(cache, "stash", None) is not None:
+                # A speculative verify goes back to an accepted prefix by running
+                # the recurrence over it again (VENDORED.md, recurrent stash).
+                cache.stash.update(kind="replay", replay=step.replay)
+            cache[0], cache[1] = step.history, step.state
+            cache.advance(x.shape[1])
+        return step.out
+
     def __call__(
         self,
         x: mx.array,
         mask: mx.array | None = None,
         cache: Any | None = None,
     ) -> mx.array:
+        if self.net_gap is None and gated_delta_net.takes(x):
+            return self._in_kernels(x, mask, cache)
         B, S, _ = x.shape
         mixed_qkv = self.in_proj_qkv(x)
         z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)

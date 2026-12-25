@@ -36,8 +36,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#154](https://github.com/p4ik/mlx-beam/pull/154))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
-- `/v1/responses`: with `reasoning.summary`, the reasoning goes out in `summary`, and
-  with it or `include` also in `encrypted_content`, where the AI SDK reads them
+- `/v1/responses`: with `reasoning.summary`, the reasoning goes out in `summary` in
+  place of `content`, and with it or `include` also in `encrypted_content`, where the
+  AI SDK reads them
   ([#166](https://github.com/p4ik/mlx-beam/pull/166))
 
 ### Changed
@@ -128,6 +129,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#143](https://github.com/p4ik/mlx-beam/pull/143))
 - The first chunk of a stream can be empty, while the request waits: it is not the
   first token any longer ([#146](https://github.com/p4ik/mlx-beam/pull/146))
+- Qwen4 MoE writes answers faster: Metal kernels of our own compute the experts,
+  hyper-connections and linear attention, and `/health.kernels` counts the blocks that
+  can run in them
+  ([#176](https://github.com/p4ik/mlx-beam/pull/176),
+  [#184](https://github.com/p4ik/mlx-beam/pull/184),
+  [#189](https://github.com/p4ik/mlx-beam/pull/189))
 - Python API: `ResultStream` has no `progress` any longer
   ([#146](https://github.com/p4ik/mlx-beam/pull/146))
 - Answers are written faster: the server no longer waits for the KV cache after
@@ -222,10 +229,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A package that needs a newer mlx-beam stops the start with the version to update
   to; where only a part is missing, the log says so
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
-- Qwen4 MoE writes answers faster: Metal kernels of our own compute the experts and
-  hyper-connections, and `/health.kernels` counts the blocks that can run in them
-  ([#176](https://github.com/p4ik/mlx-beam/pull/176),
-  [#184](https://github.com/p4ik/mlx-beam/pull/184))
 - `--kv-prefill` takes `auto`, its default: what the package measured, else `exact`; a
   measured mode that beam does not know no longer stops the start
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
@@ -248,9 +251,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Half of an emoji in `prompt`, a stop string, the name of a tool or
   `chat_template_kwargs` is now a 400 on every model
   ([#158](https://github.com/p4ik/mlx-beam/pull/158))
-- A KV profile stops the start where it names a layer that reads the cache of another
-  one, as in Gemma 4 E2B and E4B, with other bits than that cache gets; before, the
-  bits were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
+- A KV profile is refused where it names a layer that reads the cache of another one,
+  as in Gemma 4 E2B and E4B, with other bits than that cache gets; before, the bits
+  were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
@@ -322,6 +325,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss: an answer with reasoning, a note to the user and a tool call was a 400
   when it came back, and the agent could not go on
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `beam serve` could wait half a minute before it listened, on a Mac where nothing
+  answers for the name of its own address
+  ([#186](https://github.com/p4ik/mlx-beam/pull/186))
 - gpt-oss refused its own answer when it came back with `tool_calls: null` or `[]`,
   as `model_dump()` of the OpenAI SDK writes it
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))

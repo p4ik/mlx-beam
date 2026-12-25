@@ -143,6 +143,6 @@ def why_no_tools(
         return "this model takes no tools: its chat template leaves them out"
     return (
         "the chat template of this model leaves the tools out of this "
-        "conversation; it may need a system message to write them into, "
-        "thinking off, or another value in chat_template_kwargs"
+        "conversation; it may need a system or a user message to write them "
+        "into, thinking off, or another value in chat_template_kwargs"
     )
