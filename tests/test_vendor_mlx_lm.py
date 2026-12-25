@@ -32,7 +32,11 @@ from mlx_beam._vendor.mlx_lm.models import (
     qwen3_next,
     youtu_llm,
 )
-from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
+from mlx_beam._vendor.mlx_lm.models.cache import (
+    ArraysCache,
+    BatchRotatingKVCache,
+    make_prompt_cache,
+)
 from mlx_beam.engine import Engine, InvalidRequest
 from mlx_beam.engine.core import model_context_length, model_vocab_size
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
@@ -439,11 +443,43 @@ def test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from():
     assert switch["EXACT_PER_QUERY"] is False
 
 
-def test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths():
-    # merge() of fresh caches leaves left_padding = [0, 0], which hides
-    # nothing; a right-padded prefill then sets lengths.
+def test_a_batch_of_new_arrays_caches_masks_nothing():
+    """No row has padding, so the recurrent layers of a new prompt run without a mask,
+    in their fast kernels. The batch knows its rows without any array."""
     merged = ArraysCache.merge([ArraysCache(1), ArraysCache(1)])
-    assert merged.left_padding.tolist() == [0, 0]
+    assert merged.batch_size == 2 and merged.make_mask(5) is None
+    merged.extend(ArraysCache.merge([ArraysCache(1)]))
+    assert merged.batch_size == 3 and merged.make_mask(5) is None
+    merged.filter(mx.array([0, 2]))
+    assert merged.batch_size == 2 and merged.make_mask(5) is None
+    other = ArraysCache(1)
+    other[0] = mx.ones((1, 4))
+    merged.extend(other)
+    assert merged[0].tolist() == [[0] * 4, [0] * 4, [1] * 4]
+    assert merged.batch_size == 3 and merged.make_mask(5) is None
+
+
+def test_a_row_with_padding_brings_the_mask_back():
+    """It joins rows that have none, and may leave them again."""
+
+    def filled(left_padding=None):
+        cache = ArraysCache(1, left_padding=left_padding)
+        cache[0] = mx.zeros((1, 4))
+        return cache
+
+    batch = ArraysCache.merge([ArraysCache(1)])
+    batch[0] = mx.zeros((1, 4))
+    batch.advance(3)
+    assert batch.make_mask(4) is None
+    batch.extend(filled(left_padding=[2]))
+    assert batch.make_mask(4).tolist() == [[True] * 4, [False, False, True, True]]
+    batch.filter([0])
+    mask = batch.make_mask(4)
+    assert mask is None or mask.all()
+
+
+def test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths():
+    merged = ArraysCache.merge([ArraysCache(1), ArraysCache(1)])
     merged.prepare(lengths=[3, 5])
     mask = merged.make_mask(5)
     assert mask.tolist() == [
@@ -452,6 +488,85 @@ def test_arrays_cache_masks_a_right_padded_prefill_by_its_lengths():
     ]
     merged.finalize()
     assert merged.make_mask(5) is None
+
+
+@pytest.fixture
+def masks(monkeypatch) -> list:
+    """The masks of the recurrent layers, call by call."""
+    seen = []
+    make_mask = ArraysCache.make_mask
+
+    def watched(self, tokens):
+        mask = make_mask(self, tokens)
+        seen.append(None if mask is None else mask.tolist())
+        return mask
+
+    monkeypatch.setattr(ArraysCache, "make_mask", watched)
+    return seen
+
+
+FEW, MANY = [3, 7, 11], [5, 9, 13, 17, 21, 25, 29, 33, 37, 41]
+
+
+def test_a_padded_call_after_one_without_a_mask_leaves_each_row_its_own(masks):
+    """Two new prompts read three tokens together, then two and seven: the shorter row
+    is padded for that call alone."""
+    model, prompts = tiny_hybrid(), [[1, 2, *FEW], MANY]
+
+    def read(rows, *calls):
+        caches = [make_prompt_cache(model) for _ in rows]
+        batch = PromptProcessingBatch(model, list(range(len(rows))), caches)
+        for a, b in calls:
+            batch.prompt([row[a:b] for row in rows])
+        return [batch.extract_cache(i) for i in range(len(rows))]
+
+    together = read(prompts, (0, 3), (3, 10))
+    # One mask serves all recurrent layers of a call.
+    assert masks == [None, [[True] * 2 + [False] * 5, [True] * 7]]
+    for prompt, cache in zip(prompts, together, strict=True):
+        [alone] = read([prompt], (0, 3), (3, 10))
+        for got, want in zip(cache, alone, strict=True):
+            if isinstance(got, ArraysCache):
+                for g, w in zip(got.cache, want.cache, strict=True):
+                    assert mx.allclose(g, w, atol=1e-5, rtol=1e-4)
+        token = mx.array([[prompt[-1]]])
+        got, want = (model(token, cache=c)[0, -1] for c in (cache, alone))
+        assert mx.allclose(got, want, atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("after", [0, 1, 4])
+@pytest.mark.parametrize("is_cached", [False, True], ids=["new", "cached"])
+def test_rows_that_join_and_leave_give_the_tokens_they_give_alone(
+    after, is_cached, masks
+):
+    """The second prompt has another length, comes after so many tokens of the first,
+    from the prompt cache or not, and goes on when the first has ended."""
+    model = tiny_hybrid()
+    first, second = (
+        greedy_tokens(model, [MANY], 6)[0],
+        greedy_tokens(model, [FEW], 12)[0],
+    )
+    cache, rest = make_prompt_cache(model), FEW
+    if is_cached:
+        mx.eval(model(mx.array([FEW[:2]]), cache=cache))
+        rest = FEW[2:]
+    gen, found = BatchGenerator(model, stop_tokens=[]), {}
+
+    def run(uid, tokens):
+        while len(found.get(uid, [])) < tokens:
+            for r in gen.next()[1]:
+                found.setdefault(r.uid, []).append(r.token)
+
+    [one] = gen.insert([MANY], max_tokens=[6])
+    run(one, after)
+    [two] = gen.insert([rest], max_tokens=[12], caches=[cache])
+    # Either can end first: how much of a prompt is read beside an answer is a matter
+    # of time.
+    run(two, 12)
+    run(one, 6)
+    gen.close()
+    assert (found[one], found[two]) == (first, second)
+    assert set(map(str, masks)) == {"None"}
 
 
 def test_batch_matches_solo_on_hybrid():
