@@ -133,6 +133,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   of all when the table's rows are not in the file cache of macOS yet
   ([#145](https://github.com/p4ik/mlx-beam/pull/145),
   [#147](https://github.com/p4ik/mlx-beam/pull/147))
+- An image takes less time in the vision tower of Qwen3-VL, Qwen3.5, Qwen3.8 and
+  Qwen4 ([#185](https://github.com/p4ik/mlx-beam/pull/185))
 - Several requests at once run faster on GLM-4.7-Flash, DeepSeek-V3, Kimi Linear
   and other models with latent attention (MLA), but not on Mistral Small 4
   ([#169](https://github.com/p4ik/mlx-beam/pull/169))
@@ -214,6 +216,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A package that needs a newer mlx-beam stops the start with the version to update
   to; where only a part is missing, the log says so
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
+- Qwen4 MoE writes answers faster: Metal kernels of our own compute the experts and
+  hyper-connections, and `/health.kernels` counts the blocks that can run in them
+  ([#176](https://github.com/p4ik/mlx-beam/pull/176),
+  [#184](https://github.com/p4ik/mlx-beam/pull/184))
 - `--kv-prefill` takes `auto`, its default: what the package measured, else `exact`; a
   measured mode that beam does not know no longer stops the start
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
@@ -245,9 +251,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   large: a step sends more work to the GPU at once, and
   `/health.batching.decode_buffer` names its limits
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
-- Qwen4 MoE writes answers faster: two Metal kernels of our own compute the experts
-  of a layer, and `/health.kernels` counts the blocks that can run in them
-  ([#176](https://github.com/p4ik/mlx-beam/pull/176))
 - `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
   `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
@@ -313,6 +316,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss: an answer with reasoning, a note to the user and a tool call was a 400
   when it came back, and the agent could not go on
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `beam serve` could wait half a minute before it listened, on a Mac where nothing
+  answers for the name of its own address
+  ([#186](https://github.com/p4ik/mlx-beam/pull/186))
 - gpt-oss refused its own answer when it came back with `tool_calls: null` or `[]`,
   as `model_dump()` of the OpenAI SDK writes it
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))

@@ -16,8 +16,8 @@ ROWS_TOGETHER = 4
 # Two SIMD groups, as in MLX's own quantized vector product (placeholder).
 THREADS_PER_GROUP = 64
 
-# The input values of a lane share a scale and a bias.
-_VALUES_TOGETHER = 16
+# The input values of a lane, which share a scale and a bias.
+VALUES_TOGETHER = 16
 _FLOATS = (mx.bfloat16, mx.float16, mx.float32)
 
 HEADER = """
@@ -28,13 +28,16 @@ struct InputPiece {
 };
 
 template <typename Input>
+inline float4 read_four(Input x, size_t i) {
+    return float4(float(x[i]), float(x[i + 1]), float(x[i + 2]), float(x[i + 3]));
+}
+
+template <typename Input>
 inline InputPiece read_piece(Input x, int piece) {
     InputPiece out;
     float4 sum = 0.0f;
     for (int j = 0; j < 4; j++) {
-        int i = piece * 16 + j * 4;
-        out.values[j] =
-            float4(float(x[i]), float(x[i + 1]), float(x[i + 2]), float(x[i + 3]));
+        out.values[j] = read_four(x, piece * 16 + j * 4);
         sum += out.values[j];
     }
     out.sum = sum.x + sum.y + sum.z + sum.w;
@@ -95,8 +98,8 @@ def packing_gap(layer: nn.Module) -> str | None:
         return "the weights are not packed"
     if layer.mode != "affine":
         return f"the packing is {layer.mode}"
-    if layer.group_size % _VALUES_TOGETHER:
-        return f"groups of {layer.group_size}, not a multiple of {_VALUES_TOGETHER}"
+    if layer.group_size % VALUES_TOGETHER:
+        return f"groups of {layer.group_size}, not a multiple of {VALUES_TOGETHER}"
     if not 2 <= layer.bits <= 8:
         return f"{layer.bits} bits, not 2 to 8"
     if "bias" in layer:

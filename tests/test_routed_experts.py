@@ -14,7 +14,7 @@ from mlx_beam.engine import Engine, EngineDead, GenerationRequest, exact
 from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
 from mlx_beam.engine.proposer import BundledHeadProposer
 from mlx_beam.engine.speculative import SpeculativeGenerationBatch
-from mlx_beam.mlx_kernels import routed_experts
+from mlx_beam.mlx_kernels import fused, routed_experts
 from tests.accuracy import less_accurate
 from tests.building_blocks import BLOCKS, Case
 from tests.test_engine import tiny_llama
@@ -295,7 +295,7 @@ def test_the_exact_verify_is_refused_where_blocks_run_in_the_kernels(monkeypatch
     tokens one by one."""
     config = MOE | {"text_config": MOE["text_config"] | {"sparse_attention": False}}
     model = packed(tiny(config), class_predicate=packing)
-    monkeypatch.setattr(routed_experts, "_has_gpu", lambda: True)
+    monkeypatch.setattr(fused, "_has_gpu", lambda: True)
     engine = Engine(model, proposer=LookupProposer(), exact_verify="kernels")
     reason = "routed_experts of 16 tokens and fewer"
     with pytest.raises(EngineDead, match=reason):
@@ -311,7 +311,7 @@ def test_the_kernels_of_a_draft_head_are_no_reason_against_the_exact_verify(
     monkeypatch,
 ):
     """No verify runs through the head."""
-    monkeypatch.setattr(routed_experts, "_has_gpu", lambda: True)
+    monkeypatch.setattr(fused, "_has_gpu", lambda: True)
     model = tiny(MOE)
     head = packed(new_head(model), class_predicate=head_packing)
     drafts = BundledHeadProposer(model, head, 3, {})

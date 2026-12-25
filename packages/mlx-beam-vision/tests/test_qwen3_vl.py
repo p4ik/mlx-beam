@@ -1880,6 +1880,40 @@ def test_a_tower_failure_is_the_server_s_error_whatever_its_type(raised):
     assert exc.type is RuntimeError and exc.value.__cause__ is raised
 
 
+@pytest.mark.parametrize("most", [0, 10, 1 << 20])
+def test_the_features_of_an_image_do_not_depend_on_the_others_of_its_request(
+    most, monkeypatch
+):
+    """Bit for bit, in the tower's own precision, however many are on their way at
+    once: a prompt that finds the image in a cache may have had others beside it."""
+    monkeypatch.setattr(frontend, "MAX_GROUP_TOKENS", most, raising=False)
+    mx.random.seed(0)
+    t = qwen3_vl.Tower(TOWER_CONFIG, None)
+    t.model.set_dtype(t.dtype)
+
+    def features(front, *columns):
+        parts = [{"type": "image"}] * len(columns)
+        images = [png(1 + c, c) for c in columns]
+        built = front.build([{"role": "user", "content": parts}], images, {})
+        return dict(zip(columns, front.encode(built), strict=True))
+
+    def front():
+        grids = [(1, 4, 4), (1, 2, 6), (1, 8, 8)]
+        return VisionFrontend(FakeProcessor(grids), t, "qwen3_vl")
+
+    alone = features(front(), 0)[0]
+    kept = front()
+    features(kept, 2, 0)
+    spans = [features(front(), *c)[0] for c in ([0, 1], [2, 0], [2, 1, 0])]
+    spans += [features(kept, 1, 0)[0], features(kept, 0)[0]]
+    assert kept.images_encoded == 3
+    for span in spans:
+        assert mx.array_equal(span.features, alone.features)
+        assert span.extras.keys() == alone.extras.keys() and span.extras
+        for layer, extra in span.extras.items():
+            assert mx.array_equal(extra, alone.extras[layer])
+
+
 def test_an_image_part_the_template_drops_is_refused_before_the_processor():
     """A template that renders no placeholder for an image part (Qwen3.5's
     drops the image of an assistant turn before the last user message when

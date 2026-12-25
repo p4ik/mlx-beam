@@ -1,8 +1,8 @@
 """The frontend for a request with images: the checkpoint's processor, mistral-common
 (tekken) or `NativePrompt` (Qwen4) renders the prompt and expands each image into its
 placeholder tokens, which the images' headers are enough for; then the tower encodes
-the images one at a time, each once per digest, and the placeholder runs become the
-image spans the prefill embeds. Nothing here touches the language model."""
+the images one by one, each once per digest, and the placeholder runs become the image
+spans the prefill embeds. Nothing here touches the language model."""
 
 from __future__ import annotations
 
@@ -100,6 +100,12 @@ _EXIF_SEGMENT = re.compile(rb"\xff\xe1..Exif\0\0", re.DOTALL)
 # The most tokens the images of a prompt take when the model names no context
 # (placeholder).
 LONGEST_CONTEXT = 1 << 20
+
+
+# The most tokens of images that are on their way through the tower at once; an image
+# with more goes alone. 16 small ones take 505 ms at 1024, 492 at 2048 and 486 at 4096
+# in Gemma 4 E4B, with the memory peak of one (2026-12-25, M5 Ultra, mlx 0.33.0).
+MAX_GROUP_TOKENS = 4096
 
 
 class Placeholders:
@@ -680,7 +686,7 @@ class VisionFrontend:
         self.cache = FeatureCache(cache_bytes)
         self.chat_template: str | None = None
         self.images_encoded = 0
-        self._one_image = threading.Lock()
+        self._one_group = threading.Lock()
 
     @property
     def image_processor(self):
@@ -875,27 +881,14 @@ class VisionFrontend:
         self, built: Built, proceed: Callable[[], object] = lambda: None
     ) -> list[ImageSpan]:
         token = self.tower.image_token_id
-        unreadable: dict[str, str] = {}
+        features = self._features(built, proceed)
         spans, at = [], 0
         for i, piece in enumerate(built.pieces):
             if i % 2 == 0:
                 at += len(piece)
                 continue
             image = built.images[i // 2]
-            try:
-                encoded = self._encoded(image, proceed)
-            except UnreadableImages as e:
-                if image.digest in built.by_user:
-                    raise
-                # The others are encoded all the same: with a note in this one's
-                # place the prompt still has them.
-                unreadable |= e.reasons
-                continue
-            if piece.count(token) != len(encoded.features):
-                raise RuntimeError(
-                    f"the prompt holds {piece.count(token)} image tokens for the "
-                    f"{len(encoded.features)} features of image {i // 2 + 1}"
-                )
+            encoded = features[image.digest]
             done = 0
             for run, count in piece.runs:
                 if run == token:
@@ -912,8 +905,6 @@ class VisionFrontend:
                     )
                     done += count
                 at += count
-        if unreadable:
-            raise UnreadableImages(unreadable)
         return spans
 
     def _render_mistral_common(
@@ -995,35 +986,99 @@ class VisionFrontend:
             return _no_start("the generation prompt's ids are not the prompt's tail")
         return length - n
 
-    def _encoded(self, image: Image, proceed: Callable[[], object]) -> families.Encoded:
-        """The image's features: from the cache by digest, else decoded,
-        prepared and through the tower."""
-        key = (image.digest, self.family)
-        found = self.cache.get(key)
-        if found is not None:
-            return found
-        # Its pixels are the largest thing a request holds, so there is one image
-        # at a time for the whole server.
-        with self._one_image:
-            # Another request may have had the same one while this one waited.
-            found = self.cache.get_late(key)
-            if found is not None:
-                return found
-            proceed()
+    def _features(
+        self, built: Built, proceed: Callable[[], object]
+    ) -> dict[str, families.Encoded]:
+        """The features of a prompt's images by digest: from the cache, else from
+        the tower, a group of images at a time."""
+        found, missing = {}, {}
+        unreadable: dict[str, str] = {}
+        for image, piece in zip(built.images, built.pieces[1::2], strict=True):
+            if image.digest in found or image.digest in missing:
+                continue
+            cached = self.cache.get((image.digest, self.family))
+            if cached is None:
+                missing[image.digest] = (image, piece)
+            else:
+                found[image.digest] = cached
+        for group in _groups(missing.values(), MAX_GROUP_TOKENS):
+            found |= self._encoded(built, group, proceed, unreadable)
+        if unreadable:
+            raise UnreadableImages(unreadable)
+        return found
+
+    def _encoded(
+        self,
+        built: Built,
+        group: list[Laid],
+        proceed: Callable[[], object],
+        unreadable: dict[str, str],
+    ) -> dict[str, families.Encoded]:
+        """The features of images that the cache did not have. Each goes through
+        the tower by itself, so that they do not depend on the others, and the GPU
+        works on it while the next one is prepared. An image that cannot be decoded
+        goes to `unreadable` with the reason, and the others are encoded all the same:
+        with a note in its place the prompt still has them. One of the user ends the
+        request."""
+        found: dict[str, families.Encoded] = {}
+        started: dict[str, families.Encoded] = {}
+        # Pixels are the largest thing a request holds, so there is one group at a
+        # time for the whole server.
+        with self._one_group:
             try:
-                inputs = self._pixels(image)
-            except Unreadable as e:
-                raise UnreadableImages({image.digest: str(e)}) from e
+                for image, piece in group:
+                    # Another request may have had it while this one waited.
+                    late = self.cache.get_late((image.digest, self.family))
+                    if late is not None:
+                        found[image.digest] = late
+                        continue
+                    proceed()
+                    try:
+                        inputs = self._pixels(image)
+                    except Unreadable as e:
+                        if image.digest in built.by_user:
+                            raise UnreadableImages({image.digest: str(e)}) from e
+                        unreadable[image.digest] = str(e)
+                        continue
+                    with _engine_stage("vision tower"):
+                        (enc,) = self.tower.encode(*inputs)
+                        self._check_rows(enc, piece)
+                        # A slice would keep the tower's whole output alive in the
+                        # cache and count only its own bytes.
+                        enc.features = mx.contiguous(enc.features)
+                        enc.deepstack = {
+                            k: mx.contiguous(d) for k, d in enc.deepstack.items()
+                        }
+                        mx.async_eval(_arrays(enc))
+                    started[image.digest] = enc
+                    # Before the next image is prepared, which is as large again.
+                    del inputs
+            except BaseException:
+                # The GPU is done with the group before the next one begins. What it
+                # reports now came later than what ended the group.
+                try:
+                    mx.eval([_arrays(enc) for enc in started.values()])
+                except Exception:  # noqa: BLE001 - the first error is the one raised
+                    logger.warning("an image on its way failed too", exc_info=True)
+                raise
             with _engine_stage("vision tower"):
-                (enc,) = self.tower.encode(*inputs)
-                # A slice would keep the tower's whole output alive in the cache
-                # and count only its own bytes.
-                enc.features = mx.contiguous(enc.features)
-                enc.deepstack = {k: mx.contiguous(d) for k, d in enc.deepstack.items()}
-                mx.eval(enc.features, *enc.deepstack.values())
-            self.images_encoded += 1
-            self.cache.put(key, enc, [enc.features, *enc.deepstack.values()])
-        return enc
+                mx.eval([_arrays(enc) for enc in started.values()])
+            # Only of a whole group: MLX reports an error of the GPU once, so behind
+            # any exception nothing says that these are right.
+            self.images_encoded += len(started)
+            for digest, enc in started.items():
+                self.cache.put((digest, self.family), enc, _arrays(enc))
+        return found | started
+
+    def _check_rows(self, enc: families.Encoded, piece: Placeholders) -> None:
+        """Ahead of the cache, which would give another count to the next request."""
+        wanted = piece.count(self.tower.image_token_id)
+        rows = [len(array) for array in _arrays(enc)]
+        if any(n != wanted for n in rows):
+            raise RuntimeError(
+                f"the prompt holds {wanted} image tokens for the {rows} features of "
+                "an image"
+            )
 
     def _pixels(self, image: Image) -> tuple:
         """What the tower takes for one image, prepared as the model was
@@ -1074,6 +1129,28 @@ class VisionFrontend:
             "feature_cache": self.cache.describe(),
             "images_encoded": self.images_encoded,
         }
+
+
+def _arrays(enc: families.Encoded) -> list[mx.array]:
+    return [enc.features, *enc.deepstack.values()]
+
+
+Laid = tuple[Image, Placeholders]
+
+
+def _groups(images: Iterable[Laid], most: int) -> Iterator[list[Laid]]:
+    """`images` in their order: as many at a time as have `most` tokens together,
+    but one at least."""
+    group: list[Laid] = []
+    total = 0
+    for image, piece in images:
+        if group and total + len(piece) > most:
+            yield group
+            group, total = [], 0
+        group.append((image, piece))
+        total += len(piece)
+    if group:
+        yield group
 
 
 def _rows(encoder, h: int, w: int) -> Placeholders:

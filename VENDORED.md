@@ -1178,6 +1178,19 @@ packed, or in a way the kernels do not read. Such a block, a longer call and
 the CPU run upstream's steps. Tests: `tests/test_routed_experts.py`,
 `tests/test_accuracy.py`.
 
+`residual streams` - `models/qwen4_exp/layers.py` (`GatedResidual`,
+`_write`, `DecoderLayer`) and `models/qwen4_exp/model.py`
+(`Qwen4ExpModel.__call__`): a call of few tokens on a GPU takes two kernels of
+our own (`mlx_beam/mlx_kernels/residual_streams.py`) for a write into the
+hyper-connection streams and the read after it, where upstream queues fifteen
+small operations. So that a write and the next read share a call,
+`DecoderLayer.with_open_write` hands its last write to the next layer;
+`DecoderLayer.__call__` closes it and gives what upstream's gives. The write
+after the last layer stays apart from the mixer's read, for the draft head.
+`streams_gap` says why the connections run upstream's steps, as a longer call
+and the CPU do. Tests: `tests/test_residual_streams.py`,
+`tests/test_accuracy.py`.
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`

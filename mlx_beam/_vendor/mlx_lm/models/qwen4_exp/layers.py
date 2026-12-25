@@ -17,7 +17,8 @@ from mlx_beam._vendor.mlx_lm.models.mrope import (
     mrope_section_of,
 )
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
-from mlx_beam.mlx_kernels import routed_experts
+from mlx_beam.mlx_kernels import residual_streams, routed_experts
+from mlx_beam.mlx_kernels.residual_streams import Strengths
 
 __all__ = [
     "Attention",
@@ -818,7 +819,47 @@ class GatedResidual(nn.Module):
         self.input_mix_weight_down = nn.Linear(hc_dim, down, bias=False)
         self.input_mix_weight_up = nn.Linear(self.lowrank, hc_dim, bias=False)
 
+    @cached_property
+    def streams_gap(self) -> str | None:
+        """Why the connections run step by step; None: a call of few tokens takes
+        the kernels. Read once, when the weights are in place."""
+        return residual_streams.gap(
+            self.hc_norm.weight,
+            self.input_mix_weight_down,
+            self.input_mix_weight_up,
+            self.hc,
+        )
+
+    def write_and_read(
+        self,
+        hyper: mx.array,
+        branch: mx.array | None = None,
+        inject: Strengths | None = None,
+    ) -> tuple[mx.array, mx.array, Strengths | None]:
+        """The streams with a block's output in them, and the read of the next
+        block: (its input, the streams, how strongly its output goes into each)."""
+        if self.streams_gap is None and residual_streams.takes(hyper):
+            return residual_streams.read_streams(
+                hyper,
+                None if branch is None else (branch, inject),
+                norm=self.hc_norm.weight,
+                eps=self.hc_norm.eps,
+                down=self.input_mix_weight_down,
+                up=self.input_mix_weight_up,
+                count=self.hc,
+            )
+        if branch is not None:
+            hyper = _write(hyper, branch, inject)
+        mixed, values = self._read_in_steps(hyper)
+        return mixed, hyper, None if values is None else Strengths(values, values.dtype)
+
     def __call__(self, hyper: mx.array) -> mx.array | tuple[mx.array, mx.array]:
+        mixed, _, inject = self.write_and_read(hyper)
+        if not self.use_combine:
+            return mixed
+        return mixed, inject.values.astype(inject.dtype)
+
+    def _read_in_steps(self, hyper: mx.array) -> tuple[mx.array, mx.array | None]:
         normed = self.hc_norm(hyper)
         down = self.input_mix_weight_down(normed)
         w = nn.silu(down[..., : self.lowrank] / self.hc)
@@ -826,7 +867,7 @@ class GatedResidual(nn.Module):
         w = w.reshape(*w.shape[:-1], self.hc, self.d)
         mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
         if not self.use_combine:
-            return mixed
+            return mixed, None
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
         return mixed, inject
 
@@ -834,6 +875,13 @@ class GatedResidual(nn.Module):
 def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
     """Add `x` to every hyper-connection stream, scaled per stream."""
     return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+
+
+def _write(hyper: mx.array, x: mx.array, inject: Strengths) -> mx.array:
+    """`_inject` with strengths that may come from the kernels, in float32: the
+    streams have the type that the steps give."""
+    written = _inject(hyper, x, inject.values)
+    return written.astype(mx.result_type(hyper, x, inject.dtype))
 
 
 class DecoderLayer(nn.Module):
@@ -854,25 +902,34 @@ class DecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
 
-    def __call__(
+    def __call__(self, h: mx.array, **call: Any) -> mx.array:
+        return _write(*self.with_open_write(h, None, None, **call))
+
+    def with_open_write(
         self,
         h: mx.array,
+        branch: mx.array | None,
+        inject: Strengths | None,
         *,
         mask: mx.array | str | None,
         conv_mask: mx.array | None,
         cache: Any | None,
         ids: mx.array,
         positions: Positions | None = None,
-    ) -> mx.array:
+    ) -> tuple[mx.array, mx.array, Strengths]:
+        """The layer between two writes into the streams: `branch` and `inject`
+        are the one the layer before left open, and it leaves its last one open
+        (the streams, the output, its strengths). The next read takes both in one
+        call."""
         if self.ple is not None:
+            if branch is not None:
+                h, branch = _write(h, branch, inject), None
             h = h + self.ple(h, ids, cache, mask=conv_mask)
 
-        x, inject = self.attn_hyper_connection(h)
+        x, h, inject = self.attn_hyper_connection.write_and_read(h, branch, inject)
         if self.layer_type == "linear_attention":
             x = self.linear_attn(x, conv_mask, cache)
         else:
             x = self.self_attn(x, mask, cache, positions)
-        h = _inject(h, x, inject)
-
-        x, inject = self.mlp_hyper_connection(h)
-        return _inject(h, self.mlp(x), inject)
+        x, h, inject = self.mlp_hyper_connection.write_and_read(h, x, inject)
+        return h, self.mlp(x), inject
