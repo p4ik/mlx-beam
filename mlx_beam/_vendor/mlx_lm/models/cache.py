@@ -106,6 +106,8 @@ def load_prompt_cache(file_name, return_metadata=False):
         else:
             raise ValueError(f"[load_prompt_cache] Unknown type {type}")
     arrays = tree_unflatten(list(arrays.items()))
+    # (Local) Empty states have no array in the file; at the end nothing tells of them.
+    arrays += [[]] * (len(classes) - len(arrays))
     cache = [globals()[c].from_state(state) for c, state in zip(classes, arrays)]
     if return_metadata:
         return cache, metadata

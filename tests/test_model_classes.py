@@ -7,7 +7,7 @@ first request.
 The classes mirror the test-model list: attention sinks (gpt-oss), sliding
 window with NoPE full layers and logit softcapping (Muse), MLA (GLM-4.7),
 Mamba-2 + attention (Granite 4), plain attention behind a vision wrapper
-(Mistral 3), layers without attention (Nemotron NAS). Qwen3.5 (gated delta
+(Mistral 3), layers that keep nothing (Nemotron NAS, Nemotron-H). Qwen3.5 (gated delta
 net), Gemma 4 (KV sharing) and Llama have their own tests elsewhere.
 """
 
@@ -21,9 +21,14 @@ from mlx_beam._vendor.mlx_lm.models import (
     granitemoehybrid,
     mistral3,
     muse_glimmer,
+    nemotron_h,
     nemotron_nas,
 )
-from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
+from mlx_beam._vendor.mlx_lm.models.cache import (
+    load_prompt_cache,
+    make_prompt_cache,
+    save_prompt_cache,
+)
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
 from mlx_beam.engine.speculative import SpeculativeGenerationBatch
 from tests.test_engine import persistent_engine, run, wait_loaded
@@ -188,8 +193,37 @@ CLASSES = {
     ),
     "nemotron_nas": nas("AL-A"),
     "nemotron_nas_linear_first": nas("LAA"),
+    "nemotron_h": dict(
+        module=nemotron_h,
+        cfg=dict(
+            model_type="nemotron_h",
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            max_position_embeddings=512,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            attention_bias=False,
+            mamba_num_heads=4,
+            mamba_head_dim=32,
+            mamba_proj_bias=False,
+            ssm_state_size=32,
+            conv_kernel=4,
+            n_groups=2,
+            mlp_bias=False,
+            layer_norm_epsilon=1e-5,
+            use_bias=False,
+            use_conv_bias=True,
+            hybrid_override_pattern=["-", "M", "-", "*", "M", "-", "*"],
+        ),
+        window=False,
+        recurrent=True,
+        unquantizable=None,
+    ),
 }
-LEAVES_EMPTY = ["nemotron_nas", "nemotron_nas_linear_first"]
+LEAVES_EMPTY = ["nemotron_nas", "nemotron_nas_linear_first", "nemotron_h"]
+# Its text model has other names than the drafts look for; a start with them stops.
+DRAFTS = [name for name in CLASSES if name != "nemotron_h"]
 # The 80 blocks of Llama 3.1 Nemotron 51B.
 NEMOTRON_51B = (
     "AAAAAAAAAAALAAALAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -301,7 +335,7 @@ def test_a_layer_that_fills_no_cache_leaves_every_row_its_own(name):
 
 
 @pytest.mark.parametrize("drafts", [False, True], ids=["plain", "drafts"])
-@pytest.mark.parametrize("name", LEAVES_EMPTY)
+@pytest.mark.parametrize("name", [n for n in LEAVES_EMPTY if n in DRAFTS])
 def test_a_cancelled_row_goes_on_from_the_prompt_cache(name, drafts, monkeypatch):
     """A row is cancelled while another decodes beside it. The prompt cache
     keeps what was written: a request that goes on behind it and one that asks
@@ -372,7 +406,7 @@ def test_the_blocks_of_a_real_checkpoint_answer_as_the_model_alone():
         assert_alone(list(stream), own_forward(model, turn, 6))
         assert stream.prompt_cached == len(turn) - len(B)
         kv = engine.health()["kv"]
-    assert (len(kv["applied"]), kv["quantizable_layers"]) == (72, 54)
+    assert (len(kv["applied"]), kv["quantizable_layers"]) == (80, 54)
 
 
 def test_kv_bits_go_only_to_layers_that_keep_something():
@@ -393,6 +427,62 @@ def test_kv_bits_go_only_to_layers_that_keep_something():
     assert stored == applied
     assert kv["exceptions"] == [{"layer": 0, "reason": "no attention"}]
     assert kv["quantizable_layers"] == 2
+
+
+@pytest.mark.parametrize("name", list(CLASSES))
+def test_each_layer_has_its_own_place_in_the_cache(name):
+    model = tiny(name)
+    assert len(make_prompt_cache(model)) == len(model.layers)
+
+
+@pytest.mark.parametrize("name", LEAVES_EMPTY)
+def test_a_cache_with_a_place_less_is_refused(name):
+    """The last layer would be left out without a word."""
+    model = tiny(name)
+    with pytest.raises(ValueError, match="shorter"):
+        model(mx.array([SYSTEM]), cache=make_prompt_cache(model)[:-1])
+
+
+@pytest.mark.parametrize("name", ["nemotron_nas", "nemotron_h"])
+def test_a_cache_file_keeps_the_place_of_an_empty_last_layer(name, tmp_path):
+    """The file has the arrays alone, and the last layer has none."""
+    cfg = dict(CLASSES["nemotron_h"]["cfg"], hybrid_override_pattern=[*"M*M-"])
+    ends_empty = {
+        "nemotron_nas": nas("AL-"),
+        "nemotron_h": dict(CLASSES["nemotron_h"], cfg=cfg),
+    }
+    model, path = build(ends_empty[name]), str(tmp_path / "cache.safetensors")
+    cache = make_prompt_cache(model)
+    model(mx.array([SYSTEM]), cache=cache)
+    save_prompt_cache(path, cache)
+    loaded, token = load_prompt_cache(path), mx.array([[7]])
+    assert [type(c) for c in loaded] == [type(c) for c in cache]
+    assert mx.array_equal(model(token, cache=loaded), model(token, cache=cache))
+
+
+@pytest.mark.parametrize("name, layer", [("nemotron_nas", 3), ("nemotron_h", 6)])
+def test_a_kv_profile_names_layers_also_behind_one_without_a_cache(name, layer):
+    """As the tools that write a profile count them. The last layer has attention and
+    stands behind layers that keep nothing."""
+    model = tiny(name)
+    policy = KVPolicy(layers={layer: 8}, group_size=32)
+    with Engine(model, kv_policy=policy) as engine:
+        assert len(run(engine, SYSTEM)[0]) == 4
+        kv = engine.health()["kv"]
+    applied = [c.get("bits") for c in kv["applied"]]
+    assert applied == [None] * layer + [8]
+    keeps_nothing = {"nemotron_nas": [1, 2], "nemotron_h": [0, 2, 5]}[name]
+    reasons = {e["layer"]: e["reason"] for e in kv["exceptions"]}
+    assert [i for i, r in reasons.items() if r == "no attention"] == keeps_nothing
+
+
+@pytest.mark.parametrize("blocks", ["MM-", "**-"])
+def test_nemotron_h_with_one_kind_of_state_answers(blocks):
+    """There is no cache of the other kind to make a mask from."""
+    cfg = dict(CLASSES["nemotron_h"]["cfg"], hybrid_override_pattern=list(blocks))
+    model = build(dict(CLASSES["nemotron_h"], cfg=cfg))
+    with Engine(model) as engine:
+        assert run(engine, SYSTEM)[0] == [t for t, _ in own_forward(model, SYSTEM, 4)]
 
 
 @pytest.mark.parametrize("bits", [None, 8])
@@ -483,7 +573,7 @@ def test_system_prefix_is_reused_across_the_boundary(name):
 
 
 @pytest.mark.parametrize("mode", ["block", "positions", "kernels"])
-@pytest.mark.parametrize("name", list(CLASSES))
+@pytest.mark.parametrize("name", DRAFTS)
 def test_speculative_verify_matches_plain_greedy(name, mode):
     """Drafts right and wrong across a prompt longer than the window: every
     committed token is the plain greedy token, the rejected drafts are taken
@@ -522,7 +612,7 @@ def test_speculative_verify_matches_plain_greedy(name, mode):
         }
 
 
-@pytest.mark.parametrize("name", list(CLASSES))
+@pytest.mark.parametrize("name", DRAFTS)
 def test_two_rows_speculate_together_like_plain_rows(name, monkeypatch):
     """Two rows in one verify block, each with its own ragged mix of right
     and wrong drafts, so that most cycles keep different counts per row:

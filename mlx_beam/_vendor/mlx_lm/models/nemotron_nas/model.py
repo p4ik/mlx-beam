@@ -34,11 +34,10 @@ class NemotronNASModel(nn.Module):
             for i in range(args.num_hidden_layers)
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        cached = [l.self_attn for l in self.layers if l.self_attn is not None]
-        self.num_attn_layers = len(cached)
         # The mask needs a cache that is filled; a linear layer keeps nothing.
         self.fa_idx = next(
-            (i for i, attn in enumerate(cached) if isinstance(attn, Attention)), 0
+            (i for i, l in enumerate(self.layers) if isinstance(l.self_attn, Attention)),
+            0,
         )
 
     def __call__(
@@ -49,17 +48,11 @@ class NemotronNASModel(nn.Module):
         h = self.embed_tokens(inputs)
 
         if cache is None:
-            cache = [None] * self.num_attn_layers
+            cache = [None] * len(self.layers)
 
         mask = create_attention_mask(h, cache[self.fa_idx])
 
-        cache_idx = 0
-        for layer in self.layers:
-            if layer.self_attn is not None:
-                c = cache[cache_idx]
-                cache_idx += 1
-            else:
-                c = None
+        for layer, c in zip(self.layers, cache, strict=True):
             h = layer(h, mask, cache=c)
 
         return self.norm(h)
@@ -100,5 +93,4 @@ class Model(nn.Module):
         return [
             KVCache() if isinstance(layer.self_attn, Attention) else UnusedCache()
             for layer in self.layers
-            if layer.self_attn is not None
         ]

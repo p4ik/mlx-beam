@@ -54,6 +54,7 @@ modified = [
   "models/granitemoehybrid/layers.py",
   "models/granitemoehybrid/model.py",
   "models/muse_glimmer/model.py",
+  "models/nemotron_h/model.py",
   "models/nemotron_nas/model.py",
   "models/phi3small/model.py",
   "models/plamo2/layers.py",

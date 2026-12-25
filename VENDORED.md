@@ -698,10 +698,14 @@ window that wrapped, then trimmed to 0).
 
 `empty layer` - `models/cache.py`, `UnusedCache`, ours: the place of a layer that
 keeps nothing. It takes part in a batch, holds no bytes and tells the KV policy
-that there is nothing to quantize. `models/nemotron_nas/model.py`: a block with a
-linear layer in place of attention gets it (`Model.make_cache`); upstream gives it
-a `KVCache` that stays empty. The mask comes from the first cache that attention
-fills (`NemotronNASModel`). Also `extract` of `BatchKVCache`,
+that there is nothing to quantize. `models/nemotron_nas/model.py`: a block without
+attention gets it (`Model.make_cache`); upstream gives one with a linear layer a
+`KVCache` that stays empty, and one with neither no cache. The mask comes from the
+first cache that attention fills (`NemotronNASModel`). `models/nemotron_h/model.py`:
+an MLP or MoE block gets it; upstream has caches for the other blocks alone. So
+cache i belongs to layer i, as the layers of a KV profile are counted.
+`load_prompt_cache` gives a layer at the end that has no array in the file its empty
+cache. Also `extract` of `BatchKVCache`,
 `BatchRotatingKVCache` and `ArraysCache` and `finalize` of the first two: a batch
 that nothing was written to gives back a row as empty as a new cache, and has no
 padding to move. Upstream slices the missing arrays. `CacheList.empty` asks every
@@ -711,7 +715,10 @@ part, upstream the first alone. Tests:
 `test_a_layer_that_fills_no_cache_leaves_every_row_its_own`,
 `test_a_cancelled_row_goes_on_from_the_prompt_cache`,
 `test_a_layer_that_fills_no_cache_comes_back_from_disk`,
-`test_kv_bits_go_only_to_layers_that_keep_something`.
+`test_kv_bits_go_only_to_layers_that_keep_something`,
+`test_each_layer_has_its_own_place_in_the_cache`,
+`test_a_cache_file_keeps_the_place_of_an_empty_last_layer`,
+`test_a_kv_profile_names_layers_also_behind_one_without_a_cache`.
 
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in

@@ -7,7 +7,7 @@ import mlx.nn as nn
 
 from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
 from mlx_beam._vendor.mlx_lm.layers.recurrent import create_ssm_mask
-from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, KVCache, UnusedCache
 from mlx_beam._vendor.mlx_lm.models.nemotron_h import checkpoint
 from mlx_beam._vendor.mlx_lm.models.nemotron_h.config import ModelArgs
 from mlx_beam._vendor.mlx_lm.models.nemotron_h.layers import NemotronHBlock
@@ -27,18 +27,10 @@ class NemotronHModel(nn.Module):
             for block_type in args.hybrid_override_pattern
         ]
         self.norm_f = nn.RMSNorm(args.hidden_size, eps=args.layer_norm_epsilon)
-        self.fa_idx = 0
-        self.ssm_idx = 0
-        for b in args.hybrid_override_pattern:
-            if b == "*":
-                break
-            elif b == "M":
-                self.fa_idx += 1
-        for b in args.hybrid_override_pattern:
-            if b == "*":
-                self.ssm_idx += 1
-            elif b == "M":
-                break
+        # The layers whose caches make the masks; None where the model has no such one.
+        pattern = args.hybrid_override_pattern
+        self.fa_idx = pattern.index("*") if "*" in pattern else None
+        self.ssm_idx = pattern.index("M") if "M" in pattern else None
 
     def __call__(
         self,
@@ -49,17 +41,13 @@ class NemotronHModel(nn.Module):
 
         if cache is None:
             cache = [None] * len(self.layers)
-        attn_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
-        ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
+        attn_mask = ssm_mask = None
+        if self.fa_idx is not None:
+            attn_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
+        if self.ssm_idx is not None:
+            ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
 
-        cache_counter = 0
-        for layer in self.layers:
-            if layer.block_type == "M" or layer.block_type == "*":
-                c = cache[cache_counter]
-                cache_counter += 1
-            else:
-                c = None
-
+        for layer, c in zip(self.layers, cache, strict=True):
             if layer.block_type == "*":
                 mask = attn_mask
             else:
@@ -106,4 +94,6 @@ class Model(nn.Module):
                 caches.append(ArraysCache(size=2))
             elif l.block_type == "*":
                 caches.append(KVCache())
+            else:
+                caches.append(UnusedCache())
         return caches
