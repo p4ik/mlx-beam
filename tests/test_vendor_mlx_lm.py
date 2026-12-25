@@ -552,15 +552,18 @@ def test_rows_that_join_and_leave_give_the_tokens_they_give_alone(
         rest = FEW[2:]
     gen, found = BatchGenerator(model, stop_tokens=[]), {}
 
-    def run(until):
-        while not until():
+    def run(uid, tokens):
+        while len(found.get(uid, [])) < tokens:
             for r in gen.next()[1]:
                 found.setdefault(r.uid, []).append(r.token)
 
     [one] = gen.insert([MANY], max_tokens=[6])
-    run(lambda: len(found.get(one, [])) >= after)
+    run(one, after)
     [two] = gen.insert([rest], max_tokens=[12], caches=[cache])
-    run(lambda: len(found.get(two, [])) >= 12)
+    # Either can end first: how much of a prompt is read beside an answer is a matter
+    # of time.
+    run(two, 12)
+    run(one, 6)
     gen.close()
     assert (found[one], found[two]) == (first, second)
     assert set(map(str, masks)) == {"None"}
