@@ -40,6 +40,7 @@ local = [
 modified = [
   "chat_templates/deepseek_v32.py",
   "generate.py",
+  "kernels/expert_routing.py",
   "utils.py",
   "tokenizer_utils.py",
   "sample_utils.py",

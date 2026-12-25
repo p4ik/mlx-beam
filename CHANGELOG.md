@@ -311,6 +311,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#161](https://github.com/p4ik/mlx-beam/pull/161))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- Flint and Muse Spark read memory behind the last expert where the numbers in front
+  of the experts were broken (NaN), and Muse Spark hid it
+  ([#163](https://github.com/p4ik/mlx-beam/pull/163))
 - A tool parameter with the schema `true` ended a request with a 500 when the
   model called the tool, as did a LongCat call without arguments
   ([#129](https://github.com/p4ik/mlx-beam/pull/129))

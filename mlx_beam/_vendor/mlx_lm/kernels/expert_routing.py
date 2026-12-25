@@ -42,7 +42,8 @@ _ROUTING_SOURCE = """
             }
         }
         float top = simd_max(best);
-        int winner = simd_min(best == top ? best_e : E);
+        // (Local) No number is left in a row with NaN: nobody wins, and none again.
+        int winner = top > -INFINITY ? simd_min(best == top ? best_e : E) : E;
         float s = 0.0f;
         for (int i = 0; i < R; i++) {
             if (lane + 32 * i == winner) {
@@ -50,9 +51,10 @@ _ROUTING_SOURCE = """
                 biased[i] = -INFINITY;
             }
         }
-        w[k] = simd_sum(s);
+        // (Local) Without a winner: an expert there is, and no weight.
+        w[k] = winner < E ? simd_sum(s) : NAN;
         if (lane == 0) {
-            inds[size_t(token) * K + k] = winner;
+            inds[size_t(token) * K + k] = metal::min(winner, E - 1);
         }
     }
 
