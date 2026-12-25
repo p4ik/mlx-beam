@@ -540,9 +540,7 @@ def test_rows_are_given_back_while_a_read_hangs(table, ahead, monkeypatch, then)
     assert table[0].stats.read_errors == 1
 
 
-def test_a_wave_does_not_begin_while_another_takes_its_place(
-    table, ahead, monkeypatch
-):
+def test_a_wave_does_not_begin_while_another_takes_its_place(table, ahead, monkeypatch):
     """The rows of the next call wait behind a slow read when a prompt joins, and
     their read fails once: no second try hides that."""
     waits, go, _ = held_up(monkeypatch)
