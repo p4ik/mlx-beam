@@ -279,6 +279,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss and Muse: a tool call that could not go out as one was missing from
   the answer or stood there changed
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- Kimi K2 can give two calls of one answer the same `id`, and a tool result names its
+  call by it; the second now gets another number
+  ([#161](https://github.com/p4ik/mlx-beam/pull/161))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
 - A tool parameter with the schema `true` ended a request with a 500 when the

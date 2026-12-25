@@ -7,6 +7,7 @@ hands back deltas the chat, completions and responses formats all consume.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -308,6 +309,9 @@ JSON_DIALECTS = frozenset(
 # infinite number read as an integer; RecursionError: JSON nested too deep.
 _UNREADABLE = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
 
+# The id of a call with its place in the answer: `functions.f:0` of Kimi K2.
+_COUNTED = re.compile(r"(.*:)\d+", re.DOTALL)
+
 
 class ToolCallParser:
     """Turns the model's tool-call text into OpenAI tool_call objects.
@@ -334,6 +338,7 @@ class ToolCallParser:
         self._start = start or ""
         self._end = end or ""
         self._idx = 0
+        self._ids: set[str] = set()
         # The text repair mends JSON; a dialect whose call text is XML or
         # Python (values not in JSON quotes) would have its values changed
         # by it, so the rung runs for the JSON dialects only.
@@ -436,7 +441,8 @@ class ToolCallParser:
                 logger.warning("tool call not parseable (%s): %r", e2, text[:200])
                 return None
             actions.append("json repaired")
-        out, rungs = [], []
+        out, rungs, given = [], [], set()
+        written = {i for tc in calls if isinstance(i := tc.get("id"), str)}
         for tc in calls:
             if "arguments" not in tc or "name" not in tc:
                 return None
@@ -480,11 +486,8 @@ class ToolCallParser:
                         text[:200],
                     )
                     return None
-            tc_id = tc.pop("id", None) or (
-                mistral_tool_call_id()
-                if self._nine_character_ids
-                else f"call_{uuid.uuid4().hex[:24]}"
-            )
+            tc_id = self._id_of(tc.pop("id", None), given, written)
+            given.add(tc_id)
             try:
                 tc["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
             except (TypeError, ValueError, RecursionError) as e:
@@ -497,6 +500,7 @@ class ToolCallParser:
                 item["repair_actions"] = own
             out.append(item)
             rungs.append("coerced" if coerced else "repaired" if actions else "strict")
+        self._ids |= given
         for rung in rungs:
             repair.STATS[rung] += 1
         if self._streaming:
@@ -504,6 +508,22 @@ class ToolCallParser:
                 item["index"] = self._idx
                 self._idx += 1
         return out
+
+    def _id_of(self, own, given: set[str], written: set[str]) -> str:
+        """The id that the model wrote, where no call of this answer has it. Else the
+        place of the call takes the place of its number, or it is one of the server's.
+        `given` in this block, `written` in all of it: those stay as they are."""
+        if isinstance(own, str) and own:
+            if own not in self._ids and own not in given:
+                return own
+            if counted := _COUNTED.fullmatch(own):
+                places = itertools.count(len(self._ids) + len(given))
+                taken = (self._ids, given, written)
+                ids = (f"{counted[1]}{place}" for place in places)
+                return next(i for i in ids if not any(i in held for held in taken))
+        if self._nine_character_ids:
+            return mistral_tool_call_id()
+        return f"call_{uuid.uuid4().hex[:24]}"
 
 
 @dataclass
