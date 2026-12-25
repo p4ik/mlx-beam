@@ -717,7 +717,8 @@ def answers_and_a_prompt(requests, late):
     being written, and has no room as long as they hold a checkpoint."""
     from mlx_beam.engine import Engine
 
-    with Engine(tiny_hybrid()) as engine:
+    # One step of the answers between two calls of the prompt, however long those take.
+    with Engine(tiny_hybrid(), decode_share=0) as engine:
         gen, next_, came = engine._gen, engine._gen.next, []
         engine.prefill_valve = gen.prefill_valve = ShortOfRoom(engine, len(requests))
         all_are_there = threading.Event()
@@ -929,8 +930,13 @@ def test_a_follow_up_cancelled_after_another_came_in_takes_nothing_either():
 def test_a_row_cancelled_while_it_decodes_gives_its_cache_back():
     """Its prompt was in the prompt cache, so it came in beside a long one and went
     on to decode at once. The caches of those that are read wait for their copy."""
+    # A step a turn: with a slow prefill the row would end before it is cancelled.
     gen = BatchGenerator(
-        tiny_llama(), prefill_valve=Told(), prefill_slice=16, prefill_batch_size=2
+        tiny_llama(),
+        prefill_valve=Told(),
+        prefill_slice=16,
+        prefill_batch_size=2,
+        decode_share=0,
     )
     told = finished(gen, long_prompt(100, 3))
     gen.insert([long_prompt(500)], max_tokens=[2])

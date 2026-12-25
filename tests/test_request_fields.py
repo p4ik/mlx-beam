@@ -506,6 +506,16 @@ def test_tools_that_the_prompt_of_this_request_leaves_out_are_refused(serve, url
     assert post(server, url, body)[0] == 200
 
 
+def test_the_refusal_names_the_message_that_the_tools_stand_in(serve):
+    """Mistral's templates write them in front of the last user message."""
+    in_front = "{% if messages | selectattr('role', 'equalto', 'user') | list %}"
+    server = serve(tokenizer(TURNS + in_front + TOOLS + "{% endif %}" + THINK))
+    body = {**BODIES[CHAT], "tools": OFFERED[CHAT]}
+    assert post(server, CHAT, body)[0] == 200
+    body["messages"] = [{"role": "system", "content": "hi"}]
+    assert "may need a system or a user message" in refusal(server, CHAT, body)
+
+
 def test_a_template_that_leaves_out_one_of_the_tools_is_refused(serve):
     some = "{% for t in tools or [] if not t.function.hidden %}{{ t | tojson }}"
     server = serve(tokenizer(TURNS + some + "{% endfor %}" + THINK))

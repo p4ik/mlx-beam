@@ -36,8 +36,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#154](https://github.com/p4ik/mlx-beam/pull/154))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
-- `/v1/responses`: with `reasoning.summary`, the reasoning goes out in `summary`, and
-  with it or `include` also in `encrypted_content`, where the AI SDK reads them
+- `/v1/responses`: with `reasoning.summary`, the reasoning goes out in `summary` in
+  place of `content`, and with it or `include` also in `encrypted_content`, where the
+  AI SDK reads them
   ([#166](https://github.com/p4ik/mlx-beam/pull/166))
 
 ### Changed
@@ -244,9 +245,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Half of an emoji in `prompt`, a stop string, the name of a tool or
   `chat_template_kwargs` is now a 400 on every model
   ([#158](https://github.com/p4ik/mlx-beam/pull/158))
-- A KV profile stops the start where it names a layer that reads the cache of another
-  one, as in Gemma 4 E2B and E4B, with other bits than that cache gets; before, the
-  bits were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
+- A KV profile is refused where it names a layer that reads the cache of another one,
+  as in Gemma 4 E2B and E4B, with other bits than that cache gets; before, the bits
+  were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
