@@ -23,6 +23,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/v1/messages` and `/v1/responses` say in `repair_actions` of the answer what was
   repaired in its tool calls, and the log names each repair
   ([#149](https://github.com/p4ik/mlx-beam/pull/149))
+- Codex works with the server: `/v1/responses` takes tools in a `namespace` and
+  leaves out the `web_search` tool, which the log names
+  ([#154](https://github.com/p4ik/mlx-beam/pull/154))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
@@ -164,6 +167,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A `function` in a tool on `/v1/responses` that is no object is now a 400
   ([#149](https://github.com/p4ik/mlx-beam/pull/149))
+- A tool on `/v1/responses` that the server cannot offer, such as one of the type
+  `custom`, is now a 400 also with `tool_choice: none`
+  ([#154](https://github.com/p4ik/mlx-beam/pull/154))
 - `/v1/responses`: `error.code` of a failed response is now a code of OpenAI's, such
   as `server_error`, the `error` event keeps the server's own, and `sequence_number`
   begins with 0 ([#149](https://github.com/p4ik/mlx-beam/pull/149))

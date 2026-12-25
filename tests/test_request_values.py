@@ -180,14 +180,28 @@ BODIES = {
         "metadata": {"a": "hi"},
         "text": {"format": {"type": "text"}},
         "reasoning": {"effort": "low"},
-        "tools": [{"type": "function", "name": "f", "parameters": SCHEMA}],
+        "tools": [
+            {"type": "function", "name": "f", "parameters": SCHEMA},
+            {
+                "type": "namespace",
+                "name": "n",
+                "description": "hi",
+                "tools": [{"type": "function", "name": "f", "parameters": SCHEMA}],
+            },
+        ],
         "input": [
             {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
             {
                 "type": "reasoning",
                 "content": [{"type": "reasoning_text", "text": "hi"}],
             },
-            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {
+                "type": "function_call",
+                "call_id": "c1",
+                "namespace": "n",
+                "name": "f",
+                "arguments": "{}",
+            },
             {
                 "type": "function_call_output",
                 "call_id": "c1",
@@ -824,7 +838,7 @@ def test_tools_that_may_not_be_called_are_still_a_list(server):
     body = {"input": "hi", "tool_choice": "none", "max_output_tokens": 1}
     for tools in (5, False, 0, "", {}):
         assert "list" in refusal(server, "/v1/responses", {**body, "tools": tools})
-    # Never offered to the model, so a hosted tool is no reason to refuse.
+    # Agents offer this one on their own.
     hosted = [{"type": "web_search"}]
     status, out = post(server, "/v1/responses", {**body, "tools": hosted})
     assert status == 200 and out["tools"] == hosted

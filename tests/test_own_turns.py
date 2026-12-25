@@ -280,6 +280,33 @@ def test_a_turn_of_a_tool_loop_comes_back_as_the_model_wrote_it(
     assert "sunny" in seen[len(written) - len(end) :]
 
 
+@pytest.mark.parametrize("by_sdk", [False, True])
+@pytest.mark.parametrize(
+    "family, written", {family: written for family, written, _ in WRITTEN}.items()
+)
+def test_a_call_in_a_namespace_comes_back_as_the_model_wrote_it(
+    family, written, by_sdk
+):
+    tok = TOKENIZERS[family]
+    member = {"type": "function", **FUNCTION, "name": "weather"}
+    group = {
+        "type": "namespace",
+        "name": "get",
+        "description": "Now.",
+        "tools": [member],
+    }
+    fields = {"tools": [group]}
+    written = written.replace("get_weather", "get__weather")
+    turn = returned(
+        "responses", answered(tok, "responses", written, fields=fields), by_sdk
+    )
+    calls = [item for item in turn if item["type"] == "function_call"]
+    assert {(c["namespace"], c["name"]) for c in calls} == {("get", "weather")}
+    seen = shown(tok, "responses", turn, fields)
+    end = next((e for e in ("<|eot|>", "<|tool_response>") if written.endswith(e)), "")
+    assert seen.startswith(written.removesuffix(end)) and "sunny" in seen
+
+
 @every_api
 @pytest.mark.parametrize("family", ["gemma", "gemma, earlier"])
 def test_a_tool_loop_of_gemma_that_nobody_asked_to_think(family, api):

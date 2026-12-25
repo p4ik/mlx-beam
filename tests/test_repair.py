@@ -218,6 +218,16 @@ def test_a_number_is_a_text_before_it_is_a_list_of_one():
     assert repair.coerce({"x": 5}, schema) == ({"x": [5]}, ["x: int -> array"])
 
 
+def test_the_name_of_a_refused_call_forges_no_line_of_the_log(caplog):
+    name = "weather\nWARNING forged " + "x" * 500
+    tools = [{"type": "function", "function": {"name": name, "parameters": SCHEMA}}]
+    calls, unparsed = parse(json.dumps({"name": name, "arguments": {}}), tools)
+    assert not calls and unparsed
+    [line] = [r.getMessage() for r in caplog.records if "its schema" in r.getMessage()]
+    assert line.startswith(r"tool call 'weather\nWARNING forged x") and "\n" not in line
+    assert len(line.split(" fails its schema")[0]) == len("tool call ") + 80
+
+
 def test_a_call_to_an_undeclared_tool_is_text():
     calls, unparsed = parse('{"name": "rm_rf", "arguments": {"path": "/"}}')
     assert not calls and unparsed and "rm_rf" in unparsed[0]

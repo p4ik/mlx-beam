@@ -159,7 +159,7 @@ Every weight is held in memory unless a flag here leaves a part in the checkpoin
 | `logprobs` | boolean | Log-probabilities per token. |
 | `top_logprobs` | integer 0-20 | The most likely alternatives per token; needs `logprobs: true`. |
 | `stop` | string or list of strings | <span class="hint" tabindex="0" data-tip="Sequences that end the answer; the model&#x27;s eos ids always do.">Sequences that end the answer</span> |
-| `tools` | list of function tools | <span class="hint" tabindex="0" data-tip="Tools the template renders and the answer is parsed for. A model whose template takes no tools (/health.capabilities.tools) refuses them with 400.">Tools the template renders and the answer is parsed for.</span> |
+| `tools` | list of function tools, on `/v1/responses` also in a `namespace` | <span class="hint" tabindex="0" data-tip="Tools the template renders and the answer is parsed for; one of a namespace has the name of both for the model, and its call comes back with the two apart. A model whose template takes no tools (/health.capabilities.tools) refuses them with 400.">Tools the template renders and the answer is parsed for.</span> |
 | `tool_choice` | `auto` or `none` | <span class="hint" tabindex="0" data-tip="none sends no tools; other values are refused.">`none` sends no tools</span> |
 | `stream` | boolean | <span class="hint" tabindex="0" data-tip="While a request waits, an event without content goes out every 5 seconds. On /v1/messages a message_delta without a stop reason is one of them, after 480 seconds before the first token or 240 between two blocks; LiteLLM&#x27;s anthropic provider takes it for the end, its openai provider has none.">Server-sent events, also while a request waits</span> |
 | `stream_options.include_usage` | boolean | With `stream`, the last event carries `usage`. |
@@ -171,6 +171,8 @@ A field that the API of the endpoint has and the server cannot serve is a 400 wi
 | `n` or `best_of` above 1, `suffix` | 400: one answer per request, and no inserted text |
 | `response_format`, `text.format`, `output_config.format` or `output_format` other than `text` | 400: structured output is an extra |
 | `defer_loading: true` of a tool | 400: there is no tool search |
+| A tool of type `web_search` on `/v1/responses` | Left out and logged: agents offer it on their own |
+| A tool of another type, such as `custom` or `file_search` | 400, also with `tool_choice: none`: the server takes functions only |
 | An image, where the server reads none | In a tool result a note with its type stands in its place, and the log says why; on `/v1/chat/completions` that is an image in a `tool` message. An image in a user message is a 400, also when it comes from a tool. |
 | `echo` with `logprobs` | 400: no log probabilities for the prompt |
 | `store: true`, `background: true`, `previous_response_id`, `conversation`, `thread`, an `item_reference` in `input` | 400: the server keeps no state. With `store: false`, a client sends the items in place of references. |

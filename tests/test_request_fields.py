@@ -1055,7 +1055,6 @@ def test_a_field_of_a_block_that_changes_nothing_is_named(field, value, usual):
         ([], "async", True, False),
         ([], "caller", {"type": "program"}, {"type": "direct"}),
         ([], "encrypted_content", "x", None),
-        ([], "namespace", "x", None),
         ([], "phase", "commentary", None),
         ([], "summary", [{"type": "summary_text", "text": "x"}], []),
     ],
@@ -1333,7 +1332,9 @@ def paths(table: dict, prefix: tuple = ()):
             continue
         yield (*prefix, name)
         if isinstance(rule, list):
-            yield from paths(rule[0], (*prefix, name, 0))
+            yield from paths(rule[0], (*prefix, name, None))
+            for kind, own in rule[1].items() if len(rule) > 1 else ():
+                yield from paths(own, (*prefix, name, {"type": kind}))
         elif isinstance(rule, dict):
             yield from paths(rule, (*prefix, name))
 
@@ -1351,7 +1352,10 @@ def test_no_value_of_a_field_in_the_tables_is_the_servers_error():
             for value in VALUES.values():
                 body = value
                 for name in reversed(path[1:]):
-                    body = [body] if name == 0 else {name: body}
+                    if isinstance(name, str):
+                        body = {name: body}
+                    else:  # the type of the object in a list
+                        body = [{**name, **body} if name else body]
                 body = {**BODIES[url], path[0]: body}
                 try:
                     parse(body, "tiny")
