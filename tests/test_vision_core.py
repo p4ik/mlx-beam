@@ -1247,6 +1247,8 @@ class Room:
     the labels of the rows in the prompt batch, so a test sees who ran,
     who stalled, and in which order."""
 
+    samples = 1
+
     def __init__(self, tokens, held=lambda: 0, recommended=0, pool=0):
         self.tokens = tokens
         self.pool = pool
