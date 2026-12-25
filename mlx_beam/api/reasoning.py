@@ -107,6 +107,13 @@ def _template_source(tokenizer) -> str:
     return template if isinstance(template, str) else ""
 
 
+@lru_cache(maxsize=16)
+def written_by(template: str) -> str:
+    """The text a Jinja template has for the prompt: no code and no comment."""
+    parts = Environment().lex(template)
+    return "\n".join(text for _, kind, text in parts if kind in ("data", "string"))
+
+
 def _declared(tokenizer, name: str, kind: type):
     """What a renderer of the engine's own declares it reads (Qwen4's
     format): its effort kwarg, its reasoning keys. None for a template."""
@@ -384,12 +391,10 @@ def _names_read(template: str) -> frozenset[str]:
     return frozenset(meta.find_undeclared_variables(_JINJA.parse(template)))
 
 
-def unread_template_args(
-    tokenizer, args: dict, image_template: str | None = None
-) -> list[str]:
-    """The entries of `--chat-template-args` that neither this tokenizer's template
-    nor the one for requests with images reads. None of them where nothing tells
-    what it reads."""
+def unread_template_args(tokenizer, args: dict) -> list[str]:
+    """The entries of `--chat-template-args` that this tokenizer's template, which
+    renders requests with images too, does not read. None of them where nothing
+    tells what it reads."""
     render = getattr(
         getattr(tokenizer, "_tokenizer", None), "apply_chat_template", None
     )
@@ -401,9 +406,6 @@ def unread_template_args(
             read = _names_read(template)
         except TemplateSyntaxError:  # It renders nothing, whatever the names.
             return []
-        if image_template is not None:
-            with contextlib.suppress(TemplateSyntaxError):
-                read |= _names_read(image_template)
     elif prompt_format(tokenizer).is_built_in:
         read = set()  # Its signature names all it reads.
     else:

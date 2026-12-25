@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from mlx_beam.api import turns
 from mlx_beam.api.chat import (
     DEFAULTS,
     ChatRequest,
@@ -188,22 +189,31 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
     part_places: list[str] = []
     thinking: list[str] = []
     tool_calls: list[dict] = []
+    # A text as its pieces: Anthropic splits a sentence for its sources.
+    order: list[tuple[str, Any]] = []
+    breaks = turns.Breaks()
+    is_cited = False  # the last text
     out: list[dict] = []
 
     def flush() -> None:
+        nonlocal breaks
         # The turn's own text and calls, in the order the blocks came; the
         # chat path folds the text parts and decodes an image (or refuses it
         # without a frontend).
         if parts or thinking or tool_calls:
             turn: dict[str, Any] = {"role": role, "content": list(parts)}
-            if thinking:
-                turn["reasoning_content"] = "".join(thinking)
+            in_order = [(k, "".join(v) if k == "text" else v) for k, v in order]
+            if any(thinking):
+                turn["reasoning_content"] = turns.run_on(in_order, "reasoning")
             if tool_calls:
                 turn["tool_calls"] = list(tool_calls)
+            if role == "assistant":
+                turn["turn"] = in_order
             out.append(turn)
             places.append(Place(where, tuple(part_places)))
-            for collected in (parts, part_places, thinking, tool_calls):
+            for collected in (parts, part_places, thinking, tool_calls, order):
                 collected.clear()
+            breaks = turns.Breaks()
 
     # Text before a tool_result would render as a user turn before the tool
     # turn, which the templates refuse; Anthropic refuses that order too.
@@ -213,11 +223,22 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
         here = f"{where}.content[{j}]"
         if kind == "text":
             first_part = first_part or here
-            parts.append({"type": "text", "text": text_field(block, "text", here)})
+            text = text_field(block, "text", here)
+            if between := breaks.before("text", text):
+                parts.append({"type": "text", "text": between})
+                part_places.append(here)
+            parts.append({"type": "text", "text": text})
+            is_cited, was_cited = bool(block.get("citations")), is_cited
+            if order and order[-1][0] == "text" and (is_cited or was_cited):
+                order[-1][1].append(text)
+            else:
+                order.append(("text", [text]))
             part_places.append(here)
         elif kind == "thinking":
             first_part = first_part or here
             thinking.append(_thinking_text(block, here))
+            order.append(("reasoning", thinking[-1]))
+            breaks.before(*order[-1])
         elif kind == "redacted_thinking":
             continue  # nothing to render: the trace is not ours to read
         elif kind == "tool_use":
@@ -228,6 +249,8 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
             args = block.get("input")
             if not isinstance(args, dict):
                 raise ApiError(f"{here}.input must be an object", param="messages")
+            order.append(("call", len(tool_calls)))
+            breaks.before(*order[-1])
             tool_calls.append(
                 {
                     "id": str(block.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"),
@@ -438,6 +461,7 @@ def parse_messages_request(
             )
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
+    order = turns.take_parts(messages)
     chat = ChatRequest(
         messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
@@ -450,6 +474,7 @@ def parse_messages_request(
         images=images or [],
         surface="messages",
         text_parts=parts,
+        turns=order,
         places=places,
         **ask_thinking(
             body,
@@ -640,8 +665,11 @@ class MessagesResponder:
 
         for event in events:
             d = self.assembler.feed(event)
-            # One block per kind change, in the order the release wrote them.
+            # One block per message of the model and per kind change, in the
+            # order the release wrote them.
             for step in d.steps or [d]:
+                if step.opens:
+                    yield from close_current()
                 if step.reasoning:
                     if self._open != "thinking":
                         yield from close_current()

@@ -13,6 +13,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.template.roles.system_measured` counts the variables of the chat
   template and their combinations with which the server measured these places
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/health.template` says how earlier turns come back: where text in front of a
+  tool call goes, what becomes of reasoning, and which edits of the chat template
+  are active
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
 - `/health.reasoning.default` says whether a request that names nothing about
   thinking gets it or is refused, and whether a flag or the chat template decided
   ([#144](https://github.com/p4ik/mlx-beam/pull/144))
@@ -38,6 +42,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#144](https://github.com/p4ik/mlx-beam/pull/144))
 - A system message between a tool call and its result is now a 400 on
   `/v1/chat/completions` ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- Devstral and Mistral Small 3.2: an earlier assistant turn with neither text nor a
+  tool call, such as reasoning alone, is left out of the prompt; it was a 400
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
 - `/health.tools` says in `values_on_lines`, and the start log too, whether the
   template puts each value of a tool call on lines of its own
   ([#134](https://github.com/p4ik/mlx-beam/pull/134))
@@ -64,6 +71,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Muse: a tool with a name under which the model writes its own messages (`user`,
   `self`, an empty name, on Muse 1.5 also `commentary`) is a 400. Rename it.
   ([#123](https://github.com/p4ik/mlx-beam/pull/123))
+- gpt-oss and Muse: two messages to the user in one answer are apart, by a line
+  break on chat and as a block or item each on `/v1/messages` and `/v1/responses`
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- gpt-oss and Muse: two text blocks of an earlier turn on `/v1/messages` are two
+  messages in the prompt, unless one of them has `citations`
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- Muse: a tool result has the name of the tool that its `tool_call_id` belongs to,
+  not the `name` of the message
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- Muse: `recipient` and `end_turn` in an assistant message of a request are no longer
+  read; the server says itself which part of a turn a message is
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
@@ -104,6 +123,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   `--chat-template-args` ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 - `--chat-template` refuses a text or a file that is no Jinja template
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- Requests with images use the chat template of the text path, not the processor's:
+  without a place for images it is a 400; `--chat-template-args` for the
+  processor's stop the start
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
 - `--allowed-origins`, `--allowed-hosts` and `--api-key` refuse a value that no
   request can match. Write an origin as `https://app.example`, without a slash at
   the end. ([#131](https://github.com/p4ik/mlx-beam/pull/131))
@@ -168,6 +191,26 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   refused them ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - Muse Glimmer 30B wrote all tools again behind each further system message
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- gpt-oss: an answer with reasoning, a note to the user and a tool call was a 400
+  when it came back, and the agent could not go on
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- gpt-oss refused its own answer when it came back with `tool_calls: null` or `[]`,
+  as `model_dump()` of the OpenAI SDK writes it
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `/v1/responses`: an answer with text and a tool call came back as two turns, and
+  its reasoning could be lost or go to another turn
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- Gemma 4: text in front of a tool call came back behind the call's result
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- Mistral Small 3.2 refused every conversation with reasoning in an earlier turn,
+  such as that of another model; the prompt has the turn without it
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- Muse Glimmer 30B lost the text beside a tool call when the answer came back, and
+  gpt-oss all calls of one answer but the first
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- Gemma 4 and Muse: in a tool loop of hundreds of turns, each request spent
+  seconds on writing its prompt
+  ([#148](https://github.com/p4ik/mlx-beam/pull/148))
 - `enable_thinking: "false"` and `reasoning_effort: "none"` in
   `chat_template_kwargs` or `--chat-template-args` left thinking on
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))

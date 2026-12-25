@@ -14,9 +14,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from jinja2 import Environment
 from jinja2.exceptions import TemplateError
 
+from mlx_beam.api import turns
 from mlx_beam.api.defaults import (
     MIN_REPETITION_PENALTY,
     RequestDefaults,
@@ -63,6 +63,7 @@ from mlx_beam.api.reasoning import (
     switch_effect,
     template_budget,
     translate_effort,
+    written_by,
 )
 from mlx_beam.api.roles import SYSTEM_ROLES, check_role, for_template, last_turn
 from mlx_beam.api.text import (
@@ -174,6 +175,9 @@ class ChatRequest:
     # The text parts of each content the parse joined, by message index: a
     # format that encodes each part apart (Qwen4) takes them as a list.
     text_parts: dict[int, list[str]] = field(default_factory=dict)
+    # The parts of the assistant's turns in the order the client sent them, by
+    # message index (turns.take_parts); a chat message has no order to tell.
+    turns: dict[int, list[turns.Part]] = field(default_factory=dict)
     # Of each message, for an error of the renderer.
     places: list[Place] = field(default_factory=list)
 
@@ -335,6 +339,12 @@ def _normalise_messages(
         # A role outside the format is refused here; how the template takes
         # `developer` is decided where the prompt is rendered (roles.py).
         check_role(m["role"], turn)
+        if m["role"] == "assistant":
+            # An SDK writes null, or an empty list, for a field it did not get. A
+            # template can ask whether the key is there.
+            m = {k: v for k, v in m.items() if v is not None}
+            if not m.get("tool_calls"):
+                m.pop("tool_calls", None)
         content = m.get("content")
         if isinstance(content, list):
             parts: list[dict] = []
@@ -644,20 +654,13 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     return ApiError(f"{rejected}: {e}", param=_turns_field(req))
 
 
-@functools.lru_cache(maxsize=16)
-def _written_by(template: str) -> str:
-    """The text a Jinja template has for the prompt: no code and no comment."""
-    parts = Environment().lex(template)
-    return "\n".join(text for _, kind, text in parts if kind in ("data", "string"))
-
-
 def _refuse_taken_names(tokenizer, tools: list[dict]) -> None:
     """The 400 for a tool with a name the model addresses its reasoning or its
     text to: a call would not be told from them, and never go out."""
     markers = tokenizer.think_markers
     if markers.label_names != "recipient":
         return
-    written = _written_by(tokenizer.get_chat_template(tools=tools))
+    written = written_by(tokenizer.get_chat_template(tools=tools))
     for name in declared_names(tools):
         taken = name.strip() in (*markers.readers, markers.reasoning_label)
         if taken and name.strip() in written:
@@ -691,6 +694,12 @@ def place_effort(req: ChatRequest, cap: EffortCapability, has_switch: bool) -> N
             req.template_kwargs.setdefault(cap.kwarg, word)
     elif word is not None:
         req.template_kwargs["reasoning_effort"] = word
+
+
+def _template_messages(tokenizer, req: ChatRequest) -> list[dict]:
+    """The request's messages as this template takes them."""
+    messages = turns.for_template(tokenizer, req.messages, req.turns)
+    return for_template(tokenizer, messages)
 
 
 def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
@@ -744,11 +753,19 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         # A template reads the switch under one of its two names.
         req.template_kwargs["thinking"] = req.template_kwargs["enable_thinking"]
     kwargs = dict(req.template_kwargs)
+    rejected = (
+        "the image input was refused"
+        if req.images
+        else "the chat template rejected the messages"
+    )
     if req.tools:
-        _refuse_taken_names(tokenizer, req.tools)
+        try:
+            _refuse_taken_names(tokenizer, req.tools)
+        except TemplateError as e:  # no Jinja, so it renders nothing
+            raise _refusal(e, req, rejected) from None
         kwargs["tools"] = req.tools
 
-    messages = for_template(tokenizer, req.messages)
+    messages = _template_messages(tokenizer, req)
     if req.tools:
         why = why_no_tools(tokenizer, messages, req.tools, req.template_kwargs)
         if why is not None:
@@ -769,11 +786,6 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             **{**kwargs, **extra},
         )
 
-    rejected = (
-        "the image input was refused"
-        if req.images
-        else "the chat template rejected the messages"
-    )
     level = kwargs.get(effort_kwarg)
     try:
         tokens = render()
@@ -1088,7 +1100,7 @@ def boundaries_and_system_end(
     kwargs = dict(req.template_kwargs)
     if req.tools:
         kwargs["tools"] = req.tools
-    messages = for_template(tokenizer, req.messages)
+    messages = _template_messages(tokenizer, req)
     ends: set[int] = set()
 
     def render(msgs, generation_prompt):
@@ -1448,6 +1460,8 @@ class ChatResponder:
             route_thinking=reasoning_field != "none",
             # Without tools on offer a tool-call block is the model's text.
             tools_enabled=bool(req.tools),
+            # The message has one string for all the text.
+            message_break="\n",
         )
 
     def _envelope(self, kind: str) -> dict:

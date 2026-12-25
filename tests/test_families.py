@@ -666,12 +666,12 @@ def test_notes_beside_calls_are_text_on_every_api(api):
     if api == "chat":
         choice = out["choices"][0]
         said = choice["message"]
-        assert said["content"] == "Let me look. And again."
+        assert said["content"] == "Let me look.\n And again."
         assert said["reasoning"] == "Plan." and len(said["tool_calls"]) == 2
         assert choice["finish_reason"] == "tool_calls"
         deltas = [c["choices"][0]["delta"] for c in chunks]
         streamed = [d["content"] for d in deltas if d.get("content")]
-        assert streamed == ["Let me", " look.", " And again."]
+        assert streamed == ["Let me", " look.", "\n And again."]
     elif api == "messages":
         blocks = [b.get("text", b["type"]) for b in out["content"]]
         want = ["thinking", "Let me look.", "tool_use", " And again.", "tool_use"]

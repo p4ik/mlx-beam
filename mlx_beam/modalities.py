@@ -24,6 +24,7 @@ from typing import Any, Protocol
 
 from mlx_beam.engine.arrays import materialize
 from mlx_beam.engine.request import ImageSpan
+from mlx_beam.families import edit_template
 from mlx_beam.foreign_text import one_line
 
 logger = logging.getLogger("beam.modalities")
@@ -69,8 +70,9 @@ class Frontend(Protocol):
     # "input_embeddings" always, "layer_hook" when a family adds per-layer
     # extras (DeepStack). A frontend without the attribute needs the first.
     needs: tuple[str, ...]
-    # A chat template the server sets (its --chat-template flag) in place
-    # of the processor's own; None keeps the checkpoint's.
+    # The chat template of the text path, which the server sets in place of the
+    # processor's own: the checkpoint's, as edited, or that of a flag. None: the
+    # tokenizer has none.
     chat_template: str | None
 
     def build(
@@ -133,6 +135,20 @@ def serves_images(model: Any | None, config: dict) -> bool:
     return False
 
 
+def _compare_templates(frontend, tokenizer) -> None:
+    """Logs that the processor has another template than the one rendered."""
+    own = getattr(getattr(frontend, "processor", None), "chat_template", None)
+    if not isinstance(own, str):
+        return
+    edited, _ = edit_template(tokenizer.think_markers, own)
+    if tokenizer.chat_template not in (own, edited):
+        logger.warning(
+            "the processor has another chat template than the server renders: "
+            "requests with images use the server's, and are refused where that "
+            "places no image"
+        )
+
+
 def load_frontend(
     model, model_path, config: dict, tokenizer, *, trust_remote_code: bool = False
 ) -> tuple[Frontend | None, str | None]:
@@ -167,6 +183,11 @@ def load_frontend(
                     model, getattr(frontend, "needs", ("input_embeddings",))
                 )
                 name = frontend.name
+                template = getattr(tokenizer, "chat_template", None)
+                if isinstance(template, str):
+                    # A turn is shaped for the template of the text path.
+                    frontend.chat_template = template
+                    _compare_templates(frontend, tokenizer)
         except Exception as e:  # noqa: BLE001 - one provider's failure is its own
             reason = one_line(f"{name}: {e}")  # It may quote the checkpoint.
             logger.warning("modality provider %s", reason)

@@ -23,7 +23,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from mlx_beam import __version__
-from mlx_beam.api import chat, completions, messages, metrics, repair, responses, roles
+from mlx_beam.api import (
+    chat,
+    completions,
+    messages,
+    metrics,
+    repair,
+    responses,
+    roles,
+    turns,
+)
 from mlx_beam.api.access import Access, check_allowed_origins
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import MAX_NESTING, ApiError, shortened, unreadable
@@ -118,6 +127,7 @@ class Served:
         # Measured before the first request, which would wait for it.
         args = read_server_args(self.defaults.chat_template_args)
         roles.measure_system_places(tokenizer, args)
+        turns.describe(tokenizer)
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
@@ -248,6 +258,11 @@ class Served:
         h["template"] = {
             "source": self.chat_template_source,
             "roles": roles.describe(self.tokenizer),
+            # Where text in front of a call goes when the turn comes back.
+            "text_before_a_call": turns.describe(self.tokenizer),
+            "earlier_reasoning": turns.describe_reasoning(self.tokenizer),
+            # Whether it is the checkpoint's own word for word.
+            "edits": turns.describe_edits(self.tokenizer),
             "detokenizer": None if detokenizer is None else type(detokenizer).__name__,
         }
         if prompt_format(self.tokenizer).is_built_in:

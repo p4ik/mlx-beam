@@ -91,7 +91,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         default="reasoning",
         choices=("reasoning", "reasoning_content", "both", "none"),
         help="where a chat completion carries the model's thinking: the field "
-        "name(s), or none to leave the think markers in the content",
+        "name(s), or none to leave it in the content, with the markers that the "
+        "model writes around it and around its notes to the user",
     )
     p.add_argument(
         "--host",
@@ -802,6 +803,26 @@ def _settings_digest(frontend) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def log_template_edits(tokenizer, log, source: str = "model") -> None:
+    """`source`: where the template came from, as `/health.template` has it."""
+    from mlx_beam.api import turns
+
+    edits = turns.describe_edits(tokenizer)
+    if edits is None:
+        return
+    if edits["active"]:
+        log.info("template: rendered with the edits for %s", edits["active"])
+    elif source != "model":
+        log.info("template: rendered as it is given, without the server's edits")
+    else:
+        log.warning(
+            "template: rendered as it is, none of the edits fits it (there are some "
+            "for %s); /health.template.text_before_a_call says what that means for "
+            "a turn with a tool call",
+            "; ".join(edits["known"]),
+        )
+
+
 def cache_identity(model_path: Path, frontend, proposer) -> dict:
     """What a stored entry must match beyond its tokens: the model's files
     (hashed config and index, every weight file by path, size and mtime -
@@ -1136,7 +1157,7 @@ def check_model_flags(args, model, policy) -> None:
             raise StartupError(f"{flag}: {e}; leave the flag out") from None
 
 
-def check_template_flags(args, tokenizer, image_template: str | None) -> None:
+def check_template_flags(args, tokenizer) -> None:
     """Stops the start for a template flag that no request could be served with,
     or that the template never reads."""
     import logging
@@ -1160,11 +1181,11 @@ def check_template_flags(args, tokenizer, image_template: str | None) -> None:
             logging.getLogger("beam").warning(
                 "--chat-template refuses a single user message: %s", e
             )
-    unread = unread_template_args(tokenizer, args.chat_template_args, image_template)
+    unread = unread_template_args(tokenizer, args.chat_template_args)
     if unread:
         raise StartupError(
             f"--chat-template-args: the chat template of this model reads no "
-            f"{unread[0]!r}; check the name"
+            f"{unread[0]!r}, and it renders requests with images too; check the name"
         )
 
 
@@ -1385,14 +1406,11 @@ def serve(args) -> int:
         tokenizer.chat_template = DEFAULT_CHAT_TEMPLATE
         tokenizer.has_chat_template = True
         template_source = "default"
+    log_template_edits(tokenizer, log, template_source)
     max_context = args.max_context
     try:
-        # A template of the flag or the default one renders the images too.
-        image_template = (
-            renderer.image_template(folder) if template_source == "model" else None
-        )
         check_own_settings(tokenizer, args)
-        check_template_flags(args, tokenizer, image_template)
+        check_template_flags(args, tokenizer)
         defaults = RequestDefaults.resolve(folder, flags=default_flags(args))
         limits = unlimited = None
         if bare_model is not None:
@@ -1484,9 +1502,6 @@ def serve(args) -> int:
         tokenizer,
         trust_remote_code=trust_remote_code,
     )
-    if frontend is not None and template_source in ("flag", "default"):
-        # The flag's template renders image requests too, not only text.
-        frontend.chat_template = tokenizer.chat_template
     identity = None
     if args.prompt_cache_dir:
         try:

@@ -52,3 +52,18 @@ are test data, some of them German.
 | File | Repository | Revision | License | SHA-256 |
 |---|---|---|---|---|
 | `chat_template.jinja` | `meta-models/Muse-Glimmer-1.5-30B` | `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` | Apache-2.0 | `ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3` |
+
+## `gemma-4-12b/`
+
+| File | Repository | Revision | License | SHA-256 |
+|---|---|---|---|---|
+| `chat_template.jinja` | `google/gemma-4-12B-it` | `43c9d014b231474fa7212dbb48a762566c2b255d` | Apache-2.0 | `ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4` |
+
+## `gemma-4-12b-earlier/`
+
+| File | Repository | Revision | License | SHA-256 |
+|---|---|---|---|---|
+| `chat_template.jinja` | `mlx-community/gemma-4-12B-it-8bit` | `200bb6db075e137a4deb08838865ac4ddb86292e` | Apache-2.0 | `36e3a42e5cf14cd0020e72d92e1fdd9970f59b82170e421f0cbe1bb42bead3f0` |
+
+The authors' template before its version of 2026-07-09, as conversions made
+before that carry it.

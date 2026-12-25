@@ -37,6 +37,7 @@ from mlx_beam.engine import ContextTooLong, Engine, EngineDead, GenerationReques
 from mlx_beam.engine import ngram_table as ngram
 from mlx_beam.engine import records
 from mlx_beam.engine.arrays import materialize
+from mlx_beam.families import Markers
 from tests import test_model_classes_text as classes
 from tests import test_qwen4_images as images
 from tests.hub import FIRST, SECOND, Hub, serving
@@ -1425,7 +1426,10 @@ def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
     """(exit code, folders fetched, `lazy` of each load) of a start whose
     load gives a model without the table."""
     tokenizer = SimpleNamespace(
-        has_chat_template=True, vocabulary_source="test", tool_parser_type=None
+        has_chat_template=True,
+        vocabulary_source="test",
+        tool_parser_type=None,
+        think_markers=Markers(),
     )
     fetched, asked = [], []
 

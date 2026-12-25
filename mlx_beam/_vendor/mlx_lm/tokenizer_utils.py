@@ -556,6 +556,7 @@ class TokenizerWrapper:
         tool_call_end=None,
         tool_parser=None,
         response_format: Optional[Dict[str, Any]] = None,
+        keep_template: bool = False,
     ):
         self._tokenizer = tokenizer
         # Built once, since building the token map is expensive.
@@ -569,6 +570,13 @@ class TokenizerWrapper:
             self._think_end_tokens,
         ) = _infer_thinking(tokenizer)
         markers = self._think_markers
+        template = getattr(tokenizer, "chat_template", None)
+        self._template_edits = None
+        # (Local) A template that the caller gives is rendered as it is.
+        if markers.template_edits and isinstance(template, str) and not keep_template:
+            tokenizer.chat_template, self._template_edits = families.edit_template(
+                markers, template
+            )
         self._think_start, self._think_end = markers.start, markers.end
         self._structural_markers = _infer_structural_markers(tokenizer)
         self._response_format = response_format or {}
@@ -726,6 +734,12 @@ class TokenizerWrapper:
     def think_markers(self):
         """How the model marks its reasoning (`mlx_beam.families.Markers`)."""
         return self._think_markers
+
+    @property
+    def template_edits(self):
+        """What beam changed in the checkpoint's chat template
+        (`mlx_beam.families.TemplateEdits`); None: nothing."""
+        return self._template_edits
 
     @property
     def think_close_tokens(self):
@@ -1093,6 +1107,7 @@ def load(
         tool_call_start=tool_call_start,
         tool_call_end=tool_call_end,
         response_format=response_format,
+        keep_template="chat_template" in tokenizer_config_extra,
     )
     wrapper._tool_parser_type = tool_parser_type
     wrapper._tool_values_on_lines = values_on_lines

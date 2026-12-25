@@ -349,7 +349,10 @@ parsers of ours in `tool_parsers/`: `harmony.py`
 (JSON body after the header; the tool is the one the header has as its
 recipient) and `atem.py` (the `<atem:invoke>` block,
 values typed by the tool's schema). Routing by label is in
-`mlx_beam/api/text.py`. Tests: `tests/test_families.py` against the models'
+`mlx_beam/api/text.py`. The wrapper makes a recipe's edits to the authors'
+chat template (`families/gpt_oss.py` and `families/gemma4.py` say why) and has
+the active ones as `template_edits`; a template that the caller gives
+(`keep_template`) stays as it is. Tests: `tests/test_families.py` against the models'
 own chat templates (`tests/fixtures/gpt-oss-20b/`,
 `tests/fixtures/muse-glimmer-30b/`,
 `tests/fixtures/muse-glimmer-1.5-30b/`). Upstream has a parser of

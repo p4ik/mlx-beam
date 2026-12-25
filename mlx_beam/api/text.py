@@ -41,6 +41,8 @@ class TextDelta:
     # Held text released as several automaton steps: each step's part in the
     # order written (the fields above join them); empty for a single step.
     steps: list[TextDelta] = field(default_factory=list)
+    # The text begins a message of the model's behind one of the same kind.
+    opens: bool = False
 
     def empty(self) -> bool:
         return not (self.content or self.reasoning or self.tool_calls)
@@ -50,6 +52,7 @@ class TextDelta:
         self.content += part.content
         self.reasoning += part.reasoning
         self.tool_calls += part.tool_calls
+        self.opens |= part.opens
         if ordered and not part.empty():
             self.steps.append(part)
 
@@ -549,6 +552,7 @@ class TextAssembler:
         tools_enabled: bool = True,
         lead: bool = True,
         raw: bool = False,
+        message_break: str = "",
     ):
         self._tokenizer = tokenizer
         # The raw endpoint: every marker the automaton cuts goes back into
@@ -580,6 +584,12 @@ class TextAssembler:
         self._think_end = getattr(tokenizer, "think_end", None) or ""
         self._markers = markers = tokenizer.think_markers
         self._label_end = markers.label_end or ""
+        # Behind the frame of a message: its text begins one of its own. With a
+        # `message_break` that stands between two of a kind, else the delta says so.
+        self._message_break = message_break
+        self._frame = markers.frame if route_thinking and not raw else None
+        self._behind_frame = False
+        self._kinds_out: set[str] = set()
         # A family whose opener is plain text at the frame (` to=`): text
         # there shuts the opener's window, as the budget reads it.
         self._frame_window = bool(markers.start) and (
@@ -696,11 +706,16 @@ class TextAssembler:
         units = self._units(event, written, end, unread)
         ordered = len(units) > 1
         for i, unit in enumerate(units):
-            delta.add(self._assemble(event, unit, i == len(units) - 1), ordered)
+            part = self._assemble(event, unit, i == len(units) - 1)
+            delta.add(self._opened(part), ordered)
+            self._behind_frame |= (self._frame, "marker") in (
+                piece[:2] for piece in self._pieces
+            )
 
         if self.stopped or end:
             # A label the stream ended in is the model's text, as written.
-            delta.add(TextDelta(content=self._flush_label()), ordered)
+            label = TextDelta(content=self._flush_label())
+            delta.add(self._opened(label), ordered)
             if self._prev == "tool" and self._tool_text:
                 # A call still open when the stream ended was cut, unless its
                 # own end marker is the eos, which is never text (gpt-oss).
@@ -708,7 +723,7 @@ class TextAssembler:
                 by_marker = unread and event.token == self._call_end
                 is_whole = by_marker and not self.stopped
                 self._end_call(part, closed=is_whole, end="")
-                delta.add(part, ordered)
+                delta.add(self._opened(part), ordered)
             delta.finish_reason = "stop" if self.stopped else event.finish_reason
             if delta.finish_reason == "stop" and self._made_tool_call:
                 # Only calls that really parsed make this a tool-call turn; a
@@ -717,6 +732,21 @@ class TextAssembler:
         self._book(last=self.stopped or end)
         self._suppressed = event.suppressed
         return delta
+
+    def _opened(self, part: TextDelta) -> TextDelta:
+        """`part`, told apart from an earlier message's text of its kind."""
+        for kind in ("reasoning", "content"):
+            text = getattr(part, kind)
+            if not text:
+                continue
+            if self._behind_frame and kind in self._kinds_out:
+                if self._message_break:
+                    setattr(part, kind, self._message_break + text)
+                else:
+                    part.opens = True
+            self._behind_frame = False
+            self._kinds_out.add(kind)
+        return part
 
     def _assemble(self, event: TokenEvent, unit: _Unit, last: bool) -> TextDelta:
         """One step of the automaton over `unit`: its text routed by the

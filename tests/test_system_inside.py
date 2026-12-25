@@ -967,7 +967,7 @@ def test_responses_puts_one_between_a_call_and_its_output_behind_it(models):
         None,
         [],
     )
-    assert [m["role"] for m in said] == ["assistant"] * 2 + ["tool", "tool", "system"]
+    assert [m["role"] for m in said] == ["assistant", "tool", "tool", "system"]
     # A call without an output: in front of the next message.
     turns = [{**call, "call_id": "a"}, SYSTEM, *USER]
     said = responses.items_to_messages(turns, None, [])
@@ -986,10 +986,10 @@ def test_responses_holds_one_back_no_longer_than_to_the_next_turn():
 
     first = [call("a"), SYSTEM, call("b"), done("b")]
     before = responses.items_to_messages(first, None, [])
-    assert [m["role"] for m in before] == ["assistant", "assistant", "tool", "system"]
+    assert [m["role"] for m in before] == ["assistant", "tool", "system"]
     for more in ([call("c"), done("c")], [call("c"), SYSTEM, done("c")], USER):
         later = responses.items_to_messages([*first, *more], None, [])
-        assert later[:4] == before
+        assert later[:3] == before
 
 
 def test_a_message_between_two_calls_loses_neither(models):

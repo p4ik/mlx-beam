@@ -479,9 +479,13 @@ def serve_until_started(monkeypatch, folder, model, *flags):
 
     from mlx_beam import modalities
     from mlx_beam.cli import main
+    from mlx_beam.families import Markers
 
     tokenizer = SimpleNamespace(
-        has_chat_template=True, vocabulary_source="test", tool_parser_type=None
+        has_chat_template=True,
+        vocabulary_source="test",
+        tool_parser_type=None,
+        think_markers=Markers(),
     )
     monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tokenizer)
     monkeypatch.setattr(utils, "load_model", lambda *a, **k: (model, {}))

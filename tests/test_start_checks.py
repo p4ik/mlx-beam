@@ -311,9 +311,10 @@ def test_the_names_of_a_template_are_those_it_takes_from_outside(
 
 
 @pytest.mark.parametrize("name", ["chat_template.json", "processor_config.json"])
-def test_an_argument_of_the_template_for_images_starts(start, name):
-    """The processor renders a request with images, and by a template of its own
-    where the checkpoint has one in these files."""
+def test_an_argument_that_only_the_processor_s_template_reads_stops_the_start(
+    start, name
+):
+    """The tokenizer's template renders a request with images too."""
 
     class Text(PlainTokenizer):
         chat_template = "{{ messages }}"
@@ -322,18 +323,10 @@ def test_an_argument_of_the_template_for_images_starts(start, name):
             super().__init__()
             self._tokenizer = self
 
-    def said(argument, *flags, template="{{ add_vision_id }}"):
-        files = {name: {"chat_template": template}}
-        flags = ("--chat-template-args", json.dumps({argument: True}), *flags)
-        return start(*flags, tokenizer=Text(), files=files)
-
-    assert said("add_vision_id") == "weights"
-    several = {"default": "{{ add_vision_id }}", "rag": "{{ documents }}"}
-    assert said("add_vision_id", template=several) == "weights"
-    assert "reads no 'add_vision_idd'" in said("add_vision_idd")
-    # The flag's template renders images too.
-    replaced = said("add_vision_id", "--chat-template", "{{ messages }}")
-    assert "reads no 'add_vision_id'" in replaced
+    files = {name: {"chat_template": "{{ add_vision_id }}"}}
+    flags = ("--chat-template-args", '{"add_vision_id": true}')
+    said = start(*flags, tokenizer=Text(), files=files)
+    assert "reads no 'add_vision_id'" in said
 
 
 # -- the KV cache -------------------------------------------------------------
