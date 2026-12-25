@@ -259,7 +259,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--max-queued",
         type=_positive_int,
         help="requests allowed to wait for a batch slot; one more is a 503 with "
-        "Retry-After (default: unlimited)",
+        "Retry-After (default: unlimited). /health.queued can be higher: it also "
+        "counts prompts that wait although a slot is free",
     )
     batching = p.add_argument_group("batching")
     batching.add_argument(

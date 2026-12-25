@@ -277,9 +277,9 @@ class Regulator:
         return self._steps[width] - self._sampled_at[(width, k)] >= PRICE_EVERY
 
     def price_missed(self, width: int, k: int) -> None:
-        """The head's cycle alone at depth k booked no sample there (it
-        drafted nothing, or fewer): the copies beside it do not wait on a
-        price the head does not run."""
+        """The head's cycle alone at depth k booked no sample there, it
+        drafted nothing: the copies beside it do not wait on a price the head
+        does not run."""
         self._missed_at[(width, k)] = self._steps[width]
 
     def tick(self, width: int) -> None:
@@ -364,9 +364,12 @@ class Regulator:
         rejected: list[bool],
         sources: list[str | None] | None = None,
         lengths: list[int] | None = None,
+        is_chosen: bool = False,
     ) -> None:
-        """A cycle of `width` rows over a block of k drafts took `seconds`;
-        row i committed `accepted[i]` drafts, and `rejected[i]` says the
+        """A cycle of `width` rows took `seconds`. `is_chosen`: k is the depth
+        that was asked for; else it is the block that ran, where another part
+        or one on its own depth drafted in it. Row i
+        committed `accepted[i]` drafts, and `rejected[i]` says the
         position after them was compared and refused (false when the row's
         limit ended the cycle first, or the row had no draft there).
         `sources[i]` is the kind that drafted row i (None: no draft; all
@@ -376,20 +379,25 @@ class Regulator:
             sources = [self.applies_to] * len(accepted)
         for kind in set(sources) - {None}:
             self.sources[width][kind] += 1
-        for m, refused, kind in zip(accepted, rejected, sources, strict=True):
+        shared = any(kind not in (None, self.applies_to) for kind in sources)
+        drafted = lengths or [k] * len(sources)
+        for n, m, refused, kind in zip(
+            drafted, accepted, rejected, sources, strict=True
+        ):
             if kind is None or kind != self.applies_to:
                 continue
             # A block may be wider than the cap; the table ends at the cap.
             for i in range(min(k, self.cap)):
-                if i >= m and not refused:
-                    break  # never compared: no verdict for this position
+                # Never compared is no verdict; asked for and not drafted is one:
+                # the position adds no token.
+                if i >= m and not refused and not (is_chosen and i >= n):
+                    break
                 held = 1.0 if i < m else 0.0
                 self.acceptance[i] += EMA * (held - self.acceptance[i])
                 self._seen[i] += 1
                 if i >= m:
                     break  # the chain ended here: deeper positions were not tried
         self.tokens_saved += sum(accepted)
-        shared = any(kind not in (None, self.applies_to) for kind in sources)
         if shared and self.applies_to is not None and self.applies_to in sources:
             self._mixed[width] = True
         waited, self._sent_off = self._sent_off is not None, None
@@ -407,7 +415,6 @@ class Regulator:
         if cold or self.fixed is not None or width not in self.plain_cost:
             return
         # The head's rows are those it drafted: another part has its own gate.
-        drafted = lengths or [k] * len(sources)
         own = [
             (n, m)
             for n, m, kind in zip(drafted, accepted, sources, strict=True)
@@ -417,7 +424,7 @@ class Regulator:
             return
         if not shared:
             self._drafted[width] = len(own)
-        depth = max(n for n, _ in own)
+        depth = max(n for n, _ in own) if shared else k
         if self._loses(width):
             # A cycle that paid for itself is no loss: the acceptance may lag
             # behind drafts that hold again. Rows of another part do not count.

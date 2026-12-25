@@ -965,10 +965,9 @@ def test_regulator_park_keeps_the_lookup_drafting(tmp_path, forced):
         assert head.primed_pairs == primed  # nothing primed
         assert chain.drafted_by["lookup"] > drafts and not asked
         assert after["plain_steps"] > before["plain_steps"]  # misses stepped plainly
-        # Every step counts the park down but the row's first, which the
-        # batch takes when the row joins.
+        # Every step counts the park down.
         steps = sum(after[k] - before[k] for k in ("cycles", "plain_steps"))
-        assert reg.parked[1] and reg.cooldown[1] == 10_000 - (steps - 1)
+        assert reg.parked[1] and reg.cooldown[1] == 10_000 - steps
         assert_head_histories_whole(engine, [(prompt, out)])
     assert prompt + out in contexts.values()
 
@@ -1066,15 +1065,53 @@ def test_the_lookup_sits_out_a_cycle_so_the_head_measures_its_own_price(
     assert costs["cycle"].get(2) and costs.get("copies", {}).get(2)
 
 
+def test_a_cycle_with_a_copy_in_it_is_booked_at_its_block(tmp_path, forced):
+    """Two rows, one copies a period of 7, the other is drafted by the head: the
+    block is as long as the copy, which nobody asked for. Alone, the head's row
+    is booked at the depth that was chosen."""
+
+    def rows(context, logits):
+        t = context.size
+        token = 1 + t % 7 if context[0].item() == 1 else 20 + t
+        return mx.where(mx.arange(logits.shape[-1]) == token, logits, -mx.inf)
+
+    forced(rows)
+    engine, *_ = chain_engine(tmp_path, tiny_qwen35())
+    copying, counting = stream(0, 14, 7), list(range(20, 34))
+    mixed, alone = [], []
+    with started(engine):
+        reg = engine.speculator.regulator
+        reg.fixed, observe = 3, reg.observe_cycle
+
+        def recording(*args):
+            _, k, _, _, _, sources, lengths, is_chosen = args
+            cycles = mixed if "lookup" in sources else alone
+            cycles.append((k, max(lengths), is_chosen))
+            observe(*args)
+
+        reg.observe_cycle = recording
+        requests = [
+            GenerationRequest(copying, max_tokens=24),
+            GenerationRequest(counting, max_tokens=30),
+        ]
+        a, b = (collect(s) for s in submit_together(engine, requests))
+        kinds = engine.speculator.describe()["regulator"]["sources"][2]
+    assert a == stream(14, 24, 7) and b == list(range(34, 64))
+    assert kinds["lookup"] and kinds["mtp"]
+    assert max(k for k, _, _ in mixed) > 3
+    assert all(k == block and not is_chosen for k, block, is_chosen in mixed)
+    assert alone and all(call == (3, 3, True) for call in alone)
+
+
 @pytest.mark.parametrize("alone", [0, 1], ids=["nothing", "shallower"])
 def test_a_head_that_drafts_nothing_alone_does_not_hold_the_lookup_back(
     tmp_path, forced, alone
 ):
     """Two rows decode together, one copying a period of 3. The head drafts
     beside the copy, but in the cycles it runs alone it drafts nothing, or
-    one draft where three were asked: such a cycle prices nothing at the
-    depth asked, counts as measured for PRICE_EVERY steps, and the lookup
-    drafts again in between."""
+    one draft where three were asked. The first prices nothing and counts as
+    measured for PRICE_EVERY steps, the second is a price of the depth asked:
+    the lookup drafts again in between."""
 
     def rows(context, logits):
         t = context.size

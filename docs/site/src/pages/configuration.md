@@ -22,7 +22,7 @@ Flags take mlx-lm's names where mlx-lm has one. `beam serve --help` prints the s
 | `--host` | text | `127.0.0.1` | <span class="hint" tabindex="0" data-tip="address to listen on, IPv4 or IPv6; a name with both listens on IPv4">address to listen on, IPv4 or IPv6</span> |
 | `--port` | integer 1-65535 | `8000` | TCP port to listen on |
 | `--allowed-origins` | `ORIGIN` (one or more) | — | <span class="hint" tabindex="0" data-tip="pages a browser may call the server from and read the answers of; any other page&#x27;s Origin gets 403, requests without an Origin header (CLI, SDKs, curl) are not affected; each one as a browser sends it, https://app.example without a slash at the end, or * for every page; null and an entry that no browser sends stop the start; by default none">pages a browser may call the server from and read the answers of</span> |
-| `--max-queued` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="requests allowed to wait for a batch slot; one more is a 503 with Retry-After (default: unlimited)">requests allowed to wait for a batch slot</span> |
+| `--max-queued` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="requests allowed to wait for a batch slot; one more is a 503 with Retry-After (default: unlimited). /health.queued can be higher: it also counts prompts that wait although a slot is free">requests allowed to wait for a batch slot</span> |
 | `--trust-remote-code` | switch | — | run a model_file shipped inside the checkpoint |
 | `--log-level` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | `INFO` | how much the server log says |
 
