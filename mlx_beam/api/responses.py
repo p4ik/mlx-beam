@@ -3,8 +3,9 @@
 Items in, items out. What Responses adds on top of chat completions stays
 out of the core on purpose: no stored state (``previous_response_id`` and
 ``conversation`` are refused with the instruction to send the full input)
-and no hosted tools (``function`` tools only; every other tool type is
-refused). Both are services, not formats; a refusal, never a silent no-op.
+and no hosted tools (``function`` tools only, alone or in a ``namespace``).
+Both are services, not formats; a refusal, never a silent no-op. The one
+hosted tool that agents offer on their own is left out and named in the log.
 """
 
 from __future__ import annotations
@@ -39,12 +40,13 @@ from mlx_beam.api.errors import (
     text_field,
     unsupported,
 )
-from mlx_beam.api.fields import RESPONSES, refuse_unserved
+from mlx_beam.api.fields import LEFT_OUT, RESPONSES, refuse_unserved
 from mlx_beam.api.image_note import with_notes
 from mlx_beam.api.reasoning import read_aliases
 from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import SYSTEM_ROLES
 from mlx_beam.api.text import TextAssembler, TextDelta
+from mlx_beam.api.tool_names import GROUP, ToolNames, joined, name_of
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
 
@@ -56,6 +58,7 @@ class ResponsesRequest:
     metadata: dict[str, Any] = field(default_factory=dict)
     # Function tools in Responses shape, echoed back in the response object.
     tools: list[dict] = field(default_factory=list)
+    names: ToolNames = field(default_factory=ToolNames)
     instructions: str | None = None
     tool_choice: str = "auto"
 
@@ -308,29 +311,63 @@ def _function_of(tool: dict) -> dict:
     return {k: given[k] for k in _TOOL_FIELDS if given.get(k) is not None}
 
 
-def _tools_to_chat(tools: list) -> list[dict] | None:
-    if not tools:
-        return None
+def _function_to_chat(tool: Any, where: str) -> dict:
+    kind = tool.get("type") if isinstance(tool, dict) else None
+    if kind != "function":
+        raise ApiError(
+            f"{where} has the type {kind!r}, which is not supported: this server "
+            "takes function tools, alone or in a namespace",
+            param="tools",
+            code="unsupported",
+        )
+    fn = _function_of(tool)
+    key = "parameters"
+    if tool.get(key) is None:
+        key = f"function.{schema_key(tool.get('function') or {})}"
+    check_schema(fn.get("parameters"), f"{where}.{key}")
+    return {"type": "function", "function": fn}
+
+
+def _group_to_chat(group: dict, where: str, names: ToolNames) -> list[dict]:
+    """`names` has checked the group and the names in it."""
+    name = group["name"]
+    # An MCP client puts the instructions of the server here. They stand once, at the
+    # first tool: a flat list has no other place for them.
+    about = text_field(group, "description", where)
     out = []
-    for i, t in enumerate(tools):
-        kind = t.get("type") if isinstance(t, dict) else None
-        if kind != "function":
-            raise ApiError(
-                f"unsupported tool type {kind!r}", param="tools", code="unsupported"
-            )
-        fn = _function_of(t)
-        key = "parameters"
-        if t.get(key) is None:
-            key = f"function.{schema_key(t.get('function') or {})}"
-        check_schema(fn.get("parameters"), f"tools[{i}].{key}")
-        out.append({"type": "function", "function": fn})
+    for j, member in enumerate(group["tools"]):
+        place = f"{where}.tools[{j}]"
+        fn = _function_to_chat(member, place)["function"]
+        flat = {"function": fn, "name": names.flat(name, name_of(member))}
+        if about and j == 0:
+            said = text_field(fn, "description", place)
+            about = f"All {joined(name, '')} tools: {about}"
+            flat["description"] = f"{about}\n\n{said}" if said else about
+        out.append({"type": "function", "function": _function_of(flat)})
     return out
 
 
+def _tools_to_chat(tools: list, names: ToolNames) -> list[dict] | None:
+    """Refuses a tool that this server cannot offer."""
+    out = []
+    for i, tool in enumerate(tools):
+        kind = tool.get("type") if isinstance(tool, dict) else None
+        if kind == GROUP:
+            out += _group_to_chat(tool, f"tools[{i}]", names)
+        elif kind != LEFT_OUT:
+            out.append(_function_to_chat(tool, f"tools[{i}]"))
+    return out or None
+
+
 def _as_answered(tool: Any) -> Any:
-    """A function tool as the response repeats it, with the fields its type requires;
-    a tool of another type as it came."""
-    if not isinstance(tool, dict) or tool.get("type") != "function":
+    """A tool as the response repeats it, with the fields its type requires; one of a
+    type that is not offered to the model as it came."""
+    kind = tool.get("type") if isinstance(tool, dict) else None
+    if kind == GROUP and isinstance(tool.get("tools"), list):
+        members = [_as_answered(member) for member in tool["tools"]]
+        about = tool.get("description")
+        return {**tool, "description": "" if about is None else about, "tools": members}
+    if kind != "function":
         return tool
     nested = tool.get("function")
     if isinstance(nested, dict):
@@ -371,7 +408,10 @@ def parse_responses_request(
     declared = [] if body.get("tools") is None else body["tools"]
     if not isinstance(declared, list):
         raise ApiError("tools must be a list", param="tools")
-    tools = _tools_to_chat(declared) if tool_choice != "none" else None
+    names = ToolNames(declared)
+    # Checked also where the model may not call, as on the other endpoints.
+    offered = _tools_to_chat(declared, names)
+    tools = offered if tool_choice != "none" else None
     bool_field(body, "parallel_tool_calls")
     max_tokens = _number(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
@@ -389,7 +429,9 @@ def parse_responses_request(
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     places: list[Place] = []
-    messages = items_to_messages(body.get("input"), body.get("instructions"), places)
+    # A call comes back to the prompt under the name the model wrote.
+    items = names.flatten_calls(body.get("input"))
+    messages = items_to_messages(items, body.get("instructions"), places)
     order = turns.take_parts(messages)
     unread = 0
     if images is None:
@@ -430,6 +472,7 @@ def parse_responses_request(
         tool_choice=tool_choice,
         metadata=object_field(body, "metadata"),
         tools=[_as_answered(tool) for tool in declared],
+        names=names,
     )
 
 
@@ -700,7 +743,7 @@ class ResponsesResponder:
                     "type": "function_call",
                     "status": "completed",
                     "call_id": tc["id"],
-                    "name": tc["function"]["name"],
+                    **self.req.names.as_sent(tc["function"]["name"]),
                     "arguments": tc["function"]["arguments"],
                 }
                 self._repairs += repairs_of(tc, "call_id")

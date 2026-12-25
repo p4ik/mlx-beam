@@ -474,7 +474,8 @@ class ToolCallParser:
                     problems = repair.validate(args, schema)
                 if problems:
                     logger.warning(
-                        "tool call %s fails its schema (%s): %r",
+                        "tool call %.*r fails its schema (%s): %r",
+                        repair.MAX_NAME,
                         tc["name"],
                         "; ".join(problems),
                         text[:200],

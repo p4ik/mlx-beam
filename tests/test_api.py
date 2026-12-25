@@ -370,7 +370,7 @@ def test_responses_refuse_state_and_hosted_tools():
     assert "full input" in exc.value.message
     with pytest.raises(ApiError) as exc:
         responses.parse_responses_request(
-            {"input": "w1", "tools": [{"type": "web_search"}]}, "m"
+            {"input": "w1", "tools": [{"type": "file_search"}]}, "m"
         )
     assert exc.value.code == "unsupported"
 

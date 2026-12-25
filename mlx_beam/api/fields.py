@@ -71,9 +71,13 @@ class _Signature(Ignored):
         return value == "" or isinstance(value, str) and value.startswith(SIGNED)
 
 
+# The type of a hosted tool that agents offer on their own.
+LEFT_OUT = "web_search"
+
 # None: read by the parser, or without effect on the answer. A table stands for
-# an object, a list with one table for a list of objects.
-Table = dict[str, "_Unserved | Table | list[Table] | None"]
+# an object, a list with one table for a list of objects. A second entry of the list
+# has the tables of the objects whose `type` it names.
+Table = dict[str, "_Unserved | Table | list[Table | dict[str, Table]] | None"]
 
 # In a table: every other name reaches the parser or the chat template.
 _REST: Table = {"*": None}
@@ -221,7 +225,7 @@ COMPLETIONS: Table = {
     "stream_options": {"include_usage": None, "include_obfuscation": _NO_PADDING},
 }
 
-_RESPONSES_TOOL: Table = {
+_RESPONSES_FUNCTION: Table = {
     "type": None,
     "name": None,
     "description": None,
@@ -237,6 +241,20 @@ _RESPONSES_TOOL: Table = {
     "defer_loading": _DEFERRED,
     "output_schema": Refused("write the schema into the description", ({},)),
     "strict": _STRICT,
+}
+# The parser refuses every other type.
+_RESPONSES_TOOLS: dict[str, Table] = {
+    "namespace": {
+        "type": None,
+        "name": None,
+        "description": None,
+        "defer_loading": _DEFERRED,
+        "tools": [_RESPONSES_FUNCTION],
+    },
+    LEFT_OUT: {
+        **_REST,
+        "type": Ignored("this server has no web search, the model does not see it"),
+    },
 }
 _RESPONSES_PART: Table = {
     "type": None,
@@ -266,13 +284,14 @@ _RESPONSES_ITEM: Table = {
     "phase": Ignored(_NO_PLACE),
     "summary": Ignored("the model reads the full reasoning in content", ([],)),
 }
+_RESPONSES_CALL: Table = {**_RESPONSES_ITEM, "namespace": None}
 RESPONSES: Table = {
     **_OPENAI,
     **SAMPLING,
     **_LIMITS,
     **_THINKING,
-    "tools": [_RESPONSES_TOOL],
-    "input": [_RESPONSES_ITEM],
+    "tools": [_RESPONSES_FUNCTION, _RESPONSES_TOOLS],
+    "input": [_RESPONSES_ITEM, {"function_call": _RESPONSES_CALL}],
     "instructions": None,
     "max_output_tokens": None,
     # The parser refuses every other part. Agents ask for this one on their own.
@@ -486,6 +505,13 @@ def _add_the_fields_of_other_endpoints() -> None:
 _add_the_fields_of_other_endpoints()
 
 
+def _table_of(item: dict, rule: list) -> Table:
+    kind = item.get("type")
+    if len(rule) > 1 and isinstance(kind, str):
+        return rule[1].get(kind, rule[0])
+    return rule[0]
+
+
 def refuse_unserved(body: dict, table: Table, prefix: str = "") -> None:
     """The 400 for the first field of `body` that asks for something the server
     cannot do; `prefix` is where the object stands in the request."""
@@ -506,7 +532,7 @@ def refuse_unserved(body: dict, table: Table, prefix: str = "") -> None:
             # The parser refuses what is no list of objects, in its own words.
             for i, item in enumerate(value if isinstance(value, list) else ()):
                 if isinstance(item, dict):
-                    refuse_unserved(item, rule[0], f"{path}[{i}].")
+                    refuse_unserved(item, _table_of(item, rule), f"{path}[{i}].")
         elif isinstance(value, dict):
             refuse_unserved(value, rule, f"{path}.")
         elif "*" not in rule:
@@ -538,7 +564,7 @@ def ignored_fields(
         elif isinstance(rule, list):
             for item in value if isinstance(value, list) else ():
                 if isinstance(item, dict):
-                    yield from ignored_fields(item, rule[0], f"{path}[].")
+                    yield from ignored_fields(item, _table_of(item, rule), f"{path}[].")
         elif isinstance(rule, dict) and isinstance(value, dict):
             yield from ignored_fields(value, rule, f"{path}.")
 
