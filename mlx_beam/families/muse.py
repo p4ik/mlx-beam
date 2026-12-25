@@ -26,6 +26,12 @@ MUSE = Family(
         forced_close="<|eom|><|start|>assistant to=user<|message|>",
         frame="<|start|>assistant",
         structural=("<|start|>assistant", "<|message|>", "<|eom|>"),
+        reasoning_keys=({"recipient": "self"},),
+        # Muse 1.0 has no name of its own for a note.
+        note_keys=(
+            {"recipient": "commentary"},
+            {"recipient": "user", "end_turn": False},
+        ),
         # Upstream's parser opens a call at its block, not at the recipient
         # (VENDORED.md, marker families).
         parser_instead_of=(("muse_spark", "atem"),),

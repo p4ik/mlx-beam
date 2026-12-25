@@ -4,13 +4,15 @@ recipe by what it knows about the model and asks it for a capability."""
 from __future__ import annotations
 
 from mlx_beam.families import gemma4, glm4_moe_lite, gpt_oss, muse, qwen4
-from mlx_beam.families.recipe import DecodeBuffer, Family, Markers
+from mlx_beam.families.recipe import DecodeBuffer, Family, Markers, TemplateEdits
 
 __all__ = [
     "DecodeBuffer",
     "Family",
     "Markers",
+    "TemplateEdits",
     "by_model_type",
+    "edit_template",
     "frame_markers",
     "has_ngram_table",
     "ngram_table_paths",
@@ -51,6 +53,18 @@ def frame_markers(vocabulary) -> Markers | None:
     """The markers of the family whose message frame the vocabulary shows. A
     vocabulary can hold the block of one family and the frame of another."""
     return next((m for m in _in_vocabulary(vocabulary) if m.frame), None)
+
+
+def edit_template(markers: Markers, template: str) -> tuple[str, TemplateEdits | None]:
+    """The chat template with the family's edits for this version of it, and the
+    edits; as it is, and None, when it is not the authors' own in the passages
+    they change."""
+    for edits in markers.template_edits:
+        if all(template.count(passage) == 1 for passage, _ in edits.passages):
+            for passage, edited in edits.passages:
+                template = template.replace(passage, edited)
+            return template, edits
+    return template, None
 
 
 def has_ngram_table(package: str) -> bool:

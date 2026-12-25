@@ -265,8 +265,8 @@ def _holds(ids: list[int], part: tuple[int, ...]) -> bool:
 class VisionFrontend:
     """`processor` is the checkpoint's transformers processor (its
     `apply_chat_template` and `__call__`), `tower` a family's Tower.
-    `chat_template` set by the server overrides the processor's own
-    (the `--chat-template` flag reaches image requests too)."""
+    `chat_template` set by the server, the one of the text path, overrides
+    the processor's own."""
 
     name = "mlx-beam-vision"
 

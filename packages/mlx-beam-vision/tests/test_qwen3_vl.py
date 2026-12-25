@@ -3,6 +3,7 @@ with DeepStack extras, the frontend's spans from the processor's
 placeholder runs, the feature cache by digest, the provider's dispatch,
 and the whole path through mlx-beam's engine against a direct forward."""
 
+import base64
 import io
 import math
 import sys
@@ -326,6 +327,94 @@ def test_frontend_builds_spans_and_caches_by_digest():
     assert exc.type is RuntimeError
     with pytest.raises(ValueError, match="not a readable image"):
         front.build(messages, [Image(b"nope"), b], {})
+
+
+class TemplateProcessor:
+    """A processor with the checkpoint's chat template as it is in the file, and
+    a token for each character."""
+
+    image_token = "<|image|>"
+
+    def __init__(self, tokenizer, template, grid):
+        self.tokenizer, self.chat_template, self.grid = tokenizer, template, grid
+
+    def apply_chat_template(self, messages, chat_template=None, **kw):
+        template = chat_template or self.chat_template
+        return type(self.tokenizer)([], template).apply_chat_template(messages, **kw)
+
+    def __call__(self, text, images=None, return_tensors="np", **kw):
+        before, after = text[0].split(self.image_token)
+        t, h, w = self.grid
+        pads = [TOWER_CONFIG["image_token_id"]] * (t * h * w // MERGE**2)
+        ids = [*self.tokenizer.encode(before), *pads, *self.tokenizer.encode(after)]
+        return {
+            "input_ids": np.array([ids]),
+            "pixel_values": pixels(self.grid),
+            "image_grid_thw": np.array([self.grid]),
+        }
+
+
+@pytest.mark.parametrize("asks", [False, True], ids=["nothing asked", "thinking"])
+@pytest.mark.parametrize("family", ["gemma-4-12b-earlier", "gemma-4-12b"])
+@pytest.mark.parametrize("api", ["chat", "messages"])
+def test_a_prompt_with_an_image_is_that_of_the_text_path(family, api, asks, caplog):
+    """One template renders both, the server's as it is edited, with the same
+    arguments: without a word about thinking it decides itself."""
+    own_turns = importlib.import_module("tests.test_own_turns")
+    template = importlib.import_module("tests.test_families").chat_template(family)
+    tok = own_turns.tokenizer(own_turns.GEMMA_SPECIALS, template, "<turn|>")
+    pad, vocabulary = TOWER_CONFIG["image_token_id"], tok._tokenizer._vocab
+    for i in range(len(vocabulary) + 1, pad + 1):
+        vocabulary[f"unused {i}"] = i  # no character has the image's id
+    config = {"model_type": "qwen3_5"}
+
+    class Provider:
+        @staticmethod
+        def supports(config):
+            return True
+
+        @staticmethod
+        def load(model, path, config, tokenizer, *, trust_remote_code=False):
+            processor = TemplateProcessor(tok._tokenizer, template, (1, 4, 4))
+            return VisionFrontend(processor, tower(), "qwen3_vl")
+
+    modalities.register(Provider)
+    try:
+        front, reason = modalities.load_frontend(tiny_qwen35(), None, config, tok)
+        assert reason is None and "another chat template" not in caplog.text
+        template += " "
+        modalities.load_frontend(tiny_qwen35(), None, config, tok)
+        assert "another chat template" in caplog.text
+    finally:
+        modalities._registered.remove(Provider)
+    call = ("call", "call00001", "get_weather")
+    turn = own_turns.turn_of(api, ("why", "Hm."), ("text", "I look."), call)
+    behind = [*turn, *own_turns.results_of(api, call00001="sunny")]
+    module, parse, _, body = own_turns.APIS[api]
+    data = base64.b64encode(png(3).data).decode()
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}}
+    fields = {"enable_thinking": True} if asks else {}
+    if api == "messages":
+        source = {"type": "base64", "media_type": "image/png", "data": data}
+        image = {"type": "image", "source": source}
+        fields = {"thinking": {"type": "enabled", "budget_tokens": 50}} if asks else {}
+
+    def prompt(*parts, frontend=None):
+        asked = {"role": "user", "content": [*parts]}
+        req = parse(
+            {**body, **fields, "messages": [asked, *behind]},
+            "m",
+            vision=frontend is not None,
+        )
+        tokens = module.to_generation_request(tok, req, frontend=frontend).tokens
+        assert (pad in tokens) == (frontend is not None)
+        return tok.decode([t for t in tokens if t != pad])
+
+    question = {"type": "text", "text": "Weather?"}
+    seen = prompt(image, question, frontend=front)
+    assert seen == prompt(question)
+    assert "Hm." in seen and "I look." in seen and ("<|think|>" in seen) == asks
+    assert front.describe()["chat_template"] == "server"
 
 
 def test_frontend_guards_the_prompt_and_the_pixels():

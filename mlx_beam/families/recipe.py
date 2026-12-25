@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+
+
+@dataclass(frozen=True, kw_only=True)
+class TemplateEdits:
+    """Passages of one version of a chat template, each with what beam renders
+    in its place; the recipe says why."""
+
+    version: str
+    passages: tuple[tuple[str, str], ...]
+    # The keys of a message that only the edits read, beside those of a part
+    # (`Markers.reasoning_keys`, `Markers.note_keys`).
+    keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -52,6 +65,14 @@ class Markers:
     frame: str | None = None
     # The markers of a message, cut from the answer.
     structural: tuple[str, ...] = ()
+    # The keys by which the family's chat template writes an assistant message
+    # as one part of a turn that goes on: its reasoning, and text for the user.
+    # Several: the first that the checkpoint's template knows. The first value
+    # is the name in the part's head.
+    reasoning_keys: tuple[Mapping[str, object], ...] = ()
+    note_keys: tuple[Mapping[str, object], ...] = ()
+    # What beam changes in the authors' chat template, for each version of it.
+    template_edits: tuple[TemplateEdits, ...] = ()
     # Tool-call parsers a checkpoint may name, each with the one that reads
     # the family's calls in its place; read for a family with a `frame`.
     parser_instead_of: tuple[tuple[str, str], ...] = ()

@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from mlx_beam.api import turns
 from mlx_beam.api.chat import (
     DEFAULTS,
     ChatRequest,
@@ -86,6 +87,61 @@ def _content_parts(content: Any, where: str):
     return parts
 
 
+@dataclass
+class _OwnTurn:
+    """A turn of the assistant, read item by item."""
+
+    parts: list[turns.Part] = field(default_factory=list)
+    content: list[dict] = field(default_factory=list)
+    calls: list[dict] = field(default_factory=list)
+    # The items, the content's parts and the calls, as the client sent them.
+    items: list[str] = field(default_factory=list)
+    content_places: list[str] = field(default_factory=list)
+    call_places: list[str] = field(default_factory=list)
+    has_text: bool = False
+
+    def add_text(self, content: str | list[dict] | None, item: str) -> None:
+        if isinstance(content, list):
+            here = [f"{item}.content[{j}]" for j in range(len(content))]
+        else:
+            content = [{"type": "text", "text": content or ""}]
+            here = [f"{item}.content"]
+        text = "".join(part.get("text", "") for part in content)
+        if text and self.has_text:
+            # Two items are two texts, also where a template has one place.
+            self.content.append({"type": "text", "text": "\n"})
+            self.content_places.append(item)
+        self.has_text = self.has_text or bool(text)
+        self.content += content
+        self.content_places += here
+        self._add("text", text, item)
+
+    def add_reasoning(self, text: str, item: str) -> None:
+        self._add("reasoning", text, item)
+
+    def add_call(self, call: dict, item: str) -> None:
+        self._add("call", len(self.calls), item)
+        self.calls.append(call)
+        self.call_places.append(f"{item}.arguments")
+
+    def _add(self, kind: str, value: Any, item: str) -> None:
+        self.parts.append((kind, value))
+        self.items.append(item)
+
+    def message(self) -> dict:
+        reasoning = "\n".join(v for kind, v in self.parts if kind == "reasoning")
+        message = {"role": "assistant", "content": self.content, "turn": self.parts}
+        if reasoning:
+            message["reasoning_content"] = reasoning
+        if self.calls:
+            message["tool_calls"] = self.calls
+        return message
+
+    def place(self) -> Place:
+        content, calls = tuple(self.content_places), tuple(self.call_places)
+        return Place(self.items[0], content, calls)
+
+
 def items_to_messages(
     inp: Any, instructions: str | None, places: list[Place]
 ) -> list[dict]:
@@ -101,27 +157,30 @@ def items_to_messages(
     if not isinstance(inp, list):
         raise ApiError("input must be a string or a list of items", param="input")
     # A system message between a call and its output, which this API does not
-    # forbid, goes behind the outputs: no template writes one between them.
+    # forbid, goes behind the outputs: no template writes one between them. In
+    # front of reasoning or a text of the assistant's it keeps its place.
     held: list[tuple[dict, Place]] = []
     unanswered: set[str] = set()  # call ids, which can be of any type, as text
-    pending_calls: list[dict] = []
-    # The items of the pending calls.
-    called_by: list[str] = []
-    pending_reasoning = ""
-    pending_calls_reasoning = ""
+    # The assistant's items up to the next of another role are one turn, as they
+    # were in the response.
+    own: _OwnTurn | None = None
 
-    def flush_calls() -> None:
-        nonlocal pending_calls, pending_calls_reasoning
-        if not pending_calls:
-            return
-        turn = {"role": "assistant", "content": None, "tool_calls": pending_calls}
-        if pending_calls_reasoning:
-            turn["reasoning_content"] = pending_calls_reasoning
-        messages.append(turn)
-        calls = tuple(f"{item}.arguments" for item in called_by)
-        places.append(Place(called_by[0], calls=calls))
-        called_by.clear()
-        pending_calls, pending_calls_reasoning = [], ""
+    def own_turn() -> _OwnTurn:
+        """The turn an item of the assistant's belongs to. A new one begins behind
+        a result, and behind a system message that reasoning or a text follows: a
+        call that has no result yet holds nothing back any longer."""
+        nonlocal own, unanswered
+        if own is None:
+            release()
+            own, unanswered = _OwnTurn(), set()
+        return own
+
+    def end_turn() -> None:
+        nonlocal own
+        if own is not None:
+            messages.append(own.message())
+            places.append(own.place())
+        own = None
 
     def release() -> None:
         for message, place in held:
@@ -139,50 +198,43 @@ def items_to_messages(
                 raise ApiError(
                     f"input[{i}] has an unknown role {role!r}", param="input"
                 )
-            message = {
-                # `developer` stays: the template decides how it renders
-                # (chat.build_prompt, roles.for_template).
-                "role": role,
-                "content": _content_parts(item.get("content"), f"input[{i}].content"),
-            }
+            content = _content_parts(item.get("content"), f"input[{i}].content")
+            if role == "assistant":
+                last = own.parts[-1] if own is not None else None
+                behind_text = last is not None and last[0] == "text" and last[1]
+                if behind_text and not own.calls:
+                    # Text right behind text is a message of its own; in a turn
+                    # that waits for a result it is another note.
+                    end_turn()
+                    own = _OwnTurn()
+                elif held:
+                    end_turn()  # what follows a system message is another turn
+                own_turn().add_text(content, f"input[{i}]")
+                continue
+            # `developer` stays: the template decides how it renders
+            # (chat.build_prompt, roles.for_template).
+            message = {"role": role, "content": content}
             if role in SYSTEM_ROLES and unanswered:
                 held.append((message, Place(f"input[{i}]")))
                 continue
-            flush_calls()
+            end_turn()
             release()
             unanswered = set()
-            if role == "assistant" and pending_reasoning:
-                message["reasoning_content"] = pending_reasoning
-                pending_reasoning = ""
             messages.append(message)
             places.append(Place(f"input[{i}]"))
         elif kind == "function_call":
-            if not pending_calls:
-                # Behind a result a new turn begins: a call that never got its own
-                # holds nothing back any longer.
-                release()
-                unanswered = set()
-            elif held:
-                # What stands in front of the message stays a turn of its own.
-                flush_calls()
-            if pending_reasoning:
-                # The block preceded the call: it belongs to that turn.
-                pending_calls_reasoning = pending_reasoning
-                pending_reasoning = ""
-            called_by.append(f"input[{i}]")
-            unanswered.add(repr(item.get("call_id")))
-            pending_calls.append(
-                {
-                    "id": item.get("call_id") or item.get("id") or f"call_{i}",
-                    "type": "function",
-                    "function": {
-                        "name": item.get("name", ""),
-                        "arguments": item.get("arguments", "{}"),
-                    },
-                }
+            function = {
+                "name": item.get("name", ""),
+                "arguments": item.get("arguments", "{}"),
+            }
+            call_id = item.get("call_id") or item.get("id") or f"call_{i}"
+            own_turn().add_call(
+                {"id": call_id, "type": "function", "function": function},
+                f"input[{i}]",
             )
+            unanswered.add(repr(item.get("call_id")))
         elif kind == "function_call_output":
-            flush_calls()
+            end_turn()
             output = item.get("output")
             parts: tuple[str, ...] = ()
             if isinstance(output, list):
@@ -207,8 +259,8 @@ def items_to_messages(
                 release()
         elif kind == "reasoning":
             # The client hands the earlier think block back; a template that
-            # reads reasoning_content gets it on the assistant turn that
-            # follows (mirror_reasoning fills the other keys).
+            # reads reasoning_content gets it on its turn (mirror_reasoning fills
+            # the other keys).
             thought = item.get("content") or []
             if not isinstance(thought, list):
                 raise ApiError(f"input[{i}].content must be a list", param="input")
@@ -218,8 +270,9 @@ def items_to_messages(
                 if isinstance(part, dict)
             )
             if text:
-                pending_reasoning = text
-            continue
+                if held:
+                    end_turn()
+                own_turn().add_reasoning(text, f"input[{i}]")
         elif kind == "item_reference":
             raise ApiError(
                 f"input[{i}]: item_reference is not supported: this server keeps no "
@@ -230,7 +283,7 @@ def items_to_messages(
             )
         else:
             raise unsupported(f"input item type {kind}", "input")
-    flush_calls()
+    end_turn()
     release()
     if not messages:
         raise ApiError("input is empty", param="input")
@@ -309,14 +362,10 @@ def parse_responses_request(
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     places: list[Place] = []
+    messages = items_to_messages(body.get("input"), body.get("instructions"), places)
+    order = turns.take_parts(messages)
     chat = ChatRequest(
-        messages=_normalise_messages(
-            items_to_messages(body.get("input"), body.get("instructions"), places),
-            images,
-            parts,
-            images_refused,
-            places,
-        ),
+        messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
@@ -331,6 +380,7 @@ def parse_responses_request(
         images=images or [],
         surface="responses",
         text_parts=parts,
+        turns=order,
         places=places,
         # A refusal names the surface's field, whichever spelling the word came in.
         **ask_thinking(
@@ -536,6 +586,8 @@ class ResponsesResponder:
             # Calls go out before the text of the same delta: what parsed came
             # first, and a cut-off tail is what the length limit hit - it is
             # the item still open at the end, closed as incomplete below.
+            if d.opens:
+                yield from self.close_current()
             if d.reasoning:
                 if self._current != "reasoning":
                     yield from self.close_current()

@@ -2422,6 +2422,12 @@ def test_health_reports_the_native_renderer(server):
                 "combinations_tried": 4,
             },
         },
+        "text_before_a_call": {
+            "with_reasoning": "in the message of the call",
+            "without_reasoning": "in the message of the call",
+        },
+        "earlier_reasoning": "in the prompt, for the turns the template writes it for",
+        "edits": None,
         "detokenizer": "BytePieceStreamingDetokenizer",
         "vocabulary": "tiktoken.model",
     }
