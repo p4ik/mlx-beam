@@ -86,9 +86,6 @@ class GenerationRequest:
     # Prompt positions worth a recurrent-state checkpoint (system end, user
     # ends); the prompt end always gets one.
     boundaries: Sequence[int] = ()
-    # Where the next turn is expected to go back to, for an entry with room for
-    # one checkpoint only. None: to the end of the prompt.
-    resume_at: int | None = None
     # Where the system block ends: other chats behind it start from there. The
     # store keeps that prefix as an entry of its own where it has a place for one
     # (`PrefixStore.system_cap`).
@@ -113,6 +110,15 @@ class GenerationRequest:
     positions: Any = None
     rope_delta: int = 0
     request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:16]}")
+    # Where the next turn is expected to go back to, for an entry with room for
+    # one checkpoint only. None: to the end of the prompt.
+    resume_at: int | None = None
+    # Where what opens the answer begins. Up to here the next prompt has this one; what
+    # is behind it its template may write another way. 0: not known.
+    answer_start: int = 0
+    # The prompt asks something after a turn that ended with an answer, not in the
+    # middle of a loop of tools, as a subagent with the same history does.
+    follows_answer: bool = False
 
     def __post_init__(self):
         if not self.tokens:

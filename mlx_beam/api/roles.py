@@ -551,6 +551,18 @@ def last_turn(messages: list[dict]) -> str:
     return next(roles, "")
 
 
+def follows_answer(messages: list[dict]) -> bool:
+    """Whether the message to answer is the user's, after a turn that ended: neither
+    the first question nor one in the middle of a loop of tools."""
+    turns = [m for m in messages if m["role"] not in SYSTEM_ROLES]
+    before = list(turns)
+    while before and before[-1]["role"] == "user":
+        before.pop()
+    if not before or len(before) == len(turns):
+        return False
+    return before[-1]["role"] == "assistant" and not before[-1].get("tool_calls")
+
+
 def describe(tokenizer) -> dict:
     """The places that were measured, null for the others."""
     places = system_places(tokenizer)

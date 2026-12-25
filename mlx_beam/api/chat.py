@@ -65,7 +65,13 @@ from mlx_beam.api.reasoning import (
     translate_effort,
     written_by,
 )
-from mlx_beam.api.roles import SYSTEM_ROLES, check_role, for_template, last_turn
+from mlx_beam.api.roles import (
+    SYSTEM_ROLES,
+    check_role,
+    follows_answer,
+    for_template,
+    last_turn,
+)
 from mlx_beam.api.text import (
     TextAssembler,
     TextDelta,
@@ -1282,6 +1288,9 @@ def to_generation_request(
         # A template may write the turn after a user message another way than its
         # prompt asked for; most write the next call of a tool loop as it did.
         resume_at=req.assistant_start if is_after_user else None,
+        # Unknown where the template writes no prompt without the opener: at the end.
+        answer_start=req.assistant_start or len(prompt) - 1,
+        follows_answer=follows_answer(req.messages),
         system_end=system_end,
         spans=tuple(req.spans),
         positions=req.positions,

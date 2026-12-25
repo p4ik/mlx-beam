@@ -14,6 +14,7 @@ import time
 import mlx.core as mx
 import pytest
 
+from mlx_beam._vendor.mlx_lm.models import falcon_h1
 from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
     CacheList,
@@ -21,7 +22,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     KVCache,
     RotatingKVCache,
 )
-from mlx_beam.api import chat
+from mlx_beam.api import chat, completions, messages, responses, roles
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy, persist
 from mlx_beam.engine import prefix as prefix_module
 from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
@@ -34,11 +35,14 @@ from mlx_beam.engine.persist import (
 from mlx_beam.engine.prefix import (
     HEAD,
     Entry,
+    Origin,
     PrefixStore,
+    Turn,
     _snapshot_bytes,
     cut_back,
     window_layers,
 )
+from mlx_beam.engine.request import SamplingParams
 from tests.stub_tokenizer import THINK_END, THINK_START, StubTokenizer
 from tests.test_engine import (
     IDENTITY,
@@ -53,6 +57,7 @@ from tests.test_engine import (
 )
 from tests.test_model_classes import SYSTEM, A, B, plain, tiny
 from tests.test_quantized_kv import tiny_llama
+from tests.test_recurrent_kernels import FAMILIES
 
 
 def run(engine, tokens, max_tokens=4, boundaries=(), system_end=None):
@@ -401,6 +406,522 @@ def test_llama_conversation_collapses_to_one_entry():
         assert engine.prefix_store.describe()["entries"] == 1
 
 
+# What a template writes to open the turn of the model. The history has the first.
+FRAME = [61, 62, 63]
+KINDS = {
+    "plain": tiny_llama,
+    "recurrent": tiny_hybrid,
+    "window": lambda: tiny("gpt_oss"),
+}
+
+
+def ask(engine, asked, after="user", max_tokens=6, question=None, follows=False):
+    """One request of a chat: its prompt, the answer and what the cache covered.
+    `question`: for a step of a loop of tools, where the question before it ends."""
+    at = len(asked)
+    stream = engine.submit(
+        GenerationRequest(
+            [*asked, *FRAME],
+            max_tokens=max_tokens,
+            boundaries=[question or at],
+            resume_at=at if after == "user" else None,
+            answer_start=at,
+            follows_answer=follows,
+        )
+    )
+    return [*asked, *FRAME], [e.token for e in stream], stream.prompt_cached
+
+
+# How much of the frame the history leaves out, of an answer without its thoughts.
+LEFT_OUT = {"user": 2, "tool": 1, "tool, without the frame": 3}
+
+
+def without_thoughts(prompt, answer, after="user"):
+    """The turn as the next prompt has it: of the frame only what the history keeps,
+    of the answer only its end."""
+    return [*prompt[: -LEFT_OUT[after]], 60, *answer[3:]]
+
+
+def conversations(engine):
+    return engine.prefix_store.describe()["by_type"]["assistant"]
+
+
+@pytest.mark.parametrize("after", LEFT_OUT)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_conversation_whose_reasoning_drops_out_keeps_one_entry(kind, after):
+    """After a user message as in a loop of tools, with the answers of a cold run.
+    Each turn starts where the last one is as the history has it."""
+    model = KINDS[kind]()
+    with Engine(model) as engine:
+        history, starts = [1 + i % 50 for i in range(30)], 0
+        for turn in range(4):
+            asked = [*history, 7 + turn, 8, 9]
+            follows = after == "user" and turn > 0
+            prompt, answer, cached = ask(engine, asked, after, follows=follows)
+            assert (conversations(engine), cached) == (1, starts), turn
+            with Engine(model, prompt_cache_size=1) as cold:
+                assert ask(cold, asked, after)[1] == answer
+            history = without_thoughts(prompt, answer, after)
+            # A layer with a state goes back to a point it was kept at.
+            has_state = after == "user" and kind != "plain"
+            starts = len(prompt) - (3 if has_state else LEFT_OUT[after])
+
+
+def step(engine, before, result, question):
+    """The next step of a loop of tools, with all that was thought in it."""
+    prompt, answer, _ = before
+    return ask(engine, [*prompt, *answer, *result], "tool", question=question)
+
+
+def looped(asked, steps):
+    """A loop as the prompt has it once the next question came: each answer without
+    its thoughts, with the result behind it."""
+    told = [*asked, FRAME[0], 60]
+    for (_, answer, _), result in steps:
+        told += [*answer[3:], *result]
+    return told
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_next_question_takes_the_place_of_a_loop_of_tools(kind):
+    """It parts from the loop in its first answer, far before the last one. The answers
+    are those of a cold run."""
+    model = KINDS[kind]()
+    with Engine(model) as engine:
+        history, starts = [1 + i % 50 for i in range(30)], 0
+        for turn in range(3):
+            asked, results = [*history, 7 + turn, 8, 9], ([40, 41], [42, 43], [])
+            last, steps = ask(engine, asked, follows=turn > 0), []
+            assert (conversations(engine), last[2]) == (1, starts), turn
+            with Engine(model, prompt_cache_size=1) as cold:
+                assert ask(cold, asked)[1] == last[1]
+            for result in results:
+                steps.append((last, result))
+                if result:
+                    last = step(engine, last, result, len(asked))
+                    assert conversations(engine) == 1
+            history = looped(asked, steps)
+            starts = len(asked) + (kind == "plain")
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_question_in_the_middle_of_a_loop_leaves_the_loop(kind, steps):
+    """Subagents with the history of an agent ask their own questions while it waits
+    for them, as early as after its first call. It goes on with all that it thought."""
+    with Engine(KINDS[kind]()) as engine:
+        asked = [1 + i % 50 for i in range(30)]
+        last, told = ask(engine, asked), []
+        for n in range(steps):
+            told.append((last, [40 + n, 41]))
+            if n + 1 < steps:
+                last = step(engine, last, told[-1][1], len(asked))
+        for n in range(2):
+            helper = ask(engine, [*looped(asked, told), 20 + n, 21])
+            assert helper[2] >= len(asked)
+        whole = len(last[0]) + len(last[1])
+        assert step(engine, last, [44, 45], len(asked))[2] == whole
+
+
+def drawn(engine, asked):
+    """The first request of an agent that gets another answer than the likeliest."""
+    prompt = [*asked, *FRAME]
+    stream = engine.submit(
+        GenerationRequest(
+            prompt,
+            max_tokens=6,
+            boundaries=[len(asked)],
+            resume_at=len(asked),
+            answer_start=len(asked),
+            sampling=SamplingParams(temperature=5.0, seed=3),
+        )
+    )
+    return prompt, [e.token for e in stream], 0
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_next_question_of_an_agent_leaves_the_loop_of_another(kind, steps):
+    """Both began with the same question. The prompt tells not whose loop it had, and
+    the shorter one, which is found, is the one that still runs."""
+    with Engine(KINDS[kind]()) as engine:
+        asked = [1 + i % 50 for i in range(30)]
+        first = ask(engine, asked)
+        runs = first if steps == 1 else step(engine, first, [40, 41], len(asked))
+        # The other one is a step ahead.
+        other, told = drawn(engine, asked), []
+        assert other[1] != first[1]
+        for n in range(steps):
+            told.append((other, [50 + n, 51]))
+            other = step(engine, other, told[-1][1], len(asked))
+        told.append((other, []))
+        ask(engine, [*looped(asked, told), 22, 23], follows=True)
+        whole = len(runs[0]) + len(runs[1])
+        assert step(engine, runs, [42, 43], len(asked))[2] == whole
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_next_question_leaves_the_loop_of_a_client_without_reasoning(kind):
+    """Such a loop has its first answer as the history has it, and so shares more with
+    the question than the entry of the agent that asks, which has the reasoning."""
+    with Engine(KINDS[kind]()) as engine:
+        asked = [1 + i % 50 for i in range(30)]
+        other, first = drawn(engine, asked), ask(engine, asked)
+        assert other[1][3:] != first[1][3:]
+        told = looped(asked, [(first, [40, 41])])
+        runs = ask(engine, told, "tool", question=len(asked))
+        ask(engine, [*looped(asked, [(other, [])]), 22, 23], follows=True)
+        whole = len(runs[0]) + len(runs[1])
+        assert step(engine, runs, [42, 43], len(asked))[2] == whole
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_first_question_takes_no_place_where_nothing_opens_the_answer(kind):
+    """The templates of Mistral end behind the question. An agent asks the question of
+    another one, and more, while that one waits for the result of its first call."""
+    with Engine(KINDS[kind]()) as engine:
+
+        def first(asked):
+            at = len(asked)
+            stream = engine.submit(
+                GenerationRequest(
+                    asked,
+                    max_tokens=6,
+                    boundaries=[at],
+                    resume_at=at,
+                    answer_start=at,
+                )
+            )
+            return asked, [e.token for e in stream], stream.prompt_cached
+
+        asked = [1 + i % 50 for i in range(30)]
+        runs = first(asked)
+        first([*asked, 20, 21])
+        whole = len(runs[0]) + len(runs[1])
+        assert step(engine, runs, [40, 41], len(asked))[2] == whole
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_prompt_without_turns_takes_no_place(kind):
+    """/v1/completions says of no prompt where a turn is. Two that part in their last
+    token are no conversation."""
+    with Engine(KINDS[kind]()) as engine:
+        prompt = [1 + i % 50 for i in range(30)]
+        first, _ = run(engine, [*prompt, 20])
+        run(engine, [*prompt, 21, 22])
+        assert run(engine, [*prompt, 20, *first, 22])[1] == len(prompt) + 1 + len(first)
+
+
+def test_a_chat_tells_of_a_turn_where_the_template_hides_its_beginning():
+    """Its conversation takes one place as others do; a prompt of /v1/completions is no
+    turn."""
+
+    class Refusing(StubTokenizer):
+        def apply_chat_template(self, messages, add_generation_prompt=True, **kw):
+            if not add_generation_prompt:
+                raise ValueError("add_generation_prompt is required")
+            return super().apply_chat_template(
+                messages, add_generation_prompt=True, **kw
+            )
+
+    body = {"messages": [{"role": "user", "content": "w3"}]}
+    request = chat.parse_chat_request(body, "m")
+    asked = chat.to_generation_request(Refusing(), request)
+    assert request.assistant_start == 0
+    assert Engine._turn(asked, None).answer == len(asked.tokens) - 1
+    raw = completions.parse_completion_request({"prompt": [3, 4, 5]}, "m")
+    raw = completions.to_generation_request(StubTokenizer(), raw)
+    assert Engine._turn(raw, None) is None
+
+
+def test_a_prompt_has_the_question_of_an_entry_only_where_it_shares_it():
+    store, key = PrefixStore(), list(range(10))
+    cache, k = KVCache(), mx.zeros((1, 1, 10, 8))
+    cache.update_and_fetch(k, k)
+    store.insert("m", key, [cache], turn=Turn(answer=8, question=6))
+    assert store.fetch("m", [*key[:6], 99]).question == 6
+    assert store.fetch("m", [*key[:5], 99]).question is None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_older_question_asked_anew_leaves_a_loop_of_tools(kind):
+    """It parts from the conversation before the question of the loop."""
+    with Engine(KINDS[kind]()) as engine:
+        asked = [1 + i % 50 for i in range(30)]
+        history = without_thoughts(*ask(engine, asked)[:2])
+        asked = [*history, 7, 8, 9]
+        first = ask(engine, asked, follows=True)
+        last = step(engine, first, [40, 41], len(asked))
+        ask(engine, [*history, 45, 46], follows=True)
+        whole = len(last[0]) + len(last[1])
+        assert step(engine, last, [42, 43], len(asked))[2] == whole
+
+
+def test_a_cache_that_cannot_be_cut_back_keeps_the_entry_before():
+    """Falcon-H1 has a state and keys in one layer, without restore points. Asked
+    again, the second turn starts from the first one."""
+    mx.random.seed(0)
+    model = falcon_h1.Model(falcon_h1.ModelArgs(**FAMILIES["falcon_h1"](16)))
+    mx.eval(model.parameters())
+    with Engine(model) as engine:
+        prompt, answer, _ = ask(engine, [1 + i % 50 for i in range(30)])
+        whole = [*prompt, *answer]
+        for _ in range(2):
+            assert ask(engine, [*whole, 7, 8, 9], follows=True)[2] == len(whole)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_answer_that_is_made_anew_leaves_the_first_one(kind):
+    """The chat can go on from either, word for word."""
+    with Engine(KINDS[kind]()) as engine:
+        asked = [1 + i % 50 for i in range(30)]
+        prompt, first, _ = ask(engine, asked)
+        stream = engine.submit(
+            GenerationRequest(
+                prompt,
+                max_tokens=6,
+                boundaries=[len(asked)],
+                resume_at=len(asked),
+                sampling=SamplingParams(temperature=5.0, seed=3),
+            )
+        )
+        second = [e.token for e in stream]
+        assert second != first and conversations(engine) == 2
+        for answer in (first, second):
+            whole = [*prompt, *answer]
+            assert ask(engine, [*whole, 5, 6])[2] == len(whole)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_two_branches_of_a_conversation_keep_an_entry_each(kind):
+    """An older question asked anew leaves the conversation as it is, and both go
+    on from their own end."""
+    with Engine(KINDS[kind]()) as engine:
+        history = [1 + i % 50 for i in range(30)]
+        for turn in range(2):
+            before, asked = history, [*history, 7 + turn, 8, 9]
+            prompt, answer, _ = ask(engine, asked, follows=turn > 0)
+            history = without_thoughts(prompt, answer)
+        other = [*before, 40, 41, 42, 43]
+        prompt, answer, _ = ask(engine, other, follows=True)
+        assert conversations(engine) == 2
+        for end, text in (
+            (len(asked), history),
+            (len(other), without_thoughts(prompt, answer)),
+        ):
+            assert ask(engine, [*text, 5, 6], follows=True)[2] >= end
+            assert conversations(engine) == 2
+
+
+@pytest.mark.parametrize("sends_thoughts", [True, False])
+@pytest.mark.parametrize("kind", KINDS)
+def test_agents_with_the_same_first_question_leave_each_other_alone(
+    kind, sends_thoughts
+):
+    """One that starts later takes nothing from one that is steps ahead."""
+    asked = [1 + i % 50 for i in range(30)]
+
+    def step(prompt, answer, result):
+        told = [*prompt, *answer]
+        if not sends_thoughts:
+            told = without_thoughts(prompt, answer, "tool")
+        return ask(engine, [*told, *result], "tool")
+
+    with Engine(KINDS[kind]()) as engine:
+        ahead = ask(engine, asked)
+        for n in range(3):
+            read, ahead = len(ahead[0]), step(*ahead[:2], [10 + n, 20])
+            assert ahead[2] >= read - 1
+        late = ask(engine, asked)
+        for n in range(2):
+            late = step(*late[:2], [30 + n, 40])
+        read = len(ahead[0])
+        assert step(*ahead[:2], [15, 20])[2] >= read - 1
+
+
+def test_a_question_whose_end_is_not_known_stays_beside_another_one():
+    """0: the template does not tell where the turn of the model begins."""
+    with Engine(tiny_llama()) as engine:
+        start = [1 + i % 50 for i in range(30)]
+        unknown = GenerationRequest([*start, 7, 8, *FRAME], max_tokens=4, resume_at=0)
+        list(engine.submit(unknown))
+        assert ask(engine, [*start, 40, 41, 42])[2] == len(start)
+        assert conversations(engine) == 2
+
+
+OLD, OLD_TURN = [*range(1, 11), 61, 62, 20, 21, 22], Turn(10, 10)
+# The entry of a loop of tools: the question ends at 4, the last call begins at 10.
+LOOP_TURN = Turn(10, 4)
+
+
+@pytest.mark.parametrize(
+    "key, turn, goes",
+    [
+        # Behind the question the answer without its reasoning, and a new question.
+        ([*OLD[:12], 21, 22, 30, 31, 61, 62, 23], Turn(16, 16, True), True),
+        ([*OLD[:10], 63, 21, 22, 30, 31, 61, 62, 23], Turn(15, 15, True), True),
+        # The same question: an answer made anew, or one with the thinking switched.
+        ([*OLD[:12], 25, 26], Turn(10, 10), False),
+        ([*OLD[:11], 63, 64, 25, 26], Turn(10, 10), False),
+        # An older question asked anew.
+        ([*OLD[:8], 40, 41, 61, 62, 25, 26], Turn(10, 10, True), False),
+        # A prompt that ends inside the answer.
+        ([*OLD[:14], 26, 27], Turn(13), False),
+        # A prompt that was cut short before the two part.
+        (OLD[:11], Turn(16, 16, True), False),
+        # An entry from a file that does not say where its turn stands.
+        ([*OLD[:12], 21, 22, 30, 31, 61, 62, 23], None, False),
+    ],
+)
+def test_an_entry_goes_when_a_request_took_its_conversation_on(key, turn, goes):
+    assert goes == goes_on(OLD_TURN, key, turn)
+
+
+@pytest.mark.parametrize(
+    "key, turn, goes",
+    [
+        # The loop without its reasoning, and the next question.
+        ([*OLD[:6], 21, 30, 31, 61, 62, 23], Turn(9, 9, True), True),
+        # A question in the middle of the loop, and a call made anew.
+        ([*OLD[:6], 21, 30, 31, 61, 62, 23], Turn(9, 9), False),
+        ([*OLD[:12], 21, 30, 31, 61, 62, 23], Turn(15, 15), False),
+        ([*OLD[:6], 21, 30, 31, 61, 62, 23], Turn(9, 4), False),
+        # Its next call, without the reasoning of the last one.
+        ([*OLD[:12], 21, 30, 31, 61, 62, 23], Turn(15, 4), True),
+        # The question of the loop asked anew, another way.
+        ([*OLD[:3], 21, 30, 31, 61, 62, 23], Turn(9, 9, True), False),
+    ],
+)
+def test_a_loop_of_tools_goes_with_the_next_question(key, turn, goes):
+    assert goes == goes_on(LOOP_TURN, key, turn)
+
+
+def goes_on(old_turn, key, turn):
+    """Whether the new entry `key` takes the place of `OLD`, from which its request
+    started."""
+    store = PrefixStore()
+    store.insert("m", list(OLD), kv_of(len(OLD)), turn=old_turn)
+    [(kept, _)] = store.entries()
+    shared = next(
+        (i for i, (a, b) in enumerate(zip(OLD, key)) if a != b),  # noqa: B905
+        12,
+    )
+    store.insert("m", key, kv_of(len(key)), turn=turn, origin=Origin(kept, shared))
+    left = [k for k, _ in store.entries()]
+    assert left in ([key], [key, OLD])
+    assert store.nbytes == sum(entry.nbytes for _, entry in store.entries())
+    return left == [key]
+
+
+def test_a_step_of_a_loop_takes_the_question_of_the_step_before():
+    """Not that of an older turn, which is what it started from where the entry of its
+    own loop had gone: another question came in between."""
+    tokens = list(range(1, 51))
+
+    def turn(origin, **kw):
+        kw = {"boundaries": [10, 20, 30], "answer_start": 47, **kw}
+        return Engine._turn(GenerationRequest(tokens, **kw), origin)
+
+    assert turn(Origin(tokens, 45, 28)) == Turn(47, 28)
+    assert turn(Origin(tokens, 15, 8)) == turn(Origin(tokens, 15)) == turn(None)
+    assert turn(None) == Turn(47, None)
+    # A question is its own, and an answer begins before the last token.
+    assert turn(Origin(tokens, 45, 28), resume_at=47) == Turn(47, 47)
+    assert turn(None, answer_start=50) == Turn(49, None)
+    assert turn(None, answer_start=0) is None
+
+
+def test_a_request_with_a_broken_place_harms_no_other():
+    """Made in Python, past the checks of the API: others go on from the store."""
+    with Engine(tiny_llama()) as engine:
+        start = [1 + i % 50 for i in range(30)]
+        prompt, answer, _ = ask(engine, start)
+        before = engine.prefix_store.describe()
+        broken = GenerationRequest([*start, 7, *FRAME], max_tokens=4, answer_start="3")
+        assert len(list(engine.submit(broken))) == 4
+        after = engine.prefix_store.describe()
+        assert (after["entries"], after["bytes"]) == (1, before["bytes"])
+        assert engine.store_failures == 1
+        assert ask(engine, [*prompt, *answer, 5])[2] == len(prompt) + len(answer)
+
+
+def test_an_entry_stays_that_was_put_in_again_after_the_request_took_it():
+    """The request knows the one it started from, which has gone."""
+    store = PrefixStore()
+    key = [*OLD[:12], 21, 22, 30, 31, 61, 62, 23]
+    store.insert("m", list(OLD), kv_of(len(OLD)), turn=OLD_TURN)
+    [(gone, _)] = store.entries()
+    assert store.evict_one()
+    turn = Turn(16, 16, True)
+    store.insert("m", key, kv_of(len(key)), turn=turn, origin=Origin(gone, 12))
+    assert len(store) == 1
+    store.insert("m", list(OLD), kv_of(len(OLD)), turn=OLD_TURN)
+    key = [*key, 7]
+    store.insert("m", key, kv_of(len(key)), turn=turn, origin=Origin(gone, 12))
+    assert len(store) == 2 and store.evict_one() and store.evict_one()
+    assert len(store) == store.nbytes == 0
+
+
+def test_a_cancelled_turn_takes_the_place_of_the_one_before():
+    """Else the entry before it stays for good: the next turn starts from the one
+    that was cut short."""
+    with Engine(tiny_hybrid()) as engine:
+        asked = [1 + i % 50 for i in range(30)]
+        prompt, answer, _ = ask(engine, asked)
+        asked = [*without_thoughts(prompt, answer), 8, 9]
+        stream = engine.submit(
+            GenerationRequest(
+                [*asked, *FRAME],
+                max_tokens=4000,
+                boundaries=[len(asked)],
+                resume_at=len(asked),
+                follows_answer=True,
+            )
+        )
+        for n, _ in enumerate(stream):
+            if n == 2:
+                stream.cancel()
+        # The row goes in a moment after its stream has ended.
+        [(first, _)] = engine.prefix_store.entries()
+        ends = time.monotonic() + 5
+        while first == [*prompt, *answer] and time.monotonic() < ends:
+            time.sleep(0.001)
+            first = next(engine.prefix_store.entries())[0]
+        assert first[: len(asked)] == asked and conversations(engine) == 1
+
+
+@pytest.mark.parametrize("has_place", [True, False], ids=["as written", "as before"])
+def test_a_conversation_from_the_disk_keeps_one_entry(tmp_path, has_place):
+    """A file that does not say where its last turn stands, as the versions before
+    wrote it, is served, and its entry stays beside the new one."""
+    model = tiny_hybrid()
+    kw = {"prompt_cache_dir": str(tmp_path), "cache_identity": IDENTITY}
+    with Engine(model, **kw) as engine:
+        wait_loaded(engine)
+        asked = [1 + i % 50 for i in range(30)]
+        prompt, answer, _ = ask(engine, asked)
+    if not has_place:
+        folder = the_namespace(tmp_path)
+        written = manifest(folder)
+        [record] = written["entries"]
+        path = folder / record["file"]
+        arrays, metadata = mx.load(str(path), return_metadata=True)
+        metadata.pop("turn", None)
+        mx.eval(*arrays.values())
+        mx.save_safetensors(str(path), arrays, metadata)
+        record["bytes"] = path.stat().st_size
+        (folder / "manifest.json").write_text(json.dumps(written))
+    with Engine(model, **kw) as engine:
+        wait_loaded(engine)
+        assert conversations(engine) == 1
+        told = [*without_thoughts(prompt, answer), 8, 9]
+        _, out, cached = ask(engine, told, follows=True)
+        assert cached == len(asked)
+        assert conversations(engine) == (1 if has_place else 2)
+    with Engine(model, prompt_cache_size=1) as cold:
+        assert ask(cold, told)[1] == out
+
+
 def test_chat_boundaries_from_the_template():
     tok = StubTokenizer()
     req = chat.parse_chat_request(
@@ -551,6 +1072,172 @@ def test_a_request_says_where_its_next_turn_goes_back_to(ends_with):
         stream = engine.submit(request(messages + after))
         list(stream)
     assert stream.prompt_cached == (message if ends_with == "user" else prompt)
+
+
+def said(*turns):
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "w9", "arguments": "{}"},
+    }
+    made = {
+        "user": {"role": "user", "content": "w3"},
+        "answer": {"role": "assistant", "content": "w4"},
+        "call": {"role": "assistant", "content": "w5", "tool_calls": [call]},
+        "result": {"role": "tool", "tool_call_id": "c", "content": "w8"},
+        "system": {"role": "system", "content": "w1"},
+    }
+    return [dict(made[turn]) for turn in turns]
+
+
+@pytest.mark.parametrize(
+    "turns, follows",
+    [
+        (["user"], False),
+        (["system", "user"], False),
+        (["user", "answer", "user"], True),
+        (["user", "answer", "system", "user"], True),
+        (["user", "answer", "user", "system"], True),
+        (["user", "answer", "user", "user"], True),
+        (["user", "call", "result"], False),
+        (["user", "call", "result", "user"], False),
+        (["user", "call", "user"], False),
+        (["user", "call", "result", "answer", "user"], True),
+        (["user", "answer", "user", "call", "result"], False),
+        (["user", "answer"], False),
+        ([], False),
+    ],
+)
+def test_a_question_follows_an_answer_where_the_turn_before_has_ended(turns, follows):
+    assert roles.follows_answer(said(*turns)) is follows
+
+
+def test_a_request_says_where_its_answer_begins():
+    """After a question as after the result of a tool, and whether a turn ended
+    before it."""
+    tok = StubTokenizer()
+    for turns in (["user"], ["user", "answer", "user"], ["user", "call", "result"]):
+        req = chat.parse_chat_request({"messages": said(*turns)}, "m")
+        built = chat.to_generation_request(tok, req)
+        # The stub opens an answer with one token.
+        assert built.answer_start == len(built.tokens) - 1
+        assert built.follows_answer == (turns == ["user", "answer", "user"])
+
+
+class ForgetfulStubTokenizer(StubTokenizer):
+    """Its template writes the reasoning of an answer until the next question comes,
+    as many do."""
+
+    def apply_chat_template(
+        self, messages, add_generation_prompt=True, tokenize=True, tools=None, **kw
+    ):
+        asked = [i for i, m in enumerate(messages) if m["role"] == "user"]
+        ids = [2]
+        for i, m in enumerate(messages):
+            ids.append({"system": 5, "user": 6, "assistant": 7, "tool": 8}[m["role"]])
+            if m["role"] == "assistant" and i > asked[-1]:
+                thought = self.encode(m.get("reasoning_content") or "")
+                ids += [THINK_START, *thought, THINK_END]
+            ids += self.encode(m.get("content") or "")
+            ids += [9] * len(m.get("tool_calls") or ())
+        ids += [7, THINK_START] * add_generation_prompt
+        return ids if tokenize else self.decode(ids)
+
+
+def chat_request(tok, turns):
+    out = []
+    for n, (kind, text) in enumerate(turns):
+        call = {"name": "look", "arguments": "{}"}
+        call = {"id": f"c{n // 2}", "type": "function", "function": call}
+        out.append(
+            {
+                "user": {"role": "user", "content": text},
+                "call": {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_content": text,
+                    "tool_calls": [call],
+                },
+                "result": {
+                    "role": "tool",
+                    "tool_call_id": f"c{(n - 1) // 2}",
+                    "content": text,
+                },
+                "answer": {
+                    "role": "assistant",
+                    "content": "w12",
+                    "reasoning_content": text,
+                },
+            }[kind]
+        )
+    req = chat.parse_chat_request({"messages": out, "max_tokens": 12}, "m")
+    return chat.to_generation_request(tok, req)
+
+
+def messages_request(tok, turns):
+    out = []
+    for n, (kind, text) in enumerate(turns):
+        thought = {"type": "thinking", "thinking": text, "signature": ""}
+        call = {"type": "tool_use", "id": f"c{n // 2}", "name": "look", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": f"c{(n - 1) // 2}"}
+        out.append(
+            {
+                "user": {"role": "user", "content": text},
+                "call": {"role": "assistant", "content": [thought, call]},
+                "result": {"role": "user", "content": [{**result, "content": text}]},
+                "answer": {
+                    "role": "assistant",
+                    "content": [thought, {"type": "text", "text": "w12"}],
+                },
+            }[kind]
+        )
+    req = messages.parse_messages_request({"messages": out, "max_tokens": 12}, "m")
+    return messages.to_generation_request(tok, req)
+
+
+def responses_request(tok, turns):
+    out = []
+    for n, (kind, text) in enumerate(turns):
+        part = {"type": "reasoning_text", "text": text}
+        thought = {"type": "reasoning", "summary": [], "content": [part]}
+        call = {"type": "function_call", "call_id": f"c{n // 2}", "name": "look"}
+        result = {"type": "function_call_output", "call_id": f"c{(n - 1) // 2}"}
+        out += {
+            "user": [{"role": "user", "content": text}],
+            "call": [thought, {**call, "arguments": "{}"}],
+            "result": [{**result, "output": text}],
+            "answer": [thought, {"role": "assistant", "content": "w12"}],
+        }[kind]
+    req = responses.parse_responses_request(
+        {"input": out, "max_output_tokens": 12}, "m"
+    )
+    return responses.to_generation_request(tok, req)
+
+
+@pytest.mark.parametrize("made", [chat_request, messages_request, responses_request])
+def test_a_conversation_through_an_api_takes_one_entry(made):
+    """Two questions, each with two calls of a tool and an answer. Then a subagent asks
+    in the middle of the loop, and the loop stays beside its entry."""
+    tok, model = ForgetfulStubTokenizer(), tiny_hybrid()
+    turns, seen = [], []
+    with Engine(model) as engine:
+        for question in range(2):
+            turns.append(("user", f"w1{question}"))
+            for n in range(3):
+                request = made(tok, turns)
+                assert request.follows_answer == (question > 0 and n == 0)
+                stream = engine.submit(request)
+                list(stream)
+                seen.append((conversations(engine), stream.prompt_cached > 0))
+                if n < 2:
+                    turns += [("call", f"w2{n} w3{n}"), ("result", f"w4{n}")]
+            turns.append(("answer", "w22 w32"))
+        assert seen == [(1, False)] + [(1, True)] * 5
+        # Back to where the second loop waits for its second result.
+        helper = made(tok, [*turns[:-1], ("user", "w50")])
+        assert not helper.follows_answer
+        list(engine.submit(helper))
+        assert conversations(engine) == 2
 
 
 def test_system_entry_outlives_the_conversations():
@@ -1289,6 +1976,12 @@ def test_a_damaged_or_partial_file_is_refused(tmp_path):
     good = tmp_path / "good.1.safetensors"
     n = write_entry(str(good), key, entry)
     assert n > 0
+    arrays, metadata = mx.load(str(good), return_metadata=True)
+    for turn in ("[Infinity, null]", "[1]", "[null, 2]"):
+        named = tmp_path / "turn.1.safetensors"
+        mx.save_safetensors(str(named), arrays, {**metadata, "turn": turn})
+        with pytest.raises(CorruptEntry):
+            read_entry(str(named), {})
     half = tmp_path / "half.1.safetensors"
     half.write_bytes(good.read_bytes()[: n // 2])
     with pytest.raises(CorruptEntry):

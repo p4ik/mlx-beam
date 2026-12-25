@@ -37,8 +37,8 @@ from mlx_beam.engine.token_trie import TokenTrie, shared_tokens
 logger = logging.getLogger(__name__)
 
 # Bytes of a recurrent snapshot are counted like cache bytes.
-# Eviction order: assistant entries (one per finished turn) go before the
-# system entries (one per conversation, kept under their own cap). What a prompt
+# Eviction order: assistant entries (the conversations) go before the
+# system entries (what they begin with, kept under their own cap). What a prompt
 # in the queue starts from goes after all others.
 _ORDER = ("assistant", "system")
 
@@ -112,6 +112,18 @@ def _snapshot_bytes(snap: dict) -> int:
     return sum(getattr(a, "nbytes", 0) for arrays in snap.values() for a in arrays)
 
 
+class Turn(NamedTuple):
+    """Where the last turn of a conversation stands in the key of its entry."""
+
+    # Where what opens the last answer begins, the call of a tool among them.
+    answer: int
+    # The same for the first answer to the last question, before every call of a tool;
+    # None: not known.
+    question: int | None = None
+    # See `GenerationRequest.follows_answer`.
+    follows_answer: bool = False
+
+
 @dataclass
 class Entry:
     cache: list[Any]
@@ -124,6 +136,8 @@ class Entry:
     # The file an entry was read from or written to; None for one the
     # process computed and has not written.
     file: str | None = None
+    # None for a system entry and where its file does not say it.
+    turn: Turn | None = None
 
     def __post_init__(self):
         self.nbytes = sum(c.nbytes for c in self.cache) + sum(
@@ -173,14 +187,18 @@ class Hit:
     # the entry's checkpoints at or before ``covered``, still valid - and
     # for a recurrent model always one at ``covered`` itself
     checkpoints: dict[int, dict] = field(default_factory=dict)
+    # `Turn.question` of the entry, where the prompt has that question too.
+    question: int | None = None
 
 
-class _Need(NamedTuple):
-    """What a prompt in the queue would start from now: the key of the entry, None
-    without one, and how many tokens it shares."""
+class Origin(NamedTuple):
+    """What a prompt starts from: the key of the entry, None without one, and how
+    many tokens it shares."""
 
     key: list[int] | None
     shared: int
+    # `Hit.question`
+    question: int | None = None
 
 
 @dataclass
@@ -258,7 +276,7 @@ class PrefixStore:
         # give it another entry: with 100 in the queue that share a start of 128,000
         # tokens an insert that evicts takes 5 ms, and 110 with a search for all
         # (2026-12-24, M5 Ultra).
-        self._needs: dict[int, _Need] = {}
+        self._needs: dict[int, Origin] = {}
 
     def __len__(self) -> int:
         return sum(len(q) for q in self._lru.values())
@@ -301,7 +319,10 @@ class PrefixStore:
             kind = "shorter"
         else:
             kind = "longer"
-        return Hit(key, shared, cache, pos, kind, carried)
+        question = None if entry.turn is None else entry.turn.question
+        if question is not None and question > shared:
+            question = None
+        return Hit(key, shared, cache, pos, kind, carried, question)
 
     def _best(self, model, tokens) -> tuple[list[int], Entry, int, int] | None:
         """The entry a prompt starts from: its key, the entry, the tokens it shares
@@ -336,16 +357,23 @@ class PrefixStore:
         cache_type: str = "assistant",
         file: str | None = None,
         resume_at: int | None = None,
+        turn: Turn | None = None,
+        origin: Origin | None = None,
     ) -> bool:
         """Takes a finished cache in, in place of the entries it continues.
-        `resume_at`: see `GenerationRequest`.
+        `resume_at`: see `GenerationRequest`. `origin`: what its request started from.
         Returns False for one that the budget has no room for even alone, and for a
         system entry without a place in the store: every other entry stays as it
         is."""
         if cache_type == "system" and not self.system_cap:
             return False
         entry = Entry(
-            cache, len(tokens), dict(checkpoints or {}), cache_type, file=file
+            cache,
+            len(tokens),
+            dict(checkpoints or {}),
+            cache_type,
+            file=file,
+            turn=turn,
         )
         room = self.max_bytes
         if cache_type == "assistant":
@@ -411,8 +439,44 @@ class PrefixStore:
                         entry.add_checkpoint(position, snap)
                         self._nbytes += size
             self._forget(prefix, old, heir=tokens)
+        # An entry that cannot be cut back serves nothing but what goes on from its end.
+        if cuttable and origin and self._is_taken_on(model, origin, tokens, turn):
+            old = self._trie.pop(model, origin.key)
+            self._forget(origin.key, old, heir=tokens)
         self._evict()
         return True
+
+    def _is_taken_on(
+        self, model: Any, origin: Origin, tokens: list[int], turn: Turn | None
+    ) -> bool:
+        """Whether the new entry goes on with the conversation of the one its request
+        started from, which then has only an old answer more. They part where the
+        template leaves the reasoning out: in the last answer there, or, once the next
+        question came, in any answer since the question before. A question in the middle
+        of a loop of tools goes on with nothing: it can be that of a subagent."""
+        known = [key for of, key in self._lru["assistant"] if of == model]
+        if turn is None or not any(key is origin.key for key in known):
+            return False
+        old, at = self._trie.get(model, origin.key).turn, origin.shared
+        # A prompt that was cut short can end before the two part.
+        if old is None or at >= len(tokens):
+            return False
+        is_question = turn.question == turn.answer
+        if is_question and not turn.follows_answer:
+            return False
+        first = old.question if is_question and old.question is not None else old.answer
+        if not first <= at < turn.answer:
+            return False
+        # The prompt tells not whose answer it had: another agent with the same
+        # question can be in the middle of its loop, whatever each answered.
+        others = (key for key in known if key is not origin.key and key is not tokens)
+        if any(shared_tokens(key, origin.key) >= first for key in others):
+            return False
+        self._needed()
+        # A prompt in the queue can go on from that answer.
+        return not any(
+            need.key is origin.key and need.shared > at for need in self._needs.values()
+        )
 
     def has(self, model: Any, tokens: list[int]) -> bool:
         try:
@@ -474,7 +538,7 @@ class PrefixStore:
             n = need.shared
             if need.key is key:
                 if heir is not None:
-                    kept[number] = _Need(heir, n)
+                    kept[number] = Origin(heir, n)
             elif n < min(len(key), len(tokens)) and key[n] == tokens[n]:
                 continue
             elif new is None or need.key is None or not n <= len(key) <= len(need.key):
@@ -491,7 +555,7 @@ class PrefixStore:
                         at = last_boundary(new.cache, new.length, target, points)
                         starts[case] = key if at > 0 else None
                 if starts[case] is not None:
-                    kept[number] = _Need(starts[case], n)
+                    kept[number] = Origin(starts[case], n)
         self._needs = kept
 
     def _needed(self) -> dict[int, int]:
@@ -501,7 +565,7 @@ class PrefixStore:
         for place, (number, model, tokens) in enumerate(self.queue()):
             if (need := self._needs.get(number)) is None:
                 found = self._best(model, tokens)
-                need = _Need(found[0], found[2]) if found else _Need(None, 0)
+                need = Origin(found[0], found[2]) if found else Origin(None, 0)
             needs[number] = need
             if need.key is not None:
                 places.setdefault(id(need.key), place)

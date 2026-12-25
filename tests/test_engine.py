@@ -1170,7 +1170,7 @@ def test_the_loader_leaves_out_what_is_larger_than_the_budget(tmp_path):
         for n in range(3):
             run(a, list(range(1 + 8 * n, 9 + 8 * n)))
         small = a.prefix_store.nbytes
-        run(a, [1 + i % 60 for i in range(400)])
+        run(a, [60 - i % 60 for i in range(400)])
         assert a.prefix_store.nbytes > 2 * small
     with persistent_engine(model, tmp_path, prompt_cache_bytes=small) as b:
         wait_loaded(b)
@@ -1186,7 +1186,7 @@ def test_health_counts_an_entry_the_store_refuses_as_left_out(tmp_path, monkeypa
         wait_loaded(a)
         run(a, list(range(1, 9)))
         small = a.prefix_store.nbytes
-        run(a, [1 + i % 60 for i in range(400)])
+        run(a, [60 - i % 60 for i in range(400)])
     monkeypatch.setattr(persist, "_within_caps", lambda records, store: records)
     with persistent_engine(model, tmp_path, prompt_cache_bytes=small) as b:
         wait_loaded(b)
