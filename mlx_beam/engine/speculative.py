@@ -517,9 +517,8 @@ def rollback_check(
 def probe_caches(model, policy, prompt: list[int], rows: int, path: str) -> list:
     """The caches of a batch of `rows` rows after the prompt, built the way
     the engine builds them: "packed" merges caches that were filled row by
-    row (a prefix hit, a row that joins - recurrent layers run without a
-    mask), "masked" merges empty caches and prefills the rows together (a
-    fresh request - recurrent layers get a mask)."""
+    row (a prefix hit, a row that joins), "masked" merges empty caches and
+    prefills the rows together (a fresh request)."""
     from mlx_beam.engine.kv import make_request_cache
 
     caches = [make_request_cache(model, policy) for _ in range(rows)]

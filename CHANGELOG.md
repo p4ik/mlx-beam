@@ -115,6 +115,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#146](https://github.com/p4ik/mlx-beam/pull/146))
 - Answers are written faster: the server no longer waits for the KV cache after
   every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
+- New prompts are read faster on models with linear attention, such as Qwen4 MoE and
+  Qwen3.5: its layers get no mask where there is no padding
+  ([#174](https://github.com/p4ik/mlx-beam/pull/174))
 - With `--stream-ngram-table`, prompts are read and answers are written faster, most
   of all when the table's rows are not in the file cache of macOS yet
   ([#145](https://github.com/p4ik/mlx-beam/pull/145),

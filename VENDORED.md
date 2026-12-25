@@ -765,6 +765,16 @@ values. Upstream hands out a slice, which holds the arrays of all rows for as lo
 as somebody keeps it, the prompt cache for one. Test:
 `test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only`.
 
+`batch of new caches` - `models/cache.py`, `ArraysCache` (`merge`, `filter`,
+`extend`, `batch_size`): a batch of empty caches keeps the number of its rows and no
+padding. Upstream gives each row a left
+padding of 0, so every call of a new request carries a mask that hides nothing, and
+the recurrent layers take the kernels for masks in place of the packed one. Tests:
+`test_a_batch_of_new_arrays_caches_masks_nothing`,
+`test_a_row_with_padding_brings_the_mask_back`,
+`test_a_padded_call_after_one_without_a_mask_leaves_each_row_its_own`,
+`test_rows_that_join_and_leave_give_the_tokens_they_give_alone`.
+
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in
 temporal order and keeps at most `max_size - 1` of its entries, trimming
