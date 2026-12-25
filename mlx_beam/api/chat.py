@@ -38,6 +38,7 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import CHAT, refuse_unserved
+from mlx_beam.api.image_note import IMAGE_PARTS, with_notes
 from mlx_beam.api.reasoning import (
     EFFORT_ALIASES,
     EFFORT_KWARGS,
@@ -148,6 +149,8 @@ class ChatRequest:
     # Images in the order their parts appear in the messages, and the
     # spans the frontend built for them (set by build_prompt).
     images: list[Image] = field(default_factory=list)
+    # Of tool results, where a note stands for each (image_note).
+    unread_images: int = 0
     spans: list = field(default_factory=list)
     # The prompt's multimodal positions and decode delta the frontend
     # built (GenerationRequest.positions); None and 0 for text.
@@ -356,7 +359,7 @@ def _normalise_messages(
                     parts.append(
                         {"type": "text", "text": text_field(part, "text", where)}
                     )
-                elif kind in ("image_url", "input_image"):
+                elif kind in IMAGE_PARTS:
                     if images is None:
                         raise no_vision(images_refused)
                     images.append(decode_image(part, where))
@@ -459,7 +462,8 @@ def parse_chat_request(
 ) -> ChatRequest:
     """`vision` says a frontend serves images: their parts are decoded and
     kept; without one an image part is a 400 naming the extra, or
-    `images_refused`, why this model's images are not served."""
+    `images_refused`, why this model's images are not served. In a tool result
+    a note takes its place."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
     _reject_unsupported(body)
@@ -499,10 +503,13 @@ def parse_chat_request(
     stream_opts = object_field(body, "stream_options")
     parts: dict[int, list[str]] = {}
     places: list[Place] = []
+    messages, unread = body.get("messages"), 0
+    if images is None:
+        messages, unread = with_notes(
+            messages, lambda i, j: f"messages[{i}].content[{j}]"
+        )
     return ChatRequest(
-        messages=_normalise_messages(
-            body.get("messages"), images, parts, images_refused, places
-        ),
+        messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
@@ -516,6 +523,7 @@ def parse_chat_request(
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         images=images or [],
+        unread_images=unread,
         text_parts=parts,
         places=places,
         **thinking,

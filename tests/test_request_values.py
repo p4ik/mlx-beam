@@ -105,6 +105,7 @@ CALL = {
     "type": "function",
     "function": {"name": "f", "arguments": '{"a": "hi"}'},
 }
+IMAGE = "data:image/png;base64,iVBORw0KGgo="
 BODIES = {
     "/v1/chat/completions": {
         **SAMPLING,
@@ -120,7 +121,14 @@ BODIES = {
         "messages": [
             {"role": "user", "content": [{"type": "text", "text": "hi"}]},
             {"role": "assistant", "content": "hi", "tool_calls": [CALL]},
-            {"role": "tool", "tool_call_id": "c1", "content": "hi"},
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "image_url", "image_url": {"url": IMAGE}},
+                ],
+            },
         ],
     },
     "/v1/completions": {
@@ -153,7 +161,13 @@ BODIES = {
                     {
                         "type": "tool_result",
                         "tool_use_id": "c1",
-                        "content": [{"type": "text", "text": "hi"}],
+                        "content": [
+                            {"type": "text", "text": "hi"},
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "data": "iVBORw0KGgo="},
+                            },
+                        ],
                     }
                 ],
             },
@@ -174,7 +188,14 @@ BODIES = {
                 "content": [{"type": "reasoning_text", "text": "hi"}],
             },
             {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "c1", "output": "hi"},
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    {"type": "input_text", "text": "hi"},
+                    {"type": "input_image", "image_url": IMAGE},
+                ],
+            },
         ],
     },
 }

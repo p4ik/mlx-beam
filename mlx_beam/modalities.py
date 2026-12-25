@@ -29,6 +29,12 @@ from mlx_beam.foreign_text import one_line
 
 logger = logging.getLogger("beam.modalities")
 
+# Why there is no frontend where no package is installed.
+NOT_INSTALLED = (
+    "the 'vision' extra (mlx-beam[vision]) is not installed, which serves "
+    "checkpoints with a vision tower"
+)
+
 ENTRY_POINT_GROUP = "mlx_beam.modalities"
 
 
@@ -153,9 +159,9 @@ def load_frontend(
     model, model_path, config: dict, tokenizer, *, trust_remote_code: bool = False
 ) -> tuple[Frontend | None, str | None]:
     """(frontend, reason): the first provider that supports this checkpoint
-    and whose needs the model's trunk meets, loaded; else None and, when a
-    provider was refused or is broken, why - the health carries it. No provider at all:
-    (None, None), the core stays text-only and says so. A provider that
+    and whose needs the model's trunk meets, loaded; else None and why: a
+    provider was refused or is broken, none supports the checkpoint, or none is
+    installed. The health carries it, the core stays text-only. A provider that
     states its needs up front is refused before its tower is read."""
     from mlx_beam.engine.priming import mrope_layout
 
@@ -206,4 +212,6 @@ def load_frontend(
             continue
         logger.info("modality: %s", frontend.describe())
         return frontend, None
-    return None, reason
+    if reason is None and found:
+        reason = "no installed vision package serves this checkpoint"
+    return None, reason or NOT_INSTALLED

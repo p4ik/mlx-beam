@@ -570,3 +570,15 @@ class IgnoredFields:
                     "%d unknown request fields so far: the log names no more of them",
                     MAX_UNKNOWN,
                 )
+
+    def note_unread_images(self, endpoint: str, why: str) -> None:
+        """Says once per run that notes stand for the images of tool results."""
+        with self._lock:
+            if ("images", why) in self._seen:
+                return
+            self._seen.add(("images", why))
+        logger.warning(
+            "%s: the model gets a note in place of an image in a tool result: %s",
+            endpoint,
+            why,
+        )

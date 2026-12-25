@@ -35,13 +35,20 @@ from mlx_beam.api import (
 )
 from mlx_beam.api.access import Access, check_allowed_origins
 from mlx_beam.api.defaults import RequestDefaults
-from mlx_beam.api.errors import MAX_NESTING, ApiError, shortened, unreadable
+from mlx_beam.api.errors import (
+    MAX_NESTING,
+    ApiError,
+    no_vision,
+    shortened,
+    unreadable,
+)
 from mlx_beam.api.fields import (
     CHAT,
     COMPLETIONS,
     MESSAGES,
     RESPONSES,
     IgnoredFields,
+    Table,
 )
 from mlx_beam.api.reasoning import (
     default_budget,
@@ -242,8 +249,8 @@ class Served:
         h["reasoning"] = self.reasoning_markers()
         h["reasoning"]["effort"] = effort_capability(self.tokenizer).describe()
         h["tools"] = self.tool_markers()
-        # What serves images, with its evidence; None: the core alone; a
-        # refusal names what the provider needed and the model lacks.
+        # What serves images, with its evidence, or why nothing does; None: the
+        # caller did not say.
         if self.frontend is not None:
             h["vision"] = self.frontend.describe()
         elif self.vision_refused:
@@ -757,6 +764,16 @@ class Handler(BaseHTTPRequestHandler):
                 code="model_not_found",
             )
 
+    def _log_left_out(
+        self, endpoint: str, body: dict, table: Table, req: chat.ChatRequest
+    ) -> None:
+        """Names what the answer does not take into account."""
+        noted = self.served.ignored_fields
+        noted.note(endpoint, body, table)
+        if req.unread_images:
+            why = no_vision(self.served.vision_refused).message
+            noted.note_unread_images(endpoint, why)
+
     def _chat(self, body: dict) -> None:
         self._check_model(body)
         tok = self.served.tokenizer
@@ -767,7 +784,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
-        self.served.ignored_fields.note("/v1/chat/completions", body, CHAT)
+        self._log_left_out("/v1/chat/completions", body, CHAT, req)
         gen_request = chat.to_generation_request(
             tok,
             req,
@@ -813,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
-        self.served.ignored_fields.note("/v1/messages", body, MESSAGES)
+        self._log_left_out("/v1/messages", body, MESSAGES, req.chat)
         gen_request = messages.to_generation_request(
             tok,
             req,
@@ -838,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
-        self.served.ignored_fields.note("/v1/messages", body, MESSAGES)
+        self._log_left_out("/v1/messages", body, MESSAGES, req.chat)
         self._send_json(
             200,
             messages.count_tokens(self.served.tokenizer, req, self.served.frontend),
@@ -854,7 +871,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
-        self.served.ignored_fields.note("/v1/responses", body, RESPONSES)
+        self._log_left_out("/v1/responses", body, RESPONSES, req.chat)
         gen_request = responses.to_generation_request(
             tok,
             req,

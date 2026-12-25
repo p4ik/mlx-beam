@@ -2745,7 +2745,7 @@ def test_a_start_with_remote_code_allowed_runs_none_of_it(folder, monkeypatch, c
     # reason is that, after nothing of the checkpoint's code was imported.
     assert health["capabilities"]["vision"] is False
     if importlib.util.find_spec("mlx_beam_vision") is None:
-        assert health["vision"] is None
+        assert "is not installed" in health["vision"]["refused"]
     else:
         assert "no vision tower" in health["vision"]["refused"]
     described = health["api"]["defaults"]

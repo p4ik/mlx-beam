@@ -6,6 +6,8 @@ import math
 import re
 from typing import Any
 
+from mlx_beam.modalities import NOT_INSTALLED
+
 # The server's own longest refusal has 386 characters (2026-12-24, M5 Ultra, over
 # the test suite): only a quoted value makes one longer.
 MAX_MESSAGE = 1000
@@ -82,7 +84,7 @@ def no_vision(refused: str | None = None) -> ApiError:
     if refused:
         return ApiError(
             f"image input is not served for this model: {refused}",
-            code="unsupported",
+            code="extra_not_installed" if refused == NOT_INSTALLED else "unsupported",
         )
     return ApiError(
         "image input needs the 'vision' extra (mlx-beam[vision]) and a "

@@ -1,0 +1,103 @@
+"""What stands in a tool result for an image that the server cannot give the model.
+
+A refusal would end the session: the image stays in the history of the agent. The
+note is no silent replacement: the model reads it, and the log says why.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from collections.abc import Callable
+from typing import Any
+
+from mlx_beam.api.errors import ApiError, field_of
+
+# What the chat path calls an image: of Chat and of Responses.
+IMAGE_PARTS = ("image_url", "input_image")
+# What is read of a `data:` URL: 32 characters of base64 hold the 24 bytes up to the
+# size of a PNG, the rest is for its head and for line breaks (placeholder).
+NOTED_CHARS = 256
+_KINDS = (
+    (b"\x89PNG\r\n\x1a\n", "PNG"),
+    (b"\xff\xd8\xff", "JPEG"),
+    (b"GIF87a", "GIF"),
+    (b"GIF89a", "GIF"),
+)
+
+
+def with_notes(messages: Any, place_of: Callable[[int, int], str]) -> tuple[Any, int]:
+    """The messages with a note for each image in a tool result, and how many. An
+    image that the user sent stays, for the parser to refuse. `place_of` names a part
+    of a message for an error."""
+    if not isinstance(messages, list):
+        return messages, 0
+    out, count = [], 0
+    for i, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and message.get("role") == "tool":
+            parts = [_noted(part, place_of(i, j)) for j, part in enumerate(content)]
+            noted = sum(new is not old for new, old in zip(parts, content, strict=True))
+            if noted:
+                message = {**message, "content": parts}
+                count += noted
+        out.append(message)
+    return out, count
+
+
+def _noted(part: Any, where: str) -> Any:
+    """The note is the same at every turn. Only the first bytes are read, so a broken
+    or huge image costs nothing here."""
+    kind = part.get("type") if isinstance(part, dict) else None
+    if kind not in IMAGE_PARTS:
+        return part
+    url = part.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    declared, head = _start_of(url)
+    what = _described(head)
+    is_pdf = head.startswith(b"%PDF-")
+    # What the bytes show goes before the type: a tool may declare a wrong one.
+    if is_pdf or not (what or _may_be_image(declared)):
+        raise ApiError(
+            f"{where} is marked as an image and holds {'a PDF' if is_pdf else declared}"
+            ": this server reads text only",
+            param=field_of(where),
+            code="unsupported",
+        )
+    about = f" ({what})" if what else ""
+    text = f"[There was an image here{about}. This model cannot read images.]"
+    return {"type": "text", "text": text}
+
+
+def _may_be_image(declared: str) -> bool:
+    return declared.startswith("image/") or declared in ("", "application/octet-stream")
+
+
+def _start_of(url: Any) -> tuple[str, bytes]:
+    """The media type that a `data:` URL declares, and its first bytes."""
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return "", b""
+    about, comma, payload = url[len("data:") : NOTED_CHARS].partition(",")
+    declared = about.split(";")[0].strip().lower() if comma else ""
+    text = "".join(payload.split())[:32]
+    try:
+        return declared, base64.b64decode(text[: len(text) // 4 * 4])
+    except (binascii.Error, ValueError):
+        return declared, b""
+
+
+def _described(head: bytes) -> str:
+    """The type, and the size where it stands at a fixed place."""
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "WebP"
+    kind = next((name for magic, name in _KINDS if head.startswith(magic)), "")
+    if kind == "PNG" and head[12:16] == b"IHDR" and len(head) >= 24:
+        width, height = head[16:20], head[20:24]
+        return f"PNG, {int.from_bytes(width)}x{int.from_bytes(height)}"
+    if kind == "GIF" and len(head) >= 10:
+        width, height = head[6:8], head[8:10]
+        return (
+            f"GIF, {int.from_bytes(width, 'little')}x{int.from_bytes(height, 'little')}"
+        )
+    return kind
