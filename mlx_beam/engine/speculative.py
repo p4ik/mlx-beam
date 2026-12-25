@@ -401,8 +401,16 @@ def rollback_recurrent(cache: ArraysCache, keep: int | list[int], total: int) ->
             f"{type(cache).__name__} recorded nothing to roll back from; the "
             "model's recurrent layer does not support the speculative verify"
         )
-    n_keep = stash["n_keep"]
     kind = stash.get("kind", "gated_delta")
+    if kind == "replay":
+        # A fused kernel holds what it needs and gives both slots.
+        _rollback_windows(cache, stash.get("windows", {}), keep, total)
+        rows = cache[1].shape[0]
+        counts = mx.array([keep] * rows if isinstance(keep, int) else keep)
+        cache[0], cache[1] = stash["replay"](counts)
+        cache.advance(-(total - (keep if isinstance(keep, int) else counts)))
+        return
+    n_keep = stash["n_keep"]
     if kind not in ("gated_delta", "mamba2"):
         raise RollbackUnsupported(f"recurrent stash of kind {kind!r} has no replay")
     if kind == "mamba2" and stash["lengths"] is not None:

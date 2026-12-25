@@ -38,7 +38,12 @@ from mlx_beam._vendor.mlx_vlm.quantized_verifier import (
     optimized_affine_linear,
     supports_quantization,
 )
-from mlx_beam.mlx_kernels import fused, residual_streams, routed_experts
+from mlx_beam.mlx_kernels import (
+    fused,
+    gated_delta_net,
+    residual_streams,
+    routed_experts,
+)
 
 _ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "exact_forward", default=False
@@ -182,6 +187,7 @@ def fused_blocks(parts: list[nn.Module]) -> dict[str, dict | None]:
         for kind, gap, module in (
             ("routed_experts", "experts_gap", routed_experts),
             ("residual_streams", "streams_gap", residual_streams),
+            ("gated_delta_net", "net_gap", gated_delta_net),
         )
     }
 
