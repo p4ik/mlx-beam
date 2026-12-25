@@ -1,0 +1,1275 @@
+"""What a request's images cost and what they become: laid out from their
+headers as the reference lays them out, refused before a pixel is decoded when
+the prompt does not fit, decoded one at a time, and only in four formats. The
+processors are transformers' own and mistral-common's, over small vocabularies."""
+
+import base64
+import importlib
+import importlib.resources
+import io
+import json
+import shutil
+import socket
+import struct
+import sys
+import threading
+import time
+import tracemalloc
+import zlib
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from mlx_beam_vision import families, frontend
+from mlx_beam_vision.families import Encoded
+from mlx_beam_vision.frontend import VisionFrontend
+from PIL import EpsImagePlugin, ExifTags
+from PIL import Image as PILImage
+from PIL import ImageFile, ImageOps, WebPImagePlugin
+
+from mlx_beam.api import chat, messages, responses
+from mlx_beam.api.errors import ApiError
+from mlx_beam.engine import ContextTooLong, Engine
+from mlx_beam.modalities import Image
+from mlx_beam.server import BeamServer, Served
+
+pytest.importorskip("torchvision")
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))  # mlx-beam's own tests: the tiny text model
+StubTokenizer = importlib.import_module("tests.stub_tokenizer").StubTokenizer
+call = importlib.import_module("tests.test_server").call
+tiny_qwen35 = importlib.import_module("tests.test_speculative").tiny_qwen35
+
+TEMPLATE = (
+    "{% for m in messages %}{% for p in m['content'] %}"
+    "{% if p['type'] == 'image' %}IMAGE{% else %} {{ p['text'] }} {% endif %}"
+    "{% endfor %}{% endfor %}{% if add_generation_prompt %} w7{% endif %}"
+)
+
+
+def tokenizer(*special, **named):
+    """62 words, w0 to w61, then the special tokens from id 62 on."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    words = Tokenizer(models.WordLevel({f"w{i}": i for i in range(62)}, unk_token="w1"))
+    words.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=words, unk_token="w1", pad_token="w0"
+    )
+    tok.add_special_tokens({"additional_special_tokens": [*named.values(), *special]})
+    for name, token in named.items():
+        setattr(tok, name, token)
+        setattr(tok, f"{name}_id", tok.convert_tokens_to_ids(token))
+    return tok
+
+
+def qwen3_vl():
+    from transformers.models.qwen2_vl import image_processing_qwen2_vl as image
+    from transformers.models.qwen3_vl import processing_qwen3_vl as whole
+    from transformers.models.qwen3_vl import video_processing_qwen3_vl as video
+
+    return whole.Qwen3VLProcessor(
+        image.Qwen2VLImageProcessor(
+            size={"shortest_edge": 56 * 56, "longest_edge": 28 * 28 * 64}
+        ),
+        tokenizer("<|video_pad|>", image_token="<|image_pad|>"),
+        video.Qwen3VLVideoProcessor(),
+        chat_template=TEMPLATE.replace("IMAGE", "<|image_pad|>"),
+    )
+
+
+def muse_glimmer():
+    from transformers.models.muse_glimmer import image_processing_muse_glimmer as image
+    from transformers.models.muse_glimmer import processing_muse_glimmer as whole
+    from transformers.models.muse_glimmer import video_processing_muse_glimmer as video
+
+    marks = ("<|patch|>", "<|image_start|>", "<|image_end|>", "<|video|>")
+    return whole.MuseGlimmerProcessor(
+        image_processor=image.MuseGlimmerImageProcessor(max_image_tokens=64),
+        video_processor=video.MuseGlimmerVideoProcessor(),
+        tokenizer=tokenizer(*marks),
+        chat_template=TEMPLATE.replace("IMAGE", "<|patch|>"),
+    )
+
+
+def _gemma(name, class_name):
+    root = f"transformers.models.{name}"
+
+    def part(kind, suffix):
+        module = importlib.import_module(f"{root}.{kind}_{name}")
+        return getattr(module, f"{class_name}{suffix}")
+
+    marks = {
+        "image_token": "<|image|>",
+        "boi_token": "<|image>",
+        "eoi_token": "<image|>",
+        "audio_token": "<|audio|>",
+        "boa_token": "<|audio>",
+        "eoa_token": "<audio|>",
+    }
+    return part("processing", "Processor")(
+        feature_extractor=part("feature_extraction", "AudioFeatureExtractor")(),
+        image_processor=part("image_processing", "ImageProcessor")(),
+        tokenizer=tokenizer(**marks),
+        video_processor=part("video_processing", "VideoProcessor")(),
+        chat_template=TEMPLATE.replace("IMAGE", "<|image|>"),
+    )
+
+
+def mistral3():
+    from transformers.models.pixtral import image_processing_pixtral as image
+    from transformers.models.pixtral import processing_pixtral as whole
+
+    return whole.PixtralProcessor(
+        image.PixtralImageProcessor(size={"longest_edge": 280}, patch_size=14),
+        tokenizer("[IMG]", "[IMG_BREAK]", "[IMG_END]"),
+        patch_size=14,
+        spatial_merge_size=2,
+        chat_template=TEMPLATE.replace("IMAGE", "[IMG]"),
+    )
+
+
+PINPOINTS = [[64, 128], [128, 64], [128, 128], [64, 192], [192, 64]]
+
+
+def granite4_vision():
+    from transformers.models.granite4_vision import processing_granite4_vision as whole
+    from transformers.models.llava_next import image_processing_llava_next as image
+
+    side = {"height": 64, "width": 64}
+    return whole.Granite4VisionProcessor(
+        image.LlavaNextImageProcessor(
+            size=side, crop_size=side, image_grid_pinpoints=PINPOINTS
+        ),
+        tokenizer("<image>"),
+        patch_size=16,
+        vision_feature_select_strategy="full",
+        downsample_rate="1/2",
+        chat_template=TEMPLATE.replace("IMAGE", "<image>"),
+    )
+
+
+PROCESSORS = {
+    "qwen3_vl": qwen3_vl,
+    "muse_glimmer": muse_glimmer,
+    "gemma4": lambda: _gemma("gemma4", "Gemma4"),
+    "gemma4_unified": lambda: _gemma("gemma4_unified", "Gemma4Unified"),
+    "mistral3": mistral3,
+    "granite4_vision": granite4_vision,
+}
+
+
+class CountingTower:
+    """Features of the count the prompt has room for, and what it was given."""
+
+    per_layer = False
+
+    class config:
+        spatial_merge_size = 2
+
+    def __init__(self, image_token_id):
+        self.image_token_id = image_token_id
+        self.checkpoint = {}
+        self.counts = []
+        self.given = []
+
+    def encode(self, *inputs):
+        self.given.append(inputs)
+        return [Encoded(mx.zeros((self.counts.pop(0), 32)))]
+
+
+def _front(family):
+    processor = PROCESSORS[family]()
+    return VisionFrontend(processor, CountingTower(processor.image_token_id), family)
+
+
+def picture(width, height, seed=0, mode="RGB"):
+    rs = np.random.RandomState(seed)
+    small = rs.randint(0, 255, (height // 8 + 1, width // 8 + 1, 3), np.uint8)
+    return PILImage.fromarray(small).resize((width, height)).convert(mode)
+
+
+def saved(pil, fmt="PNG", **options) -> Image:
+    out = io.BytesIO()
+    pil.save(out, format=fmt, **options)
+    return Image(out.getvalue())
+
+
+def turned(orientation) -> PILImage.Exif:
+    exif = PILImage.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    return exif
+
+
+def exif_chunk(orientation) -> tuple[bytes, bytes]:
+    return b"eXIf", turned(orientation).tobytes().removeprefix(b"Exif\0\0")
+
+
+def xmp_chunk(orientation) -> tuple[bytes, bytes]:
+    xmp = b'<x:xmpmeta tiff:Orientation="%d"/>' % orientation
+    return b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0" + xmp
+
+
+def raw_profile_chunk(orientation) -> tuple[bytes, bytes]:
+    """EXIF as ImageMagick writes it: hexadecimal, in a compressed text."""
+    exif = turned(orientation).tobytes()
+    profile = b"\nexif\n%8d\n%s\n" % (len(exif), exif.hex().encode())
+    return b"zTXt", b"Raw profile type exif\0\0" + zlib.compress(profile)
+
+
+def plain_profile_chunk(orientation) -> tuple[bytes, bytes]:
+    _, body = raw_profile_chunk(orientation)
+    keyword, _, packed = body.partition(b"\0\0")
+    return b"tEXt", keyword + b"\0" + zlib.decompress(packed)
+
+
+def png_with(pil, ahead=(), behind=(), after=(), **options) -> Image:
+    """A PNG with chunks right ahead of its pixels, right behind them - of an
+    animated one, those of its last frame - and after its end."""
+
+    def written(chunks) -> bytes:
+        return b"".join(
+            struct.pack(">I", len(body))
+            + kind
+            + body
+            + struct.pack(">I", zlib.crc32(kind + body))
+            for kind, body in chunks
+        )
+
+    data = saved(pil, **options).data
+    pixels = data.index(b"IDAT") - 4
+    head, body, end = data[:pixels], data[pixels:-12], data[-12:]
+    return Image(head + written(ahead) + body + written(behind) + end + written(after))
+
+
+def jpeg_with(pil, orientation, where) -> Image:
+    """A JPEG whose EXIF stands ahead of its last scan or behind its end."""
+    data = saved(pil, "JPEG", progressive=True).data
+    body = turned(orientation).tobytes()
+    segment = b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body
+    at = data.rindex(b"\xff\xda") if where == "scan" else len(data)
+    return Image(data[:at] + segment + data[at:])
+
+
+def cut(image: Image) -> Image:
+    """The same header, half of the pixels missing."""
+    return Image(image.data[: len(image.data) // 2])
+
+
+def ask(n) -> list[dict]:
+    parts = [{"type": "text", "text": "w3"}]
+    for _ in range(n):
+        parts += [{"type": "image"}, {"type": "text", "text": "w4"}]
+    return [{"role": "user", "content": parts}]
+
+
+def _per_image(family, inputs) -> list[np.ndarray]:
+    """What the tower takes of each image out of a call with several."""
+    first, second = inputs
+    if family in ("qwen3_vl", "muse_glimmer"):
+        ends = np.cumsum([np.prod(grid) for grid in second.tolist()])
+        return np.split(np.array(first), ends[:-1])
+    if family == "mistral3":
+        return [np.array(p)[:h, :w] for p, (h, w) in zip(first, second, strict=True)]
+    if family == "granite4_vision":
+        # The processor pads every image to the most tiles of the call.
+        from mlx_beam_vision.families.granite4_vision import grid_shape
+
+        tiles = [1 + int(np.prod(grid_shape(size, PINPOINTS, 64))) for size in second]
+        return [np.array(p)[:n] for p, n in zip(first, tiles, strict=True)]
+    return [np.array(p) for p in first]
+
+
+@pytest.mark.parametrize("family", list(PROCESSORS))
+def test_the_prompt_and_the_pixels_are_those_of_the_reference_s_one_call(family):
+    """The reference takes the text and all images in one call. Laid out from
+    the headers and prepared one by one, they give the same ids and the same
+    arrays - of every shape, orientation and format, the first frame of an
+    animated one."""
+    front = _front(family)
+    scan = picture(900, 1300)
+    clip = [picture(96, 64, seed) for seed in (5, 6, 7)]
+    images = [
+        saved(scan, "JPEG"),
+        saved(picture(40, 33, 1)),
+        saved(picture(1000, 30, 2), "WEBP"),
+        saved(picture(300, 200, 3), "JPEG", exif=turned(6)),
+        png_with(picture(300, 120, 4), behind=[exif_chunk(8)]),
+        saved(clip[0], "GIF", save_all=True, append_images=clip[1:]),
+        saved(clip[0], "WEBP", save_all=True, append_images=clip[1:], lossless=True),
+        saved(picture(64, 64, 8, "L")),
+        saved(picture(64, 64, 9, "P")),
+        saved(scan, "JPEG"),
+    ]
+    pictures = [
+        scan if i in (0, 9) else PILImage.open(io.BytesIO(image.data))
+        for i, image in enumerate(images)
+    ]
+    pictures[0] = pictures[9] = PILImage.open(io.BytesIO(images[0].data))
+    pictures[3] = pictures[3].transpose(PILImage.Transpose.ROTATE_270)
+    pictures[4] = pictures[4].transpose(PILImage.Transpose.ROTATE_90)
+    text = front.processor.apply_chat_template(
+        ask(len(images)), tokenize=False, add_generation_prompt=True
+    )
+    whole = front.processor(
+        text=[text],
+        images=[p.convert("RGB") for p in pictures],
+        return_tensors="np",
+    )
+    module = families.module_for(family)
+
+    built = front.build(ask(len(images)), images, {})
+    assert built.tokens == whole["input_ids"][0].tolist()
+    if hasattr(module, "positions"):
+        want, delta = module.positions(
+            built.tokens, front.tower.image_token_id, whole["image_grid_thw"], 2
+        )
+        ours, our_delta = front.positions(built)
+        assert np.array_equal(ours, want) and our_delta == delta
+    pad = front.tower.image_token_id
+    alone = [front.build(ask(1), [image], {}).tokens.count(pad) for image in images]
+    front.tower.counts = list(alone[:-1])
+    spans = front.encode(built)
+    assert sum(s.end - s.start for s in spans) == built.tokens.count(pad)
+    # The last image is the first one again: from the feature cache.
+    assert len(front.tower.given) == len(images) - 1
+    given = [_per_image(family, inputs)[0] for inputs in front.tower.given]
+    for mine, theirs in zip(
+        given, _per_image(family, module.pixel_inputs(whole))[:-1], strict=True
+    ):
+        assert np.array_equal(mine, theirs)
+
+
+@pytest.fixture
+def tekken(tmp_path) -> VisionFrontend:
+    """The frontend of a tekken checkpoint, which mistral-common renders for."""
+    from transformers.tokenization_mistral_common import MistralCommonBackend
+
+    data = importlib.resources.files("mistral_common") / "data" / "tekken_240911.json"
+    with importlib.resources.as_file(data) as source:
+        shutil.copy(source, tmp_path / "tekken.json")
+    backend = MistralCommonBackend.from_pretrained(str(tmp_path))
+    encoder = backend.tokenizer.instruct_tokenizer.image_encoder
+    encoder.image_config.max_image_size = 256
+    tower = CountingTower(encoder.special_ids.img)
+    return VisionFrontend(None, tower, "mistral3", renderer=backend)
+
+
+def test_mistral_common_s_prompt_and_pixels_are_those_it_gives_the_images(tekken):
+    """The same for a tekken checkpoint: the backend with the images
+    themselves, as data URLs, is the reference."""
+    front, backend, tower = tekken, tekken.renderer, tekken.tower
+    encoder = backend.tokenizer.instruct_tokenizer.image_encoder
+    images = [
+        saved(picture(900, 1300), "JPEG"),
+        saved(picture(40, 33, 1)),
+        saved(picture(300, 200, 3), "JPEG", exif=turned(6)),
+        saved(picture(64, 80, 4, "RGBA")),
+    ]
+    parts = ask(len(images))[0]["content"]
+    urls = iter(images)
+    shown = [
+        (
+            {"type": "image_url", "image_url": {"url": data_url(next(urls))}}
+            if part["type"] == "image"
+            else part
+        )
+        for part in parts
+    ]
+    want = backend.apply_chat_template(
+        [{"role": "user", "content": shown}], tokenize=True, return_dict=True
+    )
+    built = front.build(ask(len(images)), images, {})
+    assert built.tokens == list(want["input_ids"])
+    assert built.assistant_start == len(built.tokens)
+    patch = encoder.image_config.image_patch_size
+    tower.counts = [(h // patch) * (w // patch) for h, w in want["image_sizes"]]
+    spans = front.encode(built)
+    marked = [i for span in spans for i in range(span.start, span.end)]
+    pad = tower.image_token_id
+    assert marked == [i for i, token in enumerate(built.tokens) if token == pad]
+    for (pixels, sizes), theirs in zip(tower.given, want["pixel_values"], strict=True):
+        assert sizes == [theirs.shape[1:]]
+        assert np.array_equal(np.array(pixels[0]).transpose(2, 0, 1), theirs)
+
+
+def _exif_segments(n) -> Image:
+    """A JPEG on its side whose EXIF data fills `n` segments but the last."""
+    exif = turned(6)
+    exif[ExifTags.Base.ImageDescription] = "x" * (65_000 * (n - 1))
+    body = exif.tobytes().removeprefix(b"Exif\0\0")
+    parts = [b"Exif\0\0" + body[i * 65_000 : (i + 1) * 65_000] for i in range(n)]
+    segments = b"".join(
+        b"\xff\xe1" + struct.pack(">H", len(part) + 2) + part for part in parts
+    )
+    data = saved(picture(60, 40), "JPEG").data
+    return Image(data[:2] + segments + data[2:])
+
+
+@pytest.mark.parametrize("n", [1, 4, frontend.MAX_EXIF_SEGMENTS])
+def test_exif_data_in_several_segments_is_read(n):
+    image = _exif_segments(n)
+    assert image.data.count(b"Exif\0\0") == n
+    assert frontend.image_size(image) == (60, 40)
+    assert frontend.decode_image(image).size == (40, 60)
+
+
+def test_a_jpeg_with_too_many_segments_of_exif_data_is_refused():
+    image = _exif_segments(frontend.MAX_EXIF_SEGMENTS + 1)
+    for read in (frontend.image_size, frontend.decode_image):
+        with pytest.raises(ValueError, match="segments of EXIF data"):
+            read(image)
+
+
+def data_url(image: Image, claimed="image/png") -> str:
+    return f"data:{claimed};base64,{base64.b64encode(image.data).decode()}"
+
+
+def _body(surface, images, claimed="image/png") -> dict:
+    if surface == "responses":
+        parts = [
+            {"type": "input_image", "image_url": data_url(i, claimed)} for i in images
+        ]
+        return {"input": [{"role": "user", "content": parts}], "max_output_tokens": 16}
+    if surface == "chat":
+        parts = [
+            {"type": "image_url", "image_url": {"url": data_url(i, claimed)}}
+            for i in images
+        ]
+    else:
+        source = {"type": "base64", "media_type": claimed}
+        parts = [
+            {
+                "type": "image",
+                "source": {**source, "data": base64.b64encode(i.data).decode()},
+            }
+            for i in images
+        ]
+    return {"messages": [{"role": "user", "content": parts}], "max_tokens": 16}
+
+
+SURFACES = {
+    "chat": (chat.parse_chat_request, chat, "/v1/chat/completions"),
+    "messages": (messages.parse_messages_request, messages, "/v1/messages"),
+    "responses": (responses.parse_responses_request, responses, "/v1/responses"),
+}
+
+
+def _request(front, images, surface="chat", claimed="image/png", **limits):
+    parse, api, _ = SURFACES[surface]
+    req = parse(_body(surface, images, claimed), "m", vision=True)
+    return api.to_generation_request(StubTokenizer(), req, frontend=front, **limits)
+
+
+def _features(front, monkeypatch, during=lambda: None):
+    """The tower of `front` gives each image of a call the count its grid has."""
+
+    def encode(pixels, grids):
+        during()
+        return [
+            Encoded(mx.zeros((int(np.prod(grid)) // 4, 32))) for grid in grids.tolist()
+        ]
+
+    monkeypatch.setattr(front.tower, "encode", encode)
+
+
+@pytest.fixture
+def served(request):
+    """A server over a tiny model whose limits the test names."""
+    front = _front("qwen3_vl")
+    engine = Engine(tiny_qwen35(), **request.param).start()
+    httpd = BeamServer(Served(engine, StubTokenizer(), "m", frontend=front), port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield httpd
+    httpd.shutdown()
+    engine.stop()
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize(
+    "served", [{"max_context": 100}, {"max_prompt_tokens": 100}], indirect=True
+)
+def test_a_prompt_that_does_not_fit_is_refused_before_an_image_is_decoded(
+    served, surface
+):
+    """Three images of 64 tokens each against a limit of 100. Their pixels are
+    cut off, so a server that decodes one first refuses the image instead."""
+    images = [cut(saved(picture(900, 900, seed))) for seed in range(3)]
+    status, _, raw = call(served, "POST", SURFACES[surface][2], _body(surface, images))
+    error = json.loads(raw)["error"]
+    assert (status, "may have 100" in error["message"]) == (400, True), error
+    assert surface == "messages" or error["code"] == "context_length_exceeded"
+
+
+@pytest.mark.parametrize("served", [{"max_context": 200}], indirect=True)
+def test_an_image_is_counted_without_its_pixels(served):
+    images = [cut(saved(picture(900, 900, seed))) for seed in range(3)]
+    status, _, raw = call(
+        served, "POST", "/v1/messages/count_tokens", _body("messages", images)
+    )
+    assert status == 200, raw
+    whole = [saved(picture(900, 900, seed)) for seed in range(3)]
+    turn = [{"role": "user", "content": [{"type": "image"}] * 3}]
+    built = served.served.frontend.build(turn, whole, {})
+    assert json.loads(raw) == {"input_tokens": len(built.tokens)}
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("limit", ["max_context", "max_prompt_tokens", "the request's"])
+def test_the_tokens_of_a_prompt_that_does_not_fit_are_not_written_out(
+    served, limit, monkeypatch
+):
+    """The length alone refuses it, and is all that a count needs. Here the images
+    fit, but not the text with them."""
+    front, engine = served.served.frontend, served.served.engine
+    built, positioned = [], []
+    build, positions = front.build, front.positions
+    monkeypatch.setattr(
+        front, "build", lambda *args: built.append(build(*args)) or built[-1]
+    )
+    monkeypatch.setattr(
+        front, "positions", lambda b: positioned.append(b) or positions(b)
+    )
+    monkeypatch.setattr(engine, "max_context", None)
+    images = [saved(PILImage.new("1", (900, 900)))] * 300
+    bodies = [_body(surface, images) for surface in ("messages", "chat")]
+    for body in bodies:
+        body["messages"][0]["content"].append({"type": "text", "text": "w3 w4 w5"})
+    _, _, raw = call(served, "POST", "/v1/messages/count_tokens", bodies[0])
+    counted = json.loads(raw)["input_tokens"]
+    assert counted > 300 * 60
+    if limit == "the request's":
+        bodies[1]["max_prompt_tokens"] = counted - 1
+    else:
+        monkeypatch.setattr(engine, limit, counted - 1)
+    status, _, raw = call(served, "POST", "/v1/chat/completions", bodies[1])
+    message = json.loads(raw)["error"]["message"]
+    assert (status, f"prompt ({counted} tokens)" in message) == (400, True), raw
+    assert ["tokens" in vars(b) for b in built] == [False, False]
+    assert positioned == []
+
+
+LIMITS = {
+    "the context": {"max_context": 1000, "max_prompt_tokens": None},
+    "the server's limit": {"max_context": 9000, "max_prompt_tokens": 1000},
+    "an unknown context": {"max_context": None, "max_prompt_tokens": None},
+}
+
+
+def _refused_at_1000(served, path, images, limits, monkeypatch) -> bool:
+    if not any(limits.values()):
+        monkeypatch.setattr(frontend, "LONGEST_CONTEXT", 1000)
+    for name, value in limits.items():
+        monkeypatch.setattr(served.served.engine, name, value)
+    status, _, raw = call(served, "POST", path, _body("messages", images))
+    return status == 400 and "may have 1000" in json.loads(raw)["error"]["message"]
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("limits", list(LIMITS.values()), ids=list(LIMITS))
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_no_image_is_laid_out_behind_the_one_that_is_too_many(
+    served, path, limits, monkeypatch
+):
+    """Each size is a call of the processor."""
+    calls = []
+    processor = type(served.served.frontend.processor)
+    whole = processor.__call__
+
+    def counted(self, *args, **kwargs):
+        calls.append(1)
+        return whole(self, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "__call__", counted)
+    images = [cut(saved(PILImage.new("1", (400 + i, 400)))) for i in range(100)]
+    assert _refused_at_1000(served, path, images, limits, monkeypatch)
+    # 49 to 64 tokens each.
+    assert 1000 // 64 < len(calls) <= 1000 // 49 + 1
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("limits", list(LIMITS.values()), ids=list(LIMITS))
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_more_images_than_a_prompt_may_have_tokens_are_not_looked_at(
+    served, path, limits, monkeypatch
+):
+    images = [Image(b"no image at all")] * 1001
+    assert _refused_at_1000(served, path, images, limits, monkeypatch)
+
+
+def test_mistral_common_renders_only_images_that_fit(tekken, monkeypatch):
+    """They are laid out before it renders."""
+    rendered = []
+    backend = type(tekken.renderer)
+    render = backend.apply_chat_template
+    monkeypatch.setattr(
+        backend,
+        "apply_chat_template",
+        lambda self, *args, **kw: rendered.append(1) or render(self, *args, **kw),
+    )
+    # A row of two patches and its end, or the end of the image, twice.
+    images = [saved(PILImage.new("1", (20, 20)))] * 50
+    with pytest.raises(ContextTooLong):
+        _request(tekken, images, max_context=299)
+    assert rendered == []
+    built = tekken.build(ask(50), images, {}, 300)
+    assert sum(map(len, built.pieces[1::2])) == 300
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+def test_an_image_that_fits_and_cannot_be_decoded_is_the_client_s_400(
+    surface, monkeypatch
+):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    with pytest.raises(Exception, match="refused: not a readable image") as refused:
+        _request(front, [cut(saved(picture(300, 300)))], surface)
+    assert refused.type is ApiError and refused.value.status == 400
+
+
+@pytest.mark.parametrize(
+    ("family", "medium"),
+    [
+        ("qwen3_vl", "video"),
+        ("muse_glimmer", "video"),
+        ("gemma4", "video"),
+        ("gemma4", "audio"),
+        ("gemma4_unified", "video"),
+        ("gemma4_unified", "audio"),
+    ],
+)
+def test_a_placeholder_of_another_medium_beside_an_image_is_the_client_s_400(
+    family, medium, monkeypatch
+):
+    """The model would read a video or a sound that is not there."""
+    front = _front(family)
+    assert getattr(front.processor, f"{medium}_token")
+    # A word stands for the family's own.
+    monkeypatch.setattr(front.processor, f"{medium}_token", "w9")
+    turn = ask(1)
+    turn[0]["content"][0]["text"] = "w3 w9 w5"
+    with pytest.raises(ValueError, match=f"the placeholder of {medium} input"):
+        front.build(turn, [saved(picture(100, 100))], {})
+
+
+def test_the_images_of_a_request_are_prepared_one_at_a_time(monkeypatch):
+    """The decoded pixels and the tensors made of them are most of what a
+    request holds; no call of the processor or the tower has two images'."""
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    prepared = []
+    processor = type(front.processor.image_processor)
+    whole = processor.preprocess
+
+    def preprocess(self, images, **kwargs):
+        flat = images if isinstance(images, list) else [images]
+        prepared.append(sum(isinstance(i, PILImage.Image) for i in flat))
+        return whole(self, images, **kwargs)
+
+    monkeypatch.setattr(processor, "preprocess", preprocess)
+    images = [saved(picture(200 + 40 * i, 300, i)) for i in range(4)]
+    gen = _request(front, images)
+    assert [s.digest for s in gen.spans] == [i.digest for i in images]
+    assert max(prepared) == 1 and sum(prepared) == 4
+
+
+def test_requests_at_once_have_one_image_between_them(monkeypatch):
+    """From before it is decoded until the tower has it."""
+    front = _front("qwen3_vl")
+    inside, most = [], []
+    decode = frontend.decode_image
+
+    def counted(*args, **kwargs):
+        inside.append(1)
+        most.append(len(inside))
+        time.sleep(0.02)
+        return decode(*args, **kwargs)
+
+    def during():
+        time.sleep(0.02)
+        inside.pop()
+
+    monkeypatch.setattr(frontend, "decode_image", counted)
+    _features(front, monkeypatch, during)
+    threads = [
+        threading.Thread(target=_request, args=(front, [saved(picture(200, 200, i))]))
+        for i in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(most) == 4 and max(most) == 1
+
+
+def test_an_image_that_several_requests_bring_at_once_is_encoded_once(monkeypatch):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch, lambda: time.sleep(0.05))
+    image = saved(picture(200, 200))
+    threads = [
+        threading.Thread(target=_request, args=(front, [image])) for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    cache = front.cache.describe()
+    assert (front.images_encoded, cache["hits"], cache["misses"]) == (1, 3, 1)
+
+
+def test_a_scan_of_more_pixels_than_the_model_sees_is_scaled(monkeypatch):
+    """A4 at 600 dpi, 35 megapixels: the processor's 64 tokens at most."""
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    try:
+        gen = _request(front, [saved(PILImage.new("1", (4960, 7016), 1))])
+    except ApiError as e:
+        gen = e
+    assert not isinstance(gen, ApiError), gen
+    (span,) = gen.spans
+    assert 32 < span.end - span.start <= 64
+
+
+@pytest.mark.filterwarnings("ignore::PIL.Image.DecompressionBombWarning")
+@pytest.mark.parametrize("side", [9_500, 40_000])
+@pytest.mark.parametrize("kind", ["png", "webp"])
+def test_a_small_file_with_too_many_pixels_is_refused_by_its_header(kind, side):
+    """No pixel is decoded for it."""
+    image = _png_of(side, side) if kind == "png" else _webp_of(side, side)
+    with pytest.raises(ValueError, match="scale (the image|it) down"):
+        frontend.image_size(image)
+    with pytest.raises(ApiError, match="scale (the image|it) down") as refused:
+        _request(_front("qwen3_vl"), [image])
+    assert refused.value.status == 400
+
+
+def _webp_with_a_chunk_of(kind, length) -> Image:
+    """A header with all its fields, in a chunk that says it has `length` bytes."""
+    fields = {
+        b"VP8 ": b"\0\0\0\x9d\x01\x2a" + struct.pack("<HH", 100, 100),
+        b"VP8L": b"\x2f" + (99 | 99 << 14).to_bytes(4, "little"),
+        b"VP8X": b"\0" * 4 + (99).to_bytes(3, "little") * 2,
+    }[kind]
+    data = _webp(kind, fields + b"\0" * 20).data
+    return Image(data[:16] + struct.pack("<I", length) + data[20:])
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize(
+    "image",
+    [
+        lambda: _scans(frontend.MAX_JPEG_SCANS + 1),
+        lambda: _webp_with_a_chunk_of(b"VP8 ", 9),
+        lambda: _webp_with_a_chunk_of(b"VP8L", 4),
+        lambda: _webp_with_a_chunk_of(b"VP8X", 9),
+    ],
+    ids=["jpeg with too many scans", "vp8", "vp8l", "vp8x"],
+)
+def test_a_count_refuses_an_image_whose_header_a_request_refuses(served, image):
+    body = _body("messages", [image()])
+    paths = ("/v1/messages", "/v1/messages/count_tokens")
+    assert [call(served, "POST", path, body)[0] for path in paths] == [400, 400]
+
+
+@pytest.mark.parametrize("kind", [b"VP8 ", b"VP8L", b"VP8X"])
+def test_the_header_of_a_webp_is_enough_for_its_size(kind):
+    assert frontend.image_size(_webp_with_a_chunk_of(kind, 30)) == (100, 100)
+
+
+def _png_of(width, height) -> Image:
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    out = b"\x89PNG\r\n\x1a\n"
+    for kind, body in ((b"IHDR", header), (b"IDAT", b"\0" * 300)):
+        crc = zlib.crc32(kind + body)
+        out += struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
+    return Image(out)
+
+
+def _webp(kind, body) -> Image:
+    chunk = kind + struct.pack("<I", len(body)) + body
+    return Image(b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk)
+
+
+def _webp_of(width, height) -> Image:
+    sides = [(side - 1).to_bytes(3, "little") for side in (width, height)]
+    return _webp(b"VP8X", b"\0" * 4 + b"".join(sides))
+
+
+def _without_pixels() -> dict[str, Image]:
+    """Files whose header names no width or no height."""
+    gif = bytearray(saved(picture(8, 8, mode="P"), "GIF").data)
+    frame = gif.index(b"\x2c\0\0\0\0\x08\0\x08\0")
+    gif[8:10] = gif[frame + 7 : frame + 9] = b"\0\0"
+    jpeg = bytearray(saved(picture(8, 8), "JPEG").data)
+    start = jpeg.index(b"\xff\xc0")
+    jpeg[start + 5 : start + 7] = b"\0\0"
+    vp8 = b"\0\0\0\x9d\x01\x2a"
+    return {
+        "png": _png_of(100, 0),
+        "gif": Image(bytes(gif)),
+        "jpeg": Image(bytes(jpeg)),
+        "webp, no height": _webp(b"VP8 ", vp8 + struct.pack("<HH", 100, 0)),
+        "webp, no width": _webp(b"VP8 ", vp8 + struct.pack("<HH", 0, 100)),
+    }
+
+
+@pytest.mark.parametrize("renders", ["processor", "mistral-common"])
+@pytest.mark.parametrize("kind", list(_without_pixels()))
+def test_an_image_without_pixels_is_the_client_s_400(kind, renders, tekken):
+    front = tekken if renders == "mistral-common" else _front("qwen3_vl")
+    try:
+        outcome = len(chat.build_prompt(StubTokenizer(), _asked(kind), front))
+    except Exception as e:  # noqa: BLE001 - its type is what is asked
+        outcome = (type(e), getattr(e, "status", None))
+    assert outcome == (ApiError, 400)
+
+
+def _asked(kind):
+    return chat.parse_chat_request(
+        _body("chat", [_without_pixels()[kind]]), "m", vision=True
+    )
+
+
+@pytest.mark.filterwarnings("ignore:Tag data larger than file")
+def test_the_metadata_of_an_image_takes_no_more_memory_than_its_file():
+    """As Pillow reads it from 13.0 on."""
+    n, shared = 300, b"x" * 100_000
+    at = 8 + 2 + 12 * n + 4
+    entries = [struct.pack(">HHLL", 1 + i, 7, len(shared), at) for i in range(n)]
+    directory = struct.pack(">H", n) + b"".join(entries) + b"\0" * 4
+    exif = b"MM\0*" + struct.pack(">L", 8) + directory + shared
+    image = png_with(picture(60, 40), ahead=[(b"eXIf", exif)])
+    # What the first image of all imports is not measured.
+    frontend.image_size(saved(picture(60, 40), exif=turned(6)))
+    tracemalloc.start()
+    try:
+        assert frontend.image_size(image) == (40, 60)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 10 * len(image.data)
+
+
+ACCEPTED = {
+    "png": saved(picture(80, 60)),
+    "jpeg": saved(picture(80, 60), "JPEG"),
+    "gif": saved(picture(80, 60, mode="P"), "GIF"),
+    "webp": saved(picture(80, 60), "WEBP"),
+    # What some phones write: a JPEG with a second picture behind the first.
+    "mpo": saved(
+        picture(80, 60), "MPO", save_all=True, append_images=[picture(80, 60, 1)]
+    ),
+}
+REFUSED = {
+    **{
+        fmt.lower(): saved(picture(80, 60), fmt)
+        for fmt in ("BMP", "TIFF", "PPM", "ICO", "TGA", "EPS")
+    },
+    "text": Image(b"no image at all"),
+    # Too short for the size that stands in it.
+    "webp": Image(b"RIFF\x0d\0\0\0WEBPVP8L\x01\0\0\0\x2f"),
+    "webp, lossy": Image(b"RIFF\x12\0\0\0WEBPVP8 \x06\0\0\0\0\0\0\x9d\x01\x2a"),
+}
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize("claimed", ["image/png", "image/bmp", "text/plain"])
+@pytest.mark.parametrize(
+    "kind", [*((True, k) for k in ACCEPTED), *((False, k) for k in REFUSED)], ids=str
+)
+def test_an_image_is_taken_by_its_content_and_only_in_four_formats(
+    surface, claimed, kind, monkeypatch
+):
+    """Whatever the client calls it, and no other program reads it."""
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    started = []
+    monkeypatch.setattr(
+        EpsImagePlugin,
+        "Ghostscript",
+        lambda *args, **kwargs: started.append(args) or picture(80, 60).im,
+    )
+    is_taken, name = kind
+    image = (ACCEPTED if is_taken else REFUSED)[name]
+    try:
+        outcome = len(_request(front, [image], surface, claimed).spans)
+    except ApiError as e:
+        outcome = (e.status, "not a readable PNG, JPEG, GIF or WebP image" in str(e))
+    assert (outcome, started) == (1 if is_taken else (400, True), [])
+
+
+def test_a_prompt_with_images_leaves_the_tokenizer_s_padding_alone(monkeypatch):
+    """Gemma's processor pads by default. A tokenizer whose padding changes
+    while another request encodes raises on tokenizers 0.22."""
+    from transformers.utils import PaddingStrategy
+
+    front = _front("gemma4")
+    tok = type(front.processor.tokenizer)
+    whole, asked = tok.set_truncation_and_padding, set()
+
+    def set_padding(self, padding_strategy, *args, **kwargs):
+        asked.add(padding_strategy)
+        return whole(self, padding_strategy, *args, **kwargs)
+
+    monkeypatch.setattr(tok, "set_truncation_and_padding", set_padding)
+    front.build(ask(1), [saved(picture(80, 60))], {})
+    assert asked == {PaddingStrategy.DO_NOT_PAD}
+
+
+METADATA = {
+    "none": lambda pil, o: saved(pil),
+    "jpeg": lambda pil, o: saved(pil, "JPEG", exif=turned(o)),
+    "jpeg, ahead of a scan": lambda pil, o: jpeg_with(pil, o, "scan"),
+    "jpeg, behind its end": lambda pil, o: jpeg_with(pil, o, "end"),
+    # Behind the pixels in the file, which the WebP library reads as a whole.
+    "webp": lambda pil, o: saved(pil, "WEBP", exif=turned(o)),
+    "webp, xmp": lambda pil, o: saved(pil, "WEBP", xmp=xmp_chunk(o)[1][22:]),
+    "webp, lossless": lambda pil, o: saved(pil, "WEBP", lossless=True),
+    "webp, without metadata": lambda pil, o: saved(pil, "WEBP"),
+    "webp, animated": lambda pil, o: saved(
+        pil, "WEBP", exif=turned(o), lossless=True, **_two_frames()
+    ),
+    "webp, exif that its header does not name": lambda pil, o: _unnamed_exif(pil, o),
+    "webp, exif behind a chunk of odd length": lambda pil, o: _behind_odd(pil, o),
+    "webp, exif behind its end": lambda pil, o: _behind_its_end(pil, o),
+    "gif": lambda pil, o: saved(pil, "GIF"),
+    "png": lambda pil, o: saved(pil, exif=turned(o)),
+    "png, exif behind": lambda pil, o: png_with(pil, behind=[exif_chunk(o)]),
+    "png, xmp behind": lambda pil, o: png_with(pil, behind=[xmp_chunk(o)]),
+    "png, profile behind": lambda pil, o: png_with(pil, behind=[raw_profile_chunk(o)]),
+    "png, one ahead and another behind": lambda pil, o: png_with(
+        pil, [exif_chunk(9 - o)], [exif_chunk(o)]
+    ),
+    "png, exif ahead without one, xmp behind": lambda pil, o: png_with(
+        pil, [(b"eXIf", _camera_only())], [xmp_chunk(o)]
+    ),
+    "png, plain profile behind": lambda pil, o: png_with(
+        pil, behind=[plain_profile_chunk(o)]
+    ),
+    "png, exif after its end": lambda pil, o: png_with(pil, after=[exif_chunk(o)]),
+    "png, animated": lambda pil, o: saved(pil, exif=turned(o), **_two_frames()),
+    "png, animated, exif behind the next frame": lambda pil, o: png_with(
+        pil, behind=[exif_chunk(o)], **_two_frames()
+    ),
+    "png, not animated, exif behind a frame's header": lambda pil, o: png_with(
+        pil, behind=[(b"fcTL", b"\0" * 26), exif_chunk(o)]
+    ),
+    "png, exif behind a chunk without a name": lambda pil, o: png_with(
+        pil, behind=[(b"a-b!", b""), exif_chunk(o)]
+    ),
+}
+
+
+def _unnamed_exif(pil, orientation) -> Image:
+    data = bytearray(saved(pil, "WEBP", exif=turned(orientation)).data)
+    assert data[12:16] == b"VP8X" and data[20] & 0x08
+    data[20] &= ~0x08
+    return Image(bytes(data))
+
+
+def _behind_odd(pil, orientation) -> Image:
+    data = saved(pil, "WEBP", exif=turned(orientation)).data
+    at = data.rindex(b"EXIF")
+    data = data[:at] + b"abcd" + struct.pack("<I", 1) + b"x\0" + data[at:]
+    return Image(data[:4] + struct.pack("<I", len(data) - 8) + data[8:])
+
+
+def _behind_its_end(pil, orientation) -> Image:
+    """Its header names metadata, which stands behind the end the file names."""
+    data = saved(pil, "WEBP", exif=turned(orientation)).data
+    at = data.rindex(b"EXIF")
+    return Image(data[:4] + struct.pack("<I", at - 8) + data[8:])
+
+
+def _two_frames() -> dict:
+    return {"save_all": True, "append_images": [picture(60, 40, 1)]}
+
+
+def _camera_only() -> bytes:
+    exif = PILImage.Exif()
+    exif[ExifTags.Base.Make] = "maker"
+    return exif.tobytes().removeprefix(b"Exif\0\0")
+
+
+@pytest.mark.parametrize("orientation", [1, 3, 6, 8])
+@pytest.mark.parametrize("where", list(METADATA))
+def test_the_size_in_the_header_is_the_decoded_image_s(orientation, where, monkeypatch):
+    """Wherever the orientation stands, and of two the one that Pillow takes. The
+    prompt gets its size without a pixel decoded."""
+    image = METADATA[where](picture(60, 40), orientation)
+    decoded = []
+    for cls in (ImageFile.ImageFile, WebPImagePlugin.WebPImageFile):
+        load = cls.load
+
+        def spy(self, load=load):
+            decoded.append(type(self).__name__)
+            return load(self)
+
+        monkeypatch.setattr(cls, "load", spy)
+    library = WebPImagePlugin._webp
+    decoder = library.WebPAnimDecoder
+    # It has two buffers of the picture's size from the start.
+    monkeypatch.setattr(
+        library,
+        "WebPAnimDecoder",
+        lambda data: decoded.append("WebP decoder") or decoder(data),
+    )
+    size = frontend.image_size(image)
+    assert decoded == []
+    reference = ImageOps.exif_transpose(PILImage.open(io.BytesIO(image.data)))
+    assert size == (reference.height, reference.width)
+    assert frontend.decode_image(image).size == reference.size
+    assert frontend.image_size(image, upright=False) == (40, 60)
+    assert frontend.decode_image(image, upright=False).size == (60, 40)
+
+
+def test_an_image_that_decodes_to_another_size_than_the_prompt_has_is_refused(
+    monkeypatch,
+):
+    """The prompt's tokens and positions are those of the size in the header; no
+    file is known that decodes to another one, so the header is made to lie."""
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    size = frontend.image_size
+    monkeypatch.setattr(frontend, "image_size", lambda *args: size(*args)[::-1])
+    try:
+        outcome = len(_request(front, [saved(picture(300, 100))]).spans)
+    except ApiError as e:
+        outcome = (e.status, "decodes to another size" in str(e))
+    assert outcome == (400, True)
+
+
+@pytest.mark.parametrize("more", [(-1, 0), (0, 1), (1, -1)])
+def test_a_tower_with_other_features_than_an_image_has_tokens_is_an_error(more):
+    """The layout and the tower disagree: the server's fault, whatever the image,
+    and also when the sum over the images is right."""
+    front = _front("qwen3_vl")
+    built = front.build(ask(2), [saved(picture(100, 100, s)) for s in (0, 1)], {})
+    n = built.tokens.count(front.tower.image_token_id) // 2
+    front.tower.counts = [n + difference for difference in more]
+    with pytest.raises(Exception, match=f"holds {n} image tokens for the") as exc:
+        front.encode(built)
+    assert exc.type is RuntimeError
+
+
+def _scans(n, preview=b"", behind=b"", coding=0xC2, fmt="JPEG", **options) -> Image:
+    """A JPEG, the first one of an MPO, with its last scan written until it has
+    `n`; `coding` is the marker that names how the pixels are coded."""
+    pil = picture(200, 100, mode="L")
+    data = saved(pil, fmt, progressive=True, **options).data
+    data = data.replace(b"\xff\xc2", bytes([0xFF, coding]), 1)
+    end = data.index(b"\xff\xd9")
+    last = data.rindex(b"\xff\xda", 0, end)
+    more = data[last:end] * (n - data.count(b"\xff\xda", 0, end))
+    comment = b"\xff\xfe" + struct.pack(">H", len(preview) + 2) + preview
+    image = Image(data[:2] + comment + data[2:end] + more + data[end:] + behind)
+    assert PILImage.open(io.BytesIO(image.data)).format == fmt
+    return image
+
+
+def _hidden_scans(n) -> Image:
+    """A JPEG with `n` more scans inside a segment."""
+    data = _scans(6).data
+    first = data.index(b"\xff\xda")
+    header = data[first : first + 10]
+    hidden = b"\xff\xda\0\x08\1\1\0\0\0\0" * n
+    segment = b"\xff\x02" + struct.pack(">H", len(hidden) + 2) + hidden
+    restart = b"\xff\xdd\0\4\0\1"
+    return Image(data[:first] + restart + header + segment + b"\xff\xd9")
+
+
+def _with_a_gap(image: Image) -> Image:
+    """The second segment does not begin where the first one ends."""
+    at = 4 + int.from_bytes(image.data[4:6])
+    return Image(image.data[:at] + b"\0" + image.data[at:])
+
+
+SLOW = frontend.MAX_SLOW_JPEG_SCANS
+FILM = b"\0\0" + b"\xff\xda\0\x02" * 200
+# A PNG has the pixels of a palette as they are.
+ALIKE = PILImage.frombytes("P", (100, 100), b"\xff\xda" * 5000)
+ALIKE.putpalette(bytes(range(256)) * 3)
+TWO_PICTURES = {
+    "fmt": "MPO",
+    "save_all": True,
+    "append_images": [picture(200, 100, 1, "L")],
+}
+
+
+@pytest.mark.parametrize(
+    ("image", "is_taken"),
+    [
+        (_scans(6), True),
+        (_scans(frontend.MAX_JPEG_SCANS), True),
+        (_scans(frontend.MAX_JPEG_SCANS + 1), False),
+        (_scans(2000), False),
+        (_hidden_scans(200), False),
+        (_scans(SLOW, coding=0xCA), True),
+        (_scans(SLOW + 1, coding=0xCA), False),
+        (_scans(SLOW + 1, coding=0xC3), False),
+        (_with_a_gap(_scans(SLOW)), True),
+        (_with_a_gap(_scans(SLOW + 1)), False),
+        # The bytes of a scan's marker in the metadata, and in a film behind the
+        # end; and those of a slow coding.
+        (_scans(frontend.MAX_JPEG_SCANS, preview=b"\xff\xca" + FILM), True),
+        (_scans(frontend.MAX_JPEG_SCANS + 1, preview=b"\xff\xca" + FILM), False),
+        (_scans(6, behind=FILM), True),
+        (_scans(6, behind=b"\xff\xca" + FILM), True),
+        (_scans(2000, preview=b"\xff\xd9"), False),
+        # Another format may have them in its pixels as often as it likes.
+        (saved(ALIKE, compress_level=0), True),
+        # Two pictures in one file, as some phones write them.
+        (_scans(6, **TWO_PICTURES), True),
+        (_scans(frontend.MAX_JPEG_SCANS + 1, **TWO_PICTURES), False),
+    ],
+    ids=[
+        "6",
+        "most",
+        "one more",
+        "2000",
+        "hidden",
+        "most of the slow",
+        "one more of the slow",
+        "one more of a lossless",
+        "a gap, most",
+        "a gap, one more",
+        "metadata, most",
+        "metadata, one more",
+        "film",
+        "film with a slow marker",
+        "end in a comment",
+        "png",
+        "two pictures",
+        "one more in the first of two",
+    ],
+)
+@pytest.mark.parametrize("surface", list(SURFACES))
+def test_a_jpeg_of_very_many_scans_is_refused(surface, image, is_taken, monkeypatch):
+    """On every API, and an ordinary file is taken."""
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    try:
+        outcome = len(_request(front, [image], surface).spans)
+    except ApiError as e:
+        outcome = (e.status, "scans; save the image again" in str(e))
+    assert outcome == (1 if is_taken else (400, True))
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_no_further_image_is_encoded_for_a_client_that_went_away(
+    served, monkeypatch, caplog
+):
+    front = served.served.frontend
+    in_tower, is_closed = threading.Event(), threading.Event()
+
+    def during():
+        in_tower.set()
+        is_closed.wait(10)
+
+    _features(front, monkeypatch, during)
+    images = [saved(picture(100, 100, seed)) for seed in range(4)]
+    with caplog.at_level("INFO", logger="mlx_beam.server"):
+        with socket.create_connection(("127.0.0.1", served.server_port)) as client:
+            client.sendall(_raw(_body("chat", images)))
+            assert in_tower.wait(10)
+        is_closed.set()
+        _until(lambda: "client went away" in caplog.text or front.images_encoded == 4)
+    assert front.images_encoded == 1
+
+
+def _full(engine, monkeypatch):
+    monkeypatch.setattr(engine, "max_queued", 0)
+    monkeypatch.setitem(engine.batching, "decode_concurrency", 0)
+
+
+REFUSALS = {
+    "a full queue": (_full, {}, 503, "the limit is 0"),
+    "a dead engine": (lambda engine, _: engine.stop(), {}, 503, "engine"),
+    "a value above the vocabulary": (lambda *_: None, {"top_k": 9999}, 400, "top_k"),
+}
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("why", list(REFUSALS))
+def test_what_the_engine_refuses_is_refused_before_an_image_is_decoded(
+    served, why, monkeypatch
+):
+    """The image cannot be decoded: a server that begins with it says so. Nor
+    does the answer wait for the image of another request."""
+    prepare, fields, status, message = REFUSALS[why]
+    prepare(served.served.engine, monkeypatch)
+    body = {**_body("chat", [cut(saved(picture(300, 300)))]), **fields}
+    answers = []
+    asking = threading.Thread(
+        target=lambda: answers.append(
+            call(served, "POST", "/v1/chat/completions", body)
+        )
+    )
+    with served.served.frontend._one_image:
+        asking.start()
+        asking.join(10)
+        assert answers
+    ((got, _, raw),) = answers
+    assert got == status and message in json.loads(raw)["error"]["message"], raw
+    if why == "a full queue":
+        assert served.served.engine.health()["rejected_queue_full"] == 1
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("why", ["a full queue", "a dead engine"])
+def test_no_further_image_is_encoded_once_the_engine_has_no_place(
+    served, why, monkeypatch
+):
+    prepare, _, status, message = REFUSALS[why]
+    engine, front = served.served.engine, served.served.frontend
+    _features(front, monkeypatch, lambda: prepare(engine, monkeypatch))
+    images = [saved(picture(100, 100, seed)) for seed in range(3)]
+    got, _, raw = call(served, "POST", "/v1/chat/completions", _body("chat", images))
+    assert got == status and message in json.loads(raw)["error"]["message"], raw
+    assert front.images_encoded == 1
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_a_client_that_leaves_while_it_waits_for_its_turn_has_no_image_encoded(
+    served, monkeypatch, caplog
+):
+    front = served.served.frontend
+    in_tower, may_end = threading.Event(), threading.Event()
+
+    def during():
+        in_tower.set()
+        may_end.wait(10)
+
+    _features(front, monkeypatch, during)
+    first = threading.Thread(target=_request, args=(front, [saved(picture(100, 100))]))
+    first.start()
+    assert in_tower.wait(10)
+    waiting = front.cache.misses + 1
+    with caplog.at_level("INFO", logger="mlx_beam.server"):
+        with socket.create_connection(("127.0.0.1", served.server_port)) as client:
+            client.sendall(_raw(_body("chat", [saved(picture(100, 100, 1))])))
+            _until(lambda: front.cache.misses == waiting)
+        may_end.set()
+        first.join()
+        _until(lambda: "client went away" in caplog.text or front.images_encoded == 2)
+    assert front.images_encoded == 1
+
+
+def _raw(body) -> bytes:
+    content = json.dumps(body).encode()
+    head = (
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+        f"Content-Length: {len(content)}\r\n\r\n"
+    )
+    return head.encode() + content
+
+
+def _until(is_reached) -> None:
+    deadline = time.monotonic() + 10
+    while not is_reached():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)

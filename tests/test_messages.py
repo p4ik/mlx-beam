@@ -265,7 +265,6 @@ def test_image_blocks_reach_the_frontend_like_chat_parts():
     req = messages.parse_messages_request(body, "m", vision=True)
     assert len(req.chat.images) == 1
     assert req.chat.images[0].data == b"\x89PNG" * 8
-    assert req.chat.images[0].media_type == "image/png"
     assert req.chat.messages[-1]["content"] == [
         {"type": "text", "text": "w1"},
         {"type": "image"},

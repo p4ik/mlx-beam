@@ -21,6 +21,13 @@ class ContextTooLong(ValueError):
     """Prompt plus the room the answer needs do not fit the model's context."""
 
 
+def refuse_above(cap: int | None, prompt_tokens: int) -> None:
+    if cap is not None and prompt_tokens > cap:
+        raise ContextTooLong(
+            f"prompt ({prompt_tokens} tokens) exceeds max_prompt_tokens ({cap})"
+        )
+
+
 @dataclass(frozen=True)
 class ReasoningLimits:
     """The think markers as token ids and the budget for this request."""

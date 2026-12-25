@@ -21,7 +21,7 @@ from mlx_beam_vision._vendor.mlx_vlm.granite4_vision.downsampling import (
     WindowQFormerDownsampler,
 )
 from mlx_beam_vision._vendor.mlx_vlm.granite4_vision.vision import VisionModel
-from mlx_beam_vision.families import Encoded, Loaded, list_count, list_select
+from mlx_beam_vision.families import Encoded, Loaded, list_count
 
 NAME = "granite4_vision"
 PARTS = ("vision_tower", "layerwise_projectors", "spatial_projectors", "image_newline")
@@ -242,5 +242,4 @@ def pixel_inputs(processed: dict):
     return images, sizes
 
 
-select = list_select
 count = list_count

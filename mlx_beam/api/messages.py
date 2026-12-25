@@ -514,16 +514,25 @@ def to_generation_request(
     defaults: RequestDefaults = DEFAULTS,
     max_context: int | None = None,
     frontend=None,
+    **asked,
 ) -> GenerationRequest:
+    """`asked`: what the chat path takes by name."""
     return chat_to_generation_request(
-        tokenizer, req.chat, defaults, max_context, frontend=frontend
+        tokenizer, req.chat, defaults, max_context, frontend, **asked
     )
 
 
-def count_tokens(tokenizer, req: MessagesRequest, frontend=None) -> dict:
+def count_tokens(
+    tokenizer,
+    req: MessagesRequest,
+    frontend=None,
+    max_image_tokens: int | None = None,
+) -> dict:
     """The prompt as the template renders it, counted - with images, as
-    the frontend expands it."""
-    return {"input_tokens": len(build_prompt(tokenizer, req.chat, frontend))}
+    the frontend expands it, none of them decoded. `ContextTooLong` as
+    `build_prompt` raises it."""
+    prompt = build_prompt(tokenizer, req.chat, frontend, max_image_tokens)
+    return {"input_tokens": len(prompt)}
 
 
 # -- response ----------------------------------------------------------------

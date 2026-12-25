@@ -542,10 +542,12 @@ def to_generation_request(
     defaults: RequestDefaults = DEFAULTS,
     max_context: int | None = None,
     frontend=None,
+    **asked,
 ) -> GenerationRequest:
+    """`asked`: what the chat path takes by name."""
     # Same prompt, budget and markers as chat; only the response shape differs.
     return chat_to_generation_request(
-        tokenizer, req.chat, defaults, max_context, frontend=frontend
+        tokenizer, req.chat, defaults, max_context, frontend, **asked
     )
 
 

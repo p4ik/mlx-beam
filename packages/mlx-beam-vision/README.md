@@ -25,7 +25,16 @@ see `mlx_beam_vision/_vendor/VENDORED.md`):
 | `granite4_vision` | Granite Vision 4.1 | AnyRes tiles, window Q-Former projectors; nothing at the embedding, every projector's features added ahead of its text layer |
 
 Not yet: audio and video input. A quantized tower, projector or adapter
-loads as such. An image above 32 megapixels is refused before it is decoded.
+loads as such.
+
+An image is a PNG, JPEG, GIF (its first frame) or WebP, by its content and not by
+the media type the request names. It takes the size and the tokens the checkpoint's
+processor gives it, which its header is enough for: a request that does not fit in
+the context is refused before an image is decoded, and `count_tokens` refuses images
+that do not fit by themselves. The images are decoded and encoded one at a time, for
+the whole server, so their pixels take the memory of one. The features of all of
+them stay until the answer is done. An image above 89 megapixels is refused, and so
+are files that take very long to decode.
 
 The package installs torch and torchvision: the processors transformers
 ships for these families (the template rendering and the image-to-patches

@@ -30,9 +30,9 @@ from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
 from mlx_beam.chat_formats import qwen4 as chat_format
-from mlx_beam.engine import Engine, GenerationRequest
+from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
 from mlx_beam.engine.core import InvalidRequest
-from mlx_beam.modalities import Image
+from mlx_beam.modalities import Built, Image
 from mlx_beam.server import BeamServer, Served
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -148,7 +148,7 @@ def png(width, height, seed=0):
     buf = io.BytesIO()
     arr = np.random.RandomState(seed).randint(0, 255, (height, width, 3), np.uint8)
     PILImage.fromarray(arr).save(buf, format="PNG")
-    return Image(buf.getvalue(), "image/png")
+    return Image(buf.getvalue())
 
 
 def user(*parts):
@@ -239,18 +239,23 @@ def test_the_prompt_holds_one_triple_per_image_expanded_to_its_grid(front, tok):
     written = inner.encode_with_images(messages, enable_thinking=True)
     pads = [i for i, t in enumerate(written) if t == TRIPLE[1]]
     assert len(pads) == 2 and all(written[i - 1 : i + 2] == TRIPLE for i in pads)
-    built = front.build(messages, [a, b], {"enable_thinking": True})
+    # The images have 302 and 83 tokens with their frames.
+    built = front.build(messages, [a, b], {"enable_thinking": True}, 385)
+    with pytest.raises(ContextTooLong, match="the first 2 of the prompt's 2 images"):
+        front.build(messages, [a, b], {"enable_thinking": True}, 384)
+    spans = front.encode(built)
     # 640 x 480 is a grid of 30 x 40 patches, 300 tokens; 300 x 300 rounds
     # to 288 x 288 (multiples of 32): 18 x 18 patches, 81 tokens.
-    assert [(s.end - s.start) for s in built.spans] == [300, 81]
+    assert [(s.end - s.start) for s in spans] == [300, 81]
     assert built.tokens == expanded(written, [300, 81])
-    for s in built.spans:
+    for s in spans:
         assert built.tokens[s.start - 1] == TRIPLE[0]
         assert built.tokens[s.end] == TRIPLE[2]
         assert s.features.shape == (s.end - s.start, 128)
     grids = [(1, 30, 40), (1, 18, 18)]
     pos, delta = qwen3_vl.positions(built.tokens, TRIPLE[1], grids, 2)
-    assert np.array_equal(np.array(built.positions), pos) and built.rope_delta == delta
+    ours, our_delta = front.positions(built)
+    assert np.array_equal(np.array(ours), pos) and our_delta == delta
     # The generation prompt is the conversation's tail: the assistant frame.
     head = inner.encode_with_images(
         messages, add_generation_prompt=False, enable_thinking=True
@@ -260,7 +265,7 @@ def test_the_prompt_holds_one_triple_per_image_expanded_to_its_grid(front, tok):
     assert tok.decode(frame) == "<|im_start|>assistant\n<think>"
     # The same image twice: one tower pass, the second from the cache.
     before = front.images_encoded
-    front.build(user(None, None), [a, a], {})
+    front.encode(front.build(user(None, None), [a, a], {}))
     assert front.images_encoded - before <= 1
 
 
@@ -277,9 +282,10 @@ def test_an_answer_with_an_image_goes_on_from_its_beginning(front, tok):
     start = plain.assistant_start
     assert built.assistant_start == start
     assert built.tokens[:start] == plain.tokens[:start]
-    [span], [same] = built.spans, plain.spans
+    [span], [same] = front.encode(built), front.encode(plain)
     assert (span.start, span.end) == (same.start, same.end)
-    assert np.array(built.positions).shape == (3, len(built.tokens))
+    positions, _ = front.positions(built)
+    assert np.array(positions).shape == (3, len(built.tokens))
 
 
 def expanded(ids, counts):
@@ -331,9 +337,8 @@ def test_a_preprocessor_config_that_is_not_the_tower_s_is_refused(model, tok, tm
 
 def test_an_image_s_pad_inside_its_triple_is_expanded(front):
     start, pad, end = TRIPLE
-    assert front.native.expand([5, start, pad, end, 6], [(1, 4, 4)]) == (
-        [5, start] + [pad] * 4 + [end, 6]
-    )
+    built = Built(front.native.expand([5, start, pad, end, 6], [(1, 4, 4)]))
+    assert built.tokens == [5, start] + [pad] * 4 + [end, 6] and len(built) == 8
 
 
 @pytest.mark.parametrize(
@@ -493,13 +498,6 @@ SURFACES = {
 }
 
 
-# The bfloat16 tower can round an image's features differently when other
-# images share its call.
-# 2026-12-06, Mac mini M4 Pro: at most 0.0049 (features up to 1.1); 0.80
-# between the two images of one size.
-FEATURES_ATOL = 1.6e-2
-
-
 @pytest.fixture(scope="module")
 def shot_images(model, folder, tok):
     """SMALL and OTHER of one size, BIG another; each image's features
@@ -511,7 +509,7 @@ def shot_images(model, folder, tok):
     }
     ref = provider.load(model, folder, CONFIG, tok)
     alone = {
-        img.digest: ref.build(user(None), [img], {}).spans[0].features
+        img.digest: ref.encode(ref.build(user(None), [img], {}))[0].features
         for img in images.values()
     }
     return images, alone
@@ -527,13 +525,12 @@ def test_images_in_tool_results_sent_out_of_call_order_stay_with_their_results(
     cold, warm, and holding one of the images."""
     images, alone = shot_images
     small, big, other = images["SMALL"], images["BIG"], images["OTHER"]
-    apart = mx.abs(alone[small.digest] - alone[other.digest]).max().item()
-    assert apart > 10 * FEATURES_ATOL
+    assert not mx.array_equal(alone[small.digest], alone[other.digest])
     sent = (("c3", "OTHER", other), ("c2", "BIG", big), ("c1", "SMALL", small))
     parse, api = SURFACES[surface]
     cold = provider.load(model, folder, CONFIG, tok)
     partial = provider.load(model, folder, CONFIG, tok)
-    partial.build(user(None), [big], {})
+    partial.encode(partial.build(user(None), [big], {}))
     for front in (cold, cold, partial):
         req = parse(_shots(surface, sent), "m", vision=True)
         gen = api.to_generation_request(tok, req, frontend=front)
@@ -545,12 +542,7 @@ def test_images_in_tool_results_sent_out_of_call_order_stay_with_their_results(
         for s, label in zip(gen.spans, ("SMALL", "BIG", "OTHER"), strict=True):
             before = tok.decode(gen.tokens[: s.start])
             assert before.endswith(f"{label}<|vision_start|>")
-            np.testing.assert_allclose(
-                np.array(s.features.astype(mx.float32)),
-                np.array(alone[s.digest].astype(mx.float32)),
-                atol=FEATURES_ATOL,
-                rtol=0,
-            )
+            assert mx.array_equal(s.features, alone[s.digest])
         grids = [(1, 18, 18), (1, 30, 40), (1, 18, 18)]
         pos, delta = qwen3_vl.positions(gen.tokens, TRIPLE[1], grids, 2)
         assert np.array_equal(np.array(gen.positions), pos)

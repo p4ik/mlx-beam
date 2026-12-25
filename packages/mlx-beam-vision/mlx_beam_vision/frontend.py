@@ -1,16 +1,22 @@
 """The frontend for a request with images: the checkpoint's processor, mistral-common
 (tekken) or `NativePrompt` (Qwen4) renders the prompt and expands each image into its
-placeholder tokens; the tower encodes each image once per digest; the placeholder runs
-become the image spans the prefill embeds. Nothing here touches the language model."""
+placeholder tokens, which the images' headers are enough for; then the tower encodes
+the images one at a time, each once per digest, and the placeholder runs become the
+image spans the prefill embeds. Nothing here touches the language model."""
 
 from __future__ import annotations
 
-import base64
 import io
 import logging
+import re
+import struct
 import threading
-from collections.abc import Sequence
+import zlib
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from itertools import chain, groupby, islice, repeat
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -19,17 +25,32 @@ from mlx_beam_vision import families
 from mlx_beam_vision._vendor import mlx_vlm as vendored
 from mlx_beam_vision.cache import FeatureCache
 
+from mlx_beam.chat_formats.mistral_common import image_encoder
 from mlx_beam.engine.request import ImageSpan
+from mlx_beam.engine.thinking import ContextTooLong
 from mlx_beam.modalities import Built, Image
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as Picture
+    from PIL.ImageFile import ImageFile
 
 logger = logging.getLogger("beam.vision")
 
 MISTRAL_COMMON = "mistral-common"
+# How one text is encoded, in every call alike: a tokenizer that changes its
+# padding while another request encodes raises on tokenizers 0.22.
+ONE_TEXT = {"padding": False}
+# A PNG of one pixel.
+ONE_PIXEL = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4"
+    "2mNgAAAAAgAB5Sfe/AAAAABJRU5ErkJggg=="
+)
 
 
 def mistral_common_backend(tokenizer):
     """The MistralCommonBackend behind the engine's tokenizer, or None: it
-    renders ids and pixel values itself, so no processor is loaded for it.
+    renders the ids and its encoder prepares the pixels, so no processor is
+    loaded for it.
     The engine wraps the backend (mlx-lm's TokenizerWrapper); the wrapper
     forces `return_dict=False`, so the backend is taken out of it."""
     inner = getattr(tokenizer, "_tokenizer", tokenizer)
@@ -46,69 +67,289 @@ def native_encoder(tokenizer):
     return inner if callable(getattr(inner, "encode_with_images", None)) else None
 
 
-# The largest image decoded, in pixels. The tower runs in the request's
-# thread, outside the engine's prefill valve, and PIL's own guard starts
-# at ~89 MP; Qwen's processors take up to ~16.7 MP. Decided 2026-09-25;
-# a larger image is a 400, not a stall of the whole server.
-MAX_IMAGE_PIXELS = 32_000_000
+# The formats an image may have, by Pillow's names.
+FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+
+# The largest image decoded, in pixels: from here on Pillow, which the reference
+# opens images with, warns of a decompression bomb. One of this size takes up to
+# 2.9 GiB on its way to the tower (2026-12-24, M5 Ultra).
+MAX_IMAGE_PIXELS = 89_478_485
 
 
-def _spans_from(
-    ids: list[int], token: int, counts: list[int]
-) -> list[list[tuple[int, int]]]:
-    """Per image, the runs [start, end) of its placeholders: the positions
-    holding `token`, in order, dealt out by the images' token counts. A
-    layout that breaks an image's row with another token (Mistral's
-    `[IMG_BREAK]`) gives an image several runs."""
-    positions = [i for i, t in enumerate(ids) if t == token]
-    if len(positions) != sum(counts):
-        # The template's count was checked before the processor ran; what is
-        # left is a tower image_token_id that is not the processor's
-        # placeholder, or an image expanded into more tokens than features.
-        raise RuntimeError(
-            f"the prompt holds {len(positions)} image tokens for "
-            f"{sum(counts)} image features ({len(counts)} images)"
-        )
-    spans = []
-    at = 0
-    for n in counts:
-        chunk = positions[at : at + n]
-        at += n
-        runs = []
-        for pos in chunk:
-            if runs and runs[-1][1] == pos:
-                runs[-1][1] = pos + 1
-            else:
-                runs.append([pos, pos + 1])
-        spans.append([tuple(r) for r in runs])
-    return spans
+# The most scans a JPEG may have, each a pass over the whole picture: 100 take 2.7 s
+# at the largest size (2026-12-24, M5 Ultra). Pillow writes 6 to 18.
+MAX_JPEG_SCANS = 100
+
+# The same for a JPEG that may be lossless or in arithmetic coding, which hardly any
+# program writes: 20 take 4 s there (2026-12-24, M5 Ultra).
+MAX_SLOW_JPEG_SCANS = 20
+
+# The most segments of EXIF data a JPEG may have, each of 64 KiB at most: 64 full ones
+# take 5 ms to read (2026-12-24, M5 Ultra). Programs write one.
+MAX_EXIF_SEGMENTS = 64
+_EXIF_SEGMENT = re.compile(rb"\xff\xe1..Exif\0\0", re.DOTALL)
+
+# The most tokens the images of a prompt take when the model names no context
+# (placeholder).
+LONGEST_CONTEXT = 1 << 20
 
 
-def open_images(images: Sequence[Image]):
-    """PIL images from the request's bytes: size checked before a pixel
-    is decoded, EXIF orientation applied (a phone's photo is stored as
-    the sensor saw it), RGB."""
+class Placeholders:
+    """The ids that stand for one image in the prompt, kept as runs of one id: a
+    layout that breaks the rows of an image with another token (Mistral's
+    `[IMG_BREAK]`) has several, the others one and a frame."""
+
+    def __init__(self, runs: list[tuple[int, int]]):
+        self.runs = runs
+        self.length = sum(count for _, count in runs)
+
+    @classmethod
+    def of(cls, ids: Iterable[int]) -> Placeholders:
+        alike: dict[tuple[int, int], tuple[int, int]] = {}
+        runs = [(token, len(list(group))) for token, group in groupby(ids)]
+        return cls([alike.setdefault(run, run) for run in runs])
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __iter__(self) -> Iterator[int]:
+        return chain.from_iterable(repeat(token, count) for token, count in self.runs)
+
+    def count(self, token: int) -> int:
+        return sum(count for run, count in self.runs if run == token)
+
+
+def _open(image: Image) -> ImageFile:
+    """The image with its size read and no pixel decoded, by what the bytes
+    are, not by what the client calls them."""
     from PIL import Image as PILImage
+
+    data = _within_scan_limit(image.data)
+    if data.startswith(b"\xff\xd8") and _nth(_EXIF_SEGMENT, data, MAX_EXIF_SEGMENTS):
+        raise ValueError(
+            f"the JPEG has more than {MAX_EXIF_SEGMENTS} segments of EXIF data; save "
+            "the image again"
+        )
+    try:
+        pil = PILImage.open(io.BytesIO(data), formats=FORMATS)
+    except PILImage.UnidentifiedImageError:
+        raise ValueError("not a readable PNG, JPEG, GIF or WebP image") from None
+    except PILImage.DecompressionBombError as e:
+        raise ValueError(f"the image is too large; scale it down ({e})") from None
+    except Exception as e:  # noqa: BLE001 - the bytes are the client's
+        raise _unreadable(image, e) from None
+    _check_size(*pil.size)
+    return pil
+
+
+def _check_size(w: int, h: int) -> None:
+    if not w or not h:
+        raise ValueError(f"the image has no pixels ({w} x {h})")
+    if w * h > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"{w} x {h} pixels is above the {MAX_IMAGE_PIXELS} this server "
+            "decodes; scale the image down"
+        )
+
+
+TOO_MANY_SCANS = "the JPEG is damaged or has too many scans; save the image again"
+_SCAN = re.compile(rb"\xff\xda")
+# What may stand ahead of the first scan of a JPEG in Huffman coding: the header
+# that names it (SOF 0 to 2), tables, the restart interval, metadata and comments.
+_AHEAD = b"\xc0\xc1\xc2\xc4\xdb\xdd\xfe" + bytes(range(0xE0, 0xF0))
+
+
+def _first_scan(data: bytes) -> int | None:
+    """Where the first scan of a JPEG in Huffman coding begins. That is certain
+    when each segment ahead of it is a known one and begins where the one before
+    ends, as programs write them: libjpeg reads those no other way. None for any
+    other file."""
+    at = 2
+    while data[at : at + 1] == b"\xff" and at + 4 <= len(data):
+        kind = data[at + 1]
+        if kind == 0xDA:
+            return at
+        if kind not in _AHEAD:
+            return None
+        at += 2 + int.from_bytes(data[at + 2 : at + 4])
+    return None
+
+
+def _nth(pattern: re.Pattern, data: bytes, n: int, start: int = 0) -> re.Match | None:
+    """The match behind the first `n` ones, if there are as many."""
+    return next(islice(pattern.finditer(data, start), n, None), None)
+
+
+def _within_scan_limit(data: bytes) -> bytes:
+    """`data`, of a JPEG only up to the first scan above the limit: libjpeg cannot
+    decode what it is not given. From the first scan on the marker counts wherever
+    it stands, so there may be fewer scans than counted, never more. libjpeg does
+    not miss a film behind the picture. ValueError when no picture ends ahead of
+    that scan."""
+    if not data.startswith(b"\xff\xd8"):
+        return data
+    # Most files have fewer, whatever they are.
+    if data.count(b"\xff\xda") <= MAX_SLOW_JPEG_SCANS:
+        return data
+    first = _first_scan(data)
+    most = MAX_SLOW_JPEG_SCANS if first is None else MAX_JPEG_SCANS
+    over = _nth(_SCAN, data, most, first or 0)
+    if over is None:
+        return data
+    if data.find(b"\xff\xd9", first or 0, over.start()) < 0:
+        raise ValueError(TOO_MANY_SCANS)
+    return data[: over.start()]
+
+
+def _unreadable(image: Image, e: Exception) -> ValueError:
+    if len(_within_scan_limit(image.data)) < len(image.data):
+        return ValueError(TOO_MANY_SCANS)
+    return ValueError(f"not a readable image ({e})")
+
+
+_PNG_METADATA = (b"eXIf", b"tEXt", b"zTXt", b"iTXt")
+# What Pillow takes for the name of a chunk; it reads no further at another one.
+_PNG_NAME = re.compile(rb"\w{4}")
+
+
+def _png_metadata_first(data: bytes, is_animated: bool) -> bytes | None:
+    """The header of a PNG and behind it the metadata that follows the pixels,
+    which Pillow else reads only after it has decoded them; None when none
+    follows them."""
+    at, pixels, late = 8, None, []
+    while at + 8 <= len(data):
+        length, kind = int.from_bytes(data[at : at + 4]), data[at + 4 : at + 8]
+        if kind == b"IDAT" and pixels is None:
+            pixels = at
+        is_next_frame = is_animated and kind == b"fcTL"
+        if pixels is not None and (kind == b"IEND" or is_next_frame):
+            break
+        if not _PNG_NAME.match(kind):
+            break
+        if pixels is not None and kind in _PNG_METADATA:
+            late.append(_png_chunk(data[at + 4 : at + 8 + length]))
+        at += 12 + length
+    if not late:
+        return None
+    return b"".join([data[:pixels], *late, _png_chunk(b"IDAT")])
+
+
+def _png_chunk(kind_and_body: bytes) -> bytes:
+    # With a checksum of its own: behind the pixels Pillow does not check it.
+    length = len(kind_and_body) - 4
+    checksum = zlib.crc32(kind_and_body)
+    return length.to_bytes(4) + kind_and_body + checksum.to_bytes(4)
+
+
+def _webp_header(data: bytes) -> tuple[int, int, dict[str, bytes]]:
+    """(width, height, metadata) of a WebP, the metadata by Pillow's names.
+    Pillow makes a decoder to read them, with two buffers of the picture's
+    size."""
+    # The library reads no further than the file says it is long.
+    data = data[: 8 + int.from_bytes(data[4:8], "little")]
+    kind, length = data[12:16], int.from_bytes(data[16:20], "little")
+    body = data[20 : 20 + length]
+    if kind == b"VP8 " and len(body) >= 10 and body[3:6] == b"\x9d\x01\x2a":
+        w, h = struct.unpack("<HH", body[6:10])
+        return w & 0x3FFF, h & 0x3FFF, {}
+    if kind == b"VP8L" and len(body) >= 5 and body[:1] == b"\x2f":
+        bits = int.from_bytes(body[1:5], "little")
+        return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1, {}
+    if kind != b"VP8X" or len(body) < 10:
+        raise ValueError("not a readable PNG, JPEG, GIF or WebP image")
+    # The flags say which metadata the file has; the library reads no other.
+    names = {b"EXIF": ("exif", 0x08), b"XMP ": ("xmp", 0x04)}
+    metadata: dict[str, bytes] = {}
+    at = 12
+    while at + 8 <= len(data):
+        length = int.from_bytes(data[at + 4 : at + 8], "little")
+        name, flag = names.get(data[at : at + 4], ("", 0))
+        if body[0] & flag:
+            metadata.setdefault(name, data[at + 8 : at + 8 + length])
+        at += 8 + length + length % 2
+    w, h = (int.from_bytes(body[i : i + 3], "little") + 1 for i in (4, 7))
+    return w, h, metadata
+
+
+def _header(image: Image) -> tuple[tuple[int, int], Picture]:
+    """((width, height), a picture with the file's metadata), no pixel decoded
+    and no buffer for one made."""
+    from PIL import Image as PILImage
+
+    data = image.data
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        w, h, metadata = _webp_header(data)
+        _check_size(w, h)
+        pil = PILImage.new("1", (1, 1))
+        pil.info.update(metadata)
+        return (w, h), pil
+    pil = _open(image)
+    size = pil.size
+    if pil.format == "PNG" and (first := _png_metadata_first(data, pil.is_animated)):
+        pil = PILImage.open(io.BytesIO(first), formats=("PNG",))
+    return size, pil
+
+
+def image_size(image: Image, upright: bool = True) -> tuple[int, int]:
+    """(height, width) as `decode_image` gives the image, from its header."""
+    from PIL import ExifTags
+    from PIL import Image as PILImage
+
+    try:
+        (w, h), pil = _header(image)
+        # Not `pil.getexif()`: a PNG's decodes the pixels to look behind them.
+        exif = PILImage.Image.getexif(pil)
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001 - the bytes are the client's
+        raise ValueError(f"not a readable image ({e})") from None
+    sideways = upright and exif.get(ExifTags.Base.Orientation) in (5, 6, 7, 8)
+    return (w, h) if sideways else (h, w)
+
+
+def decode_image(image: Image, upright: bool = True) -> ImageFile:
+    """The image's pixels, of an animated one the first frame's; `upright`
+    turns it as its EXIF orientation says (a phone's photo is stored as the
+    sensor saw it)."""
     from PIL import ImageOps
 
-    out = []
-    for img in images:
-        try:
-            pil = PILImage.open(io.BytesIO(img.data))
-            w, h = pil.size
-            if w * h > MAX_IMAGE_PIXELS:
-                raise ValueError(
-                    f"{w} x {h} pixels is above the {MAX_IMAGE_PIXELS} this "
-                    "server decodes; scale the image down"
-                )
-            pil = ImageOps.exif_transpose(pil)
-            pil.load()
-        except ValueError:
-            raise
-        except Exception as e:  # noqa: BLE001 - the bytes are the client's
-            raise ValueError(f"not a readable image ({e})") from None
-        out.append(pil.convert("RGB"))
-    return out
+    pil = _open(image)
+    try:
+        pil.load()
+        if upright:
+            ImageOps.exif_transpose(pil, in_place=True)
+    except Exception as e:  # noqa: BLE001 - the bytes are the client's
+        raise _unreadable(image, e) from None
+    if (pil.height, pil.width) != image_size(image, upright):
+        # The prompt has the tokens and the positions of the other size.
+        raise ValueError("the image decodes to another size than its header has")
+    return pil
+
+
+def _pieces(
+    ids: list[int],
+    placeholder: int,
+    written: tuple[int, ...],
+    expansions: list[Placeholders],
+) -> list[Collection[int]]:
+    """`Built.pieces`: `ids` cut at each `written`, the ids a format writes for an
+    image, with the images' placeholders between; every `placeholder` must stand
+    in one."""
+    n, before = len(written), written.index(placeholder)
+    at = [i - before for i, t in enumerate(ids) if t == placeholder]
+    if len(at) != len(expansions) or not all(
+        i >= 0 and tuple(ids[i : i + n]) == written for i in at
+    ):
+        raise RuntimeError(
+            f"the format wrote {len(at)} image placeholders for {len(expansions)} "
+            f"images, or one outside its place ({list(written)})"
+        )
+    pieces: list[Collection[int]] = []
+    done = 0
+    for i, expansion in zip(at, expansions, strict=True):
+        pieces += [ids[done:i], expansion]
+        done = i + n
+    return [*pieces, ids[done:]]
 
 
 class _Stage:
@@ -179,6 +420,71 @@ def _image_parts(messages) -> int:
     )
 
 
+# The placeholders of an image, and its grid where the family has one.
+Layout = tuple[Placeholders, tuple[int, ...] | None]
+
+
+def _by_size(
+    images: Sequence[Image],
+    lay_out: Callable[[tuple[int, int]], Layout],
+    most: int,
+    upright: bool = True,
+) -> list[Layout]:
+    """What `lay_out` makes of each image's (height, width), asked once per size.
+    Ends with the image whose tokens are above `most`."""
+    by_size: dict[tuple[int, int], Layout] = {}
+    layouts, total = [], 0
+    for n, image in enumerate(images, 1):
+        size = image_size(image, upright)
+        if size not in by_size:
+            by_size[size] = lay_out(size)
+        layouts.append(by_size[size])
+        total += len(by_size[size][0])
+        if total > most:
+            raise ContextTooLong(
+                f"the first {n} of the prompt's {len(images)} images take {total} "
+                f"tokens; it may have {most}"
+            )
+    return layouts
+
+
+def _layouts(
+    images: Sequence[Image],
+    processor,
+    read: Callable[[dict], Layout],
+    most: int,
+    **kwargs,
+) -> list[Layout]:
+    """`_by_size` with what `read` takes out of what `processor` returns for a
+    size, with no pixel in it. The processor gets a tensor on torch's meta
+    device, which has a shape and no data, and resizes it as it would the
+    image. Nothing else of the call is kept."""
+    import torch
+    from PIL.Image import Resampling
+
+    def lay_out(size: tuple[int, int]) -> Layout:
+        with _client_stage("processor"):
+            out = processor(
+                images=[torch.empty((3, *size), dtype=torch.uint8, device="meta")],
+                return_tensors="pt",
+                input_data_format="channels_first",
+                # Any filter gives the size; for some, transformers would log
+                # that it takes another one off the CPU.
+                resample=Resampling.BICUBIC,
+                **kwargs,
+            )
+        with _engine_stage("processor's output"):
+            return read(out)
+
+    return _by_size(images, lay_out, most)
+
+
+def _grid(out: dict) -> tuple[int, ...] | None:
+    """The image's (frames, rows, columns) of patches, where a family has them."""
+    grids = out.get("image_grid_thw")
+    return None if grids is None else tuple(int(v) for v in grids[0])
+
+
 class NativePrompt:
     """The prompt of a family whose format the engine encodes (Qwen4): one
     image pad per image part, grown to grid / merge^2 pads. `ValueError`
@@ -199,11 +505,11 @@ class NativePrompt:
                 f"vision start, image and vision end ({list(self.triple)})"
             )
 
-    def render(self, messages, images: Sequence[Image], template_kwargs: dict):
-        """(ids with every pad expanded, the processor's arrays, where the
-        assistant's turn begins, the images in the order of their pads)."""
-        import numpy as np
-
+    def render(
+        self, messages, images: Sequence[Image], template_kwargs: dict, most: int
+    ):
+        """(`Built.pieces`, the images' grids, where the assistant's turn begins,
+        the images in the order of their pads)."""
         with _client_stage("renderer"):
             kwargs = dict(template_kwargs)
             goes_on = bool(kwargs.pop("continue_final_message", False))
@@ -226,42 +532,30 @@ class NativePrompt:
                 )
             # Tool results move into call order; each image moves with its part.
             images = [images[i] for i in order]
-        with _client_stage("processor"):
-            pil = open_images(images)
-            if pil:
-                processed = dict(self.image_processor(pil, return_tensors="np"))
-            else:
-                processed = {
-                    "pixel_values": np.zeros((0, 0), np.float32),
-                    "image_grid_thw": np.zeros((0, 3), np.int64),
-                }
+        layouts = _layouts(images, self.image_processor, self._layout, most)
+        grids = [grid for _, grid in layouts]
         with _engine_stage("prompt's placeholders"):
             if ids[: len(head)] != head:
                 raise RuntimeError("the assistant's turn does not follow the others")
-            grids = [tuple(int(v) for v in g) for g in processed["image_grid_thw"]]
-            expanded = self.expand(ids, grids)
+            pieces = self.expand(ids, grids)
         # Every image is in the turns, ahead of the assistant's.
-        return expanded, processed, len(head) + len(expanded) - len(ids), images
+        start = sum(map(len, pieces)) - (len(ids) - len(head))
+        return pieces, grids, start, images
 
-    def expand(self, ids: list[int], grids) -> list[int]:
-        """Each image's one pad as its token count, in image order; the pads
-        must be the images', each inside its triple."""
-        start, pad, end = self.triple
-        at = [i for i, t in enumerate(ids) if t == pad]
-        if len(at) != len(grids) or not all(
-            0 < i < len(ids) - 1 and ids[i - 1] == start and ids[i + 1] == end
-            for i in at
-        ):
-            raise RuntimeError(
-                f"the format wrote {len(at)} image placeholders for {len(grids)} "
-                "images, or one outside its vision start and end"
-            )
-        merge = self.image_processor.merge_size
-        out, done = [], 0
-        for i, (t, h, w) in zip(at, grids, strict=True):
-            out += ids[done:i] + [pad] * (int(t) * int(h) * int(w) // merge**2)
-            done = i + 1
-        return out + ids[done:]
+    def expand(self, ids: list[int], grids) -> list[Collection[int]]:
+        """`Built.pieces`: each image's one pad as its token count, in image
+        order; the pads must be the images', each inside its triple."""
+        expansions = [self._placeholders(grid) for grid in grids]
+        return _pieces(ids, self.triple[1], self.triple, expansions)
+
+    def _placeholders(self, grid: tuple[int, ...]) -> Placeholders:
+        (start, pad, end), (t, h, w) = self.triple, grid
+        n = t * h * w // self.image_processor.merge_size**2
+        return Placeholders([(start, 1), (pad, n), (end, 1)])
+
+    def _layout(self, out: dict) -> Layout:
+        grid = _grid(out)
+        return self._placeholders(grid), grid
 
 
 def _holds(ids: list[int], part: tuple[int, ...]) -> bool:
@@ -295,8 +589,8 @@ class VisionFrontend:
         # Features can change with the upstream commit of the tower code.
         self.vendored = vendored_in(tower)
         # A tekken checkpoint has no processor: mistral-common (transformers'
-        # MistralCommonBackend, handed in as `renderer`) turns the messages
-        # with their images into ids and pixel values in one call.
+        # MistralCommonBackend, handed in as `renderer`) renders the messages,
+        # and its encoder gives the size and the pixels of each image.
         self.renderer = renderer
         self.native = native
         self.processor_info = processor_info or (
@@ -307,7 +601,7 @@ class VisionFrontend:
         self.cache = FeatureCache(cache_bytes)
         self.chat_template: str | None = None
         self.images_encoded = 0
-        self._count = threading.Lock()
+        self._one_image = threading.Lock()
 
     @property
     def image_processor(self):
@@ -338,10 +632,22 @@ class VisionFrontend:
         tok = getattr(self.processor, "tokenizer", None)
         bos = getattr(tok, "bos_token", None)
         if bos and isinstance(text, str) and text.startswith(bos):
-            return {"add_special_tokens": False}
-        return {}
+            return {**ONE_TEXT, "add_special_tokens": False}
+        return ONE_TEXT
 
-    def build(self, messages, images: Sequence[Image], template_kwargs: dict) -> Built:
+    def build(
+        self,
+        messages,
+        images: Sequence[Image],
+        template_kwargs: dict,
+        max_image_tokens: int | None = None,
+    ) -> Built:
+        most = max_image_tokens or LONGEST_CONTEXT
+        if len(images) > most:
+            # Each has a token at least.
+            raise ContextTooLong(
+                f"the prompt has {len(images)} images; it may have {most} tokens"
+            )
         kwargs = dict(template_kwargs)
         # The engine makes the image part and the image in one step.
         parts = _image_parts(messages)
@@ -349,14 +655,15 @@ class VisionFrontend:
             raise RuntimeError(
                 f"{len(images)} images for {parts} image parts in the messages"
             )
+        grids = []
         if self.renderer is not None:
-            ids, processed = self._render_mistral_common(messages, images, kwargs)
-            assistant_start = len(ids)
+            pieces = self._render_mistral_common(messages, images, kwargs, most)
+            assistant_start = sum(map(len, pieces))
         elif self.native is not None:
             if self.chat_template is not None:
                 raise RuntimeError("the engine's own format renders no template")
-            ids, processed, assistant_start, images = self.native.render(
-                messages, images, kwargs
+            pieces, grids, assistant_start, images = self.native.render(
+                messages, images, kwargs, most
             )
         else:
             if self.chat_template is not None:
@@ -375,124 +682,138 @@ class VisionFrontend:
                     f"the chat template placed {placed} image placeholders for "
                     f"{len(images)} images"
                 )
+            self._refuse_other_media(text)
             with _client_stage("processor"):
-                pil = open_images(images)
-                processed = self.processor(
-                    text=[text],
-                    images=pil or None,
-                    return_tensors="np",
-                    **self._text_kwargs(text),
-                )
+                written = self.processor.tokenizer([text], **self._text_kwargs(text))
+            layouts = _layouts(
+                images,
+                self.processor,
+                lambda out: (
+                    Placeholders.of(map(int, out["input_ids"][0].tolist())),
+                    _grid(out),
+                ),
+                most,
+                text=[self.processor.image_token],
+                add_special_tokens=False,
+                **ONE_TEXT,
+            )
             with _engine_stage("processor's output"):
-                ids = [int(t) for t in processed["input_ids"][0]]
-            assistant_start = None
-        with _engine_stage("vision tower"):
-            encoded = self._encode(images, processed)
-        counts = [int(enc.features.shape[0]) for enc in encoded]
+                pad = self.tower.image_token_id
+                pieces = _pieces(
+                    [int(t) for t in written["input_ids"][0]],
+                    pad,
+                    (pad,),
+                    [placeholders for placeholders, _ in layouts],
+                )
+            grids = [grid for _, grid in layouts]
+            assistant_start = self._assistant_start(messages, kwargs, text, pieces)
+        return Built(pieces, list(images), assistant_start, grids)
+
+    def _refuse_other_media(self, text: str) -> None:
+        """The processor would refuse a placeholder of a video or a sound that
+        does not come with one; it is not given the whole text here."""
+        for medium in ("video", "audio"):
+            token = getattr(self.processor, f"{medium}_token", None)
+            if token and token in text:
+                raise ValueError(
+                    f"the text has {token}, the placeholder of {medium} input, "
+                    "which is not served"
+                )
+
+    def positions(self, built: Built) -> tuple[Any, int]:
         family = families.module_for(self.family)
-        positions, delta = None, 0
-        if hasattr(family, "positions"):
-            with _engine_stage("image positions"):
-                positions, delta = family.positions(
-                    ids,
-                    self.tower.image_token_id,
-                    processed.get("image_grid_thw", []),
-                    self.tower.config.spatial_merge_size,
-                )
-        spans = []
-        for runs, image, enc in zip(
-            _spans_from(ids, self.tower.image_token_id, counts),
-            images,
-            encoded,
-            strict=True,
-        ):
-            off = 0
-            for start, end in runs:
-                n = end - start
-                spans.append(
-                    ImageSpan(
-                        start,
-                        end,
-                        enc.features[off : off + n],
-                        image.digest,
-                        {k: d[off : off + n] for k, d in enc.deepstack.items()},
-                        block=self.image_blocks,
-                    )
-                )
-                off += n
-        return Built(
-            ids,
-            spans,
-            (
-                assistant_start
-                if assistant_start is not None
-                else self._assistant_start(messages, kwargs, text, ids)
-            ),
-            positions=positions,
-            rope_delta=delta,
-        )
+        if not hasattr(family, "positions"):
+            return None, 0
+        with _engine_stage("image positions"):
+            return family.positions(
+                built.tokens,
+                self.tower.image_token_id,
+                built.grids,
+                self.tower.config.spatial_merge_size,
+            )
 
-    def _render_mistral_common(self, messages, images: Sequence[Image], kwargs):
-        """The prompt's ids and pixel values from mistral-common: the image
-        placeholders the engine left in the messages become the images
-        themselves (as data URLs, the form the backend takes), and the
-        backend expands them into `[IMG]` runs and prepares the pixels the
-        way the model was trained with. There is no generation prompt in
-        Mistral's format: the assistant's turn starts right after the last
-        marker, so the prompt ends where the assistant begins. Images of
-        several sizes come back one array each; the tower takes them
-        padded to one size with the real sizes beside."""
-        import numpy as np
-
-        open_images(images)  # the size guard and readability check, as for a processor
-        queue = list(images)
-        with_images = []
-        for m in messages:
-            content = m.get("content")
-            if isinstance(content, list):
-                parts = []
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "image":
-                        img = queue.pop(0)
-                        data = base64.b64encode(img.data).decode("ascii")
-                        parts.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{img.media_type};base64,{data}"
-                                },
-                            }
+    def encode(
+        self, built: Built, proceed: Callable[[], object] = lambda: None
+    ) -> list[ImageSpan]:
+        token = self.tower.image_token_id
+        spans, at = [], 0
+        for i, piece in enumerate(built.pieces):
+            if i % 2 == 0:
+                at += len(piece)
+                continue
+            image = built.images[i // 2]
+            encoded = self._encoded(image, proceed)
+            if piece.count(token) != len(encoded.features):
+                raise RuntimeError(
+                    f"the prompt holds {piece.count(token)} image tokens for the "
+                    f"{len(encoded.features)} features of image {i // 2 + 1}"
+                )
+            done = 0
+            for run, count in piece.runs:
+                if run == token:
+                    part = slice(done, done + count)
+                    spans.append(
+                        ImageSpan(
+                            at,
+                            at + count,
+                            encoded.features[part],
+                            image.digest,
+                            {k: d[part] for k, d in encoded.deepstack.items()},
+                            block=self.image_blocks,
                         )
-                    else:
-                        parts.append(part)
-                m = {**m, "content": parts}
-            with_images.append(m)
+                    )
+                    done += count
+                at += count
+        return spans
+
+    def _render_mistral_common(
+        self, messages: list[dict], images: Sequence[Image], kwargs: dict, most: int
+    ) -> list[Collection[int]]:
+        """`Built.pieces` from mistral-common. It takes no size for an image,
+        only the image, so it renders with a picture of one token in each one's
+        place, which then grows to the rows its encoder gives an image of that
+        size. There is no generation prompt in Mistral's format: the
+        assistant's turn starts right after the last marker, so the prompt ends
+        where the assistant begins."""
+        expansions = []
+        if images:
+            # Ahead of the rendering, which keeps 11 KiB of pixels for each picture
+            # of one token (2026-12-24, M5 Ultra).
+            with _client_stage("renderer"):
+                encoder = image_encoder(self.renderer)
+            layouts = _by_size(
+                images,
+                lambda size: (_rows(encoder, *size), None),
+                most,
+                # mistral-common reads no EXIF orientation.
+                upright=False,
+            )
+            expansions = [placeholders for placeholders, _ in layouts]
+        dot = {"type": "image_url", "image_url": {"url": ONE_PIXEL}}
+        with_dots = []
+        for m in messages:
+            if isinstance(m.get("content"), list):
+                content = [
+                    dot if isinstance(p, dict) and p.get("type") == "image" else p
+                    for p in m["content"]
+                ]
+                m = {**m, "content": content}
+            with_dots.append(m)
         with _client_stage("renderer"):
             out = self.renderer.apply_chat_template(
-                with_images, tokenize=True, return_dict=True, **kwargs
+                with_dots, tokenize=True, return_dict=True, **kwargs
             )
         with _engine_stage("renderer's output"):
             ids = [int(t) for t in out["input_ids"]]
-            pixels = [
-                np.asarray(p, dtype=np.float32) for p in out.get("pixel_values") or []
-            ]
-            if not pixels:
-                return ids, {
-                    "pixel_values": np.zeros((0, 3, 0, 0), np.float32),
-                    "image_sizes": [],
-                }
-            height = max(p.shape[1] for p in pixels)
-            width = max(p.shape[2] for p in pixels)
-            padded = np.zeros(
-                (len(pixels), pixels[0].shape[0], height, width), np.float32
-            )
-            for i, p in enumerate(pixels):
-                padded[i, :, : p.shape[1], : p.shape[2]] = p
-            sizes = [[int(h), int(w)] for h, w in out["image_sizes"]]
-        return ids, {"pixel_values": padded, "image_sizes": sizes}
+            if not images:
+                return [ids]
+            mark = encoder.special_ids
+            return _pieces(ids, mark.img, (mark.img, mark.img_end), expansions)
 
-    def _assistant_start(self, messages, kwargs: dict, text, ids: list[int]) -> int:
-        """Where the generation prompt begins in `ids`: the template
+    def _assistant_start(
+        self, messages, kwargs: dict, text, pieces: list[Collection[int]]
+    ) -> int:
+        """Where the generation prompt begins in the prompt: the template
         rendered without it is a prefix of `text`, and the frame that
         follows tokenizes on its own (it opens with a marker or a line
         break). No processor call, no image: the frame's ids are matched
@@ -523,46 +844,72 @@ class VisionFrontend:
                 "without the generation prompt"
             )
         suffix = text[len(without) :]
+        length = sum(map(len, pieces))
         if not suffix:
-            return len(ids)
+            return length
         frame = tok.encode(suffix, add_special_tokens=False)
         n = len(frame)
-        if not n or n > len(ids) or ids[-n:] != [int(t) for t in frame]:
+        # The text behind the last image.
+        tail = pieces[-1]
+        if not n or n > len(tail) or tail[-n:] != [int(t) for t in frame]:
             return _no_start("the generation prompt's ids are not the prompt's tail")
-        return len(ids) - n
+        return length - n
 
-    def _encode(self, images: Sequence[Image], processed: dict) -> list:
-        """Every image's features: from the cache by digest, else one tower
-        pass over the ones missing (the family picks them out of the
-        processor's batch), evaluated and cached as arrays of their own."""
-        family = families.module_for(self.family)
-        keys = [(img.digest, self.family) for img in images]
-        found = [self.cache.get(k) for k in keys]
-        missing = [i for i, f in enumerate(found) if f is None]
-        if missing:
-            # The pixel arrays are read here: a key missing from them is the
-            # output's fault, not the tower's.
-            source = (
-                "processor's output" if self.renderer is None else "renderer's output"
-            )
-            with _engine_stage(source):
-                inputs = family.pixel_inputs(processed)
-                if family.count(inputs) != len(images):
-                    raise RuntimeError("the processor's grids do not match the images")
-                if len(missing) < len(images):
-                    inputs = family.select(inputs, missing)
-            fresh = self.tower.encode(*inputs)
-            for i, enc in zip(missing, fresh, strict=True):
-                # A slice of the call's batch would keep the whole batch
-                # alive in the cache and count only its own bytes.
+    def _encoded(self, image: Image, proceed: Callable[[], object]) -> families.Encoded:
+        """The image's features: from the cache by digest, else decoded,
+        prepared and through the tower."""
+        key = (image.digest, self.family)
+        found = self.cache.get(key)
+        if found is not None:
+            return found
+        # Its pixels are the largest thing a request holds, so there is one image
+        # at a time for the whole server.
+        with self._one_image:
+            # Another request may have had the same one while this one waited.
+            found = self.cache.get_late(key)
+            if found is not None:
+                return found
+            proceed()
+            inputs = self._pixels(image)
+            with _engine_stage("vision tower"):
+                (enc,) = self.tower.encode(*inputs)
+                # A slice would keep the tower's whole output alive in the cache
+                # and count only its own bytes.
                 enc.features = mx.contiguous(enc.features)
                 enc.deepstack = {k: mx.contiguous(d) for k, d in enc.deepstack.items()}
                 mx.eval(enc.features, *enc.deepstack.values())
-                self.cache.put(keys[i], enc, [enc.features, *enc.deepstack.values()])
-                found[i] = enc
-            with self._count:
-                self.images_encoded += len(missing)
-        return found
+            self.images_encoded += 1
+            self.cache.put(key, enc, [enc.features, *enc.deepstack.values()])
+        return enc
+
+    def _pixels(self, image: Image) -> tuple:
+        """What the tower takes for one image, prepared as the model was
+        trained with: by the processor, or by mistral-common for a tekken
+        checkpoint."""
+        family = families.module_for(self.family)
+        if self.renderer is not None:
+            from mistral_common.protocol.instruct.chunk import ImageChunk
+
+            with _client_stage("renderer"):
+                pixels = image_encoder(self.renderer)(
+                    ImageChunk(image=decode_image(image, upright=False))
+                ).image
+                processed = {
+                    "pixel_values": pixels[None],
+                    "image_sizes": [pixels.shape[1:]],
+                }
+        else:
+            processor = self.processor if self.native is None else self.image_processor
+            with _client_stage("processor"):
+                processed = processor(
+                    images=[decode_image(image).convert("RGB")], return_tensors="np"
+                )
+        source = "processor's output" if self.renderer is None else "renderer's output"
+        with _engine_stage(source):
+            inputs = family.pixel_inputs(processed)
+            if family.count(inputs) != 1:
+                raise RuntimeError("the processor's grids do not match the image")
+        return inputs
 
     def describe(self) -> dict:
         return {
@@ -584,6 +931,18 @@ class VisionFrontend:
             "feature_cache": self.cache.describe(),
             "images_encoded": self.images_encoded,
         }
+
+
+def _rows(encoder, h: int, w: int) -> Placeholders:
+    """The tokens that mistral-common's encoder gives an image of this size."""
+    with _client_stage("renderer"):
+        # What the encoder itself calls; it reads nothing but the size.
+        columns, rows = encoder._image_to_num_tokens(SimpleNamespace(size=(w, h)))
+    with _engine_stage("renderer's output"):
+        mark = encoder.special_ids
+        runs = [(mark.img, columns), (mark.img_break, 1)] * rows
+        runs[-1] = (mark.img_end, 1)
+        return Placeholders(runs)
 
 
 def _no_start(why: str, exc: BaseException | None = None) -> int:
