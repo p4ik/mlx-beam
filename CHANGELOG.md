@@ -130,6 +130,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Several requests at once run faster on GLM-4.7-Flash, DeepSeek-V3, Kimi Linear
   and other models with latent attention (MLA), but not on Mistral Small 4
   ([#169](https://github.com/p4ik/mlx-beam/pull/169))
+- `--exact-verify kernels` stops the start for DeepSeek-V3, GLM-4.7-Flash and other
+  models with latent attention (MLA): the exact kernels do not reach it
+  ([#172](https://github.com/p4ik/mlx-beam/pull/172))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
   ([#130](https://github.com/p4ik/mlx-beam/pull/130))
 - `beam serve` stops before it fetches or reads the weights when the model cannot
@@ -263,6 +266,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the newest conversations first; before, nothing was written.
   `/health` counts what is left out in `save_skipped_over_cap`
   ([#168](https://github.com/p4ik/mlx-beam/pull/168))
+- When memory is short and the prompt cache is empty, running requests give up the
+  restore points of recurrent and sliding-window layers and draft heads before a
+  prompt waits; `/health.prompt_cache.checkpoints_given_up` counts them
+  ([#170](https://github.com/p4ik/mlx-beam/pull/170))
 
 ### Fixed
 - A tool result cut inside an emoji made every later request of the conversation a
