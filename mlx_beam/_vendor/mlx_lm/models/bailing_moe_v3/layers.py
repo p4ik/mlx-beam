@@ -5,8 +5,9 @@ from typing import Any
 import mlx.core as mx
 from mlx import nn
 
-from mlx_beam._vendor.mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
+from mlx_beam._vendor.mlx_lm.layers.attention import MultiLinear
 from mlx_beam._vendor.mlx_lm.layers.common import swiglu
+from mlx_beam._vendor.mlx_lm.layers.latent_attention import latent_attention
 from mlx_beam._vendor.mlx_lm.layers.moe import SwitchGLU
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
 from mlx_beam._vendor.mlx_lm.layers.rope import apply_yarn_mscale, initialize_rope
@@ -249,32 +250,7 @@ class BailingMLA(nn.Module):
         if cache is not None:
             kv_latent, k_rope = cache.update_and_fetch(kv_latent, k_rope)
 
-        pe_scores = (q_rope * self.scale) @ k_rope.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
-
-        if length == 1:
-            q_nope = self.embed_q(q_nope)
-            keys = values = kv_latent
-        else:
-            keys = self.embed_q(kv_latent, transpose=False)
-            values = self.unembed_out(kv_latent)
-
-        output = scaled_dot_product_attention(
-            q_nope,
-            keys,
-            values,
-            cache=cache,
-            scale=self.scale,
-            mask=pe_scores,
-        )
-        if length == 1:
-            output = self.unembed_out(output)
-
+        output = latent_attention(self, q_nope, q_rope, kv_latent, k_rope, mask)
         output = output.transpose(0, 2, 1, 3)
         gate = mx.sigmoid(self.g_proj(x).astype(mx.float32)).astype(output.dtype)
         output = output * gate[..., None]

@@ -7,6 +7,7 @@ import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_beam._vendor.mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
+from mlx_beam._vendor.mlx_lm.layers.latent_attention import latent_attention
 from mlx_beam._vendor.mlx_lm.layers.moe import SwitchGLU
 from mlx_beam._vendor.mlx_lm.layers.rope import apply_yarn_mscale, initialize_rope
 from mlx_beam._vendor.mlx_lm.models.deepseek_v3.layers import DeepseekV3MLP
@@ -114,23 +115,7 @@ class Mistral4Attention(nn.Module):
             kv_latent, k_rope = cache.update_and_fetch(kv_latent, k_rope)
 
         if L == 1:
-            # Decode: attend to the latent directly. pe_scores is [B, H, 1, L].
-            pe_scores = (q_rope * self.scale) @ k_rope.swapaxes(-1, -2)
-            if mask is not None:
-                pe_scores = mx.where(
-                    mask,
-                    pe_scores,
-                    mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-                )
-            output = scaled_dot_product_attention(
-                self.embed_q(q_nope),
-                kv_latent,
-                kv_latent,
-                cache=cache,
-                scale=self.scale,
-                mask=pe_scores,
-            )
-            output = self.unembed_out(output)
+            output = latent_attention(self, q_nope, q_rope, kv_latent, k_rope, mask)
         else:
             k_nope = self.embed_q(kv_latent, transpose=False)
             v = self.unembed_out(kv_latent)
