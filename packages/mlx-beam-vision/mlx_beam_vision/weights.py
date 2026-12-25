@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import mlx.core as mx
 
@@ -37,7 +37,7 @@ def shards_for(model_path: Path, prefixes: Iterable[str]) -> dict[str, list[str]
         out: dict[str, list[str]] = {}
         for name, shard in weight_map.items():
             if name.startswith(prefixes):
-                out.setdefault(shard, []).append(name)
+                out.setdefault(_inside(shard), []).append(name)
         return out
     single = model_path / "model.safetensors"
     if single.is_file():
@@ -45,6 +45,21 @@ def shards_for(model_path: Path, prefixes: Iterable[str]) -> dict[str, list[str]
     raise FileNotFoundError(
         f"{model_path} has no safetensors index and no model.safetensors"
     )
+
+
+def _inside(shard: object) -> str:
+    """By the name alone: what lies in a snapshot of the Hub is a link to outside.
+    Kept here, so that this package runs with any version of the core."""
+    if not isinstance(shard, str):
+        raise ValueError(f"{INDEX} names no file, but a {type(shard).__name__}")
+    path = PurePosixPath(shard)
+    # Nothing is resolved here, so no `..` is taken at all.
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(
+            f"{INDEX} names a file outside the checkpoint, {shard!r}; a path in it has "
+            "no '..' and does not begin with '/'"
+        )
+    return shard
 
 
 def header_names(path: Path) -> list[str]:

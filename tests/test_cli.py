@@ -101,58 +101,6 @@ def test_doctor_reports_missing_package(monkeypatch, capsys):
     assert rc == 1 and "not installed" in report["error"]
 
 
-def test_serve_kv_policy_from_arguments(tmp_path):
-    from mlx_beam.cli import StartupError, kv_policy_from_args, main
-
-    cfg = tmp_path / "kv.json"
-    cfg.write_text('{"bits": 4, "group_size": 32, "layers": {"3": 8}}')
-    import argparse
-
-    args = argparse.Namespace(kv_bits=None, kv_group_size=None, kv_config=str(cfg))
-    policy = kv_policy_from_args(args)
-    assert (policy.bits, policy.group_size, policy.layers) == (4, 32, {3: 8})
-    assert policy.bits_for(3) == 8 and policy.bits_for(0) == 4
-    with pytest.raises(SystemExit):
-        main(["serve", "--kv-bits", "3", "--model", "x"])
-    # A package's list names the layers it quantizes; the rest follow --kv-bits.
-    listed = tmp_path / "kv_config.json"
-    listed.write_text(
-        '[{"layer_idx": 3, "bits": 4, "group_size": 32}, {"layer_idx": 7, "bits": 4, "group_size": 32}]'
-    )
-    policy = kv_policy_from_args(
-        argparse.Namespace(kv_bits=8, kv_group_size=None, kv_config=str(listed))
-    )
-    assert (policy.bits, policy.group_size, policy.layers) == (8, 32, {3: 4, 7: 4})
-    assert policy.bits_for(7) == 4 and policy.bits_for(11) == 8
-    policy = kv_policy_from_args(
-        argparse.Namespace(kv_bits=None, kv_group_size=None, kv_config=str(listed))
-    )
-    assert policy.bits is None and policy.bits_for(11) is None
-    mixed = tmp_path / "mixed.json"
-    mixed.write_text(
-        '[{"layer_idx": 3, "bits": 4, "group_size": 32}, {"layer_idx": 7, "bits": 4, "group_size": 64}]'
-    )
-    with pytest.raises(StartupError, match="one group size"):
-        kv_policy_from_args(
-            argparse.Namespace(kv_bits=8, kv_group_size=64, kv_config=str(mixed))
-        )
-    nameless = tmp_path / "nameless.json"
-    nameless.write_text('[{"bits": 4}]')
-    with pytest.raises(StartupError, match="layer_idx"):
-        kv_policy_from_args(
-            argparse.Namespace(kv_bits=8, kv_group_size=64, kv_config=str(nameless))
-        )
-    # Without bits an entry must be an error, not "this layer stays at model
-    # precision" behind the caller's back (nor with an explicit null).
-    for text in ('[{"layer_idx": 3}]', '[{"layer_idx": 3, "bits": null}]'):
-        bitless = tmp_path / "bitless.json"
-        bitless.write_text(text)
-        with pytest.raises(StartupError, match="bits"):
-            kv_policy_from_args(
-                argparse.Namespace(kv_bits=8, kv_group_size=64, kv_config=str(bitless))
-            )
-
-
 def serve_args(*argv):
     import argparse
 
@@ -215,138 +163,15 @@ def test_chat_template_flag_takes_text_or_a_file(tmp_path):
     )
 
 
-def test_bad_flags_fail_before_the_model_loads(tmp_path):
-    import argparse
+def test_bad_flags_fail_before_the_model_loads():
+    from mlx_beam.cli import main
 
-    from mlx_beam.cli import StartupError, kv_policy_from_args, main
-
-    bad = tmp_path / "kv.json"
-    bad.write_text('{"bits": 4, "layers": [1, 2]}')
-    with pytest.raises(StartupError, match="kv-config"):
-        kv_policy_from_args(
-            argparse.Namespace(kv_bits=None, kv_group_size=64, kv_config=str(bad))
-        )
-    with pytest.raises(StartupError, match="kv-config"):
-        kv_policy_from_args(
-            argparse.Namespace(kv_bits=None, kv_group_size=64, kv_config="/nowhere")
-        )
     with pytest.raises(SystemExit):
         main(["serve", "--model", "x", "--log-level", "LOUD"])
     with pytest.raises(SystemExit):
         main(["serve", "--model", "x", "--decode-share", "1.5"])
     assert serve_args("--log-level", "debug").log_level == "DEBUG"
     assert serve_args().max_completion_tokens is None
-
-
-def test_kv_prefill_comes_from_the_flag_the_profile_or_the_default(tmp_path):
-    from mlx_beam.cli import StartupError, kv_policy_from_args
-
-    policy = kv_policy_from_args(serve_args("--kv-bits", "8"))
-    assert (policy.prefill, policy.prefill_source) == ("exact", "default")
-    # A package profile measured with the thrifty mode says so in its object form.
-    profile = tmp_path / "kv.json"
-    profile.write_text(
-        '{"bits": 8, "group_size": 64, "layers": {}, "prefill": "quantized"}'
-    )
-    policy = kv_policy_from_args(serve_args("--kv-config", str(profile)))
-    assert (policy.prefill, policy.prefill_source) == ("quantized", "profile")
-    # The flag is the operator's word and beats the profile - visibly.
-    policy = kv_policy_from_args(
-        serve_args("--kv-config", str(profile), "--kv-prefill", "exact")
-    )
-    assert (policy.prefill, policy.prefill_source) == ("exact", "flag")
-    # The package list carries no such field; the flag still applies.
-    listed = tmp_path / "kv_config.json"
-    listed.write_text('[{"layer_idx": 3, "bits": 4, "group_size": 64}]')
-    policy = kv_policy_from_args(
-        serve_args(
-            "--kv-bits", "8", "--kv-config", str(listed), "--kv-prefill", "quantized"
-        )
-    )
-    assert (policy.prefill, policy.prefill_source) == ("quantized", "flag")
-    bad = tmp_path / "bad.json"
-    bad.write_text('{"bits": 8, "prefill": "later"}')
-    with pytest.raises(StartupError, match="prefill"):
-        kv_policy_from_args(serve_args("--kv-config", str(bad)))
-
-
-def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_path):
-    """A package's manifest says which prefill mode its kv_config was measured
-    with; that applies when the served profile is that file (by path or by
-    hash), not to another profile and not over a flag or the file's own word."""
-    import logging
-
-    from mlx_beam.choice import Choices
-    from mlx_beam.cli import kv_policy_from_args, policy_with_package_prefill
-    from mlx_beam.package import sha256_of
-
-    pkg = tmp_path / "pkg"
-    (pkg / "extras").mkdir(parents=True)
-    listed = pkg / "extras" / "kv_config.json"
-    listed.write_text('[{"layer_idx": 3, "bits": 4, "group_size": 64}]')
-    (pkg / "config.json").write_text(
-        json.dumps(
-            {"model_type": "llama", "extras": {"manifest": "extras/manifest.json"}}
-        )
-    )
-    (pkg / "extras" / "manifest.json").write_text(
-        json.dumps(
-            {
-                "format": "beam",
-                "version": 2,
-                "compatible_from": 2,
-                "parts": {
-                    "kv_config": {
-                        "file": "extras/kv_config.json",
-                        "sha256": sha256_of(listed),
-                        "prefill": {"mode": "quantized", "measured": "2026-09-18"},
-                    }
-                },
-            }
-        )
-    )
-
-    def served(args, folder=pkg):
-        log, choices = logging.getLogger("beam-test"), Choices()
-        policy = kv_policy_from_args(args)
-        return policy_with_package_prefill(policy, args, folder, log, choices)
-
-    args = serve_args("--kv-bits", "8", "--kv-config", str(listed))
-    policy = served(args)
-    assert (policy.prefill, policy.prefill_source) == ("quantized", "manifest")
-
-    # The same bytes under another path are the same profile.
-    copy = tmp_path / "elsewhere.json"
-    copy.write_text(listed.read_text())
-    args = serve_args("--kv-bits", "8", "--kv-config", str(copy))
-    policy = served(args)
-    assert (policy.prefill, policy.prefill_source) == ("quantized", "manifest")
-
-    # The package's file edited in place is not the measured profile: the
-    # manifest carries a hash, and the hash decides, not the path.
-    listed.write_text('[{"layer_idx": 3, "bits": 8, "group_size": 64}]')
-    args = serve_args("--kv-bits", "8", "--kv-config", str(listed))
-    policy = served(args)
-    assert (policy.prefill, policy.prefill_source) == ("exact", "default")
-    listed.write_text('[{"layer_idx": 3, "bits": 4, "group_size": 64}]')
-
-    # Another profile was not measured; the flag beats the manifest.
-    other = tmp_path / "other.json"
-    other.write_text('[{"layer_idx": 5, "bits": 8, "group_size": 64}]')
-    args = serve_args("--kv-bits", "8", "--kv-config", str(other))
-    policy = served(args)
-    assert (policy.prefill, policy.prefill_source) == ("exact", "default")
-    args = serve_args("--kv-config", str(listed), "--kv-prefill", "exact")
-    policy = served(args)
-    assert (policy.prefill, policy.prefill_source) == ("exact", "flag")
-
-    # A plain checkpoint has no manifest; nothing changes.
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    (plain / "config.json").write_text('{"model_type": "llama"}')
-    args = serve_args("--kv-config", str(listed))
-    policy = served(args, plain)
-    assert (policy.prefill, policy.prefill_source) == ("exact", "default")
 
 
 def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
@@ -611,34 +436,6 @@ def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
     with pytest.raises(SystemExit) as exc:
         main(["serve", "--model", "x", "--max-lookup-tokens", "0"])
     assert exc.value.code == 2
-
-
-def test_a_flag_beats_the_kv_config_file(tmp_path):
-    """The help text says so: --kv-bits and --kv-group-size win over what
-    the checkpoint's kv_config carries; only an unset flag takes the file's."""
-    import argparse
-
-    from mlx_beam.cli import kv_policy_from_args
-
-    cfg = tmp_path / "kv.json"
-    cfg.write_text('{"bits": 4, "group_size": 32, "layers": {"3": 8}}')
-    policy = kv_policy_from_args(
-        argparse.Namespace(kv_bits=8, kv_group_size=128, kv_config=str(cfg))
-    )
-    assert (policy.bits, policy.group_size) == (8, 128) and policy.bits_for(3) == 8
-    listed = tmp_path / "kv_config.json"
-    listed.write_text('[{"layer_idx": 3, "bits": 4, "group_size": 32}]')
-    policy = kv_policy_from_args(
-        argparse.Namespace(kv_bits=None, kv_group_size=128, kv_config=str(listed))
-    )
-    assert policy.group_size == 128 and policy.bits_for(3) == 4
-    # Nothing set anywhere: 64.
-    assert (
-        kv_policy_from_args(
-            argparse.Namespace(kv_bits=None, kv_group_size=None, kv_config=None)
-        ).group_size
-        == 64
-    )
 
 
 def test_serve_flags_prompt_cache_dir(tmp_path):

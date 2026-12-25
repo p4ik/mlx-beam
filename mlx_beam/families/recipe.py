@@ -92,6 +92,16 @@ class DecodeBuffer:
 
 
 @dataclass(frozen=True, kw_only=True)
+class KVBits:
+    """Bits for the KV cache that were measured on a family, against none."""
+
+    bits: int
+    # Whether `--kv-bits auto` takes them: they save memory, and cost accuracy and
+    # time.
+    released: bool
+
+
+@dataclass(frozen=True, kw_only=True)
 class Family:
     """What is special about one model family, as data. A field left out says
     that the family has nothing special there."""
@@ -110,5 +120,6 @@ class Family:
     ngram_table_path: str = ""
     # None: the limits of MLX.
     decode_buffer: DecodeBuffer | None = None
+    kv_bits: KVBits | None = None
     # How the model marks its reasoning, when no plain pair does.
     markers: Markers | None = None

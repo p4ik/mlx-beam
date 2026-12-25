@@ -35,6 +35,7 @@ from mlx_beam._vendor.mlx_lm.layers.rope import (
 from mlx_beam._vendor.mlx_lm.models.cache import CacheList, KVCache
 from mlx_beam.engine.layout import text_model
 from mlx_beam.package import (
+    file_inside,
     part,
     read_manifest,
     read_object,
@@ -458,16 +459,11 @@ def bundled_head_names(model_path: Path) -> tuple[list[str], dict]:
     config = read_object(model_path / "config.json")
     mtp = part(read_manifest(model_path), "mtp")
     if mtp:
-        # A part that names no file cannot be checked; falling back to
-        # mtp_file here would load bytes the manifest never vouched for.
-        if not mtp.get("file") or not isinstance(mtp["file"], str):
-            raise ValueError("manifest parts.mtp names no file")
+        # No falling back to mtp_file: the manifest never vouched for those bytes.
         return [mtp["file"]], config
     named = config.get("mtp_file")
-    if named and not isinstance(named, str):
-        raise ValueError(f"config.json: mtp_file is {named!r}, not a file name")
     if named:
-        return [named], config
+        return [file_inside(named, "config.json: mtp_file")], config
     index = model_path / "model.safetensors.index.json"
     if index.is_file():
         weight_map = read_object(index).get("weight_map", {})
@@ -491,9 +487,7 @@ def bundled_head_names(model_path: Path) -> tuple[list[str], dict]:
 
 def _shards_of(weight_map: dict[str, Any], prefix: str, index: Path) -> list[str]:
     shards = [v for k, v in weight_map.items() if k.startswith(prefix)]
-    if not all(isinstance(shard, str) for shard in shards):
-        raise ValueError(f"{index} names no file for a tensor under {prefix}")
-    return sorted(set(shards))
+    return sorted({file_inside(shard, f"{index}, under {prefix},") for shard in shards})
 
 
 def _nextn_keys(config: dict, k: str) -> bool:

@@ -567,7 +567,7 @@ def test_a_group_size_the_head_dim_cannot_carry_names_the_policy():
     engine = Engine(model, kv_policy=KVPolicy(bits=4, group_size=64))
     with pytest.raises(EngineDead, match="group size 64 does not divide") as exc:
         engine.start()
-    assert "head_dim 96" in str(exc.value) and "[32]" in str(exc.value)
+    assert "the 96 values" in str(exc.value) and ", 32 does" in str(exc.value)
 
 
 # Qwen3.5/3.8 ship as a multimodal wrapper: `Model.args` holds only the

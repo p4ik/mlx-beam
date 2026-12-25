@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +25,20 @@ VALID_GROUP_SIZES = (32, 64, 128)
 PREFILL_MODES = ("exact", "quantized")
 
 
+class GroupSizeError(ValueError):
+    """Groups that do not divide what the heads of a model cache. `fits`: the largest
+    size that does, None where none does."""
+
+    def __init__(self, size: int, widths: Collection[int]):
+        fitting = [g for g in VALID_GROUP_SIZES if all(w % g == 0 for w in widths)]
+        self.fits = fitting[-1] if fitting else None
+        width = min(w for w in widths if w % size)
+        super().__init__(
+            f"kv group size {size} does not divide the {width} values a head of this "
+            f"model caches per token, {self.fits or 'and no other'} does"
+        )
+
+
 def read_prefill(mode: object) -> str:
     """The mode, or ValueError for what is none."""
     if mode not in PREFILL_MODES:
@@ -37,6 +51,8 @@ def read_prefill(mode: object) -> str:
 @dataclass(frozen=True)
 class KVPolicy:
     """Bits per full-attention layer; ``None`` keeps a layer at model precision.
+    ``source`` says who chose them, ``profile`` the file they are from, ``digest``
+    the SHA-256 of what was read there.
 
     ``bits`` applies to every full-attention layer, ``layers`` overrides single
     layers (mixed precision, set at conversion time and carried in the
@@ -56,17 +72,22 @@ class KVPolicy:
     transient (a 64k prompt on a 27B is ~2 GB), and on some models it costs
     accuracy (Gemma 4, 8 bit: KL 0.022 against 0.0005 the exact way,
     measured 2026-09-18). A package may carry ``quantized`` for a profile
-    it was measured with.
+    it was measured with. Under either, the part of a prompt that comes from
+    the prompt cache was quantized when it was stored; ``exact`` computes the
+    rest from those values.
     """
 
     bits: int | None = None
     group_size: int = 64
     layers: dict[int, int] = field(default_factory=dict)
     prefill: str = "exact"
-    # Where ``prefill`` came from: "default", "profile" (the kv_config file
-    # itself says so), "manifest" (the package's manifest, measured for the
-    # kv_config it names) or "flag" (the operator's word).
+    # Where ``prefill`` came from: "default", "profile" (the KV profile itself
+    # says so), "manifest" (the package's manifest, measured for the profile it
+    # names) or "flag" (the operator's word).
     prefill_source: str = "default"
+    source: str = "default"
+    profile: str | None = None
+    digest: str | None = None
 
     def __post_init__(self):
         # `type`: 8.0 equals 8, and mx.quantize takes no float.
@@ -79,6 +100,15 @@ class KVPolicy:
             )
         read_prefill(self.prefill)
 
+    @property
+    def quantizes(self) -> bool:
+        return bool(self.bits or any(self.layers.values()))
+
+    @property
+    def names_layers(self) -> bool:
+        """Whether a model can refuse it: also for a layer that it does not have."""
+        return self.quantizes or bool(self.layers)
+
     def bits_for(self, layer: int) -> int | None:
         return self.layers.get(layer, self.bits)
 
@@ -87,6 +117,8 @@ class KVPolicy:
             "bits": self.bits,
             "group_size": self.group_size,
             "layers": dict(sorted(self.layers.items())),
+            "source": self.source,
+            "profile": self.profile,
             "prefill": self.prefill,
             "prefill_source": self.prefill_source,
         }
@@ -316,7 +348,7 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     if unknown:
         raise ValueError(
             f"kv policy names layer {unknown[0]}, and the model has the layers 0 to "
-            f"{layers - 1}; take it out of the kv_config"
+            f"{layers - 1}"
         )
     excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
     quantized = [
@@ -333,8 +365,7 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
         raise ValueError(
             f"kv policy asks for {policy.bits_for(refused[0])} bits on "
             f"{len(refused)} layer(s) the model cannot serve quantized "
-            f"({', '.join(reasons)}; layers {refused[:8]}{'...' if len(refused) > 8 else ''}); "
-            "leave --kv-bits unset or exclude these layers in the kv_config"
+            f"({', '.join(reasons)}; layers {refused[:8]}{'...' if len(refused) > 8 else ''})"
         )
     if quantized:
         # mx.quantize wants the head dim divisible by the group; say so in
@@ -343,11 +374,7 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
         for name in ("head_dim", "global_head_dim"):
             dim = getattr(args, name, None)
             if isinstance(dim, int) and dim % policy.group_size:
-                raise ValueError(
-                    f"kv group size {policy.group_size} does not divide the "
-                    f"model's {name} {dim}; use one of "
-                    f"{[g for g in VALID_GROUP_SIZES if dim % g == 0]}"
-                )
+                raise GroupSizeError(policy.group_size, {dim})
     for idx in quantized:
         if policy.prefill == "exact":
             caches[idx] = DeferredQuantizedKVCache(

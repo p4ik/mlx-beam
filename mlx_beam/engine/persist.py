@@ -98,8 +98,9 @@ class NamespaceLocked(RuntimeError):
 def namespace_parts(identity: dict, policy: KVPolicy, applied: list | None) -> dict:
     """What a namespace is hashed from; the manifest holds it readable."""
     kv = policy.describe()
-    # Where the prefill mode came from is no layout.
-    kv.pop("prefill_source", None)
+    # Who chose is no layout.
+    for name in ("source", "profile", "prefill_source"):
+        del kv[name]
     return {
         "format": FORMAT,
         "model": identity["model"],

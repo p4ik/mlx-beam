@@ -71,6 +71,23 @@ def not_used(folder):
     return package.describe(manifest, package.choices(manifest))["not_used"]
 
 
+OUTSIDE = [
+    "../auth.json",
+    "extras/../../auth.json",
+    "extras/../auth.json",
+    "folder/../auth.json",
+    "/auth.json",
+]
+
+
+def beside_a_folder(tmp_path):
+    """The place of a package that has a link to a folder beside it."""
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model" / "folder").symlink_to(tmp_path / "folder")
+    return tmp_path / "model"
+
+
 def test_a_package_of_a_version_that_is_known_loads(tmp_path, start):
     loads, said = start(packed(tmp_path, version=KNOWN, compatible_from=KNOWN))
     assert loads and f"package: layout version {KNOWN}\n" in said
@@ -156,16 +173,13 @@ def test_a_name_that_leads_to_no_manifest_stops_the_start(tmp_path, start, name)
     assert refusal.isprintable() and len(refusal) < 2100
 
 
-@pytest.mark.parametrize(
-    "name", ["../auth.json", "extras/../../auth.json", "/auth.json"]
-)
+@pytest.mark.parametrize("name", OUTSIDE)
 def test_a_manifest_lies_in_the_package(tmp_path, start, name):
     """Nothing of a file outside is shown."""
     outside = tmp_path / "auth.json"
     outside.write_text(json.dumps({"format": "SECRET"}))
     name = str(outside) if name.startswith("/") else name
-    (tmp_path / "model").mkdir()
-    folder = packed(tmp_path / "model", version=KNOWN)
+    folder = packed(beside_a_folder(tmp_path), version=KNOWN)
     config = {**TINY_LLAMA, "extras": {"manifest": name}}
     (folder / "config.json").write_text(json.dumps(config))
     loads, said = start(folder)
@@ -178,9 +192,10 @@ def test_a_snapshot_of_the_hub_is_links_to_outside(tmp_path, start):
     blobs, snapshot = tmp_path / "blobs", tmp_path / "snapshots" / "abc"
     blobs.mkdir()
     snapshot.mkdir(parents=True)
-    packed(snapshot, version=KNOWN)
-    files = [snapshot / "config.json", snapshot / "extras/manifest.json"]
-    for i, file in enumerate(files):
+    names = ("mtp/head..v2.json", "extras/./mtp/head.json", "..head.json")
+    parts = {str(i): {"file": name} for i, name in enumerate(names)}
+    packed(snapshot, version=KNOWN, parts=parts)
+    for i, file in enumerate([snapshot / "config.json", snapshot / MANIFEST]):
         (blobs / str(i)).write_bytes(file.read_bytes())
         file.unlink()
         file.symlink_to(blobs / str(i))
@@ -194,6 +209,29 @@ def test_a_broken_config_is_named(tmp_path, start, text):
     (tmp_path / "config.json").write_text(text)
     loads, said = start(tmp_path)
     assert not loads and "config.json" in said.splitlines()[-1]
+
+
+@pytest.mark.parametrize("name", OUTSIDE)
+@pytest.mark.parametrize("where", ["kv_config", "mtp", "vision"])
+def test_a_package_reads_no_file_outside_its_folder(tmp_path, start, where, name):
+    """Whether or not this start uses the part, and nothing of the file is shown."""
+    secret = tmp_path / "auth.json"
+    secret.write_text(json.dumps([{"token": "SECRET"}]))
+    name = str(secret) if name.startswith("/") else name
+    parts = {where: {"file": name}}
+    folder = packed(beside_a_folder(tmp_path), version=KNOWN, parts=parts)
+    loads, said = start(folder)
+    assert not loads and f"names a file outside the checkpoint, {name!r}" in said
+    assert where in said and "SECRET" not in said
+
+
+@pytest.mark.parametrize("name", ["", "extras/", None])
+@pytest.mark.parametrize("where", ["kv_config", "mtp", "vision", "later"])
+def test_a_part_that_names_no_file_stops_no_start(tmp_path, start, where, name):
+    """It is missed by who reads the part."""
+    folder = packed(tmp_path, version=KNOWN, parts={where: {"file": name}})
+    loads, said = start(folder)
+    assert loads, said
 
 
 def test_a_newer_layout_is_refused_for_its_version_not_for_its_shape(tmp_path):
@@ -586,7 +624,7 @@ def test_a_measured_prefill_that_beam_does_not_know_leaves_the_exact_one(
     }
     folder = packed(tmp_path, version=KNOWN, parts=parts)
     profile.write_text('[{"layer_idx": 0, "bits": 8, "group_size": 32}]')
-    shown, said = health(folder, "--kv-config", str(profile))
+    shown, said = health(folder)
     policy = shown["kv"]["policy"]
     assert (policy["prefill"], policy["prefill_source"]) == ("exact", "default")
     [missed] = shown["package"]["not_used"]

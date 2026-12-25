@@ -7,6 +7,7 @@ import math
 import platform
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -226,40 +227,41 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     kv = p.add_argument_group("KV cache")
     kv.add_argument(
         "--kv-bits",
-        type=int,
-        choices=(4, 8),
-        help="quantize the full-attention KV cache to this many bits",
+        type=_kv_bits,
+        default="auto",
+        metavar="{auto,bundled,4,8,off,FILE}",
+        help="bits for the KV cache of the full-attention layers: 'auto' takes the "
+        "KV profile that the package names in its manifest, else the bits that are "
+        "released for the model family, else it quantizes nothing; 'bundled' takes "
+        "the profile the checkpoint ships, also one without a manifest "
+        "(kv_config.json), and stops the start where there is none; 4 and 8 hold for "
+        "every layer that can take them; FILE is a profile of your own, an object "
+        '({"bits": 8, "group_size": 64, "layers": {"3": 4}}) or a list '
+        '([{"layer_idx": 3, "bits": 4, "group_size": 64}, ...]) whose missing layers '
+        "keep full precision; 'off' quantizes nothing, whatever the package names",
     )
     kv.add_argument(
         "--kv-group-size",
         type=_positive_int,
         choices=(32, 64, 128),
-        help="group size of the KV quantization (default: 64, or what the "
-        "checkpoint's kv_config carries; the flag beats the file)",
-    )
-    kv.add_argument(
-        "--kv-config",
-        type=_text,
-        help='JSON file, bits per layer: {"bits": 4, "group_size": 64, "layers": '
-        '{"3": 8}}, or the list a quantized package ships '
-        '([{"layer_idx": 3, "bits": 4, "group_size": 64}, ...]): listed layers '
-        "take their bits, unlisted ones follow --kv-bits (optiq leaves them "
-        "at full precision and ignores --kv-bits)",
+        help="group size for --kv-bits 4 or 8 (default: 64); a profile names its own",
     )
     kv.add_argument(
         "--kv-prefill",
         choices=("auto", "exact", "quantized"),
         default="auto",
         help="when a quantized layer becomes quantized: 'auto' takes the mode that "
-        "the profile of --kv-config names, else the one the package measured for "
-        "that profile, else 'exact'; 'exact' keeps "
+        "the KV profile names, else the one the package measured for its profile, "
+        "else 'exact'; 'exact' keeps "
         "the prompt at model precision while it is prefilled and quantizes at "
         "the handover to decoding (mlx-lm's generate_step with "
-        "quantized_kv_start at the prompt's end); 'quantized' writes it "
+        "quantized_kv_start at the prompt's end); a prefix from the prompt cache was "
+        "stored quantized, and the rest of the prompt is computed from what that "
+        "gives back; 'quantized' writes it "
         "quantized from the first token, which saves the prompt's full-"
         "precision transient (~2 GB for a 64k prompt on a 27B) and on some "
         "models costs accuracy - use it for a profile that was measured with "
-        'it (a kv_config object may carry "prefill": "quantized")',
+        'it (a KV profile may carry "prefill": "quantized")',
     )
     p.add_argument(
         "--max-queued",
@@ -463,6 +465,15 @@ def _text(value: str) -> str:
     return value
 
 
+def _kv_bits(value: str) -> int | str:
+    """A number of bits, a word or the path of a profile."""
+    if value in ("4", "8"):
+        return int(value)
+    if value.lstrip("+-").replace(".", "", 1).isdigit():
+        raise argparse.ArgumentTypeError("must be 4 or 8")
+    return _text(value)
+
+
 def _unit_interval(value: str, flag: str) -> float:
     x = float(value)
     if not 0.0 <= x <= 1.0:
@@ -551,82 +562,29 @@ class StartupError(ValueError):
     load. argparse's own refusals keep exit code 2."""
 
 
-def _known_keys(what: str, entry: dict, known: tuple[str, ...]) -> None:
-    unknown = [k for k in entry if k not in known]
-    if unknown:
-        raise ValueError(
-            f"{what} has {', '.join(known)}, and no {unknown[0]!r}; it would change "
-            "nothing"
-        )
-
-
 def kv_policy_from_args(args):
+    """The KV policy the operator set, or None where --kv-bits leaves it to the
+    checkpoint (auto, bundled). A profile is read here, before the model."""
     from mlx_beam.engine import KVPolicy
+    from mlx_beam.engine.kv_profile import read_profile
 
-    bits, group_size, layers = args.kv_bits, args.kv_group_size, {}
-    prefill, source = "exact", "default"
-    if args.kv_config:
-        try:
-            with open(args.kv_config) as f:
-                cfg = json.load(f)
-            if isinstance(cfg, list):
-                # The list a quantized package ships: only the layers it
-                # names, each with its own bits; the rest follow --kv-bits.
-                # A missing or null bits must not pass as "keep the layer
-                # unquantized": that would silently undo --kv-bits for it.
-                bad = [
-                    e
-                    for e in cfg
-                    if not isinstance(e, dict)
-                    or "layer_idx" not in e
-                    or not isinstance(e.get("bits"), int)
-                ]
-                if bad:
-                    raise ValueError(
-                        f"every list entry needs layer_idx and integer bits, got {bad[0]!r}"
-                    )
-                for e in cfg:
-                    _known_keys("a list entry", e, ("layer_idx", "bits", "group_size"))
-                layers = {int(e["layer_idx"]): e["bits"] for e in cfg}
-                sizes = {e["group_size"] for e in cfg if "group_size" in e}
-                if len(sizes) > 1:
-                    raise ValueError(
-                        f"one group size per policy, the list has {sorted(sizes)}"
-                    )
-                # A flag beats the file (the help text says so): only an
-                # unset --kv-group-size takes the list's.
-                if sizes and args.kv_group_size is None:
-                    group_size = sizes.pop()
-            elif not isinstance(cfg, dict) or not isinstance(
-                cfg.get("layers", {}), dict
-            ):
-                raise ValueError("expected an object with bits, group_size, layers")
-            else:
-                known = ("bits", "group_size", "layers", "prefill")
-                _known_keys("the object", cfg, known)
-                if bits is None:
-                    bits = cfg.get("bits")
-                if args.kv_group_size is None:
-                    group_size = cfg.get("group_size", group_size)
-                layers = {int(k): v for k, v in (cfg.get("layers") or {}).items()}
-                if "prefill" in cfg:
-                    prefill, source = cfg["prefill"], "profile"
-        except (OSError, TypeError, ValueError) as e:
-            raise StartupError(f"--kv-config {args.kv_config}: {e}") from None
-    if group_size is None:
-        group_size = 64
-    if getattr(args, "kv_prefill", "auto") != "auto":
-        prefill, source = args.kv_prefill, "flag"
-    try:
-        return KVPolicy(
-            bits=bits,
-            group_size=group_size,
-            layers=layers,
-            prefill=prefill,
-            prefill_source=source,
+    word = args.kv_bits
+    if word in ("auto", "bundled"):
+        return None
+    if word == "off":
+        return KVPolicy(source="flag")
+    if isinstance(word, int):
+        return KVPolicy(bits=word, group_size=args.kv_group_size or 64, source="flag")
+    if not Path(word).is_file():
+        raise StartupError(
+            f"--kv-bits {word}: no such file; it takes auto, bundled, 4, 8, off or the "
+            "path of a KV profile"
         )
+    try:
+        policy = read_profile(Path(word))
     except ValueError as e:
-        raise StartupError(f"kv policy: {e}") from None
+        raise StartupError(f"--kv-bits {e}") from None
+    return replace(policy, source="flag", profile=word)
 
 
 def check_idle_flags(args, policy) -> None:
@@ -635,14 +593,15 @@ def check_idle_flags(args, policy) -> None:
     told from one left out."""
     parser = argparse.ArgumentParser()
     add_serve_arguments(parser)
-    quantized = policy.bits or any(policy.layers.values())
     drafts = args.draft_model or args.lookup
     needs = {
-        "kv_group_size": (quantized, "--kv-bits or a --kv-config with bits"),
-        # Without bits the prompt is written exactly in any case.
+        # A profile names the size itself.
+        "kv_group_size": (args.kv_bits in (4, 8), "--kv-bits 4 or 8"),
+        # Without bits the prompt is written exactly in any case. Whether the
+        # checkpoint brings some is not known yet.
         "kv_prefill": (
-            quantized or args.kv_prefill == "exact",
-            "--kv-bits or a --kv-config with bits",
+            policy is None or policy.quantizes or args.kv_prefill == "exact",
+            "--kv-bits 4, 8 or a KV profile with bits",
         ),
         "max_draft_tokens": (args.draft_model, "--draft-model bundled"),
         "max_lookup_tokens": (args.lookup, "--lookup"),
@@ -671,59 +630,115 @@ def check_idle_flags(args, policy) -> None:
         )
 
 
-def policy_with_package_prefill(policy, args, model_path: Path, log, choices):
-    """The policy with the prefill mode in the order of `Choices.make`: the user's
-    is that of the flag or of the profile --kv-config names."""
-    from dataclasses import replace
-
+def choose_kv_policy(args, told, folder: Path, *, check, family, choices, log):
+    """The KV policy of this start, in the order of `Choices.make`. `told` is what
+    `kv_policy_from_args` gave. `check` gets a policy that names layers, with its
+    prefill mode; its ValueError says why the model cannot carry it."""
     from mlx_beam.choice import Choice
-    from mlx_beam.engine.kv import read_prefill
-
-    told = Choice(policy.prefill, policy.prefill_source)
-    user = None if told.source == "default" else told
-    measured = None
-    if user is None and args.kv_config:
-        measured = _measured_prefill(policy, args, model_path, log)
-    prefill = choices.make(
-        "parts.kv_config.prefill",
-        told,
-        user=user,
-        package=measured,
-        read=read_prefill,
+    from mlx_beam.engine import KVPolicy
+    from mlx_beam.engine.kv_profile import (
+        bundled_profile,
+        is_bundled,
+        measured_prefill,
+        read_measured,
     )
-    if prefill.source == "manifest":
-        log.info("kv prefill %r from the package manifest", prefill.value)
-    return replace(policy, prefill=prefill.value, prefill_source=prefill.source)
+    from mlx_beam.package import read_manifest
+
+    manifest = read_manifest(folder)
+    mode = {"mode": args.kv_prefill}
+    told_prefill = None if args.kv_prefill == "auto" else Choice(mode, "flag")
+
+    def carried(policy: KVPolicy, measured: Any = None) -> KVPolicy:
+        """The policy with its prefill mode, when the model carries the two together.
+        `measured` is what the package names for this profile."""
+        prefill = choices.make(
+            "parts.kv_config.prefill",
+            Choice(policy.prefill, policy.prefill_source),
+            user=told_prefill,
+            package=measured if policy.prefill_source == "default" else None,
+            read=read_measured,
+        )
+        policy = replace(policy, prefill=prefill.value, prefill_source=prefill.source)
+        if policy.names_layers:
+            check(policy)
+        return policy
+
+    def read(word: object) -> KVPolicy:
+        if not isinstance(word, KVPolicy):
+            policy = bundled_profile(folder, manifest)
+        elif is_bundled(word, folder, manifest):
+            policy = word
+        else:
+            return carried(word)
+        return carried(policy, measured_prefill(manifest))
+
+    user = None if args.kv_bits == "auto" else Choice(told or "bundled", "flag")
+    try:
+        choice = choices.make(
+            "parts.kv_config",
+            Choice(carried(KVPolicy()), "default"),
+            user=user,
+            package=(manifest or {}).get("parts", {}).get("kv_config"),
+            family=_released_kv_policy(family, carried, log),
+            read=read,
+        )
+    except ValueError as e:
+        raise StartupError(
+            f"--kv-bits {args.kv_bits}: {e}; {_way_out(args.kv_bits, e)}"
+        ) from None
+    policy = replace(choice.value, source=choice.source)
+    if args.kv_prefill == "quantized" and not policy.quantizes:
+        missed = [m for m in choices.missed if m.startswith("parts.kv_config: ")]
+        why = f" ({missed[0]})" if missed else ""
+        raise StartupError(
+            "--kv-prefill quantized has no effect: no layer of the KV cache is "
+            f"quantized{why}; set --kv-bits, or leave --kv-prefill out"
+        )
+    return policy
 
 
-def _measured_prefill(policy, args, model_path: Path, log) -> Any:
-    """The prefill mode a package measured for its own kv_config
-    (`parts.kv_config.prefill.mode` in the manifest), when that is the profile in
-    use: the file --kv-config names has the manifest's SHA-256, or, for a manifest
-    without one, is the manifest's file by path. A profile edited in place is not
-    the measured one; the hash is what tells."""
-    from mlx_beam.package import part, read_manifest, sha256_of
+def _way_out(word: int | str, problem: ValueError) -> str:
+    fits = getattr(problem, "fits", None)
+    if fits is None:
+        return "leave --kv-bits out"
+    if word in (4, 8):
+        return f"set --kv-group-size {fits}, or leave --kv-bits out"
+    return "change group_size in the profile, or leave --kv-bits out"
 
-    entry = part(read_manifest(model_path), "kv_config") or {}
-    prefill = entry.get("prefill")
-    mode = prefill.get("mode") if isinstance(prefill, dict) else None
-    if not mode or not entry.get("file"):
+
+def _released_kv_policy(family, carried, log):
+    """The bits released for the model family, when this checkpoint carries them."""
+    from mlx_beam.engine import KVPolicy
+    from mlx_beam.foreign_text import one_line
+
+    measured = family.kv_bits if family else None
+    if measured is None or not measured.released:
         return None
-    ours = Path(args.kv_config)
-    if entry.get("sha256"):
-        same = sha256_of(ours).lower() == str(entry["sha256"]).lower()
-    else:
-        same = ours.resolve() == (model_path / entry["file"]).resolve()
-    if not same:
+    try:
+        return carried(KVPolicy(bits=measured.bits))
+    except ValueError as e:
         log.info(
-            "kv prefill stays %r: %s is not the profile the package measured "
-            "(%r); pass --kv-prefill to choose",
-            policy.prefill,
-            ours,
-            entry["file"],
+            "kv: %d bits are released for this model family, and this checkpoint "
+            "cannot take them: %s",
+            measured.bits,
+            one_line(e),
         )
         return None
-    return mode
+
+
+def hint_at_kv_profile(args, folder: Path, log) -> None:
+    """A profile that no manifest names is used only when it is asked for."""
+    from mlx_beam.engine.kv_profile import bundled_name
+    from mlx_beam.package import read_manifest
+
+    if args.kv_bits != "auto" or read_manifest(folder) is not None:
+        return
+    if shipped := bundled_name(folder, None):
+        log.info(
+            "%s ships a KV profile (%s); pass --kv-bits bundled to use it",
+            args.model,
+            shipped,
+        )
 
 
 def prepare_prompt_cache_dir(path: str) -> Path:
@@ -1078,6 +1093,33 @@ def reason_of(error: Exception, folder: Path, files: tuple[str, ...]) -> str:
     return str(error) if isinstance(error, (OSError, ValueError)) else repr(error)
 
 
+def check_tokenizer_names(folder: Path) -> None:
+    """ValueError for a file outside the checkpoint that its tokenizer names:
+    transformers takes the name as it is, that of code too."""
+    from mlx_beam.package import read_object, refuse_outside
+
+    for file in ("config.json", "tokenizer_config.json"):
+        if not (folder / file).is_file():
+            continue
+        config = read_object(folder / file)
+        for name in _texts(config.get("fast_tokenizer_files")):
+            refuse_outside(name, f"{file}: fast_tokenizer_files")
+        for name in _texts(config.get("auto_map")):
+            # `repo--module.Class` is code of another repository of the Hub, and
+            # transformers takes a folder of this machine for the repo as well.
+            for part in name.split("--"):
+                refuse_outside(part, f"{file}: auto_map")
+
+
+def _texts(value: Any) -> list[str]:
+    """The texts in a value of a checkpoint's JSON, at any place in it."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [text for item in value for text in _texts(item)]
+    return [value] if isinstance(value, str) else []
+
+
 def read_config(folder: Path) -> dict:
     """config.json as the loader reads it, with the end token of
     generation_config.json."""
@@ -1129,9 +1171,12 @@ def model_without_weights(config_dir: Path, trust_remote_code: bool) -> Any | No
     for a checkpoint that builds it with code of its own, which stops the start
     when that code may not run."""
     from mlx_beam._vendor.mlx_lm.utils import _get_classes
+    from mlx_beam.package import file_inside
 
     config = read_config(config_dir)
     own_code = config.get("model_file")
+    if own_code is not None:
+        file_inside(own_code, "config.json: model_file")
     try:
         if own_code is None:
             model_class, args_class = _get_classes(config)
@@ -1152,15 +1197,23 @@ def model_without_weights(config_dir: Path, trust_remote_code: bool) -> Any | No
     )
 
 
-def check_model_flags(args, model, policy) -> None:
+def check_model_flags(args, model, policy) -> bool:
     """Stops the start for a flag this model cannot carry. The engine's warm-up
-    asks the same of the loaded model."""
+    asks the same of the loaded model. False when only that tells whether the model
+    carries the KV policy."""
+    import logging
+
     from mlx_beam.engine import persist
     from mlx_beam.engine.kv import for_store, make_request_cache
     from mlx_beam.engine.trace import check_caches
 
     caches = make_request_cache(model, policy)
-    check_caches(model, policy, drafts=False)
+    is_known = check_caches(model, policy, drafts=False)
+    if not is_known:
+        logging.getLogger("beam").info(
+            "caches: the forward of this model asks for a value, so they are checked "
+            "with its weights"
+        )
     if args.prompt_cache_dir:
         _named_version("mlx-beam", __version__)
         classes = persist.unsupported(for_store(caches))
@@ -1175,6 +1228,7 @@ def check_model_flags(args, model, policy) -> None:
             check_caches(model, policy, drafts=True)
         except ValueError as e:
             raise StartupError(f"{flag}: {e}; leave the flag out") from None
+    return is_known
 
 
 def check_template_flags(args, tokenizer) -> None:
@@ -1271,6 +1325,7 @@ def serve(args) -> int:
     from mlx_beam.api.chat import utf8_table
     from mlx_beam.api.default_request import check_default_request
     from mlx_beam.api.defaults import RequestDefaults
+    from mlx_beam.choice import Choices
     from mlx_beam.download import (
         fetch_config,
         fetch_manifest,
@@ -1285,6 +1340,7 @@ def serve(args) -> int:
         read_limits,
     )
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
+    from mlx_beam.engine.trace import check_caches, check_loaded
     from mlx_beam.foreign_text import one_line
     from mlx_beam.server import Served
     from mlx_beam.server import serve as run_server
@@ -1304,12 +1360,12 @@ def serve(args) -> int:
     # KV policy, the batch, the template file, the draft flag, the defaults
     # the flags set, the access policy, the origin list, and the port.
     try:
-        policy = kv_policy_from_args(args)
+        kv_told = kv_policy_from_args(args)
         rows = batch_rows(args.decode_concurrency, args.prompt_concurrency)
         limits_of_the_environment()
         template = chat_template_from_args(args)
         check_speculative_flags(args)
-        check_idle_flags(args, policy)
+        check_idle_flags(args, kv_told)
         RequestDefaults.resolve(None, flags=default_flags(args))
         access = Access.resolve(
             args.host, args.api_key, args.skip_api_key, args.allowed_hosts
@@ -1384,15 +1440,26 @@ def serve(args) -> int:
             trust_remote_code = False
         check_quantization(folder)
         bare_model = model_without_weights(folder, trust_remote_code)
-        policy = policy_with_package_prefill(policy, args, folder, log, choices)
-        if bare_model is not None:
-            check_model_flags(args, bare_model, policy)
+        family = families.by_model_type(read_config(folder).get("model_type"))
+        policy = choose_kv_policy(
+            args,
+            kv_told,
+            folder,
+            check=lambda policy: bare_model is None
+            or check_caches(bare_model, policy, drafts=False),
+            family=family,
+            choices=choices,
+            log=log,
+        )
+        hint_at_kv_profile(args, folder, log)
+        is_kv_known = bare_model is not None and check_model_flags(
+            args, bare_model, policy
+        )
         if args.draft_model:
             try:
                 bundled_head_names(folder)
             except (OSError, ValueError) as e:
                 raise StartupError(f"--draft-model {args.draft_model}: {e}") from e
-        family = families.by_model_type(read_config(folder).get("model_type"))
         decode_buffer = choices.make(
             "decode_buffer",
             MLX,
@@ -1417,6 +1484,7 @@ def serve(args) -> int:
         tokenizer_config["chat_template"] = template
     tokenizer_config.update(rendering.tokenizer_kwargs)
     try:
+        check_tokenizer_names(folder)
         tokenizer = load_tokenizer(
             folder,
             tokenizer_config,
@@ -1526,6 +1594,25 @@ def serve(args) -> int:
         absent = f"{', '.join(missing)} is not there; " if missing else ""
         reason = f"{absent}{e if known else repr(e)}"
         return refuse(f"--model {args.model}: the weights do not load: {reason}")
+    if policy.names_layers and not is_kv_known:
+        # The same choice again, by what the loaded model carries.
+        late = Choices()
+        try:
+            policy = choose_kv_policy(
+                args,
+                kv_told,
+                folder,
+                check=lambda policy: check_loaded(model, policy),
+                family=family,
+                choices=late,
+                log=log,
+            )
+        except StartupError as e:
+            return refuse(e)
+        for missed in map(one_line, late.missed):
+            if missed not in packaged["not_used"]:
+                packaged["not_used"].append(missed)
+                log.warning("package: %s", missed)
     streamed = {}
     if args.stream_ngram_table:
         import mlx.core as mx
