@@ -646,16 +646,22 @@ sliding-window model reusing a cached prefix across turns. Guarded with
 `or l == 0`. Test: `test_rotating_merge_survives_a_zero_length_cache` (a
 window that wrapped, then trimmed to 0).
 
-`empty layer` - `models/cache.py`, `extract` of `BatchKVCache`,
-`BatchRotatingKVCache` and `ArraysCache`, `finalize` of the first two: a layer
-that wrote nothing gives back a row as empty as a new cache, and has no padding
-to move. Upstream slices the missing arrays, which raises as soon as a row
-leaves the batch. `models/nemotron_nas/model.py`, `NemotronNASModel`: such a
-layer has a linear layer in place of attention, and the mask comes from the
-first cache that attention fills. Tests:
+`empty layer` - `models/cache.py`, `UnusedCache`, ours: the place of a layer that
+keeps nothing. It takes part in a batch, holds no bytes and tells the KV policy
+that there is nothing to quantize. `models/nemotron_nas/model.py`: a block with a
+linear layer in place of attention gets it (`Model.make_cache`); upstream gives it
+a `KVCache` that stays empty. The mask comes from the first cache that attention
+fills (`NemotronNASModel`). Also `extract` of `BatchKVCache`,
+`BatchRotatingKVCache` and `ArraysCache` and `finalize` of the first two: a batch
+that nothing was written to gives back a row as empty as a new cache, and has no
+padding to move. Upstream slices the missing arrays. `CacheList.empty` asks every
+part, upstream the first alone. Tests:
 `test_a_batch_no_layer_wrote_to_gives_back_empty_rows`,
+`test_only_what_the_block_wrote_is_taken_back`,
 `test_a_layer_that_fills_no_cache_leaves_every_row_its_own`,
-`test_a_layer_that_fills_no_cache_comes_back_from_disk`.
+`test_a_cancelled_row_goes_on_from_the_prompt_cache`,
+`test_a_layer_that_fills_no_cache_comes_back_from_disk`,
+`test_kv_bits_go_only_to_layers_that_keep_something`.
 
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in

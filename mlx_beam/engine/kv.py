@@ -256,12 +256,17 @@ def _attention_modules(layer: Any) -> list[Any]:
     return found
 
 
+# Cache classes that hold no keys and values, by what the layer has instead.
+NOT_KV = {"ArraysCache": "recurrent state", "UnusedCache": "no attention"}
+
+
 def kv_exceptions(model: Any, caches: list[Any] | None = None) -> list[dict]:
     """The cache layers the KV policy must leave alone, each with the reason:
-    a sliding-window or recurrent cache has no quantized batch form; an
-    attention with sinks has no quantized SDPA (``layers/attention.py``
-    raises on it); an MLA attention keeps the latent projection in its cache
-    and reads it back as an array, which a quantized cache does not return.
+    a sliding-window or recurrent cache has no quantized batch form; a layer
+    without attention has nothing to quantize; an attention with sinks has no
+    quantized SDPA (``layers/attention.py`` raises on it); an MLA attention
+    keeps the latent projection in its cache and reads it back as an array,
+    which a quantized cache does not return.
     Decided by what the module holds, not by the cache type - both of the
     last two use a plain ``KVCache``."""
     caches = make_prompt_cache(model) if caches is None else caches
@@ -270,10 +275,8 @@ def kv_exceptions(model: Any, caches: list[Any] | None = None) -> list[dict]:
     for i, c in enumerate(caches):
         if type(c) is not KVCache:
             kind = type(c).__name__
-            reason = (
-                "recurrent state"
-                if kind == "ArraysCache"
-                else "sliding window" if "Rotating" in kind else f"{kind} cache"
+            reason = NOT_KV.get(kind) or (
+                "sliding window" if "Rotating" in kind else f"{kind} cache"
             )
             out.append({"layer": i, "reason": reason})
             continue

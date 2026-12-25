@@ -861,11 +861,46 @@ class CacheList(_BaseCache):
         return max(c.size() for c in self.caches)
 
     def empty(self):
-        return self.caches[0].empty()
+        return all(c.empty() for c in self.caches)
 
     @property
     def nbytes(self):
         return sum(c.nbytes for c in self.caches)
+
+
+class UnusedCache(_BaseCache):
+    """The place of a layer that keeps nothing, such as a linear layer where
+    others have attention: empty alone and in a batch, whatever comes and goes."""
+
+    nbytes = 0
+
+    @classmethod
+    def merge(cls, caches):
+        return cls()
+
+    def extract(self, idx):
+        return UnusedCache()
+
+    def filter(self, batch_indices):
+        pass
+
+    def extend(self, other):
+        pass
+
+    def prepare(self, **kwargs):
+        pass
+
+    def finalize(self):
+        pass
+
+    def is_trimmable(self):
+        return True
+
+    def trim(self, n):
+        return n
+
+    def empty(self):
+        return True
 
 
 def dynamic_roll(x, shifts, axis):

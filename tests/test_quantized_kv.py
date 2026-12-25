@@ -17,6 +17,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     CacheList,
     KVCache,
     RotatingKVCache,
+    UnusedCache,
 )
 from mlx_beam.engine.kv import DeferredQuantizedKVCache
 from mlx_beam.engine.kv_batch import (
@@ -222,8 +223,9 @@ def test_merge_refuses_mixed_bits():
         partial(DeferredQuantizedKVCache, 4, 64),
         partial(ArraysCache, 2),
         lambda: CacheList(KVCache(), KVCache()),
+        UnusedCache,
     ],
-    ids=["plain", "rotating", "quantized", "deferred", "arrays", "list"],
+    ids=["plain", "rotating", "quantized", "deferred", "arrays", "list", "unused"],
 )
 def test_a_batch_no_layer_wrote_to_gives_back_empty_rows(fresh):
     """What a layer without attention leaves: padding that ends, rows that go,

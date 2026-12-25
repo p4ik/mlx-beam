@@ -6,7 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_beam._vendor.mlx_lm.layers.attention import create_attention_mask
-from mlx_beam._vendor.mlx_lm.models.cache import KVCache
+from mlx_beam._vendor.mlx_lm.models.cache import KVCache, UnusedCache
 from mlx_beam._vendor.mlx_lm.models.nemotron_nas import checkpoint
 from mlx_beam._vendor.mlx_lm.models.nemotron_nas.config import ModelArgs
 from mlx_beam._vendor.mlx_lm.models.nemotron_nas.layers import (
@@ -36,7 +36,7 @@ class NemotronNASModel(nn.Module):
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         cached = [l.self_attn for l in self.layers if l.self_attn is not None]
         self.num_attn_layers = len(cached)
-        # The mask needs a cache that is filled; a linear layer leaves its own empty.
+        # The mask needs a cache that is filled; a linear layer keeps nothing.
         self.fa_idx = next(
             (i for i, attn in enumerate(cached) if isinstance(attn, Attention)), 0
         )
@@ -97,4 +97,8 @@ class Model(nn.Module):
         return self.model.layers
 
     def make_cache(self):
-        return [KVCache() for layer in self.layers if layer.self_attn is not None]
+        return [
+            KVCache() if isinstance(layer.self_attn, Attention) else UnusedCache()
+            for layer in self.layers
+            if layer.self_attn is not None
+        ]

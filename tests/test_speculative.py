@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchRotatingKVCache,
     CacheList,
     KVCache,
+    RotatingKVCache,
     make_prompt_cache,
 )
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
@@ -42,6 +43,7 @@ from mlx_beam.engine.request import SamplingParams
 from mlx_beam.engine.speculative import (
     RollbackUnsupported,
     SpeculativeGenerationBatch,
+    arm,
     rollback_recurrent,
     rollback_window,
     take_back,
@@ -491,16 +493,15 @@ def entry_of(engine, prompt, out):
 
 def assert_entry_holds_exactly(model, engine, prompt, out):
     """The stored caches of a finished row cover prompt + emitted tokens and
-    nothing else: every layer with an offset at that length, or empty where a
-    fresh prefill of the same tokens leaves it empty, a recurrent state the one
-    that prefill builds, and the step after them the logits it gives (which
-    reads a sliding window's content too)."""
+    nothing else: every layer with an offset at that length, a recurrent
+    state the one a fresh prefill of the same tokens builds, and the step
+    after them the logits that prefill gives (which reads a sliding
+    window's content too)."""
     entry = entry_of(engine, prompt, out)
+    attention = [c for c in entry.cache if hasattr(c, "offset")]
+    assert attention and all(c.offset == entry.length for c in attention)
     fresh = make_prompt_cache(model)
     mx.eval(model(mx.array([prompt + out]), cache=fresh))
-    offsets = [c.offset for c in entry.cache if hasattr(c, "offset")]
-    assert entry.length in offsets
-    assert offsets == [c.offset for c in fresh if hasattr(c, "offset")]
     # One prefill against steps and blocks rounds apart: gaps up to 1.2e-6,
     # Metal and CPU (2026-12-06, M4 Pro 64 GB).
     for got, want in zip(entry.cache, fresh, strict=True):
@@ -563,6 +564,25 @@ def test_the_batch_stays_as_long_as_its_longest_row(rows, bits, form):
                     held = mx.dequantize(*held, group_size=64, bits=bits)
                 got = held[0, 0, : len(written[row]), 0]
                 assert mx.allclose(got, sign * want).item()
+
+
+def test_only_what_the_block_wrote_is_taken_back():
+    """One cache got the block of four, of which the rows keep one and two
+    tokens. The others got nothing: a plain one, a window, and the one before it
+    in its own layer, which must not hide it."""
+
+    def rows(fresh):
+        return fresh().merge([fresh(), fresh()])
+
+    written = rows(KVCache)
+    unwritten = [rows(KVCache), rows(partial(RotatingKVCache, 8)), rows(KVCache)]
+    layers = [*unwritten[:2], CacheList(unwritten[2], written)]
+    _, windows = arm(layers)
+    block = mx.ones((2, 1, 4, 8))
+    written.update_and_fetch(block, block)
+    take_back(layers, windows, [1, 2], 4)
+    assert written.offset.tolist() == [1, 2]
+    assert all(cache.empty() for cache in unwritten)
 
 
 def test_rows_go_on_as_before_where_their_shared_padding_comes_off(monkeypatch):

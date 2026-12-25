@@ -7,13 +7,14 @@ first request.
 The classes mirror the test-model list: attention sinks (gpt-oss), sliding
 window with NoPE full layers and logit softcapping (Muse), MLA (GLM-4.7),
 Mamba-2 + attention (Granite 4), plain attention behind a vision wrapper
-(Mistral 3), layers without attention (Nemotron NAS). Qwen3.5 (gated delta net), Gemma 4 (KV sharing) and Llama have
-their own tests elsewhere.
+(Mistral 3), layers without attention (Nemotron NAS). Qwen3.5 (gated delta
+net), Gemma 4 (KV sharing) and Llama have their own tests elsewhere.
 """
 
 import mlx.core as mx
 import pytest
 
+from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
 from mlx_beam._vendor.mlx_lm.models import (
     glm4_moe_lite,
     gpt_oss,
@@ -31,6 +32,7 @@ from tests.test_speculative import (
     assert_entry_holds_exactly,
     bit_exact,
     cycles_at,
+    entry_of,
     plain_rows,
     run_speculative,
     submit_together,
@@ -38,31 +40,34 @@ from tests.test_speculative import (
 )
 
 WINDOW = 8
+# What a block of Nemotron NAS has: attention, a linear layer in its place that
+# keeps the place in the cache and nothing in it, or neither.
+BLOCKS = {
+    "A": {"n_heads_in_group": 1},
+    "L": {"replace_with_linear": True},
+    "-": {"no_op": True},
+}
 
 
-def nas(*attention):
-    """A block has attention, or a linear layer in its place that leaves its
-    cache empty, or neither and no cache."""
+def nas(blocks):
     ffn = {"ffn_mult": 1.0}
     return dict(
         module=nemotron_nas,
         cfg=dict(
             model_type="nemotron-nas",
             hidden_size=64,
-            num_hidden_layers=len(attention),
+            num_hidden_layers=len(blocks),
             num_attention_heads=2,
             vocab_size=64,
             rope_theta=10000.0,
             max_position_embeddings=512,
-            block_configs=[{"attention": a, "ffn": ffn} for a in attention],
+            block_configs=[{"attention": BLOCKS[b], "ffn": ffn} for b in blocks],
         ),
         window=False,
         recurrent=False,
         unquantizable=None,
     )
 
-
-ATTENTION, LINEAR = {"n_heads_in_group": 1}, {"replace_with_linear": True}
 
 CLASSES = {
     "gpt_oss": dict(
@@ -181,14 +186,22 @@ CLASSES = {
         recurrent=False,
         unquantizable=None,
     ),
-    "nemotron_nas": nas(ATTENTION, LINEAR, {"no_op": True}, ATTENTION),
-    "nemotron_nas_linear_first": nas(LINEAR, ATTENTION, ATTENTION),
+    "nemotron_nas": nas("AL-A"),
+    "nemotron_nas_linear_first": nas("LAA"),
 }
 LEAVES_EMPTY = ["nemotron_nas", "nemotron_nas_linear_first"]
+# The 80 blocks of Llama 3.1 Nemotron 51B.
+NEMOTRON_51B = (
+    "AAAAAAAAAAALAAALAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AALAALLLLL-LA-L-AL-LL--L--LLLLAAAAAAAAAA"
+)
 
 
 def tiny(name, seed=0):
-    spec = CLASSES[name]
+    return build(CLASSES[name], seed)
+
+
+def build(spec, seed=0):
     mx.random.seed(seed)
     module = spec["module"]
     model = module.Model(module.ModelArgs.from_dict(spec["cfg"]))
@@ -261,6 +274,18 @@ def own_forward(model, prompt, n):
     return out
 
 
+# How far a log probability of a batch may be from that of the model alone
+# (placeholder).
+LOGPROB_GAP = 1e-4
+
+
+def assert_alone(events, alone):
+    """The events are the tokens and log probabilities of `own_forward`."""
+    tokens, logprobs = zip(*alone, strict=True)
+    assert tuple(tokens_of(events)) == tokens
+    assert [e.logprob for e in events] == pytest.approx(logprobs, abs=LOGPROB_GAP)
+
+
 @pytest.mark.parametrize("name", LEAVES_EMPTY)
 def test_a_layer_that_fills_no_cache_leaves_every_row_its_own(name):
     """Rows of unlike lengths come and go while others decode; each has the
@@ -271,10 +296,103 @@ def test_a_layer_that_fills_no_cache_leaves_every_row_its_own(name):
         requests = [GenerationRequest(p, max_tokens=n) for p, n in asked]
         rows = [list(s) for s in submit_together(engine, requests)]
         for (prompt, n), events in zip(asked, rows, strict=True):
-            tokens, logprobs = zip(*own_forward(model, prompt, n), strict=True)
-            assert tuple(tokens_of(events)) == tokens
-            assert [e.logprob for e in events] == pytest.approx(logprobs, abs=1e-4)
-            assert_entry_holds_exactly(model, engine, prompt, list(tokens))
+            assert_alone(events, own_forward(model, prompt, n))
+            assert_entry_holds_exactly(model, engine, prompt, tokens_of(events))
+
+
+@pytest.mark.parametrize("drafts", [False, True], ids=["plain", "drafts"])
+@pytest.mark.parametrize("name", LEAVES_EMPTY)
+def test_a_cancelled_row_goes_on_from_the_prompt_cache(name, drafts, monkeypatch):
+    """A row is cancelled while another decodes beside it. The prompt cache
+    keeps what was written: a request that goes on behind it and one that asks
+    anew take it from there, and all have the tokens and log probabilities of
+    the model alone."""
+    model, n = tiny(name), 24
+    prompts = [SYSTEM + A, SYSTEM[:10] + B]
+    alone = [own_forward(model, p, n) for p in prompts]
+    truth = [[token for token, _ in row] for row in alone]
+    requests = [GenerationRequest(p, max_tokens=n) for p in prompts]
+    cancelled = requests[0].request_id
+    # One decode step a round, so that the cancel comes between two.
+    if drafts:
+        oracle = OracleProposer(lambda call: [3, 1, 0, 2][call % 4])
+        engine = run_speculative(model, oracle, decode_share=0)
+    else:
+        engine = Engine(model, decode_share=0)
+    written, step = [], BatchGenerator.next
+
+    def cancel_on_the_way(gen):
+        read, steps = step(gen)
+        written.extend(engine._live[r.uid].request.request_id for r in steps)
+        if written.count(cancelled) > 5:
+            engine._request_cancel(cancelled)
+        return read, steps
+
+    def ask(prompt, script):
+        if drafts:
+            oracle.start({prompt[-1]: [script]})
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=len(script)))
+        return list(stream), stream.prompt_cached
+
+    with engine:
+        if drafts:
+            engine.speculator.regulator.fixed = 3
+            oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+            accepted = engine.speculator.describe()["accepted"]
+        monkeypatch.setattr(BatchGenerator, "next", cancel_on_the_way)
+        cut, whole = [list(s) for s in submit_together(engine, requests)]
+        got = len(cut)
+        assert 5 < got < n
+        assert_alone(cut, alone[0][:got])
+        assert_alone(whole, alone[1])
+        behind, cached = ask(prompts[0] + truth[0][:got], truth[0][got:])
+        assert cached >= len(prompts[0])
+        assert_alone(behind, alone[0][got:])
+        anew, cached = ask(prompts[0], truth[0])
+        assert cached == len(prompts[0]) - 1
+        assert_alone(anew, alone[0])
+        assert_entry_holds_exactly(model, engine, prompts[0], truth[0])
+        if drafts:
+            assert engine.speculator.describe()["accepted"] > accepted
+            assert not oracle.diverged
+
+
+def test_the_blocks_of_a_real_checkpoint_answer_as_the_model_alone():
+    """18 of the 80 blocks have the linear layer, 8 have neither: two rows
+    together, and the next turn from the prompt cache."""
+    model = build(nas(NEMOTRON_51B))
+    a, b = SYSTEM + A, SYSTEM[:10] + B
+    with Engine(model) as engine:
+        requests = [GenerationRequest(p, max_tokens=6) for p in (a, b)]
+        rows = [list(s) for s in submit_together(engine, requests)]
+        for prompt, events in zip((a, b), rows, strict=True):
+            assert_alone(events, own_forward(model, prompt, 6))
+        turn = a + tokens_of(rows[0]) + B
+        stream = engine.submit(GenerationRequest(turn, max_tokens=6))
+        assert_alone(list(stream), own_forward(model, turn, 6))
+        assert stream.prompt_cached == len(turn) - len(B)
+        kv = engine.health()["kv"]
+    assert (len(kv["applied"]), kv["quantizable_layers"]) == (72, 54)
+
+
+def test_kv_bits_go_only_to_layers_that_keep_something():
+    """A profile for the linear layer alone would hold in name only and is
+    refused. Beside another layer it is an exception with a reason, and Health
+    gives bits only to a layer whose stored cache has them."""
+    model = tiny("nemotron_nas_linear_first")
+    only = Engine(model, kv_policy=KVPolicy(layers={0: 8}, group_size=32))
+    with pytest.raises(EngineDead, match="no attention"):
+        only.start()
+    policy = KVPolicy(layers={0: 8, 1: 8}, group_size=32)
+    with Engine(model, kv_policy=policy) as engine:
+        out, _ = run(engine, SYSTEM)
+        kv, entry = engine.health()["kv"], entry_of(engine, SYSTEM, out)
+    applied = [c.get("bits") for c in kv["applied"]]
+    assert applied == [None, 8, None]
+    stored = [None if c.empty() else getattr(c, "bits", None) for c in entry.cache]
+    assert stored == applied
+    assert kv["exceptions"] == [{"layer": 0, "reason": "no attention"}]
+    assert kv["quantizable_layers"] == 2
 
 
 @pytest.mark.parametrize("bits", [None, 8])
