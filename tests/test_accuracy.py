@@ -66,7 +66,7 @@ def cases_of(name: str) -> list[Case]:
     """The cases that differ for this block: some read no weights, and only the linear
     attention takes padding."""
     cases = [c for c in CASES if name == "linear attention" or not c.is_padded]
-    if name == "experts":
+    if name in ("experts", "streams"):
         return [*cases, WIDE]
     if name not in ("choice of experts", "recurrence"):
         return cases
@@ -322,9 +322,9 @@ def test_a_call_that_does_not_queue_its_kernel_is_seen():
 )
 def test_a_kernel_is_as_accurate_as_the_step_it_replaces(name, kernel, case):
     block, module, calls = on_block(name, case)
-    if name == "experts" and module.experts_gap is not None:
-        assert case.bits is None, module.experts_gap
-        pytest.skip(module.experts_gap)
+    if block.gap is not None and (gap := getattr(module, block.gap)):
+        assert case.bits is None, gap
+        pytest.skip(gap)
     new = block.kernels[kernel]
     form, step = new.form(module), (new.replaces or block.plain)(module)
     # Else a call that goes another way would be held to itself.

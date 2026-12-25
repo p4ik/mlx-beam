@@ -229,6 +229,7 @@ class MuseStubTokenizer(StubTokenizer):
         " to=": [TO, EQ],
         " to=self": [TO, SELF],
         "<|start|>assistant": [FS, ASST],
+        "<|eom|><|start|>assistant": [EOM, FS, ASST],
         "<|message|>": [MSG],
         "<|eom|>": [EOM],
         "\n": [],

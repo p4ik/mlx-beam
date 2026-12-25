@@ -1,8 +1,8 @@
 """The frontend for a request with images: the checkpoint's processor, mistral-common
 (tekken) or `NativePrompt` (Qwen4) renders the prompt and expands each image into its
 placeholder tokens, which the images' headers are enough for; then the tower encodes
-the images one at a time, each once per digest, and the placeholder runs become the
-image spans the prefill embeds. Nothing here touches the language model."""
+the images one by one, each once per digest, and the placeholder runs become the image
+spans the prefill embeds. Nothing here touches the language model."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import struct
 import threading
 import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from functools import cached_property
 from itertools import chain, groupby, islice, repeat
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +29,8 @@ from mlx_beam_vision.cache import FeatureCache
 from mlx_beam.chat_formats.mistral_common import image_encoder
 from mlx_beam.engine.request import ImageSpan
 from mlx_beam.engine.thinking import ContextTooLong
-from mlx_beam.modalities import Built, Image
+from mlx_beam.foreign_text import one_line
+from mlx_beam.modalities import Built, Image, UnreadableImages
 
 if TYPE_CHECKING:
     from PIL.Image import Image as Picture
@@ -69,6 +71,12 @@ def native_encoder(tokenizer):
 
 # The formats an image may have, by Pillow's names.
 FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+NOT_AN_IMAGE = "not a readable PNG, JPEG, GIF or WebP image"
+NOT_IN_RESULTS = "this model takes no images in tool results, only from the user"
+# What `VisionFrontend.takes_result_images` looks for in a prompt.
+A_TEXT = "the text of a result"
+# (height, width) of a picture that every processor takes.
+ORDINARY_SIZE = (256, 256)
 
 # The largest image decoded, in pixels: from here on Pillow, which the reference
 # opens images with, warns of a decompression bomb. One of this size takes up to
@@ -92,6 +100,12 @@ _EXIF_SEGMENT = re.compile(rb"\xff\xe1..Exif\0\0", re.DOTALL)
 # The most tokens the images of a prompt take when the model names no context
 # (placeholder).
 LONGEST_CONTEXT = 1 << 20
+
+
+# The most tokens of images that are on their way through the tower at once; an image
+# with more goes alone. 16 small ones take 505 ms at 1024, 492 at 2048 and 486 at 4096
+# in Gemma 4 E4B, with the memory peak of one (2026-12-25, M5 Ultra, mlx 0.33.0).
+MAX_GROUP_TOKENS = 4096
 
 
 class Placeholders:
@@ -119,6 +133,10 @@ class Placeholders:
         return sum(count for run, count in self.runs if run == token)
 
 
+class Unreadable(ValueError):
+    """What is wrong with one image, whatever the server does with it."""
+
+
 def _open(image: Image) -> ImageFile:
     """The image with its size read and no pixel decoded, by what the bytes
     are, not by what the client calls them."""
@@ -126,16 +144,16 @@ def _open(image: Image) -> ImageFile:
 
     data = _within_scan_limit(image.data)
     if data.startswith(b"\xff\xd8") and _nth(_EXIF_SEGMENT, data, MAX_EXIF_SEGMENTS):
-        raise ValueError(
+        raise Unreadable(
             f"the JPEG has more than {MAX_EXIF_SEGMENTS} segments of EXIF data; save "
             "the image again"
         )
     try:
         pil = PILImage.open(io.BytesIO(data), formats=FORMATS)
     except PILImage.UnidentifiedImageError:
-        raise ValueError("not a readable PNG, JPEG, GIF or WebP image") from None
+        raise Unreadable(NOT_AN_IMAGE) from None
     except PILImage.DecompressionBombError as e:
-        raise ValueError(f"the image is too large; scale it down ({e})") from None
+        raise Unreadable(f"the image is too large; scale it down ({e})") from None
     except Exception as e:  # noqa: BLE001 - the bytes are the client's
         raise _unreadable(image, e) from None
     _check_size(*pil.size)
@@ -144,9 +162,9 @@ def _open(image: Image) -> ImageFile:
 
 def _check_size(w: int, h: int) -> None:
     if not w or not h:
-        raise ValueError(f"the image has no pixels ({w} x {h})")
+        raise Unreadable(f"the image has no pixels ({w} x {h})")
     if w * h > MAX_IMAGE_PIXELS:
-        raise ValueError(
+        raise Unreadable(
             f"{w} x {h} pixels is above the {MAX_IMAGE_PIXELS} this server "
             "decodes; scale the image down"
         )
@@ -184,7 +202,7 @@ def _within_scan_limit(data: bytes) -> bytes:
     """`data`, of a JPEG only up to the first scan above the limit: libjpeg cannot
     decode what it is not given. From the first scan on the marker counts wherever
     it stands, so there may be fewer scans than counted, never more. libjpeg does
-    not miss a film behind the picture. ValueError when no picture ends ahead of
+    not miss a film behind the picture. Unreadable when no picture ends ahead of
     that scan."""
     if not data.startswith(b"\xff\xd8"):
         return data
@@ -197,14 +215,23 @@ def _within_scan_limit(data: bytes) -> bytes:
     if over is None:
         return data
     if data.find(b"\xff\xd9", first or 0, over.start()) < 0:
-        raise ValueError(TOO_MANY_SCANS)
+        raise Unreadable(TOO_MANY_SCANS)
     return data[: over.start()]
 
 
-def _unreadable(image: Image, e: Exception) -> ValueError:
+def _unreadable(image: Image, e: Exception) -> Unreadable:
+    """What an exception of Pillow says of the image. A lack of memory says nothing
+    of it, and is raised as it is."""
+    from PIL import UnidentifiedImageError
+
+    if isinstance(e, MemoryError):
+        raise e
     if len(_within_scan_limit(image.data)) < len(image.data):
-        return ValueError(TOO_MANY_SCANS)
-    return ValueError(f"not a readable image ({e})")
+        return Unreadable(TOO_MANY_SCANS)
+    if isinstance(e, UnidentifiedImageError):
+        # Its text has an address of this process, another one at every turn.
+        return Unreadable(NOT_AN_IMAGE)
+    return Unreadable(f"not a readable image ({e})")
 
 
 _PNG_METADATA = (b"eXIf", b"tEXt", b"zTXt", b"iTXt")
@@ -256,7 +283,7 @@ def _webp_header(data: bytes) -> tuple[int, int, dict[str, bytes]]:
         bits = int.from_bytes(body[1:5], "little")
         return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1, {}
     if kind != b"VP8X" or len(body) < 10:
-        raise ValueError("not a readable PNG, JPEG, GIF or WebP image")
+        raise Unreadable(NOT_AN_IMAGE)
     # The flags say which metadata the file has; the library reads no other.
     names = {b"EXIF": ("exif", 0x08), b"XMP ": ("xmp", 0x04)}
     metadata: dict[str, bytes] = {}
@@ -299,10 +326,10 @@ def image_size(image: Image, upright: bool = True) -> tuple[int, int]:
         (w, h), pil = _header(image)
         # Not `pil.getexif()`: a PNG's decodes the pixels to look behind them.
         exif = PILImage.Image.getexif(pil)
-    except ValueError:
+    except Unreadable:
         raise
     except Exception as e:  # noqa: BLE001 - the bytes are the client's
-        raise ValueError(f"not a readable image ({e})") from None
+        raise _unreadable(image, e) from None
     sideways = upright and exif.get(ExifTags.Base.Orientation) in (5, 6, 7, 8)
     return (w, h) if sideways else (h, w)
 
@@ -322,7 +349,7 @@ def decode_image(image: Image, upright: bool = True) -> ImageFile:
         raise _unreadable(image, e) from None
     if (pil.height, pil.width) != image_size(image, upright):
         # The prompt has the tokens and the positions of the other size.
-        raise ValueError("the image decodes to another size than its header has")
+        raise Unreadable("the image decodes to another size than its header has")
     return pil
 
 
@@ -350,6 +377,11 @@ def _pieces(
         pieces += [ids[done:i], expansion]
         done = i + n
     return [*pieces, ids[done:]]
+
+
+class Failure(ValueError):
+    """What a stage makes of an exception that is no verdict: the client gets the 400
+    with it, and the log the traceback."""
 
 
 class _Stage:
@@ -382,10 +414,16 @@ def _client_stage(what: str) -> _Stage:
     the engine was at fault after all."""
     return _Stage(
         (ValueError, TemplateError),
-        ValueError,
+        Failure,
         f"the {what} refused the request",
         warn=True,
     )
+
+
+def _pixel_stage(what: str) -> _Stage:
+    """`what` - the processor or the renderer - with an image that was decoded and
+    whose size it has taken: no exception is a verdict on the image."""
+    return _Stage((), Failure, f"the {what} refused the request", warn=True)
 
 
 def _engine_stage(what: str) -> _Stage:
@@ -420,6 +458,32 @@ def _image_parts(messages) -> int:
     )
 
 
+def _by_origin(messages, images: Sequence[Image]) -> tuple[list[Image], list[Image]]:
+    """(the images of the user, those of tool results)."""
+    left = iter(images)
+    origins: tuple[list[Image], list[Image]] = ([], [])
+    for message in messages:
+        for _ in range(_image_parts([message])):
+            origins[message["role"] == "tool"].append(next(left))
+    return origins
+
+
+def _with_dots(messages: list[dict]) -> list[dict]:
+    """The messages with a picture of one token for each image, as mistral-common
+    takes them."""
+    dot = {"type": "image_url", "image_url": {"url": ONE_PIXEL}}
+    with_dots = []
+    for m in messages:
+        if isinstance(m.get("content"), list):
+            content = [
+                dot if isinstance(p, dict) and p.get("type") == "image" else p
+                for p in m["content"]
+            ]
+            m = {**m, "content": content}
+        with_dots.append(m)
+    return with_dots
+
+
 # The placeholders of an image, and its grid where the family has one.
 Layout = tuple[Placeholders, tuple[int, ...] | None]
 
@@ -433,11 +497,16 @@ def _by_size(
     """What `lay_out` makes of each image's (height, width), asked once per size.
     Ends with the image whose tokens are above `most`."""
     by_size: dict[tuple[int, int], Layout] = {}
+    unreadable: dict[str, str] = {}
     layouts, total = [], 0
     for n, image in enumerate(images, 1):
-        size = image_size(image, upright)
-        if size not in by_size:
-            by_size[size] = lay_out(size)
+        try:
+            size = image_size(image, upright)
+            if size not in by_size:
+                by_size[size] = lay_out(size)
+        except Unreadable as e:
+            unreadable[image.digest] = str(e)
+            continue
         layouts.append(by_size[size])
         total += len(by_size[size][0])
         if total > most:
@@ -445,6 +514,8 @@ def _by_size(
                 f"the first {n} of the prompt's {len(images)} images take {total} "
                 f"tokens; it may have {most}"
             )
+    if unreadable:
+        raise UnreadableImages(unreadable)
     return layouts
 
 
@@ -463,6 +534,20 @@ def _layouts(
     from PIL.Image import Resampling
 
     def lay_out(size: tuple[int, int]) -> Layout:
+        try:
+            return of_size(size)
+        except Failure:
+            raise
+        except ValueError as e:
+            try:
+                of_size(ORDINARY_SIZE)
+            except ValueError:
+                # Not for its size: it takes no image at all.
+                logger.warning("the processor refuses each image", exc_info=e)
+                raise Failure(str(e)) from e
+            raise Unreadable(str(e)) from e
+
+    def of_size(size: tuple[int, int]) -> Layout:
         with _client_stage("processor"):
             out = processor(
                 images=[torch.empty((3, *size), dtype=torch.uint8, device="meta")],
@@ -601,7 +686,7 @@ class VisionFrontend:
         self.cache = FeatureCache(cache_bytes)
         self.chat_template: str | None = None
         self.images_encoded = 0
-        self._one_image = threading.Lock()
+        self._one_group = threading.Lock()
 
     @property
     def image_processor(self):
@@ -655,6 +740,11 @@ class VisionFrontend:
             raise RuntimeError(
                 f"{len(images)} images for {parts} image parts in the messages"
             )
+        by_user, results = _by_origin(messages, images)
+        if results and not self.takes_result_images:
+            raise UnreadableImages(
+                {image.digest: NOT_IN_RESULTS for image in results}, in_results=True
+            )
         grids = []
         if self.renderer is not None:
             pieces = self._render_mistral_common(messages, images, kwargs, most)
@@ -707,7 +797,62 @@ class VisionFrontend:
                 )
             grids = [grid for _, grid in layouts]
             assistant_start = self._assistant_start(messages, kwargs, text, pieces)
-        return Built(pieces, list(images), assistant_start, grids)
+        by_user = frozenset(image.digest for image in by_user)
+        return Built(pieces, list(images), assistant_start, grids, by_user)
+
+    @cached_property
+    def takes_result_images(self) -> bool:
+        """Whether an image in a tool result gets into the prompt. False only where a
+        text in its place does, so that it is the image that the format leaves out
+        or refuses."""
+        if self.native is not None:
+            return True
+        takes = self._writes_result([{"type": "image"}])
+        takes = takes or not self._writes_result(A_TEXT)
+        logger.info(
+            "the prompt format %s in a tool result",
+            "takes an image" if takes else "takes a text and no image",
+        )
+        return takes
+
+    def _writes_result(self, content: str | list[dict]) -> bool:
+        """Whether the format writes this content of a tool result."""
+        call = {"id": "000000000", "type": "function"}
+        messages = [
+            {"role": "user", "content": "a question"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{**call, "function": {"name": "f", "arguments": {}}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": "f",
+                "content": content,
+            },
+        ]
+        schema = {"type": "object", "properties": {}}
+        function = {"name": "f", "description": "", "parameters": schema}
+        kwargs = {"tools": [{"type": "function", "function": function}]}
+        try:
+            if self.renderer is not None:
+                # It refuses what it does not write.
+                self.renderer.apply_chat_template(
+                    _with_dots(messages), tokenize=True, return_dict=True, **kwargs
+                )
+                return True
+            if self.chat_template is not None:
+                kwargs["chat_template"] = self.chat_template
+            text = self.processor.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True, **kwargs
+            )
+        except Exception as e:  # noqa: BLE001 - the format's business
+            what = "a text" if content == A_TEXT else "an image"
+            said = one_line(f"{type(e).__name__}: {e}")
+            logger.info("the prompt format refuses %s in a tool result: %s", what, said)
+            return False
+        return (A_TEXT if content == A_TEXT else self.processor.image_token) in text
 
     def _refuse_other_media(self, text: str) -> None:
         """The processor would refuse a placeholder of a video or a sound that
@@ -736,18 +881,14 @@ class VisionFrontend:
         self, built: Built, proceed: Callable[[], object] = lambda: None
     ) -> list[ImageSpan]:
         token = self.tower.image_token_id
+        features = self._features(built, proceed)
         spans, at = [], 0
         for i, piece in enumerate(built.pieces):
             if i % 2 == 0:
                 at += len(piece)
                 continue
             image = built.images[i // 2]
-            encoded = self._encoded(image, proceed)
-            if piece.count(token) != len(encoded.features):
-                raise RuntimeError(
-                    f"the prompt holds {piece.count(token)} image tokens for the "
-                    f"{len(encoded.features)} features of image {i // 2 + 1}"
-                )
+            encoded = features[image.digest]
             done = 0
             for run, count in piece.runs:
                 if run == token:
@@ -789,19 +930,9 @@ class VisionFrontend:
                 upright=False,
             )
             expansions = [placeholders for placeholders, _ in layouts]
-        dot = {"type": "image_url", "image_url": {"url": ONE_PIXEL}}
-        with_dots = []
-        for m in messages:
-            if isinstance(m.get("content"), list):
-                content = [
-                    dot if isinstance(p, dict) and p.get("type") == "image" else p
-                    for p in m["content"]
-                ]
-                m = {**m, "content": content}
-            with_dots.append(m)
         with _client_stage("renderer"):
             out = self.renderer.apply_chat_template(
-                with_dots, tokenize=True, return_dict=True, **kwargs
+                _with_dots(messages), tokenize=True, return_dict=True, **kwargs
             )
         with _engine_stage("renderer's output"):
             ids = [int(t) for t in out["input_ids"]]
@@ -855,54 +986,121 @@ class VisionFrontend:
             return _no_start("the generation prompt's ids are not the prompt's tail")
         return length - n
 
-    def _encoded(self, image: Image, proceed: Callable[[], object]) -> families.Encoded:
-        """The image's features: from the cache by digest, else decoded,
-        prepared and through the tower."""
-        key = (image.digest, self.family)
-        found = self.cache.get(key)
-        if found is not None:
-            return found
-        # Its pixels are the largest thing a request holds, so there is one image
-        # at a time for the whole server.
-        with self._one_image:
-            # Another request may have had the same one while this one waited.
-            found = self.cache.get_late(key)
-            if found is not None:
-                return found
-            proceed()
-            inputs = self._pixels(image)
+    def _features(
+        self, built: Built, proceed: Callable[[], object]
+    ) -> dict[str, families.Encoded]:
+        """The features of a prompt's images by digest: from the cache, else from
+        the tower, a group of images at a time."""
+        found, missing = {}, {}
+        unreadable: dict[str, str] = {}
+        for image, piece in zip(built.images, built.pieces[1::2], strict=True):
+            if image.digest in found or image.digest in missing:
+                continue
+            cached = self.cache.get((image.digest, self.family))
+            if cached is None:
+                missing[image.digest] = (image, piece)
+            else:
+                found[image.digest] = cached
+        for group in _groups(missing.values(), MAX_GROUP_TOKENS):
+            found |= self._encoded(built, group, proceed, unreadable)
+        if unreadable:
+            raise UnreadableImages(unreadable)
+        return found
+
+    def _encoded(
+        self,
+        built: Built,
+        group: list[Laid],
+        proceed: Callable[[], object],
+        unreadable: dict[str, str],
+    ) -> dict[str, families.Encoded]:
+        """The features of images that the cache did not have. Each goes through
+        the tower by itself, so that they do not depend on the others, and the GPU
+        works on it while the next one is prepared. An image that cannot be decoded
+        goes to `unreadable` with the reason, and the others are encoded all the same:
+        with a note in its place the prompt still has them. One of the user ends the
+        request."""
+        found: dict[str, families.Encoded] = {}
+        started: dict[str, families.Encoded] = {}
+        # Pixels are the largest thing a request holds, so there is one group at a
+        # time for the whole server.
+        with self._one_group:
+            try:
+                for image, piece in group:
+                    # Another request may have had it while this one waited.
+                    late = self.cache.get_late((image.digest, self.family))
+                    if late is not None:
+                        found[image.digest] = late
+                        continue
+                    proceed()
+                    try:
+                        inputs = self._pixels(image)
+                    except Unreadable as e:
+                        if image.digest in built.by_user:
+                            raise UnreadableImages({image.digest: str(e)}) from e
+                        unreadable[image.digest] = str(e)
+                        continue
+                    with _engine_stage("vision tower"):
+                        (enc,) = self.tower.encode(*inputs)
+                        self._check_rows(enc, piece)
+                        # A slice would keep the tower's whole output alive in the
+                        # cache and count only its own bytes.
+                        enc.features = mx.contiguous(enc.features)
+                        enc.deepstack = {
+                            k: mx.contiguous(d) for k, d in enc.deepstack.items()
+                        }
+                        mx.async_eval(_arrays(enc))
+                    started[image.digest] = enc
+                    # Before the next image is prepared, which is as large again.
+                    del inputs
+            except BaseException:
+                # The GPU is done with the group before the next one begins. What it
+                # reports now came later than what ended the group.
+                try:
+                    mx.eval([_arrays(enc) for enc in started.values()])
+                except Exception:  # noqa: BLE001 - the first error is the one raised
+                    logger.warning("an image on its way failed too", exc_info=True)
+                raise
             with _engine_stage("vision tower"):
-                (enc,) = self.tower.encode(*inputs)
-                # A slice would keep the tower's whole output alive in the cache
-                # and count only its own bytes.
-                enc.features = mx.contiguous(enc.features)
-                enc.deepstack = {k: mx.contiguous(d) for k, d in enc.deepstack.items()}
-                mx.eval(enc.features, *enc.deepstack.values())
-            self.images_encoded += 1
-            self.cache.put(key, enc, [enc.features, *enc.deepstack.values()])
-        return enc
+                mx.eval([_arrays(enc) for enc in started.values()])
+            # Only of a whole group: MLX reports an error of the GPU once, so behind
+            # any exception nothing says that these are right.
+            self.images_encoded += len(started)
+            for digest, enc in started.items():
+                self.cache.put((digest, self.family), enc, _arrays(enc))
+        return found | started
+
+    def _check_rows(self, enc: families.Encoded, piece: Placeholders) -> None:
+        """Ahead of the cache, which would give another count to the next request."""
+        wanted = piece.count(self.tower.image_token_id)
+        rows = [len(array) for array in _arrays(enc)]
+        if any(n != wanted for n in rows):
+            raise RuntimeError(
+                f"the prompt holds {wanted} image tokens for the {rows} features of "
+                "an image"
+            )
 
     def _pixels(self, image: Image) -> tuple:
         """What the tower takes for one image, prepared as the model was
         trained with: by the processor, or by mistral-common for a tekken
         checkpoint."""
         family = families.module_for(self.family)
+        # mistral-common reads no EXIF orientation.
+        picture = decode_image(image, upright=self.renderer is None)
         if self.renderer is not None:
             from mistral_common.protocol.instruct.chunk import ImageChunk
 
-            with _client_stage("renderer"):
-                pixels = image_encoder(self.renderer)(
-                    ImageChunk(image=decode_image(image, upright=False))
-                ).image
+            with _pixel_stage("renderer"):
+                pixels = image_encoder(self.renderer)(ImageChunk(image=picture)).image
                 processed = {
                     "pixel_values": pixels[None],
                     "image_sizes": [pixels.shape[1:]],
                 }
         else:
             processor = self.processor if self.native is None else self.image_processor
-            with _client_stage("processor"):
+            with _pixel_stage("processor"):
                 processed = processor(
-                    images=[decode_image(image).convert("RGB")], return_tensors="np"
+                    images=[picture.convert("RGB")], return_tensors="np"
                 )
         source = "processor's output" if self.renderer is None else "renderer's output"
         with _engine_stage(source):
@@ -931,6 +1129,28 @@ class VisionFrontend:
             "feature_cache": self.cache.describe(),
             "images_encoded": self.images_encoded,
         }
+
+
+def _arrays(enc: families.Encoded) -> list[mx.array]:
+    return [enc.features, *enc.deepstack.values()]
+
+
+Laid = tuple[Image, Placeholders]
+
+
+def _groups(images: Iterable[Laid], most: int) -> Iterator[list[Laid]]:
+    """`images` in their order: as many at a time as have `most` tokens together,
+    but one at least."""
+    group: list[Laid] = []
+    total = 0
+    for image, piece in images:
+        if group and total + len(piece) > most:
+            yield group
+            group, total = [], 0
+        group.append((image, piece))
+        total += len(piece)
+    if group:
+        yield group
 
 
 def _rows(encoder, h: int, w: int) -> Placeholders:

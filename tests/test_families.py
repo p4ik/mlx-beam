@@ -2828,6 +2828,9 @@ RESERVE = RequestDefaults.resolve(flags={"min_response_tokens": 512})
 # The first limit a reserve of 512 leaves a block on Muse: the reserve, the
 # opener and the close's five tokens beside the budget, the block's three.
 ROOM = 512 + 1 + 5 + 3
+# With tools the close ends behind the frame, three tokens, and leaves room for
+# a second block: its head of three tokens and the whole close.
+ROOM_WITH_TOOLS = 512 + 1 + 3 + (3 + 5) + 3
 # The answer's limit under the name each surface reads first.
 ANSWER = {
     "chat": "max_completion_tokens",
@@ -2980,14 +2983,16 @@ def test_a_reserve_that_leaves_no_block_is_refused_without_a_switch():
         # A bound of the request's own that holds a block does not help.
         {"max_completion_tokens": 64, "max_reasoning_tokens": 100},
     ):
+        room = ROOM_WITH_TOOLS if "tools" in fields else ROOM
         err = _no_block(MUSE, "chat", fields, RESERVE)
         assert err.param == "max_completion_tokens" and err.code is None
         assert (
             "the answer's reserve of 512 tokens leaves max_completion_tokens 64 "
             "no room for one" in str(err)
         )
-        assert f"give max_completion_tokens at least {ROOM}" in str(err)
-        assert "(or give min_response_tokens at most 55)" in str(err)
+        assert f"give max_completion_tokens at least {room}" in str(err)
+        most = 64 - (room - 512)
+        assert f"(or give min_response_tokens at most {most})" in str(err)
         assert _served("chat", fields, err, RESERVE) == [3, 3], fields
     for max_tokens in (516, 517, 518, ROOM - 1):
         _no_block(MUSE, "chat", {"max_completion_tokens": max_tokens}, RESERVE)

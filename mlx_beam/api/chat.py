@@ -10,6 +10,7 @@ import logging
 import math
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -37,7 +38,7 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import CHAT, refuse_unserved
-from mlx_beam.api.image_note import IMAGE_PARTS, with_notes
+from mlx_beam.api.image_note import IMAGE_PARTS, note, start_of_image, with_notes
 from mlx_beam.api.reasoning import (
     EFFORT_ALIASES,
     EFFORT_KWARGS,
@@ -78,6 +79,7 @@ from mlx_beam.api.text import (
     eos_sequences,
     initial_state,
     logprob_entry,
+    reasons_behind_close,
     route_label,
     token_bytes,
     xtc_special_ids,
@@ -87,6 +89,7 @@ from mlx_beam.chat_formats.mistral_common import mistral_tool_call_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 from mlx_beam.engine.thinking import (
     ContextTooLong,
+    NextHead,
     ReasoningLimits,
     budget,
     close_cost,
@@ -96,7 +99,8 @@ from mlx_beam.engine.thinking import (
     refuse_above,
 )
 from mlx_beam.engine.utf8 import UTF8Table
-from mlx_beam.modalities import Built, Image
+from mlx_beam.foreign_text import one_line
+from mlx_beam.modalities import Built, Image, UnreadableImages
 from mlx_beam.renderer import prompt_format
 from mlx_beam.tool_schema import declared_names
 
@@ -155,7 +159,7 @@ class ChatRequest:
     # Images in the order their parts appear in the messages, and the prompt
     # the frontend built with them (set by build_prompt).
     images: list[Image] = field(default_factory=list)
-    # Of tool results, where a note stands for each (image_note).
+    # Of tool results, on a server that reads none: a note stands for each.
     unread_images: int = 0
     built: Built | None = None
     # The last message is the beginning of the answer: the model goes on with it.
@@ -322,34 +326,75 @@ def _reject_unsupported(body: dict) -> None:
 
 
 def decode_image(part: dict, where: str) -> Image:
+    """`_image_in` for a part whose failure is an error of the request."""
+    try:
+        return _image_in(part)
+    except ValueError as e:
+        raise ApiError(f"{where}: {e}", param=field_of(where)) from None
+
+
+def _image_in(part: dict) -> Image:
     """The bytes of an image part: an OpenAI `image_url` (or a Responses
     `input_image`) whose url is a `data:` URL. Nothing is fetched - a
     remote URL is refused, the client sends the bytes. The media type is the
     client's word and not kept: the frontend reads the format from the bytes.
-    A `detail` field is ignored: the model's processor decides the size."""
+    A `detail` field is ignored: the model's processor decides the size.
+    ValueError with the reason when the part has none."""
     url = part.get("image_url")
     if isinstance(url, dict):
         url = url.get("url")
     if not isinstance(url, str):
-        raise ApiError(f"{where} needs an image_url", param=field_of(where))
+        raise ValueError("an image_url is missing")
     if not url.startswith("data:"):
-        raise ApiError(
-            f"{where}: only data: URLs are accepted; the server fetches nothing",
-            param=field_of(where),
-        )
+        raise ValueError("only data: URLs are accepted; the server fetches nothing")
     head, sep, payload = url[5:].partition(",")
     if not sep or ";base64" not in head:
-        raise ApiError(f"{where}: the data URL must be base64", param=field_of(where))
+        raise ValueError("the data URL must be base64")
     try:
         # Line breaks between the base64 lines are how some encoders wrap.
         data = base64.b64decode("".join(payload.split()), validate=True)
     except (binascii.Error, ValueError):
-        raise ApiError(
-            f"{where}: the data URL is not valid base64", param=field_of(where)
-        ) from None
+        raise ValueError("the data URL is not valid base64") from None
     if not data:
-        raise ApiError(f"{where}: the image is empty", param=field_of(where))
+        raise ValueError("the image is empty")
     return Image(data)
+
+
+def _of_result(part: dict, where: str, images: list[Image], absent: list[str]) -> dict:
+    """The part for an image of a tool result, which goes to `images`; a note where the
+    request does not have it, with the reason in `absent`."""
+    head = start_of_image(part, where, "text and images")
+    try:
+        images.append(_image_in(part))
+    except ValueError as e:
+        absent.append(str(e))
+        return _left_out(head, str(e))
+    return {"type": "image"}
+
+
+def _left_out(data: bytes, why: str) -> dict:
+    return note(data, f"It was left out: {one_line(why)}.")
+
+
+def _log_left_out(whys: list[str]) -> None:
+    counted = "; ".join(f"{n} x {why}" for why, n in Counter(whys).items())
+    logger.info(
+        "the model gets a note in place of images in tool results: %s",
+        one_line(counted),
+    )
+
+
+def _content_of(
+    parts: list[dict], i: int, text_parts: dict[int, list[str]] | None
+) -> list[dict] | str:
+    """The content of message `i` as the template takes it: its parts where one is an
+    image, else one text."""
+    if any(part["type"] == "image" for part in parts):
+        return parts
+    texts = [part["text"] for part in parts]
+    if text_parts is not None and len(texts) > 1:
+        text_parts[i] = texts
+    return "".join(texts)
 
 
 def _normalise_messages(
@@ -372,6 +417,7 @@ def _normalise_messages(
     places = [] if places is None else places
     if not places:
         places += [Place(f"messages[{i}]") for i in range(len(messages))]
+    absent: list[str] = []
     out = []
     for i, m in enumerate(messages):
         place = places[i]
@@ -391,7 +437,6 @@ def _normalise_messages(
         content = m.get("content")
         if isinstance(content, list):
             parts: list[dict] = []
-            with_image = False
             for j, part in enumerate(content):
                 kind = part.get("type") if isinstance(part, dict) else None
                 where = place.part(j)
@@ -402,9 +447,11 @@ def _normalise_messages(
                 elif kind in IMAGE_PARTS:
                     if images is None:
                         raise no_vision(images_refused)
-                    images.append(decode_image(part, where))
-                    parts.append({"type": "image"})
-                    with_image = True
+                    if m["role"] == "tool":
+                        parts.append(_of_result(part, where, images, absent))
+                    else:
+                        images.append(decode_image(part, where))
+                        parts.append({"type": "image"})
                 elif kind in ("input_audio", "audio", "video_url"):
                     raise missing_extra("audio and video input", "audio")
                 else:
@@ -412,12 +459,7 @@ def _normalise_messages(
                         f"{turn}.content has an unknown part type {kind!r}",
                         param=field_of(turn),
                     )
-            if with_image:
-                m["content"] = parts
-            else:
-                m["content"] = "".join(p["text"] for p in parts)
-                if text_parts is not None and len(parts) > 1:
-                    text_parts[i] = [p["text"] for p in parts]
+            m["content"] = _content_of(parts, i, text_parts)
         elif content is None:
             # A turn made of tool calls has no content; a template that trims
             # or concatenates it must see "", not None.
@@ -434,6 +476,8 @@ def _normalise_messages(
                 for j, tc in enumerate(m["tool_calls"])
             ]
         out.append(m)
+    if absent:
+        _log_left_out(absent)
     called = False
     for i, m in enumerate(out):
         if m["role"] not in (*SYSTEM_ROLES, "tool"):
@@ -718,9 +762,10 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     the frontend and is the server's: raised here as RuntimeError - its own,
     or one wrapping the cause, so that no handler ahead of the server's
     catch-all (the socket's OSError) takes it - answered 500 and logged
-    with the traceback. Images above the context are neither: raised as such."""
+    with the traceback. Images above the context and unreadable ones are neither:
+    raised as such."""
     if req.images:
-        if isinstance(e, (RuntimeError, ContextTooLong)):
+        if isinstance(e, (RuntimeError, ContextTooLong, UnreadableImages)):
             raise e
         if not isinstance(e, (ValueError, TemplateError)):
             raise RuntimeError(
@@ -728,6 +773,57 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
             ) from e
         _log_refusal(e)
     return ApiError(f"{rejected}: {e}", param=_turns_field(req))
+
+
+def _put_notes(req: ChatRequest, e: UnreadableImages) -> None:
+    """Puts a note in the place of each image in `e`, the same at every turn. Raises
+    the 400 for one that is not of a tool result."""
+    left = iter(req.images)
+    kept: list[Image] = []
+    whys: list[str] = []
+    for i, message in enumerate(req.messages):
+        if not isinstance(message["content"], list):
+            continue
+        parts = []
+        for part in message["content"]:
+            if part["type"] == "image":
+                image, is_result = next(left), message["role"] == "tool"
+                why = e.reasons.get(image.digest)
+                if why is None or (e.in_results and not is_result):
+                    kept.append(image)
+                elif is_result:
+                    part = _left_out(image.data, why)
+                    whys.append(why)
+                else:
+                    raise _refusal(ValueError(why), req, IMAGES_REJECTED)
+            parts.append(part)
+        if parts != message["content"]:
+            message["content"] = _content_of(parts, i, req.text_parts)
+    if not whys:
+        raise RuntimeError("the frontend refused an image that is not the request's")
+    _log_left_out(whys)
+    req.images, req.built = kept, None
+
+
+def _noting_unreadable(work):
+    """`work(tokenizer, req, ...)`, again with a note in place of each image of a tool
+    result that it finds unreadable."""
+
+    @functools.wraps(work)
+    def noting(tokenizer, req, *args, **kwargs):
+        while True:
+            asked = {**vars(req), "template_kwargs": dict(req.template_kwargs)}
+            # Those that a note stands for already do not come back.
+            del asked["images"]
+            try:
+                return work(tokenizer, req, *args, **kwargs)
+            except UnreadableImages as e:
+                # Also what the longer prompt changed, such as thinking switched off
+                # for lack of room.
+                vars(req).update(asked)
+                _put_notes(req, e)
+
+    return noting
 
 
 def _refuse_taken_names(tokenizer, tools: list[dict]) -> None:
@@ -782,6 +878,7 @@ def lowest(*limits: int | None) -> int | None:
     return min((limit for limit in limits if limit), default=None)
 
 
+@_noting_unreadable
 def build_prompt(
     tokenizer, req: ChatRequest, frontend=None, max_image_tokens: int | None = None
 ) -> list[int] | Built:
@@ -1308,6 +1405,7 @@ def boundaries_and_system_end(
     return bounds, system_end
 
 
+@_noting_unreadable
 def to_generation_request(
     tokenizer,
     req: ChatRequest,
@@ -1494,8 +1592,9 @@ def reasoning_limits(
     goes_on: bool = False,
 ) -> ReasoningLimits | None:
     """The think markers as ids and the budget; None for a model without.
-    `tools`: the request offers tools, as the text assembler is told; `goes_on`:
-    the prompt ends in the answer's text."""
+    `tools`: the request offers tools, as the text assembler is told; a model
+    that names the recipient of its messages then does so behind a spent
+    budget too. `goes_on`: the prompt ends in the answer's text."""
     if not getattr(tokenizer, "has_thinking", False):
         return None
     start = tuple(getattr(tokenizer, "think_start_tokens", None) or ())
@@ -1513,7 +1612,7 @@ def reasoning_limits(
     label = tuple(getattr(tokenizer, "reasoning_label_tokens", None) or ())
     label_end = tuple(getattr(tokenizer, "think_label_end_tokens", None) or ())
     labels: tuple[tuple[int, ...], ...] = ()
-    verdict = head_may_open = None
+    verdict = verdict_behind_close = head_may_open = None
     frame: tuple[int, ...] = ()
     at_frame = False
     opener_counted = True
@@ -1542,6 +1641,8 @@ def reasoning_limits(
                     return False
                 return route_label(tokenizer, text[len(rest) :]) == "reasoning"
 
+            verdict_behind_close = verdict
+
             def head_may_open(ids: tuple[int, ...]) -> bool:
                 text = head_text(ids)
                 return text.startswith(rest) or rest.startswith(text)
@@ -1561,7 +1662,8 @@ def reasoning_limits(
         )
         labels = (label,) + ((spaced,) if spaced and spaced != label else ())
 
-        def verdict(ids: tuple[int, ...], ahead: tuple[int, ...] = ()) -> bool:
+        def read_head(ids: tuple[int, ...], ahead: tuple[int, ...]) -> tuple[str, str]:
+            """The label and its opener, as `route_label` takes them."""
             text, opener = tokenizer.decode(list(ids)), ""
             before = tokenizer.decode(list(ahead)) if ahead else ""
             to = (markers.recipient_opener or "").strip()
@@ -1569,7 +1671,15 @@ def reasoning_limits(
                 # The recipient opened the head, as the assembler reads it.
                 opener = markers.recipient_opener
                 text = before.strip()[len(to) :] + markers.start + text
-            return route_label(tokenizer, text, opener) == "reasoning"
+            return text, opener
+
+        def verdict(ids: tuple[int, ...], ahead: tuple[int, ...] = ()) -> bool:
+            return route_label(tokenizer, *read_head(ids, ahead)) == "reasoning"
+
+        def verdict_behind_close(
+            ids: tuple[int, ...], ahead: tuple[int, ...] = ()
+        ) -> bool:
+            return reasons_behind_close(tokenizer, *read_head(ids, ahead))
 
     else:
         label_end = ()
@@ -1595,6 +1705,21 @@ def reasoning_limits(
         # The condition under which the text automaton leaves a block at
         # the tool opener (make_state_machine).
         tool_start = tuple(getattr(tokenizer, "tool_call_start_tokens", None) or ())
+    next_head = None
+    if tools and label_end and markers.close_before_recipient:
+        names = (markers.reasoning_label, *markers.reasoning_behind_close)
+        heads = [
+            tokenizer.encode(markers.start + name, add_special_tokens=False)
+            for name in names
+        ]
+        next_head = NextHead(
+            reasons=verdict_behind_close,
+            close=close,
+            tokens=max(map(len, heads)) + len(label_end),
+        )
+        close = tuple(
+            tokenizer.encode(markers.close_before_recipient, add_special_tokens=False)
+        )
 
     is_plain = not (label_end or markers.label_end)
     call: tuple[tuple[int, ...], ...] = ((), ())
@@ -1629,6 +1754,7 @@ def reasoning_limits(
         call_end=call[1],
         head=prompt_head,
         utf8=utf8_table(tokenizer),
+        next_head=next_head,
     )
 
 

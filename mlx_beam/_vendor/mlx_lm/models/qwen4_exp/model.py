@@ -16,6 +16,7 @@ from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import (
     DecoderLayer,
     GatedResidual,
     Positions,
+    _write,
 )
 
 __all__ = [
@@ -72,11 +73,21 @@ class Qwen4ExpModel(nn.Module):
         # The deltanet and PLE must skip the padding.
         conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
 
-        h = mx.tile(h, (1, 1, self.hc))
+        h, branch, inject = mx.tile(h, (1, 1, self.hc)), None, None
         for layer, c in zip(self.layers, cache, strict=True):
-            h = layer(
-                h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, positions=positions
+            h, branch, inject = layer.with_open_write(
+                h,
+                branch,
+                inject,
+                mask=mask,
+                conv_mask=conv_mask,
+                cache=c,
+                ids=ids,
+                positions=positions,
             )
+        # Not in one call with the mixer's read: the draft head reads the streams
+        # as they are written, and both ways give the same bytes.
+        h = _write(h, branch, inject)
         # The draft head reads the streams before the mixer (VENDORED.md,
         # hyper-connection streams).
         return h if streams else self.hyper_connection_mixer(h)

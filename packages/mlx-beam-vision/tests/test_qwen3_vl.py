@@ -16,12 +16,12 @@ import numpy as np
 import pytest
 from mlx_beam_vision import frontend, provider
 from mlx_beam_vision.families import qwen3_vl
-from mlx_beam_vision.frontend import VisionFrontend
+from mlx_beam_vision.frontend import Failure, VisionFrontend
 
 from mlx_beam import modalities
 from mlx_beam.api import chat
 from mlx_beam.engine import Engine
-from mlx_beam.modalities import Image
+from mlx_beam.modalities import Image, UnreadableImages
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -1802,7 +1802,8 @@ def test_a_processor_failure_is_the_client_s_refusal_with_its_traceback_logged(
             Exception, match=r"the processor refused the request \(StopIteration"
         ) as exc:
             front.build(TWO_PARTS, [png(1), png(2, 1)], {})
-    assert exc.type is ValueError
+    # No verdict on the images, which would put a note in the place of each.
+    assert exc.type is Failure and not isinstance(exc.value, UnreadableImages)
     (record,) = _warnings(caplog)
     assert record.exc_info[0] is StopIteration
     assert front.images_encoded == 0
@@ -1833,7 +1834,7 @@ def test_a_renderer_failure_is_the_client_s_refusal_too():
         match=r"the renderer refused the request \(TokenizerException: Invalid",
     ) as exc:
         front.build(TWO_PARTS, [png(1), png(2, 1)], {})
-    assert exc.type is ValueError
+    assert exc.type is Failure
 
 
 def test_more_images_than_image_parts_are_refused_before_the_renderer():
@@ -1877,6 +1878,40 @@ def test_a_tower_failure_is_the_server_s_error_whatever_its_type(raised):
     with pytest.raises(Exception, match="the vision tower failed") as exc:
         front.encode(built)
     assert exc.type is RuntimeError and exc.value.__cause__ is raised
+
+
+@pytest.mark.parametrize("most", [0, 10, 1 << 20])
+def test_the_features_of_an_image_do_not_depend_on_the_others_of_its_request(
+    most, monkeypatch
+):
+    """Bit for bit, in the tower's own precision, however many are on their way at
+    once: a prompt that finds the image in a cache may have had others beside it."""
+    monkeypatch.setattr(frontend, "MAX_GROUP_TOKENS", most, raising=False)
+    mx.random.seed(0)
+    t = qwen3_vl.Tower(TOWER_CONFIG, None)
+    t.model.set_dtype(t.dtype)
+
+    def features(front, *columns):
+        parts = [{"type": "image"}] * len(columns)
+        images = [png(1 + c, c) for c in columns]
+        built = front.build([{"role": "user", "content": parts}], images, {})
+        return dict(zip(columns, front.encode(built), strict=True))
+
+    def front():
+        grids = [(1, 4, 4), (1, 2, 6), (1, 8, 8)]
+        return VisionFrontend(FakeProcessor(grids), t, "qwen3_vl")
+
+    alone = features(front(), 0)[0]
+    kept = front()
+    features(kept, 2, 0)
+    spans = [features(front(), *c)[0] for c in ([0, 1], [2, 0], [2, 1, 0])]
+    spans += [features(kept, 1, 0)[0], features(kept, 0)[0]]
+    assert kept.images_encoded == 3
+    for span in spans:
+        assert mx.array_equal(span.features, alone.features)
+        assert span.extras.keys() == alone.extras.keys() and span.extras
+        for layer, extra in span.extras.items():
+            assert mx.array_equal(extra, alone.extras[layer])
 
 
 def test_an_image_part_the_template_drops_is_refused_before_the_processor():
@@ -2042,7 +2077,7 @@ def test_a_template_failure_is_the_client_s_refusal_naming_the_template():
         Exception, match=r"the template refused the request \(KeyError"
     ) as exc:
         front.build(TWO_PARTS, [png(1), png(2, 1)], {})
-    assert exc.type is ValueError and exc.value.__cause__.__class__ is KeyError
+    assert exc.type is Failure and exc.value.__cause__.__class__ is KeyError
 
 
 def test_a_processor_output_without_integer_ids_is_the_server_s_error():

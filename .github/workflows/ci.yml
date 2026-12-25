@@ -10,7 +10,8 @@ on:
 
 # The guard jobs run on every push so a branch is checked before a pull
 # request exists; lint, tests and build run for pull requests and main, and
-# a pull request that changes the documentation alone skips them.
+# a pull request that changes the documentation alone skips them. On a Mac a
+# pull request runs the newest Python alone, and main runs every Python.
 
 permissions:
   contents: read
@@ -147,32 +148,48 @@ jobs:
     if: >-
       !cancelled()
       && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
-    # macos-15 runners are Apple silicon (M-series): real MLX, tiny models.
-    runs-on: ${{ needs.changes.outputs.tests == 'false' && 'ubuntu-latest' || 'macos-15' }}
+    # macos-15 runners are Apple silicon (M-series): real MLX, tiny models. They are
+    # few: a pull request takes one, for the newest Python, and main runs every Python.
+    runs-on: >-
+      ${{ needs.changes.outputs.tests != 'false'
+      && (github.event_name != 'pull_request' || matrix.python == '3.14')
+      && 'macos-15' || 'ubuntu-latest' }}
+    env:
+      # What runs-on says, which cannot read `env`.
+      RUNS: >-
+        ${{ needs.changes.outputs.tests != 'false'
+        && (github.event_name != 'pull_request' || matrix.python == '3.14') }}
+    concurrency:
+      # On main one job of each Python runs and the newest waits, which takes the
+      # place of an older one in the queue. A pull request shares its group with none.
+      group: >-
+        ${{ github.ref == 'refs/heads/main' && format('mac-main-{0}', matrix.python)
+        || format('mac-{0}-{1}', github.sha, matrix.python) }}
+      cancel-in-progress: false
     strategy:
       matrix:
         python: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
         with:
           fetch-depth: 0   # hatch-vcs needs the tags
       - uses: astral-sh/setup-uv@v10.2.0
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
       - run: uv run python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
       - run: uv run beam --version
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
       - run: uv run beam doctor --json
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
       - run: uv run pytest -q -rfEs --junitxml=tests.xml
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
       - uses: actions/upload-artifact@v7
-        if: needs.changes.outputs.tests != 'false'
+        if: env.RUNS == 'true'
         with:
           name: tests-apple-silicon-${{ matrix.python }}
           path: tests.xml

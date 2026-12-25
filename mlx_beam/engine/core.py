@@ -84,7 +84,9 @@ from mlx_beam.engine.thinking import (
     ThinkingBudget,
     budget,
     close_cost,
-    close_tail,
+    close_counted,
+    head_end,
+    most_close_cost,
     opens_block,
     outside_budget,
     refuse_above,
@@ -635,16 +637,18 @@ class Engine:
             limits is not None
             and opens_block(limits)
             and reasoning_cap is not None
-            and reasoning_cap <= close_cost(limits) - close_tail(limits)
-            and completion_cap - close_cost(limits) < request.min_response_tokens
+            and reasoning_cap <= head_end(limits) + close_counted(limits)
         ):
             # The block is open already: closing it costs the close and a
             # head's end whatever the cap says, and the reserve cannot be kept.
-            raise ContextTooLong(
-                f"the prompt opens a think block; closing it takes "
-                f"{close_cost(limits)} of the {completion_cap} completion tokens, "
-                f"below the {request.min_response_tokens} the answer reserves"
-            )
+            reserve = request.min_response_tokens
+            closing = most_close_cost(limits) if reserve else close_cost(limits)
+            if completion_cap - closing < reserve:
+                raise ContextTooLong(
+                    f"the prompt opens a think block; closing it takes "
+                    f"{closing} of the {completion_cap} completion tokens, "
+                    f"below the {reserve} the answer reserves"
+                )
         return completion_cap, reasoning_cap
 
     def _validate(self, request: GenerationRequest) -> None:

@@ -393,8 +393,9 @@ the control tokens of the vocabulary, and the wrapper hands them out as
 `think_markers`: the family's name, every opener, what the label says and
 whether the tool call comes through it. Beside them it has the close a budget
 forces as tokens (`think_close_tokens`: the end marker plus the answer's
-opener, since neither family closes the block on its own) and the parser's
-name (`tool_parser_type`). Two
+opener, since neither family closes the block on its own; with tools on offer
+the budget forces the recipe's `close_before_recipient` in its place) and the
+parser's name (`tool_parser_type`). Two
 parsers of ours in `tool_parsers/`: `harmony.py`
 (JSON body after the header; the tool is the one the header has as its
 recipient) and `atem.py` (the `<atem:invoke>` block,
@@ -586,13 +587,26 @@ into one product only for a single row). The block computes the same sum with
 the heads as query positions, and for a batch it sums the values in blocks of
 keys. Up to a latent width of 256, where MLX has a kernel with scores in float32,
 and for few keys (`FEW_READS`, `FEW_KEYS`), where MLX is about as fast or faster,
-it calls `scaled_dot_product_attention` as upstream does; several tokens at once
-also go that way. The keys of all rows count, so a row that joins or leaves can
-change which way computes the others, and their last bits with it. So can the
-padding of a row, which moves its keys over the blocks.
-`mistral4` keeps its own form for several tokens and `sparse_attention` stays
-as it is. `deepseek_v2`, `minicpm3` and `youtu_llm` cache keys and values of
-each head, so they share nothing. Tests: `tests/test_latent_attention.py`
+it calls `scaled_dot_product_attention` as upstream does. The keys of all rows
+count, so a row that joins or leaves can change which way computes the others, and
+their last bits with it. So can the padding of a row, which moves its keys over the
+blocks. For several tokens at once upstream expands the latent into keys and values
+of each head, computes the scores of the position apart and hands them to MLX as a
+mask, a matrix of all heads, tokens and keys. The block does so only where neither
+of these is better. First, up to 64 tokens (`FEW_TOKENS`) and from 1,024 keys on,
+each head and token is a row of one product with the shared keys, its scores in
+float32, and its sum too but for float16; nothing is expanded. Second, where the content and the position
+together are as wide as the values (192 and 64 against 256 in GLM-4.7-Flash and GLM
+DSA, 64 and 64 against 128 in Mistral 4), they go side by side in one call as the
+authors compute them (`mistral4` did so in its own file), and MLX's kernels for that
+need no such matrix. The kernel of width 256 is forced: by itself MLX 0.33.0 takes it
+only from 512 tokens on, and only on GPUs with Neural Accelerators
+(`ScaledDotProductAttention::use_fallback`). It pays from 256 tokens on, so for this
+width the first way goes up to 255. For more than 8 tokens MLX has no kernel with
+keys wider than the values (128 and 64 against 128 in the other packages).
+`sparse_attention` stays as it is.
+`deepseek_v2`, `minicpm3` and `youtu_llm` cache keys and values of each head, so
+they share nothing. Tests: `tests/test_latent_attention.py`
 (every package against the computation of the authors' code, its steps against
 one pass, the error in half precision, and that every package with this
 attention calls the block).
@@ -1196,6 +1210,19 @@ and their sum, where upstream queues some twenty small operations and the GPU
 waits for the CPU. `experts_gap` says why a block cannot: its weights are not
 packed, or in a way the kernels do not read. Such a block, a longer call and
 the CPU run upstream's steps. Tests: `tests/test_routed_experts.py`,
+`tests/test_accuracy.py`.
+
+`residual streams` - `models/qwen4_exp/layers.py` (`GatedResidual`,
+`_write`, `DecoderLayer`) and `models/qwen4_exp/model.py`
+(`Qwen4ExpModel.__call__`): a call of few tokens on a GPU takes two kernels of
+our own (`mlx_beam/mlx_kernels/residual_streams.py`) for a write into the
+hyper-connection streams and the read after it, where upstream queues fifteen
+small operations. So that a write and the next read share a call,
+`DecoderLayer.with_open_write` hands its last write to the next layer;
+`DecoderLayer.__call__` closes it and gives what upstream's gives. The write
+after the last layer stays apart from the mixer's read, for the draft head.
+`streams_gap` says why the connections run upstream's steps, as a longer call
+and the CPU do. Tests: `tests/test_residual_streams.py`,
 `tests/test_accuracy.py`.
 
 Fixed upstream and therefore not carried: the float32 promotion in

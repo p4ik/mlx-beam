@@ -24,7 +24,7 @@ from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_ops
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp import layers
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
-from mlx_beam.mlx_kernels import routed_experts
+from mlx_beam.mlx_kernels import residual_streams, routed_experts
 from tests.accuracy import Arrays, Exact, to_float64
 from tests.test_layout import QWEN4_EXP
 
@@ -32,6 +32,8 @@ Form = Callable[..., Arrays]
 Weights = dict[str, np.ndarray]
 # Bits and group size of the layers of an uneven block, in turn.
 PACKINGS = [(4, 64), (8, 32), (5, 64), (4, 32), (8, 64), (5, 32)]
+# The longest call that the fused kernels take: the steps alone, the kernels alone.
+NO_TOKENS, ANY_TOKENS = 0, 1 << 20
 
 
 def codes(packed: np.ndarray, bits: int) -> np.ndarray:
@@ -273,6 +275,8 @@ class Block:
     exact: Callable[[nn.Module], Callable[..., Exact]]
     plain: Callable[[nn.Module], Form]
     kernels: dict[str, Kernel] = field(default_factory=dict)
+    # The module's property that says why the kernels cannot run it.
+    gap: str | None = None
 
     def calls(
         self, module: nn.Module, case: Case, seed: int = 0
@@ -369,13 +373,25 @@ def _exact_streams(module: layers.GatedResidual) -> Callable[..., Exact]:
     return form
 
 
-def _plain_streams(module: layers.GatedResidual) -> Form:
-    def form(streams, branch, inject):
-        written = layers._inject(streams, branch, inject)
-        mixed, inject = module(written)
-        return {"streams": written, "mixed": mixed, "inject": inject}
+def _streams(most_tokens: int, *, at_once: bool) -> Callable[[nn.Module], Form]:
+    """A write and the read after it, with the kernels for calls of up to so many
+    tokens, in two steps or at once."""
 
-    return form
+    def make(module: layers.GatedResidual) -> Form:
+        def form(streams, branch, inject):
+            with patch.object(residual_streams, "MAX_TOKENS", most_tokens):
+                if at_once:
+                    strengths = residual_streams.Strengths(inject, inject.dtype)
+                    found = module.write_and_read(streams, branch, strengths)
+                else:
+                    written = layers._inject(streams, branch, inject)
+                    found = module.write_and_read(written)
+            mixed, streams, strengths = found
+            return {"mixed": mixed, "streams": streams, "inject": strengths.values}
+
+        return form
+
+    return make
 
 
 # Router, experts and the shared expert
@@ -570,18 +586,38 @@ def _recurrence(step: Callable) -> Callable[[nn.Module], Callable]:
 
 
 BLOCKS = {
-    "streams": Block(_build_streams, _stream_inputs, _exact_streams, _plain_streams),
+    "streams": Block(
+        _build_streams,
+        _stream_inputs,
+        _exact_streams,
+        _streams(NO_TOKENS, at_once=False),
+        {
+            "read": Kernel(
+                _streams(ANY_TOKENS, at_once=False),
+                ((residual_streams, "_read_kernel"), (residual_streams, "_mix_kernel")),
+            ),
+            "write and read": Kernel(
+                _streams(ANY_TOKENS, at_once=True),
+                (
+                    (residual_streams, "_write_and_read_kernel"),
+                    (residual_streams, "_mix_kernel"),
+                ),
+            ),
+        },
+        gap="streams_gap",
+    ),
     "experts": Block(
         _build_experts,
         lambda module, case, rng: (case.draw(rng, case.width),),
         _exact_expert_block,
-        _expert_block(most_tokens=0),
+        _expert_block(NO_TOKENS),
         {
             "two GPU calls": Kernel(
-                _expert_block(most_tokens=1 << 20),
+                _expert_block(ANY_TOKENS),
                 ((routed_experts, "_hidden_kernel"), (routed_experts, "_sum_kernel")),
             )
         },
+        gap="experts_gap",
     ),
     "choice of experts": Block(
         lambda case: nn.Module(),
