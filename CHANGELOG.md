@@ -241,6 +241,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   large: a step sends more work to the GPU at once, and
   `/health.batching.decode_buffer` names its limits
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- Qwen4 MoE writes answers faster: two Metal kernels of our own compute the experts
+  of a layer, and `/health.kernels` counts the blocks that can run in them
+  ([#176](https://github.com/p4ik/mlx-beam/pull/176))
 - `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
   `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))

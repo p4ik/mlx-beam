@@ -1189,6 +1189,15 @@ departs from the reference, which computes the logits in the type of the
 model. Test: `tests/test_accuracy.py`
 (`test_a_step_loses_no_more_than_the_roundings_of_its_type`).
 
+`routed experts` - `models/qwen4_exp/layers.py`, `SparseMoeBlock`: a call of
+few tokens on a GPU takes two kernels of our own
+(`mlx_beam/mlx_kernels/routed_experts.py`) for the experts, the shared expert
+and their sum, where upstream queues some twenty small operations and the GPU
+waits for the CPU. `experts_gap` says why a block cannot: its weights are not
+packed, or in a way the kernels do not read. Such a block, a longer call and
+the CPU run upstream's steps. Tests: `tests/test_routed_experts.py`,
+`tests/test_accuracy.py`.
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`

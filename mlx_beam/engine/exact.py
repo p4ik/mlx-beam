@@ -38,6 +38,7 @@ from mlx_beam._vendor.mlx_vlm.quantized_verifier import (
     optimized_affine_linear,
     supports_quantization,
 )
+from mlx_beam.mlx_kernels import routed_experts
 
 _ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "exact_forward", default=False
@@ -171,6 +172,25 @@ def kernels_gap(args) -> str | None:
             "way than one token, which the exact kernels do not reach"
         )
     return None
+
+
+def fused_blocks(parts: list[nn.Module]) -> dict[str, dict | None]:
+    """Which blocks of `parts` can run in fused kernels of ours, by kind; None: they
+    have no such block."""
+    return {"routed_experts": routed_experts.describe(parts)}
+
+
+def fused_gap(model: nn.Module) -> str | None:
+    """Why a verify of this model can round in another way than its tokens one by one,
+    although every projection is exact; None: no block runs in fused kernels."""
+    fused = [
+        f"{kind} of {found['max_tokens']} tokens and fewer"
+        for kind, found in fused_blocks([model]).items()
+        if found is not None and found["in_kernels"]
+    ]
+    if not fused:
+        return None
+    return f"it computes {', '.join(fused)} in fused kernels, longer calls in steps"
 
 
 def uninstall(swapped: list) -> None:

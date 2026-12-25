@@ -322,6 +322,8 @@ class ChainedProposer:
             )
         self.first = first
         self.second = second
+        # The module that drafts: /health counts its blocks with the model's.
+        self.head = getattr(second, "head", None)
         # The regulator picks the head's depth.
         self.regulated = second.kind
         self._takes = tuple(

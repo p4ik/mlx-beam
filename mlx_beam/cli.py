@@ -334,8 +334,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "kernels do not reach is refused at start: one with a sparse path or with "
         "a latent for all heads (MLA: DeepSeek-V3, GLM-4.7-Flash and others). On "
         "Metal the kernels do not always compute bit-equal to one-token "
-        "forwards. Under each mode a model whose recurrent layers cannot take "
-        "a verify block back is refused at start",
+        "forwards. A model with blocks in fused kernels (/health.kernels) is "
+        "refused once it is loaded. Under each mode a model whose recurrent "
+        "layers cannot take a verify block back is refused at start",
     )
     spec.add_argument(
         "--max-draft-tokens",
