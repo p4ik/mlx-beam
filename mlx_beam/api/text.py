@@ -91,6 +91,24 @@ def _named_channel(markers, label: str) -> str:
     return rest.strip() if again and not named else label.strip()
 
 
+def reasons_behind_close(tokenizer, label: str, opener: str = "") -> bool:
+    """Whether a head that names the channel opens a block right behind
+    `close_before_recipient`: also one of `reasoning_behind_close`, and the
+    reasoning's channel that follows the head of a call."""
+    if route_label(tokenizer, label, opener) == "reasoning":
+        return True
+    markers = tokenizer.think_markers
+    to = markers.recipient_opener.strip()
+    channel = _named_channel(markers, label)
+    if opener.strip() == to or to in channel:
+        return False
+    # gpt-oss wrote reasoning under such a call, 1 of 24 (2026-12-25, M5 Ultra).
+    names = (
+        (markers.reasoning_label,) if to in label else markers.reasoning_behind_close
+    )
+    return channel.startswith(names)
+
+
 def initial_state(tokenizer, prompt_tokens: list[int]) -> tuple[str, str]:
     """A prompt that ends inside an open think block continues as reasoning -
     or inside the opener's label, when the label's end is still to come;
@@ -934,7 +952,10 @@ class TextAssembler:
         goes."""
         label, self._label = self._label, ""
         self._label_text(self._label_end)
-        target = self._target(label)
+        # The budget closes this block at once, whatever its label says elsewhere;
+        # a label that it forced is that of the answer.
+        is_closed = self._event.suppressed and not self._event.forced
+        target = "reasoning" if is_closed else self._target(label)
         if target == "tool" and "tool" in self._state[2]:
             self._restart_match()
             self._resolve(_LABEL, _CALL)

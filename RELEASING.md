@@ -18,6 +18,10 @@ in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
   included, so nothing goes there unasked. A burnt release number is never
   reused.
 
+- The commit that gets the tag has a green CI run on `main`, with every Python version
+  on the Mac: a pull request runs there on the newest alone. A run on `main` that a
+  later merge replaced in the queue is cancelled and says nothing.
+
 ## Patch releases
 
 - `release-0.y` is the long-lived branch for patch releases of an older

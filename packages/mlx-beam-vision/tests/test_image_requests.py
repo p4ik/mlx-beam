@@ -26,12 +26,12 @@ from mlx_beam_vision.families import Encoded
 from mlx_beam_vision.frontend import VisionFrontend
 from PIL import EpsImagePlugin, ExifTags
 from PIL import Image as PILImage
-from PIL import ImageFile, ImageOps, WebPImagePlugin
+from PIL import ImageFile, ImageOps, PngImagePlugin, WebPImagePlugin
 
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
 from mlx_beam.engine import ContextTooLong, Engine
-from mlx_beam.modalities import Image
+from mlx_beam.modalities import Image, UnreadableImages
 from mlx_beam.server import BeamServer, Served
 
 pytest.importorskip("torchvision")
@@ -1273,3 +1273,384 @@ def _until(is_reached) -> None:
     while not is_reached():
         assert time.monotonic() < deadline
         time.sleep(0.01)
+
+
+NOT_OURS = "not a readable PNG, JPEG, GIF or WebP image"
+# What the server cannot read, and what it says of it.
+BY_HEADER = {
+    "tiff": (lambda: saved(picture(60, 40), "TIFF"), NOT_OURS),
+    "bmp": (lambda: saved(picture(60, 40), "BMP"), NOT_OURS),
+    "too many pixels": (lambda: _png_of(9_500, 9_500), "scale the image down"),
+    "too long": (lambda: saved(PILImage.new("1", (4000, 10))), "aspect ratio"),
+}
+BY_PIXELS = {
+    "cut": (lambda: cut(saved(picture(300, 300))), "not a readable image (image file"),
+}
+UNREADABLE = {**BY_HEADER, **BY_PIXELS}
+
+
+def _with_result(surface, parts) -> dict:
+    """A turn in which a tool gives these parts of `_body`."""
+    if surface == "responses":
+        asked = {"type": "function_call", "call_id": "c", "name": "f"}
+        asked["arguments"] = "{}"
+        result = {"type": "function_call_output", "call_id": "c", "output": parts}
+        return {"input": [{"role": "user", "content": "w1"}, asked, result]}
+    if surface == "chat":
+        function = {"name": "f", "arguments": "{}"}
+        asked = {"id": "c", "type": "function", "function": function}
+        turns = [{"role": "assistant", "tool_calls": [asked]}]
+        turns.append({"role": "tool", "tool_call_id": "c", "content": parts})
+    else:
+        asked = {"type": "tool_use", "id": "c", "name": "f", "input": {}}
+        result = {"type": "tool_result", "tool_use_id": "c", "content": parts}
+        turns = [{"role": "assistant", "content": [asked]}]
+        turns.append({"role": "user", "content": [result]})
+    return {"messages": [{"role": "user", "content": "w1"}, *turns]}
+
+
+def _parts(surface, images) -> list[dict]:
+    body = _body(surface, images)
+    return body["input" if surface == "responses" else "messages"][0]["content"]
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize("kind", list(UNREADABLE))
+def test_a_session_goes_on_behind_an_image_that_cannot_be_read(
+    served, surface, kind, monkeypatch, caplog
+):
+    """The model gets the reason in its place, and the image beside it."""
+    _features(served.served.frontend, monkeypatch)
+    make, why = UNREADABLE[kind]
+    prompts = []
+    submit = served.served.engine.submit
+    monkeypatch.setattr(
+        served.served.engine,
+        "submit",
+        lambda request, *args: prompts.append(request) or submit(request, *args),
+    )
+    limit = {"max_output_tokens" if surface == "responses" else "max_tokens": 1}
+    body = {**_with_result(surface, _parts(surface, [make(), GOOD])), **limit}
+    paths = [SURFACES[surface][2]] * 2
+    if surface == "messages" and kind in BY_HEADER:
+        paths.append("/v1/messages/count_tokens")
+    with caplog.at_level("INFO"):
+        answers = [call(served, "POST", path, body) for path in paths]
+    assert [status for status, _, _ in answers] == [200] * len(paths), answers[0]
+    lines = [r.getMessage() for r in caplog.records if "a note in" in r.getMessage()]
+    assert len(lines) == len(paths) and all(why in line for line in lines)
+    first, second = prompts
+    assert first.tokens == second.tokens
+    assert [span.digest for span in first.spans] == [GOOD.digest]
+    if len(paths) == 3:
+        assert json.loads(answers[2][2]) == {"input_tokens": len(first.tokens)}
+
+
+GOOD = saved(picture(100, 100, 7))
+
+
+@pytest.mark.parametrize("renders", ["processor", "mistral-common"])
+def test_all_images_that_cannot_be_read_are_named_at_once(renders, tekken, monkeypatch):
+    """Else a prompt with many is laid out again for each."""
+    front = tekken if renders == "mistral-common" else _front("qwen3_vl")
+    monkeypatch.setattr(type(front), "takes_result_images", True)
+    bad = [BY_HEADER[kind][0]() for kind in ("tiff", "bmp", "too many pixels")]
+    with pytest.raises(UnreadableImages) as refused:
+        front.build(ask(5), [GOOD, bad[0], bad[1], GOOD, bad[2]], {})
+    assert refused.value.reasons.keys() == {image.digest for image in bad}
+
+    sides = [cut(saved(picture(300, 300, seed))) for seed in range(2)]
+    images = [sides[0], GOOD, sides[1], sides[0]]
+    built = front.build(ask(4), images, {})
+    # In a tool result; the formats here write it as they write one of the user.
+    built.by_user = frozenset()
+    front.tower.counts = [built.pieces[3].count(front.tower.image_token_id)]
+    with pytest.raises(UnreadableImages) as refused:
+        front.encode(built)
+    assert refused.value.reasons.keys() == {image.digest for image in sides}
+    # The prompt with the notes finds the others in the cache.
+    assert front.images_encoded == 1
+    assert front.cache.get((GOOD.digest, front.family)) is not None
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+def test_nothing_is_encoded_behind_an_image_of_the_user_that_cannot_be_decoded(
+    surface, monkeypatch
+):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    images = [cut(saved(picture(300, 300))), GOOD, cut(GOOD)]
+    with pytest.raises(ApiError, match="image file is truncated"):
+        _request(front, images, surface)
+    assert front.images_encoded == 0
+
+
+def test_the_reason_for_an_unreadable_image_has_nothing_of_the_process():
+    """It stands in the prompt, and an address would be another one at each turn."""
+    compressed_in_no_known_way = (b"zTXt", b"w1\0\7")
+    image = png_with(picture(60, 40), behind=[compressed_in_no_known_way])
+    with pytest.raises(ValueError) as refused:
+        frontend.image_size(image)
+    assert str(refused.value) == NOT_OURS
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize("of", ["the layout", "the pixels"])
+@pytest.mark.parametrize("error", [TypeError, ValueError])
+def test_a_processor_that_fails_is_an_error_and_no_note(
+    served, surface, of, error, monkeypatch, caplog
+):
+    """The image is whole: the client has to learn that the server is at fault."""
+    front = served.served.frontend
+    _features(front, monkeypatch)
+    processor = type(front.processor)
+    whole = processor.__call__
+
+    def broken(self, images=None, **kwargs):
+        if isinstance(images[0], PILImage.Image) == (of == "the pixels"):
+            raise error("an argument of another version")
+        return whole(self, images=images, **kwargs)
+
+    monkeypatch.setattr(processor, "__call__", broken)
+    body = _with_result(surface, _parts(surface, [GOOD]))
+    if surface != "responses":
+        body["max_tokens"] = 1
+    with caplog.at_level("INFO"):
+        status, _, raw = call(served, "POST", SURFACES[surface][2], body)
+    assert status == 400 and b"an argument of another version" in raw
+    assert "a note in" not in caplog.text and "Traceback" in caplog.text
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("of", ["the header", "the pixels"])
+def test_a_lack_of_memory_is_an_error_and_no_note(served, of, monkeypatch, caplog):
+    """The image is whole here too."""
+
+    def full(*args, **kwargs):
+        raise MemoryError()
+
+    _features(served.served.frontend, monkeypatch)
+    name = "load" if of == "the pixels" else "_open"
+    monkeypatch.setattr(PngImagePlugin.PngImageFile, name, full)
+    body = {**_with_result("chat", _parts("chat", [GOOD])), "max_tokens": 1}
+    status, _, raw = call(served, "POST", "/v1/chat/completions", body)
+    assert status == 500 and b"MemoryError" in raw
+    assert "a note in" not in caplog.text
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("surface", list(SURFACES))
+def test_a_note_says_why_an_image_is_not_in_the_request(
+    served, surface, monkeypatch, caplog
+):
+    front = served.served.frontend
+    _features(front, monkeypatch)
+    given = []
+    build = front.build
+    monkeypatch.setattr(
+        front,
+        "build",
+        lambda messages, *args: given.append(messages) or build(messages, *args),
+    )
+    remote = "https://example.invalid/a.png"
+    elsewhere = {
+        "chat": {"type": "image_url", "image_url": {"url": remote}},
+        "messages": {"type": "image", "source": {"type": "url", "url": remote}},
+        "responses": {"type": "input_image", "image_url": remote},
+    }[surface]
+    body = _with_result(surface, [elsewhere, *_parts(surface, [GOOD])])
+    if surface != "responses":
+        body["max_tokens"] = 1
+    with caplog.at_level("INFO"):
+        status, _, raw = call(served, "POST", SURFACES[surface][2], body)
+    assert status == 200, raw
+    why = "only data: URLs are accepted; the server fetches nothing"
+    note = f"[There was an image here. It was left out: {why}.]"
+    assert given[0][-1]["content"] == [
+        {"type": "text", "text": note},
+        {"type": "image"},
+    ]
+    [line] = [r.getMessage() for r in caplog.records if "a note in" in r.getMessage()]
+    assert why in line
+
+
+def _tekken_of(folder, version) -> VisionFrontend:
+    """mistral-common with the format of a version, over the vocabulary it ships."""
+    from mistral_common.tokens.tokenizers.base import SpecialTokens
+    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+    from transformers.tokenization_mistral_common import MistralCommonBackend
+
+    data = importlib.resources.files("mistral_common") / "data" / "tekken_240911.json"
+    file = json.loads(data.read_text())
+    file["config"]["version"] = version
+    old = [token["token_str"] for token in Tekkenizer.DEPRECATED_SPECIAL_TOKENS]
+    names = dict.fromkeys([*old, *(token.value for token in SpecialTokens)])
+    file["special_tokens"] = [
+        {"rank": rank, "token_str": name, "is_control": True}
+        for rank, name in enumerate(names)
+    ]
+    if version == "v15":
+        file["model_settings_builder"] = {}
+    (folder / "tekken.json").write_text(json.dumps(file))
+    backend = MistralCommonBackend.from_pretrained(str(folder))
+    ids = backend.tokenizer.instruct_tokenizer.image_encoder.special_ids
+    return VisionFrontend(None, CountingTower(ids.img), "mistral3", renderer=backend)
+
+
+PARTS = (
+    "{% for p in m['content'] %}{% if p['type'] == 'image' %}IMAGE"
+    "{% else %} {{ p['text'] }} {% endif %}{% endfor %}"
+)
+# What a template writes for a tool result with an image, and a tekken.json of these
+# versions does.
+TAKES = {"takes it": PARTS, "v15": None}
+TAKES_NOT = {
+    "refuses it": "{{ raise_exception('text only') }}",
+    "cannot join it to a text": "{{ 'w1' + m['content'] }}",
+    "writes it as text": "{{ m['content'] }}",
+    "v11": None,
+    "v13": None,
+}
+
+
+# What it writes for any tool result, and what the request is refused for.
+KNOWS_NO_RESULTS = {
+    "refuses the role": ("{{ raise_exception('no tools') }}", "no tools"),
+    "leaves it out": ("", "placed 0 image placeholders for 1 images"),
+}
+
+
+def _front_of(kind, folder, monkeypatch) -> VisionFrontend:
+    if {**TAKES, **TAKES_NOT}.get(kind, "") is None:
+        return _tekken_of(folder, kind)
+    text, turn = "{% if m['content'] is string %} {{ m['content'] }} ", PARTS
+    if kind in KNOWS_NO_RESULTS:
+        of_the_role, _ = KNOWS_NO_RESULTS[kind]
+        text = f"{{% if m['role'] == 'tool' %}}{of_the_role}" + text.replace(
+            "{% if", "{% elif"
+        )
+    else:
+        of_a_result = {**TAKES, **TAKES_NOT}[kind]
+        text += f"{{% elif m['role'] == 'tool' %}}{of_a_result}"
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    template = f"{{% for m in messages %}}{text}{{% else %}}{turn}{{% endif %}}"
+    template += "{% endfor %} w7"
+    front.chat_template = template.replace("IMAGE", front.processor.image_token)
+    return front
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize("kind", [*TAKES, *TAKES_NOT])
+def test_a_format_that_takes_no_image_in_a_result_gets_a_note(
+    kind, surface, tmp_path, monkeypatch, caplog
+):
+    """By what the format does with one, not by its name. The same image from the
+    user stays."""
+    front = _front_of(kind, tmp_path, monkeypatch)
+    given = []
+    build = front.build
+    monkeypatch.setattr(
+        front, "build", lambda turns, *args: given.append(turns) or build(turns, *args)
+    )
+    body = _with_result(surface, _parts(surface, [GOOD]))
+    body = json.loads(json.dumps(body).replace('"c"', '"call00001"'))
+    asked = body["input" if surface == "responses" else "messages"]
+    asked[0]["content"] = _parts(surface, [GOOD])
+    body["max_output_tokens" if surface == "responses" else "max_tokens"] = 1
+    req = SURFACES[surface][0](body, "m", vision=True)
+    with caplog.at_level("INFO"):
+        prompt = chat.build_prompt(
+            StubTokenizer(), req if surface == "chat" else req.chat, front
+        )
+    why = "this model takes no images in tool results, only from the user"
+    note = f"[There was an image here (PNG, 100x100). It was left out: {why}.]"
+    shown = {True: [{"type": "image"}], False: note}[kind in TAKES]
+    assert given[-1][-1]["content"] == shown
+    assert [image.digest for image in prompt.images] == [GOOD.digest] * (
+        2 if kind in TAKES else 1
+    )
+    lines = [r.getMessage() for r in caplog.records]
+    notes = [line for line in lines if "a note in" in line]
+    assert len(notes) == (kind in TAKES_NOT) and all(why in line for line in notes)
+    # What the format was found to do, once.
+    takes = "takes an image" if kind in TAKES else "takes a text and no image"
+    assert lines.count(f"the prompt format {takes} in a tool result") == 1
+    refusals = [line for line in lines if "refuses an image in a tool result" in line]
+    said = {
+        "refuses it": "text only",
+        "cannot join it to a text": "TypeError",
+        "v11": "InvalidToolMessageException",
+        "v13": "InvalidToolMessageException",
+    }
+    assert len(refusals) == (kind in said)
+    assert all(said[kind] in line for line in refusals)
+
+
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize("kind", list(KNOWS_NO_RESULTS))
+def test_a_format_that_knows_no_tool_results_is_an_error_and_no_note(
+    kind, surface, tmp_path, monkeypatch, caplog
+):
+    """The note would not reach the model either."""
+    front = _front_of(kind, tmp_path, monkeypatch)
+    body = _with_result(surface, _parts(surface, [GOOD]))
+    body["max_output_tokens" if surface == "responses" else "max_tokens"] = 1
+    req = SURFACES[surface][0](body, "m", vision=True)
+    with caplog.at_level("INFO"), pytest.raises(ApiError) as refused:
+        chat.build_prompt(
+            StubTokenizer(), req if surface == "chat" else req.chat, front
+        )
+    assert KNOWS_NO_RESULTS[kind][1] in refused.value.message
+    assert "a note in" not in caplog.text
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize("kind", ["takes it", "refuses it", "v15", "v13"])
+def test_an_answer_that_the_client_begins_goes_on_behind_a_note(
+    kind, surface, tmp_path, monkeypatch
+):
+    """The prompt is that of a client that sends the note itself."""
+    front = _front_of(kind, tmp_path, monkeypatch)
+    if front.renderer is not None:
+        pad = front.tower.image_token_id
+        front.tower.counts = [front.build(ask(1), [GOOD], {}).tokens.count(pad)]
+    parse, api, _ = SURFACES[surface]
+
+    def asked(parts):
+        body = _with_result(surface, parts)
+        body = json.loads(json.dumps(body).replace('"c"', '"call00001"'))
+        body["messages"][0]["content"] = _parts(surface, [GOOD])
+        body["messages"].append({"role": "assistant", "content": "w5 w6"})
+        fields = {"continue_final_message": True} if surface == "chat" else {}
+        req = parse({**body, **fields, "max_tokens": 1}, "m", vision=True)
+        made = api.to_generation_request(StubTokenizer(), req, frontend=front)
+        turns = (req if surface == "chat" else req.chat).messages
+        return made, turns[-2]["content"], front.renderer or front.processor
+
+    made, note, writer = asked(_parts(surface, [cut(saved(picture(300, 300)))]))
+    assert "It was left out" in note
+    same, _, _ = asked([{"type": "text", "text": note}])
+    assert (made.tokens, made.resume_at) == (same.tokens, same.resume_at)
+    assert {span.digest for span in made.spans} == {GOOD.digest}
+    assert writer.decode(made.tokens).endswith("w5 w6")
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+def test_an_answer_does_not_go_on_behind_an_unreadable_image_of_the_user(
+    surface, tmp_path, monkeypatch
+):
+    """The reason is the image, not the beginning of the answer."""
+    front = _front_of("takes it", tmp_path, monkeypatch)
+    turn = {"role": "assistant", "content": "w5"}
+    fields = {"continue_final_message": True} if surface == "chat" else {}
+    parse, api, _ = SURFACES[surface]
+    for make, why in UNREADABLE.values():
+        body = {**_body(surface, [make()]), **fields}
+        body["messages"].append(turn)
+        req = parse(body, "m", vision=True)
+        with pytest.raises(ApiError) as refused:
+            api.to_generation_request(StubTokenizer(), req, frontend=front)
+        assert why in refused.value.message and refused.value.param == "messages"

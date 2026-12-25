@@ -42,6 +42,9 @@ SMALLEST = 4
 # The first limit a reserve of 512 leaves a block: the close's six tokens beside
 # the budget.
 ROOM = 512 + 6 + SMALLEST
+# With tools the close ends behind the frame, three tokens, and leaves room for
+# a second block: its head of three tokens and the whole close.
+ROOM_WITH_TOOLS = 512 + 3 + (3 + 6) + SMALLEST
 TOOLED = {
     "chat": TOOLS,
     "messages": [{"name": "get_weather", "input_schema": {"type": "object"}}],
@@ -220,14 +223,15 @@ def test_a_reserve_that_leaves_no_block_is_refused(surface, effort, tools):
     if effort and surface != "messages":
         key = "reasoning_effort" if surface == "chat" else "reasoning"
         asked = {key: effort if surface == "chat" else {"effort": effort}}
-    limits = [{name: 64}, {name: ROOM - 1}]
+    room = ROOM_WITH_TOOLS if tools else ROOM
+    limits = [{name: 64}, {name: room - 1}]
     if surface != "messages":
         limits.append({})
     for limit in limits:
         fields = _with(surface, {**asked, **limit}, tools)
         err = _no_block(HARMONY, surface, fields, RESERVE)
         assert err.param == name and err.code is None
-        assert f"give {name} at least {ROOM}" in str(err)
+        assert f"give {name} at least {room}" in str(err)
         served, _, _ = _follow(surface, fields, err)
         gen = _generation(HARMONY, surface, served, RESERVE)
         assert gen.reasoning.max_tokens == SMALLEST
@@ -247,8 +251,9 @@ def test_a_context_that_leaves_no_block_is_refused_as_too_long(room, tools):
     context = prompt + room
     err = _no_block(HARMONY, "chat", fields, RESERVE, context, TEXT)
     assert err.code == "context_length_exceeded" and err.param is None
-    assert f"shorten the prompt to leave {ROOM} tokens in the context" in str(err)
-    shorter = " ".join(TEXT.split(" ")[: room - ROOM])
+    needed = ROOM_WITH_TOOLS if tools else ROOM
+    assert f"shorten the prompt to leave {needed} tokens in the context" in str(err)
+    shorter = " ".join(TEXT.split(" ")[: room - needed])
     gen = _generation(HARMONY, "chat", fields, RESERVE, context, shorter)
     assert gen.reasoning.max_tokens == SMALLEST
 

@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+from functools import cached_property
 from typing import Any, NamedTuple
 
 import mlx.core as mx
@@ -16,6 +17,7 @@ from mlx_beam._vendor.mlx_lm.models.mrope import (
     mrope_section_of,
 )
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
+from mlx_beam.mlx_kernels import routed_experts
 
 __all__ = [
     "Attention",
@@ -584,6 +586,14 @@ class SparseMoeBlock(nn.Module):
         self.shared_expert = MLP(args.hidden_size, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
 
+    @cached_property
+    def experts_gap(self) -> str | None:
+        """Why the experts run step by step; None: a call of few tokens takes the
+        kernels. Read once, when the weights are in place."""
+        return routed_experts.gap(
+            self.switch_mlp, self.shared_expert, self.shared_expert_gate
+        )
+
     def __call__(self, x: mx.array) -> mx.array:
         # Not the reference's bfloat16: rounded logits pick other experts in 19 % of the
         # rows, these in 1 of 15 360, for 1 % of a step (2026-12-24, M5 Ultra, 35B-A3B).
@@ -592,6 +602,15 @@ class SparseMoeBlock(nn.Module):
         idx = mx.stop_gradient(idx)
         # The softmax of the top-k logits: the reference's renormalized top-k.
         w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
+        if self.experts_gap is None and routed_experts.takes(x):
+            return routed_experts.routed_experts(
+                x,
+                idx,
+                w,
+                experts=self.switch_mlp,
+                shared=self.shared_expert,
+                scale=self.shared_expert_gate,
+            )
         out = (self.switch_mlp(x, idx) * w[..., None]).sum(axis=-2).astype(x.dtype)
         return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
 

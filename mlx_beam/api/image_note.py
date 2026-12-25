@@ -46,28 +46,39 @@ def with_notes(messages: Any, place_of: Callable[[int, int], str]) -> tuple[Any,
 
 
 def _noted(part: Any, where: str) -> Any:
-    """The note is the same at every turn. Only the first bytes are read, so a broken
-    or huge image costs nothing here."""
+    """Only the first bytes are read, so a broken or huge image costs nothing here."""
     kind = part.get("type") if isinstance(part, dict) else None
     if kind not in IMAGE_PARTS:
         return part
+    head = start_of_image(part, where, "text")
+    return note(head, "This model cannot read images.")
+
+
+def note(data: bytes, why: str) -> dict:
+    """The part that stands for an image, the same at every turn. `data`: its bytes,
+    of which the first ones are enough."""
+    what = _described(data)
+    about = f" ({what})" if what else ""
+    return {"type": "text", "text": f"[There was an image here{about}. {why}]"}
+
+
+def start_of_image(part: dict, where: str, reads: str) -> bytes:
+    """The first bytes of an image part. Raises for another file that is marked as an
+    image; `reads` is what this server reads, for the error."""
     url = part.get("image_url")
     if isinstance(url, dict):
         url = url.get("url")
     declared, head = _start_of(url)
-    what = _described(head)
     is_pdf = head.startswith(b"%PDF-")
     # What the bytes show goes before the type: a tool may declare a wrong one.
-    if is_pdf or not (what or _may_be_image(declared)):
+    if is_pdf or not (_described(head) or _may_be_image(declared)):
         raise ApiError(
             f"{where} is marked as an image and holds {'a PDF' if is_pdf else declared}"
-            ": this server reads text only",
+            f": this server reads {reads} only",
             param=field_of(where),
             code="unsupported",
         )
-    about = f" ({what})" if what else ""
-    text = f"[There was an image here{about}. This model cannot read images.]"
-    return {"type": "text", "text": text}
+    return head
 
 
 def _may_be_image(declared: str) -> bool:

@@ -16,6 +16,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.template.roles.system_measured` counts the variables of the chat
   template and their combinations with which the server measured these places
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/health.reasoning.close_tokens_with_tools` shows what ends the reasoning at a
+  spent budget when the request has tools
+  ([#182](https://github.com/p4ik/mlx-beam/pull/182))
 - `/health.template` says how earlier turns come back: where text in front of a
   tool call goes, what becomes of reasoning, and which edits of the chat template
   are active
@@ -137,6 +140,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--exact-verify kernels` stops the start for DeepSeek-V3, GLM-4.7-Flash and other
   models with latent attention (MLA): the exact kernels do not reach it
   ([#172](https://github.com/p4ik/mlx-beam/pull/172))
+- GLM-4.7-Flash reads long prompts with much less memory, and faster on an M5
+  ([#180](https://github.com/p4ik/mlx-beam/pull/180))
+- On an M5, models with latent attention (MLA) check drafts and read the short rest of
+  a long prompt much faster ([#180](https://github.com/p4ik/mlx-beam/pull/180))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
   ([#130](https://github.com/p4ik/mlx-beam/pull/130))
 - `beam serve` stops before it fetches or reads the weights when the model cannot
@@ -167,6 +174,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - An image in a tool result is no longer a 400 on a server that reads no images: the
   model gets a note in its place
   ([#151](https://github.com/p4ik/mlx-beam/pull/151))
+- A broken image in a tool result, or any with a prompt format that takes none
+  there, such as Devstral's, is no longer a 400: the model gets a note
+  ([#181](https://github.com/p4ik/mlx-beam/pull/181))
 - `/health.vision` is no longer `null` where the vision package is missing or does
   not serve the checkpoint: it has the reason, as has the error for an image
   ([#151](https://github.com/p4ik/mlx-beam/pull/151))
@@ -236,6 +246,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   large: a step sends more work to the GPU at once, and
   `/health.batching.decode_buffer` names its limits
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- Qwen4 MoE writes answers faster: two Metal kernels of our own compute the experts
+  of a layer, and `/health.kernels` counts the blocks that can run in them
+  ([#176](https://github.com/p4ik/mlx-beam/pull/176))
 - `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
   `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
@@ -271,9 +284,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   restore points of recurrent and sliding-window layers and draft heads before a
   prompt waits; `/health.prompt_cache.checkpoints_given_up` counts them
   ([#170](https://github.com/p4ik/mlx-beam/pull/170))
-- Images must be PNG, JPEG, GIF or WebP; any other format is a 400, and so is a
-  JPEG with more than 100 scans
-  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- Images must be PNG, JPEG (up to 100 scans), GIF or WebP; anything else is a 400,
+  or a note to the model in a tool result
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177),
+  [#181](https://github.com/p4ik/mlx-beam/pull/181))
 - `/v1/messages/count_tokens` answers 400 when the images alone do not fit in the
   context ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 - `mlx-beam-vision` needs Pillow 13 or later, and there are limits for the
@@ -446,6 +460,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#115](https://github.com/p4ik/mlx-beam/pull/115))
 - GLM: of several tool calls in one JSON list only the first reached the client
   ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- gpt-oss and Muse: once the reasoning budget was spent, the model could not call
+  a tool and guessed instead
+  ([#182](https://github.com/p4ik/mlx-beam/pull/182))
 - Gemma 4 and Muse: once the reasoning budget was spent, the rest of the answer
   was written without speculative decoding
   ([#116](https://github.com/p4ik/mlx-beam/pull/116))

@@ -24,6 +24,7 @@ MUSE = Family(
         # Only the end of the head says whether the recipient reasons.
         can_mask_opener=False,
         forced_close="<|eom|><|start|>assistant to=user<|message|>",
+        close_before_recipient="<|eom|><|start|>assistant",
         frame="<|start|>assistant",
         structural=("<|start|>assistant", "<|message|>", "<|eom|>"),
         reasoning_keys=({"recipient": "self"},),

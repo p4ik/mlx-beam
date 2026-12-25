@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_ops
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp import layers
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
+from mlx_beam.mlx_kernels import routed_experts
 from tests.accuracy import Arrays, Exact, to_float64
 from tests.test_layout import QWEN4_EXP
 
@@ -409,6 +410,20 @@ def _exact_expert_block(module: layers.SparseMoeBlock) -> Callable[..., Exact]:
     return form
 
 
+def _expert_block(most_tokens: int) -> Callable[[nn.Module], Form]:
+    """The block as the model runs it, with the kernels for calls of up to so
+    many tokens: 0 leaves the steps."""
+
+    def make(module: layers.SparseMoeBlock) -> Form:
+        def form(x):
+            with patch.object(routed_experts, "MAX_TOKENS", most_tokens):
+                return {"out": module(x)}
+
+        return form
+
+    return make
+
+
 # The choice of the experts alone: `width` is their number
 
 
@@ -560,7 +575,13 @@ BLOCKS = {
         _build_experts,
         lambda module, case, rng: (case.draw(rng, case.width),),
         _exact_expert_block,
-        lambda module: lambda x: {"out": module(x)},
+        _expert_block(most_tokens=0),
+        {
+            "two GPU calls": Kernel(
+                _expert_block(most_tokens=1 << 20),
+                ((routed_experts, "_hidden_kernel"), (routed_experts, "_sum_kernel")),
+            )
+        },
     ),
     "choice of experts": Block(
         lambda case: nn.Module(),
