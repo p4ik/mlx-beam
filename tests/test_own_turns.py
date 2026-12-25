@@ -13,7 +13,7 @@ from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.responses import Response
 
 from mlx_beam._vendor.mlx_lm import tokenizer_utils
-from mlx_beam.api import chat, messages, responses, turns
+from mlx_beam.api import chat, messages, responses, sealed, turns
 from mlx_beam.api.errors import ApiError
 from mlx_beam.cli import log_template_edits
 from mlx_beam.engine.request import TokenEvent
@@ -1077,6 +1077,13 @@ def test_the_apis_give_one_turn_one_prompt(models, name, api):  # noqa: F811
             {"type": "function_call", "call_id": "call00001", **function},
             {"type": "function_call_output", "call_id": "call00001", "output": "sunny"},
         ]
+        # Clients send back one field of the item alone.
+        for only in (
+            {"summary": [{"type": "summary_text", "text": why}]},
+            {"summary": [], "encrypted_content": sealed.seal(why)},
+        ):
+            again = [{"type": "reasoning", **only}, *turn[1:]]
+            assert built(tok, api, again)[1] == want
     else:
         turn = [chat_turn, result]
     assert built(tok, api, turn)[1] == want

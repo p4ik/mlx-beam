@@ -13,7 +13,6 @@ which comes with the parsed call.
 
 from __future__ import annotations
 
-import base64
 import json
 import time
 import uuid
@@ -44,10 +43,11 @@ from mlx_beam.api.errors import (
     text_field,
     unsupported,
 )
-from mlx_beam.api.fields import MESSAGES, SIGNED, refuse_unserved
+from mlx_beam.api.fields import MESSAGES, refuse_unserved
 from mlx_beam.api.image_note import NOTED_CHARS, with_notes
 from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import says_something
+from mlx_beam.api.sealed import is_own, seal, unseal
 from mlx_beam.api.text import TextAssembler
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -72,28 +72,14 @@ EVENT_LIMIT_S = 300.0
 LONG_STEP_S = 60.0
 
 
-# The reasoning of a block without a text comes back in its signature, since
-# nothing is stored here and a tool loop needs it. It is no secret: the client
-# may ask for the text itself.
-def _sign(thinking: str) -> str:
-    data = thinking.encode("utf-8", "surrogatepass")
-    return SIGNED + base64.b64encode(data).decode("ascii")
-
-
 def _thinking_text(block: dict, where: str) -> str:
     """The reasoning of a thinking block: its text, or for an empty one what the
     signature holds. A signature of another server holds nothing to read."""
     text = text_field(block, "thinking", where)
     signature = text_field(block, "signature", where)
-    if text or not signature.startswith(SIGNED):
+    if text or not is_own(signature):
         return text
-    try:
-        data = base64.b64decode(signature[len(SIGNED) :], validate=True)
-        return data.decode("utf-8", "surrogatepass")
-    except ValueError:
-        raise ApiError(
-            f"{where}.signature is not the one this server sent", param="messages"
-        ) from None
+    return unseal(signature, f"{where}.signature", "messages")
 
 
 def _text_blocks(content: Any, where: str) -> str | list[dict]:
@@ -674,7 +660,7 @@ class MessagesResponder:
             nonlocal text
             current, index = self._open, self._index
             if current == "thinking" and self.req.omit_thinking:
-                signature = _sign(text)
+                signature = seal(text)
                 content.append(
                     {"type": "thinking", "thinking": "", "signature": signature}
                 )

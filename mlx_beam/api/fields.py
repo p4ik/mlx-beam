@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mlx_beam.api.errors import ApiError, field_of
+from mlx_beam.api.sealed import is_own
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +60,21 @@ class Ignored(_Unserved):
     """Served without it, since a 400 would stop a client that sends it unasked:
     an exception to principle 5, so its reason stands beside it."""
 
+    # What of an object a rule for all of it names.
+    of = ""
 
-# How the signature of a thinking block starts that this server wrote.
-SIGNED = "beam-text:"
 
-
-class _Signature(Ignored):
-    """Of a thinking block: this server's own one holds the reasoning."""
+class _Sealed(Ignored):
+    """What this server sealed itself holds the reasoning."""
 
     def passes(self, value: Any) -> bool:
-        return value == "" or isinstance(value, str) and value.startswith(SIGNED)
+        return value == "" or is_own(value)
+
+
+def _has_text(item: dict, name: str) -> bool:
+    parts = item.get(name)
+    parts = parts if isinstance(parts, list) else ()
+    return any(p.get("text") for p in parts if isinstance(p, dict))
 
 
 class _NoReasoning(Ignored):
@@ -76,12 +82,25 @@ class _NoReasoning(Ignored):
     named says so."""
 
     def passes(self, value: dict) -> bool:
-        if value.get("type") != "reasoning" or value.get("summary"):
-            return True
-        parts = value.get("content")
-        parts = parts if isinstance(parts, list) else ()
-        has_text = any(p.get("text") for p in parts if isinstance(p, dict))
-        return has_text or value.get("encrypted_content") is not None
+        return (
+            value.get("type") != "reasoning"
+            or bool(value.get("encrypted_content"))
+            or _has_text(value, "content")
+            or _has_text(value, "summary")
+        )
+
+
+class _ShortSummary(Ignored):
+    """Of an input item: a summary beside the reasoning itself, open or sealed by
+    another server."""
+
+    of = ".summary"
+
+    def passes(self, value: dict) -> bool:
+        sealed = value.get("encrypted_content")
+        is_foreign = bool(sealed) and not is_own(sealed)
+        is_short = is_foreign or _has_text(value, "content")
+        return not (is_short and value.get("summary"))
 
 
 # The type of a hosted tool that agents offer on their own.
@@ -101,6 +120,7 @@ _NOT_HOSTED = "this server hosts no such service"
 _TEXT_ONLY = "this server writes text only"
 _ONE_TIER = "this server has one tier for every request"
 _SHOWS_THINKING = "the server sends the reasoning as the model wrote it"
+_WHOLE_SUMMARY = "the summary is the whole reasoning, whatever length is asked for"
 _SIZE = "the model's processor decides the size of an image"
 _SEALED = "only the server that wrote it can read it"
 _NO_PLACE = "no chat template has a place for it"
@@ -297,10 +317,10 @@ _RESPONSES_ITEM: Table = {
     "output": [_RESPONSES_PART],
     "async": Ignored(_NO_PLACE, (False,)),
     "caller": _CALLER,
-    "encrypted_content": Ignored(_SEALED),
+    "encrypted_content": _Sealed(_SEALED),
     "namespace": Ignored(_NO_PLACE),
     "phase": Ignored(_NO_PLACE),
-    "summary": Ignored("the model reads the full reasoning in content", ([],)),
+    "summary": None,
 }
 _RESPONSES_CALL: Table = {**_RESPONSES_ITEM, "namespace": None}
 RESPONSES: Table = {
@@ -313,21 +333,20 @@ RESPONSES: Table = {
         _RESPONSES_ITEM,
         {"function_call": _RESPONSES_CALL},
         _NoReasoning("a reasoning item without a text tells the model nothing"),
+        _ShortSummary("the model reads the reasoning itself, not a summary of it"),
     ],
     "instructions": None,
     "max_output_tokens": None,
-    # The parser refuses every other part. Agents ask for this one on their own.
-    "include": Ignored(
-        "the reasoning goes out as text, which a client sends back as it is", ([],)
-    ),
+    # The parser refuses every part but the sealed reasoning.
+    "include": None,
     # It counts calls of hosted tools, and the server hosts none.
     "max_tool_calls": None,
     "n": Refused("this server gives one answer per request", (1, 1.0)),
     "reasoning": {
         "effort": None,
         "max_tokens": None,
-        "summary": Ignored(_SHOWS_THINKING, ("auto",)),
-        "generate_summary": Ignored(_SHOWS_THINKING, ("auto",)),
+        "summary": Ignored(_WHOLE_SUMMARY, ("auto",)),
+        "generate_summary": Ignored(_WHOLE_SUMMARY, ("auto",)),
         "context": Refused(
             "the chat template decides which earlier reasoning the model sees",
             ("auto",),
@@ -387,7 +406,7 @@ _BLOCK: Table = {
     **_TEXT,
     **_IMAGE,
     "thinking": None,
-    "signature": _Signature(_SEALED),
+    "signature": _Sealed(_SEALED),
     "data": Ignored(_SEALED),
     "id": None,
     "name": None,
@@ -520,7 +539,8 @@ def _add_the_fields_of_other_endpoints() -> None:
             if name in called:
                 why = f"this endpoint calls it {called[name]}"
             rule = rules[name]
-            fine = rule.fine if isinstance(rule, _Unserved) else ()
+            # An empty list asks for nothing.
+            fine = rule.fine if isinstance(rule, _Unserved) else ([],)
             table[name] = Ignored(why, fine)
 
 
@@ -587,7 +607,7 @@ def ignored_fields(
             for item in value if isinstance(value, list) else ():
                 if isinstance(item, dict):
                     yield from (
-                        (f"{path}[]", r.why)
+                        (f"{path}[]{r.of}", r.why)
                         for r in rule[1:]
                         if isinstance(r, Ignored) and r.ignores(item)
                     )

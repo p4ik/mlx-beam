@@ -31,6 +31,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#154](https://github.com/p4ik/mlx-beam/pull/154))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `/v1/responses`: with `reasoning.summary`, the reasoning goes out in `summary`, and
+  with it or `include` also in `encrypted_content`, where the AI SDK reads them
+  ([#166](https://github.com/p4ik/mlx-beam/pull/166))
 
 ### Changed
 - The model's chat template decides whether it thinks when a request says nothing:
