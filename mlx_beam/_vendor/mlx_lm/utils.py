@@ -121,10 +121,8 @@ def _transform_awq_weights(
     weights: Dict[str, mx.array],
     quantization_config: Dict[str, Any],
 ) -> Tuple[Dict[str, mx.array], Dict[str, Any]]:
-    bits = quantization_config.get("bits", 4)
-    if bits != 4:
-        raise ValueError(f"Only {bits=} is supported for AutoAWQ/GPTQ models.")
-    group_size = quantization_config.get("group_size", 128)
+    mlx_quantization = quantization_for_mlx(quantization_config)
+    bits = mlx_quantization["bits"]
 
     new_weights = {}
 
@@ -143,6 +141,8 @@ def _transform_awq_weights(
             scales_key = f"{prefix}.scales"
             qzeros_key = f"{prefix}.qzeros"
 
+            if scales_key not in weights:
+                raise ValueError(f"{key} has no {scales_key}")
             scales = weights[scales_key]
 
             # AutoAWQ stores qweight as [in_features, out_features // pack_factor]
@@ -199,11 +199,6 @@ def _transform_awq_weights(
     for k, w in new_weights.items():
         if mx.issubdtype(w.dtype, mx.floating):
             new_weights[k] = w.astype(model_dtype)
-
-    mlx_quantization = {
-        "group_size": group_size,
-        "bits": bits,
-    }
 
     return new_weights, mlx_quantization
 
@@ -303,71 +298,8 @@ def _download(
                 allow_patterns=allow_patterns,
             )
         )
-        # What the checkpoint's own files name beyond the default patterns:
-        # a package's draft head and tower sidecars live in subfolders
-        # (mtp/, optiq/) that `model*.safetensors` never matches. A second
-        # pass fetches exactly those (VENDORED.md, sidecar download).
-        extra = package_files(model_path)
-        # A branch can move: get the sidecars from the commit of the weights.
-        pinned = model_path.parent.name == "snapshots" and re.fullmatch(
-            r"[0-9a-f]{40}", model_path.name
-        )
-        if pinned:
-            # A file in a commit's folder is that commit's file: ask only for the rest.
-            extra = [name for name in extra if not (model_path / name).is_file()]
-        if extra:
-            snapshot_download(
-                path_or_hf_repo,
-                revision=model_path.name if pinned else revision,
-                allow_patterns=extra,
-            )
 
     return model_path
-
-
-def package_files(model_path: Path) -> List[str]:
-    """Files a checkpoint names that the default download patterns miss:
-    the weight index's shards outside `model*.safetensors`, `mtp_file` in
-    config.json, and every `parts.<name>.file` of a package manifest."""
-    import fnmatch
-
-    def matches_default(name: str) -> bool:
-        return any(fnmatch.fnmatch(name, p) for p in DEFAULT_ALLOW_PATTERNS)
-
-    named: List[str] = []
-    config_file = model_path / "config.json"
-    config = {}
-    if config_file.is_file():
-        try:
-            config = json.loads(config_file.read_text())
-        except ValueError:
-            config = {}
-    mtp_file = config.get("mtp_file") if isinstance(config, dict) else None
-    if isinstance(mtp_file, str):
-        named.append(mtp_file)
-    extras = config.get("extras") if isinstance(config, dict) else None
-    manifest_name = extras.get("manifest") if isinstance(extras, dict) else None
-    if isinstance(manifest_name, str) and (model_path / manifest_name).is_file():
-        try:
-            manifest = json.loads((model_path / manifest_name).read_text())
-        except ValueError:
-            manifest = {}
-        parts = manifest.get("parts") if isinstance(manifest, dict) else None
-        for entry in (parts or {}).values():
-            if isinstance(entry, dict) and isinstance(entry.get("file"), str):
-                named.append(entry["file"])
-    index_file = model_path / "model.safetensors.index.json"
-    if index_file.is_file():
-        try:
-            weight_map = json.loads(index_file.read_text()).get("weight_map", {})
-        except ValueError:
-            weight_map = {}
-        named.extend(sorted(set(weight_map.values())))
-    seen: List[str] = []
-    for name in named:
-        if name not in seen and not matches_default(name):
-            seen.append(name)
-    return seen
 
 
 def hf_repo_to_path(hf_repo):
@@ -402,6 +334,59 @@ def _compressed_tensors_quantization(quantization_config: dict) -> dict:
         f"unsupported compressed-tensors format {fmt!r}; "
         "dequantize to bf16 before converting"
     )
+
+
+def stated_quantization(config: dict, model_path: Path) -> Optional[dict]:
+    """How another tool says it quantized the checkpoint: in config.json, in
+    its text part, or in the file that NVIDIA ModelOpt writes beside it."""
+    for stated in (config, config.get("text_config") or {}):
+        if "quantization_config" in stated:
+            return stated["quantization_config"]
+    hf_quant_config = model_path / "hf_quant_config.json"
+    if not hf_quant_config.exists():
+        return None
+    with open(hf_quant_config, "r") as fid:
+        return json.load(fid)
+
+
+def quantization_for_mlx(quantization_config: dict) -> Optional[dict]:
+    """The MLX quantization of weights that another tool packed; ValueError for
+    a format that is not read. None where none is needed: BitNet has layers of
+    its own, and the `sanitize` of some models unpacks the weights."""
+    quant_method = quantization_config.get("quant_method")
+    if quant_method is None:
+        raise ValueError("the quantization config names no quant_method")
+    if quant_method == "mxfp4":
+        return {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    if quant_method == "mxfp8":
+        return {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+    if (
+        quant_method == "fp8"
+        and quantization_config.get("scale_fmt") == "ue8m0"
+        and list(quantization_config.get("weight_block_size", ())) == [32, 32]
+    ):
+        # Power-of-two scales over 32x32 blocks are mxfp8, so the weights
+        # stay packed. Other fp8 checkpoints dequantize in their sanitize.
+        return {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+    if quant_method == "compressed-tensors":
+        return _compressed_tensors_quantization(quantization_config)
+    if quant_method == "modelopt":
+        # NVIDIA ModelOpt.
+        # hf_quant_config.json nests the settings, config.json does not.
+        settings = quantization_config.get("quantization", quantization_config)
+        algo = settings.get("quant_algo")
+        if algo != "NVFP4":
+            raise ValueError(f"Unsupported modelopt quant_algo: {algo}")
+        return {"group_size": settings.get("group_size", 16), "bits": 4, "mode": "nvfp4"}
+    if quant_method in ("awq", "gptq"):
+        bits = quantization_config.get("bits", 4)
+        if bits != 4:
+            raise ValueError(f"{quant_method} with {bits} bits; only 4 are supported")
+        if quantization_config.get("desc_act"):
+            # Its groups are not contiguous, which the load refuses by the tensors.
+            raise ValueError(f"{quant_method} with desc_act is not supported")
+        return {"group_size": quantization_config.get("group_size", 128), "bits": 4}
+    return None
 
 
 # transformers tags non-finite floats so config.json stays valid JSON, e.g.
@@ -550,18 +535,8 @@ def load_model(
     else:
         model_class, model_args_class = get_model_classes(config=config)
 
-    if "quantization_config" not in config:
-        text_config = config.get("text_config", {})
-        if "quantization_config" in text_config:
-            config["quantization_config"] = text_config["quantization_config"]
-
-    if "quantization_config" not in config:
-        # NVIDIA ModelOpt exports keep their quantization metadata in a separate
-        # file rather than in config.json.
-        hf_quant_config = model_path / "hf_quant_config.json"
-        if hf_quant_config.exists():
-            with open(hf_quant_config, "r") as fid:
-                config["quantization_config"] = json.load(fid)
+    if (stated := stated_quantization(config, model_path)) is not None:
+        config["quantization_config"] = stated
 
     model_args = model_args_class.from_dict(config)
 
@@ -597,55 +572,16 @@ def load_model(
 
     elif quantization_config := config.get("quantization_config", False):
         # Handle legacy quantization config
+        quantization = quantization_for_mlx(quantization_config)
         quant_method = quantization_config["quant_method"]
         if quant_method == "bitnet":
             from mlx_beam._vendor.mlx_lm.layers.common import bitnet_quantize
 
             model = bitnet_quantize(model, quantization_config)
-        elif quant_method == "mxfp4":
-            quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
-        elif quant_method == "mxfp8":
-            quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
-        elif (
-            quant_method == "fp8"
-            and quantization_config.get("scale_fmt") == "ue8m0"
-            and list(quantization_config.get("weight_block_size", ())) == [32, 32]
-        ):
-            # Power-of-two scales over 32x32 blocks are mxfp8, so the weights
-            # stay packed. Other fp8 checkpoints dequantize in their sanitize.
-            quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
-        elif quant_method == "compressed-tensors":
-            quantization = _compressed_tensors_quantization(quantization_config)
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
-        elif quant_method == "modelopt":
-            # NVIDIA ModelOpt.
-            # hf_quant_config.json nests the settings, config.json does not.
-            settings = quantization_config.get("quantization", quantization_config)
-            algo = settings["quant_algo"]
-            if algo != "NVFP4":
-                raise ValueError(f"Unsupported modelopt quant_algo: {algo}")
-            quantization = {
-                "group_size": settings.get("group_size", 16),
-                "bits": 4,
-                "mode": "nvfp4",
-            }
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
         elif quant_method in ("awq", "gptq"):
             # Transform AutoAWQ/GPTQ packed weights to MLX format
             weights, quantization = _transform_awq_weights(weights, quantization_config)
+        if quantization is not None:
             config["quantization"] = quantization
             config["quantization_config"] = quantization
             _quantize(quantization)

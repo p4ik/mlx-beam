@@ -1,0 +1,903 @@
+"""No value in a field that the server reads ends the worker or gives a 500, and
+a refusal quotes a long value cut."""
+
+import contextlib
+import http.client
+import json
+import logging
+import math
+import os
+import resource
+import socket
+import threading
+import tracemalloc
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+from mlx_beam._vendor.mlx_lm.sample_utils import make_repetition_penalty
+from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
+from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
+from mlx_beam.api import chat, completions, messages, responses
+from mlx_beam.api.errors import encode_text, unreadable
+from mlx_beam.api.reasoning import EFFORT_KWARGS
+from mlx_beam.engine import Engine
+from mlx_beam.engine.request import ResultStream, TokenEvent
+from mlx_beam.server import BeamServer, Handler, Served
+from tests.stub_tokenizer import StubTokenizer
+from tests.test_api import word_tokenizer
+from tests.test_quantized_kv import tiny_llama
+from tests.test_renderer import wrapped
+
+HALF = "hi \ud83d"
+
+TEMPLATE = (
+    "{% for m in messages %}{{ m.reasoning_content }}{{ m.content }}"
+    "{% for c in m.tool_calls or [] %}<tool_call>{{ c.function | tojson }}"
+    "</tool_call>{% endfor %}{% endfor %}"
+    "{% for t in tools or [] %}{{ t | tojson }}{% endfor %}"
+    "{% if enable_thinking %}<think>{% endif %}"
+)
+
+
+def nested(levels: int) -> list:
+    value: list = []
+    for _ in range(levels - 1):
+        value = [value]
+    return value
+
+
+# One value for each way a field can be wrong.
+VALUES = {
+    "null": None,
+    "true": True,
+    "-1": -1,
+    "0.5": 0.5,
+    "2**31": 2**31,
+    "2**32": 2**32,
+    "2**64": 2**64,
+    "10**400": 10**400,
+    "1e308": 1e308,
+    "5e-324": 5e-324,
+    "NaN": math.nan,
+    "Infinity": math.inf,
+    "empty string": "",
+    "long string": "hi " * 5000,
+    "half a character": HALF,
+    "null character": "hi\x00",
+    "[]": [],
+    "{}": {},
+    "[[]]": [[]],
+    "[null]": [None],
+    "[2**40]": [2**40],
+    "[true]": [True],
+    "[1, true]": [1, True],
+    "[1, 0.5]": [1, 0.5],
+    "[half a character]": [HALF],
+    "{a: 1}": {"a": 1},
+    "long key": {"a" * 5000: 1},
+    "deep": nested(900),
+}
+
+# Every option on, so that each value is read by the code behind its field.
+SAMPLING = {
+    "model": "tiny",
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "top_k": 3,
+    "min_p": 0.05,
+    "min_tokens_to_keep": 2,
+    "xtc_probability": 0.5,
+    "repetition_penalty": 1.1,
+    "presence_penalty": 0.5,
+    "frequency_penalty": 0.5,
+    "logit_bias": {"5": 1.0},
+    "stream_options": {"include_usage": True},
+}
+SCHEMA = {
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+}
+CALL = {
+    "id": "c1",
+    "type": "function",
+    "function": {"name": "f", "arguments": '{"a": "hi"}'},
+}
+BODIES = {
+    "/v1/chat/completions": {
+        **SAMPLING,
+        "max_tokens": 1,
+        "stop": ["hi hi"],
+        "logprobs": True,
+        "top_logprobs": 2,
+        "reasoning": {"effort": "low"},
+        "chat_template_kwargs": {"enable_thinking": True},
+        "tools": [
+            {"type": "function", "function": {"name": "f", "parameters": SCHEMA}}
+        ],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "content": "hi", "tool_calls": [CALL]},
+            {"role": "tool", "tool_call_id": "c1", "content": "hi"},
+        ],
+    },
+    "/v1/completions": {
+        **SAMPLING,
+        "prompt": "hi hi",
+        "max_tokens": 1,
+        "stop": ["hi hi"],
+        "logprobs": 2,
+    },
+    "/v1/messages": {
+        **SAMPLING,
+        "max_tokens": 1,
+        "stop_sequences": ["hi hi"],
+        "system": [{"type": "text", "text": "hi"}],
+        "thinking": {"type": "enabled", "budget_tokens": 1},
+        "tool_choice": {"type": "auto"},
+        "tools": [{"name": "f", "input_schema": SCHEMA}],
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hi"},
+                    {"type": "tool_use", "id": "c1", "name": "f", "input": {"a": "hi"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "c1",
+                        "content": [{"type": "text", "text": "hi"}],
+                    }
+                ],
+            },
+        ],
+    },
+    "/v1/responses": {
+        **SAMPLING,
+        "max_output_tokens": 1,
+        "instructions": "hi",
+        "metadata": {"a": "hi"},
+        "text": {"format": {"type": "text"}},
+        "reasoning": {"effort": "low"},
+        "tools": [{"type": "function", "name": "f", "parameters": SCHEMA}],
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": "hi"}],
+            },
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "hi"},
+        ],
+    },
+}
+PARSERS = {
+    "/v1/chat/completions": chat.parse_chat_request,
+    "/v1/completions": completions.parse_completion_request,
+    "/v1/messages": messages.parse_messages_request,
+    "/v1/responses": responses.parse_responses_request,
+}
+
+
+class Watched(dict):
+    """A JSON object that notes the path of every field it is asked for."""
+
+    def __init__(self, items: dict, path: tuple, asked: set):
+        super().__init__(items)
+        self.path, self.asked = path, asked
+
+    def get(self, key, default=None):
+        self.asked.add((*self.path, key))
+        return super().get(key, default)
+
+
+def watched(value, asked: set, path: tuple = ()):
+    if path:
+        asked.add(path)
+    if isinstance(value, dict):
+        inner = {k: watched(v, asked, (*path, k)) for k, v in value.items()}
+        return Watched(inner, path, asked)
+    if isinstance(value, list):
+        return [watched(v, asked, (*path, i)) for i, v in enumerate(value)]
+    return value
+
+
+def fields_read(url: str) -> list[tuple]:
+    """The path of every field the endpoint's parser asks for, sent or not."""
+    asked: set[tuple] = set()
+    PARSERS[url](watched(BODIES[url], asked), "tiny")
+    return sorted(asked, key=str)
+
+
+def with_value(body, path: tuple, value):
+    if not path:
+        return value
+    key, rest = path[0], path[1:]
+    if isinstance(body, list):
+        return [
+            with_value(v, rest, value) if i == key else v for i, v in enumerate(body)
+        ]
+    return {**body, key: with_value(body.get(key), rest, value)}
+
+
+@contextlib.contextmanager
+def listening(engine, tokenizer):
+    httpd = BeamServer(Served(engine, tokenizer, "tiny"), "127.0.0.1", 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield httpd
+    httpd.shutdown()
+
+
+MARKS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+
+
+@pytest.fixture(scope="module")
+def server():
+    engine = Engine(tiny_llama(), max_context=128).start()
+    # One that takes tools, so that their values are read.
+    tokenizer = TokenizerWrapper(
+        word_tokenizer(MARKS, TEMPLATE)._tokenizer,
+        tool_call_start=MARKS[2],
+        tool_call_end=MARKS[3],
+        tool_parser=json_tools.parse_tool_call,
+    )
+    with listening(engine, tokenizer) as httpd:
+        yield httpd
+    engine.stop()
+
+
+def post(server, url: str, body) -> tuple[int, dict]:
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=60)
+    conn.request("POST", url, body=raw)
+    resp = conn.getresponse()
+    answer = resp.read()
+    conn.close()
+    if b"NaN" in answer or b"Infinity" in answer:
+        return 500, {"error": {"message": "the answer is no JSON"}}
+    if resp.getheader("Content-Type") == "text/event-stream":
+        if b'"error": {' in answer:
+            return 500, {"error": {"message": answer.decode()}}
+        return resp.status, {}
+    return resp.status, json.loads(answer)
+
+
+def refusal(server, url: str, body) -> str:
+    status, out = post(server, url, body)
+    assert status == 400, out
+    return out["error"]["message"]
+
+
+def check_values(server, url: str, body: dict, paths) -> None:
+    """Sends the body once for each path and value; none may be a 500."""
+    wrong = []
+    for path in paths:
+        for name, value in VALUES.items():
+            status, out = post(server, url, with_value(body, path, value))
+            assert server.served.engine.alive, f"{path} = {name} ended the worker"
+            if status >= 500 or (status >= 400 and len(out["error"]["message"]) > 1100):
+                wrong.append((path, name, status, out["error"]["message"][:80]))
+    assert not wrong, f"{len(wrong)} values, the first: {wrong[:5]}"
+
+
+@pytest.mark.parametrize("url", BODIES)
+def test_no_value_in_any_field_is_the_servers_error(server, url):
+    assert post(server, url, BODIES[url])[0] == 200
+    fields = fields_read(url)
+    # Read by the parser and not in the body above.
+    assert ("presence_context_size",) in fields and ("seed",) in fields
+    check_values(server, url, BODIES[url], fields)
+
+
+def reading_effort(name: str, words: list[str]):
+    """A tokenizer whose template takes these words alone as `name`."""
+    check = (
+        f"{{% if {name} is defined and {name} not in {words} %}}"
+        "{{ raise_exception('unknown reasoning effort') }}{% endif %}"
+    )
+    return word_tokenizer(MARKS, TEMPLATE + check)
+
+
+ARGUMENTS = {
+    "messages": [{"role": "user", "content": "hi"}],
+    "max_tokens": 1,
+    "chat_template_kwargs": {},
+}
+
+
+@pytest.mark.parametrize("words", [["low", "high"], []], ids=["two words", "no word"])
+@pytest.mark.parametrize("name", [*EFFORT_KWARGS, "reasoning_mode"])
+def test_no_effort_that_a_template_refuses_is_the_servers_error(server, name, words):
+    paths = [("chat_template_kwargs", name), ("reasoning_effort",)]
+    with listening(server.served.engine, reading_effort(name, words)) as httpd:
+        check_values(httpd, "/v1/chat/completions", ARGUMENTS, paths)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_no_template_argument_is_the_servers_error(server, stream):
+    # Those that the server or one of its formats reads itself.
+    names = (
+        *EFFORT_KWARGS,
+        "enable_thinking",
+        "thinking",
+        "preserve_thinking",
+        "padding",
+        "return_tensors",
+        "tokenizer_kwargs",
+    )
+    paths = [("chat_template_kwargs", name) for name in names]
+    tokenizer = reading_effort("reasoning_effort", ["low", "high"])
+    with listening(server.served.engine, tokenizer) as httpd:
+        body = {**ARGUMENTS, "stream": stream}
+        assert post(httpd, "/v1/chat/completions", body)[0] == 200
+        check_values(httpd, "/v1/chat/completions", body, paths)
+
+
+@pytest.mark.parametrize("value", [["low"], {"a": 1}, 3, 0.5])
+def test_an_effort_that_is_no_word_is_refused_by_its_field(value):
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "chat_template_kwargs": {"reasoning_effort": value},
+    }
+    with pytest.raises(chat.ApiError, match="must be a word") as err:
+        chat.parse_chat_request(body, "tiny")
+    assert err.value.param == "chat_template_kwargs"
+
+
+@pytest.mark.parametrize("penalty", ["repetition", "presence", "frequency"])
+def test_a_penalty_window_longer_than_the_text_is_all_of_it(server, penalty):
+    body = {
+        "prompt": [3, 4, 5, 6] * 4,
+        "max_tokens": 8,
+        f"{penalty}_penalty": 1.5,
+        f"{penalty}_context_size": 100,
+    }
+    status, whole = post(server, "/v1/completions", body)
+    assert status == 200
+    for size in (2**31 - 1, 2**31, 2**32, 2**64, 1e300):
+        body[f"{penalty}_context_size"] = size
+        status, out = post(server, "/v1/completions", body)
+        assert status == 200, out
+        assert out["choices"][0]["text"] == whole["choices"][0]["text"]
+
+
+@pytest.mark.parametrize("url", [*BODIES, "/health/reset-peak"])
+@pytest.mark.parametrize(
+    "body, reason",
+    [
+        (b'{"max_tokens": ' + b"9" * 5000 + b"}", "digits"),
+        (b'{"a": ' + b"[" * 200_000 + b"]" * 200_000 + b"}", "nested deeper"),
+        (b'{"a": ' + b"[" * 1000 + b"]" * 1000 + b"}", "nested deeper"),
+    ],
+    ids=["long integer", "too deep to read", "too deep to write"],
+)
+def test_json_that_python_cannot_hold_is_refused(server, url, body, reason):
+    assert reason in refusal(server, url, body)
+
+
+def test_a_body_of_a_thousand_levels_is_read(server):
+    body = {"input": "hi", "max_output_tokens": 1, "ignored": nested(999)}
+    assert post(server, "/v1/responses", body)[0] == 200
+
+
+@pytest.mark.parametrize("url", BODIES)
+@pytest.mark.parametrize("number", [b"1e999", b"-1e999", b"NaN", b"Infinity"])
+def test_a_number_that_is_not_finite_is_refused_by_its_field(server, url, number):
+    body = json.dumps(BODIES[url]).encode()
+    body = body[:-1] + b', "metadata": {"a": [1, ' + number + b"]}}"
+    status, out = post(server, url, body)
+    assert status == 400
+    message = "metadata holds a number that is not finite"
+    assert out["error"]["message"] == message
+    assert out["error"].get("param") == (None if url == "/v1/messages" else "metadata")
+
+
+def test_the_check_of_a_wide_body_copies_nothing():
+    body = {"prompt": list(range(200_000)), "rows": [[]] * 200_000}
+    tracemalloc.start()
+    try:
+        assert unreadable(body) is None
+        _, most = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # A copy of either list is 1.6 MB.
+    assert most < 100_000
+
+
+@pytest.mark.parametrize("number", ["1e999", "-1e999", "NaN", "Infinity"])
+def test_past_arguments_are_read_alike_as_text_and_as_an_object(server, number):
+    arguments = f'{{"a": [{number}]}}'
+    for written in (json.dumps(arguments), arguments):
+        call = f'{{"function": {{"name": "f", "arguments": {written}}}}}'
+        body = f'{{"messages": [{{"role": "assistant", "tool_calls": [{call}]}}]}}'
+        message = refusal(server, "/v1/chat/completions", body.encode())
+        assert message.endswith("holds a number that is not finite")
+
+
+@pytest.mark.parametrize(
+    "prompt", [[True], [False], [1, True], [True, 1], [1, 2, 3, True], [1, True, 2]]
+)
+def test_a_boolean_is_no_token_id(server, prompt):
+    body = {"prompt": prompt, "max_tokens": 1}
+    status, out = post(server, "/v1/completions", body)
+    assert server.served.engine.alive
+    assert status == 400 and out["error"]["param"] == "prompt"
+
+
+def test_without_a_vocabulary_size_only_what_needs_it_is_refused(caplog):
+    model = tiny_llama()
+    model.args.vocab_size = None
+    # A second table: which of them the tokens index is not said.
+    model.positions = nn.Embedding(8, 4)
+    mx.eval(model.parameters())
+    with (
+        Engine(model, max_context=64) as engine,
+        listening(engine, word_tokenizer(MARKS, TEMPLATE)) as httpd,
+    ):
+        assert any("names no vocabulary size" in line for line in caplog.messages)
+        body = {"prompt": "hi hi", "max_tokens": 2, "temperature": 0.7}
+        assert post(httpd, "/v1/completions", {**body, "top_p": 0.9})[0] == 200
+        for name, value in {
+            "prompt": [3, 4],
+            "logit_bias": {"5": 1},
+            "top_k": 5,
+            "min_tokens_to_keep": 2,
+            "xtc_probability": 0.5,
+        }.items():
+            message = refusal(httpd, "/v1/completions", {**body, name: value})
+            assert message.startswith(name) and message.endswith("is unknown")
+        assert engine.alive
+
+
+def test_the_smallest_repetition_penalty_fits_the_shortest_float(server):
+    smallest = 0.01
+    logits = mx.array([[600.0, -600.0, 1.0]], mx.float16)
+    out = make_repetition_penalty(smallest)(mx.array([0, 1]), logits)
+    assert mx.all(mx.isfinite(out)).item()
+    body = {"prompt": [3, 4, 5], "max_tokens": 2, "logprobs": 2}
+    url = "/v1/completions"
+    assert post(server, url, {**body, "repetition_penalty": smallest})[0] == 200
+    message = refusal(server, url, {**body, "repetition_penalty": 0.0099})
+    assert message == "repetition_penalty must be at least 0.01"
+
+
+def test_past_arguments_that_python_cannot_hold_are_refused(server):
+    for text in ('{"a": ' + "9" * 5000 + "}", "[" * 200_000 + "]" * 200_000):
+        call = {"function": {"name": "f", "arguments": text}}
+        past = {"role": "assistant", "content": "", "tool_calls": [call]}
+        message = refusal(server, "/v1/chat/completions", {"messages": [past]})
+        assert "messages[0].tool_calls[0].function.arguments" in message
+
+
+@pytest.mark.parametrize(
+    "url, field, value",
+    [
+        ("/v1/completions", "prompt", HALF),
+        ("/v1/completions", "stop", HALF),
+        ("/v1/chat/completions", "stop", [HALF]),
+        ("/v1/messages", "stop_sequences", [HALF]),
+        ("/v1/chat/completions", "messages", [{"role": "user", "content": HALF}]),
+        ("/v1/messages", "messages", [{"role": "user", "content": HALF}]),
+        ("/v1/messages", "system", HALF),
+        ("/v1/messages", "tools", [{"name": "f", "description": HALF}]),
+        ("/v1/responses", "input", HALF),
+        ("/v1/responses", "instructions", HALF),
+        (
+            "/v1/responses",
+            "tools",
+            [{"type": "function", "name": "f", "description": HALF}],
+        ),
+    ],
+)
+def test_half_a_character_is_refused_by_that_name(server, url, field, value):
+    status, out = post(server, url, {**BODIES[url], field: value})
+    assert status == 400
+    assert out["error"]["message"].startswith(f"{field} holds half of a character")
+    # Anthropic's errors name no field.
+    assert out["error"].get("param") == (None if url == "/v1/messages" else field)
+
+
+def _past_call(arguments):
+    return {"type": "function_call", "name": "f", "arguments": arguments}
+
+
+_IMAGE = {"type": "image", "source": {"type": "base64", "data": "@"}}
+_INPUT_IMAGE = {"type": "input_image", "image_url": "data:image/png;base64,@"}
+_TEXT = {"type": "text", "text": "hi"}
+
+
+@pytest.mark.parametrize(
+    "url, body, place",
+    [
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [CALL, {"function": {"arguments": "{"}}],
+                    }
+                ]
+            },
+            "messages[0].tool_calls[1].function.arguments",
+        ),
+        (
+            "/v1/responses",
+            {"instructions": "hi", "input": [_past_call("{}"), _past_call("{")]},
+            "input[1].arguments",
+        ),
+        (
+            "/v1/responses",
+            {
+                "instructions": "hi",
+                "input": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "user", "content": [{"type": "input_text"}, _INPUT_IMAGE]},
+                ],
+            },
+            "input[1].content[1]",
+        ),
+        (
+            "/v1/responses",
+            {
+                "input": [
+                    _past_call("{}"),
+                    {
+                        "type": "function_call_output",
+                        "output": [{"type": "input_text"}, _INPUT_IMAGE],
+                    },
+                ]
+            },
+            "input[1].output[1]",
+        ),
+        (
+            "/v1/responses",
+            {
+                "input": [
+                    _past_call("{}"),
+                    {"type": "function_call_output", "output": "hi"},
+                    _past_call("{"),
+                ]
+            },
+            "input[2].arguments",
+        ),
+        (
+            "/v1/responses",
+            {"input": [{"role": "user", "content": [{"type": "text", "text": 5}]}]},
+            "input[0].content[0].text",
+        ),
+        (
+            "/v1/responses",
+            {"input": [{"type": "function_call_output", "output": [{"type": "x"}]}]},
+            "input[0].output[0]",
+        ),
+        (
+            "/v1/responses",
+            {"input": [{"type": "reasoning", "content": [{}, {"text": 5}]}]},
+            "input[0].content[1].text",
+        ),
+        (
+            "/v1/responses",
+            {
+                "input": "hi",
+                "tools": [
+                    {"type": "function", "function": {"parameters": {"required": 1}}}
+                ],
+            },
+            "tools[0].function.parameters.required",
+        ),
+        ("/v1/responses", {"input": "hi", "instructions": 5}, "instructions"),
+        (
+            "/v1/messages",
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "tool_result", "content": 5}]}
+                ]
+            },
+            "messages[0].content[0].content",
+        ),
+        (
+            "/v1/messages",
+            {
+                "system": "hi",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "content": [_TEXT]},
+                            {"type": "tool_result", "content": "hi"},
+                            _TEXT,
+                            _IMAGE,
+                        ],
+                    }
+                ],
+            },
+            "messages[0].content[3]",
+        ),
+        (
+            "/v1/messages",
+            {
+                "system": "hi",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "content": "hi"},
+                            {"type": "tool_result", "content": [_TEXT, _IMAGE]},
+                        ],
+                    },
+                ],
+            },
+            "messages[1].content[1].content[1]",
+        ),
+    ],
+)
+def test_an_error_names_the_place_the_client_wrote(url, body, place):
+    with pytest.raises(chat.ApiError) as err:
+        PARSERS[url](body, "tiny", vision=True)
+    assert err.value.message.startswith(place)
+    assert err.value.param == place.split("[")[0]
+
+
+@pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+def test_an_empty_prompt_names_the_field_of_the_turns(server, url):
+    field = "input" if url == "/v1/responses" else "messages"
+    body = {field: [{"role": "user", "content": "hi"}]}
+    with listening(server.served.engine, word_tokenizer(MARKS, "{{ '' }}")) as httpd:
+        status, out = post(httpd, url, body)
+    assert status == 400 and out["error"]["message"] == "the prompt is empty"
+    assert out["error"]["param"] == field
+
+
+def test_a_refusal_for_another_reason_keeps_its_own():
+    class Refuses(StubTokenizer):
+        def apply_chat_template(self, *args, **kwargs):
+            raise ValueError("two system turns")
+
+    req = chat.parse_chat_request(
+        {"messages": [{"role": "user", "content": HALF}]}, "m"
+    )
+    with pytest.raises(chat.ApiError, match="two system turns"):
+        chat.build_prompt(Refuses(), req)
+
+
+@pytest.mark.parametrize(
+    "wrapped_as, error, reason",
+    [
+        (ValueError, chat.ApiError, "half of a character"),
+        (RuntimeError, RuntimeError, "the vision tower failed"),
+    ],
+    ids=["by the processor", "by the tower"],
+)
+def test_half_a_character_beside_an_image(wrapped_as, error, reason):
+    class Frontend:
+        def build(self, messages, images, template_kwargs):
+            raise wrapped_as("the vision tower failed") from TypeError("no text")
+
+    url = {"url": "data:image/png;base64,AA=="}
+    parts = [{"type": "text", "text": HALF}, {"type": "image_url", "image_url": url}]
+    body = {"messages": [{"role": "user", "content": parts}]}
+    req = chat.parse_chat_request(body, "m", vision=True)
+    with pytest.raises(error, match=reason):
+        chat.build_prompt(StubTokenizer(), req, Frontend())
+
+
+def test_an_error_of_the_tokenizer_s_own_stays_one():
+    class Broken(StubTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            raise TypeError("no vocabulary")
+
+    with pytest.raises(TypeError, match="no vocabulary"):
+        encode_text(Broken(), "whole", "stop")
+
+
+def test_an_id_with_half_a_character_pairs_a_call_with_its_result(server):
+    # mistral-common refuses a result whose id is not the one of a call.
+    call = {"type": "tool_use", "id": HALF, "name": "f", "input": {}}
+    result = {"type": "tool_result", "tool_use_id": HALF, "content": "hi"}
+    body = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [call]},
+            {"role": "user", "content": [result]},
+        ]
+    }
+    with listening(server.served.engine, wrapped()) as httpd:
+        status, out = post(httpd, "/v1/messages/count_tokens", body)
+    assert status == 200, out
+
+
+def test_a_tokenizer_that_reads_half_a_character_gets_it():
+    class Reads(StubTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            return super().encode(text.replace("\ud83d", " w9"))
+
+    req = completions.parse_completion_request({"prompt": "w1 \ud83d"}, "m")
+    assert completions.build_prompt(Reads(), req) == [1, 9]
+
+
+@pytest.mark.parametrize("token", [-1, 9999, 2**40])
+def test_echo_of_an_unknown_token_id_is_refused(server, token):
+    body = {"prompt": [1, token], "echo": True, "max_tokens": 1}
+    assert "token id" in refusal(server, "/v1/completions", body)
+
+
+def _with_schema(url: str, schema) -> dict:
+    if url == "/v1/chat/completions":
+        tool = {"type": "function", "function": {"name": "f", "parameters": schema}}
+        return {"messages": [{"role": "user", "content": "hi"}], "tools": [tool]}
+    if url == "/v1/messages":
+        tool = {"name": "f", "input_schema": schema}
+        return {"messages": [{"role": "user", "content": "hi"}], "tools": [tool]}
+    tool = {"type": "function", "name": "f", "parameters": schema}
+    return {"input": "hi", "tools": [tool]}
+
+
+TOOL_URLS = [url for url in BODIES if "tools" in BODIES[url]]
+
+
+@pytest.mark.parametrize("url", TOOL_URLS)
+@pytest.mark.parametrize(
+    "schema, part",
+    [
+        ({"required": 123}, ".required must be"),
+        ({"required": "a"}, ".required must be"),
+        ({"required": [{"a": 1}]}, ".required must be"),
+        ({"properties": {"a": {"type": {"b": 1}}}}, ".properties.a.type must be"),
+        ({"properties": {"a": {"type": [["b"]]}}}, ".properties.a.type must be"),
+    ],
+)
+def test_a_schema_that_a_call_could_not_be_checked_by_is_refused(url, schema, part):
+    with pytest.raises(chat.ApiError) as err:
+        PARSERS[url](_with_schema(url, schema), "tiny")
+    assert err.value.param == "tools"
+    assert err.value.message.startswith("tools[0].") and part in err.value.message
+
+
+@pytest.mark.parametrize("url", TOOL_URLS)
+@pytest.mark.parametrize(
+    "schema",
+    [
+        None,
+        "text",
+        [],  # an empty object as PHP writes it
+        {"properties": [], "required": None},
+        {"properties": {"a": {}, "b": True, "c": {"type": ["string", None]}}},
+        {"properties": {"a": {"type": "string", "required": True}}},
+    ],
+)
+def test_any_other_odd_schema_is_taken(url, schema):
+    PARSERS[url](_with_schema(url, schema), "tiny")
+
+
+@pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize(
+    "tool, place",
+    [
+        ({"function": {"input_schema": {"required": 1}}}, ".function.input_schema"),
+        (
+            {"function": {"parameters": {}, "input_schema": {"required": 1}}},
+            ".function.input_schema",
+        ),
+        ({"parameters": {"required": 1}}, ".parameters"),
+    ],
+)
+def test_the_schema_that_a_call_is_checked_by_is_checked(url, tool, place):
+    field = "input" if url == "/v1/responses" else "messages"
+    turns = [{"role": "user", "content": "hi"}]
+    body = {field: turns, "tools": [{"type": "function", **tool}]}
+    with pytest.raises(chat.ApiError) as err:
+        PARSERS[url](body, "tiny")
+    assert err.value.message.startswith(f"tools[0]{place}.required must be")
+
+
+def test_tools_that_may_not_be_called_are_still_a_list(server):
+    body = {"input": "hi", "tool_choice": "none", "max_output_tokens": 1}
+    for tools in (5, False, 0, "", {}):
+        assert "list" in refusal(server, "/v1/responses", {**body, "tools": tools})
+    # Never offered to the model, so a hosted tool is no reason to refuse.
+    hosted = [{"type": "web_search"}]
+    status, out = post(server, "/v1/responses", {**body, "tools": hosted})
+    assert status == 200 and out["tools"] == hosted
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"return_tensors": "np"},
+        {"padding": "max_length", "max_length": 10**9},
+        {"tokenizer_kwargs": {"return_tensors": "np"}},
+    ],
+)
+def test_a_setting_of_the_tokenizer_is_no_template_variable(server, settings):
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "chat_template_kwargs": settings,
+    }
+    message = refusal(server, "/v1/chat/completions", body)
+    assert f"chat_template_kwargs.{next(iter(settings))} is" in message
+
+
+def test_a_setting_of_the_tokenizer_that_is_off_is_taken(server):
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "chat_template_kwargs": {"padding": False, "tokenizer_kwargs": {}},
+    }
+    status, out = post(server, "/v1/chat/completions", body)
+    assert status == 200, out
+
+
+def test_a_refusal_keeps_both_ends_of_a_long_message(server):
+    body = {**BODIES["/v1/chat/completions"], "reasoning_effort": "x" * 10_000}
+    message = refusal(server, "/v1/chat/completions", body)
+    assert message.startswith("unknown reasoning_effort 'xxx")
+    assert message.endswith("max, ultra") and "characters left out" in message
+    assert len(message) < 1100
+
+
+def test_a_made_up_field_name_is_cut_in_param_too(server):
+    status, out = post(server, "/v1/chat/completions", {"x" * 10_000: math.nan})
+    assert status == 400 and len(out["error"]["param"]) < 1100
+
+
+def test_a_long_request_line_is_cut_in_the_answer_and_in_the_log(server, caplog):
+    with (
+        caplog.at_level(logging.INFO, "mlx_beam.server"),
+        socket.create_connection(("127.0.0.1", server.server_port), 10) as conn,
+    ):
+        conn.sendall(b"X" * 50_000 + b" / HTTP/1.1\r\n\r\n")
+        answer = b"".join(iter(lambda: conn.recv(65536), b""))
+    assert b" 501 " in answer.split(b"\r\n")[0] and len(answer) < 5000
+    assert caplog.messages and max(map(len, caplog.messages)) < 1200
+
+
+def test_control_characters_of_a_path_are_masked_in_the_log(server, caplog):
+    with (
+        caplog.at_level(logging.INFO, "mlx_beam.server"),
+        socket.create_connection(("127.0.0.1", server.server_port), 10) as conn,
+    ):
+        conn.sendall(b"GET /\x1b[2K\x07\x9b HTTP/1.1\r\n\r\n")
+        b"".join(iter(lambda: conn.recv(65536), b""))
+    assert any(r"GET /\x1b[2K\x07\x9b HTTP/1.1" in line for line in caplog.messages)
+    assert all(line.isprintable() for line in caplog.messages)
+
+
+def test_a_client_on_a_descriptor_past_1024_is_watched(server, monkeypatch):
+    def submit(request):
+        # A second event, so that the server looks for the client in between.
+        result = ResultStream(request, lambda _: None)
+        for token, finish in ((3, None), (4, None), (5, "length")):
+            result.put(TokenEvent(token=token, logprob=-1.0, finish_reason=finish))
+        return result
+
+    watched_on = []
+    is_gone = Handler._client_gone
+
+    def client_gone(handler):
+        watched_on.append(handler.connection.fileno())
+        return is_gone(handler)
+
+    monkeypatch.setattr("mlx_beam.server.DISCONNECT_CHECK_S", 0.0)
+    monkeypatch.setattr(Handler, "_client_gone", client_gone)
+    monkeypatch.setattr(server.served.engine, "submit", submit)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 2048), hard))
+    taken = [os.open(os.devnull, os.O_RDONLY) for _ in range(1024)]
+    try:
+        status, out = post(server, "/v1/completions", {"prompt": [3], "max_tokens": 3})
+    finally:
+        for descriptor in taken:
+            os.close(descriptor)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert watched_on and min(watched_on) >= 1024
+    assert status == 200, out

@@ -18,16 +18,19 @@ from datetime import UTC, datetime
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, StopSequences
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
 from mlx_beam.engine import exact, persist
 from mlx_beam.engine.arrays import materialize
+from mlx_beam.engine.decode_buffer import DecodeBuffers
 from mlx_beam.engine.kv import (
     KVPolicy,
     describe_caches,
     for_prefill,
     for_store,
+    keeps_codes,
     kv_exceptions,
     make_request_cache,
 )
@@ -47,6 +50,7 @@ from mlx_beam.engine.priming import (
     rotates_by_positions,
 )
 from mlx_beam.engine.proposer import check_head, trunk
+from mlx_beam.engine.regulator import PLAIN_STEPS
 from mlx_beam.engine.request import (
     GenerationRequest,
     PromptProgress,
@@ -70,13 +74,14 @@ from mlx_beam.engine.thinking import (
     opens_block,
     outside_budget,
 )
-from mlx_beam.engine.valve import PrefillValve
+from mlx_beam.engine.valve import MIN_WIDTH, PEAK, PrefillValve
+from mlx_beam.families import DecodeBuffer
 
 logger = logging.getLogger(__name__)
 
 # A prefill the valve stalls: rounds with the store empty and nothing
-# decoding before the widest prompt is refused, and the pause per stalled
-# round while something else may free memory.
+# decoding before a prompt starts again or is refused, and the pause between
+# two of them while something else may free memory (placeholder).
 STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
 
@@ -107,20 +112,15 @@ class QueueFull(RuntimeError):
 
 
 def _model_args(model: Any) -> list:
-    """Where a model keeps its sizes: its own args, the `text_config` dict a
-    multimodal wrapper stores beside them (qwen3_5, gemma), and the text
-    model's args."""
-    found = []
+    """Where a model keeps its sizes: the args its text model is built from,
+    its own, which some classes call `config`, and the `text_config` dict a
+    multimodal wrapper stores beside them (gemma3n)."""
     args = getattr(model, "args", None)
-    if args is not None:
-        found.append(args)
-        text = getattr(args, "text_config", None)
-        if isinstance(text, dict):
-            found.append(text)
-    inner = text_model(model).args
-    if inner is not None and inner is not args:
-        found.append(inner)
-    return found
+    if args is None:
+        args = getattr(model, "config", None)
+    # The text model's first: a wrapper's own size can be the class's default.
+    found = [text_model(model).args, args, getattr(args, "text_config", None)]
+    return [sizes for sizes in found if sizes is not None]
 
 
 def _model_int(model: Any, names: tuple[str, ...]) -> int | None:
@@ -135,11 +135,19 @@ def _model_int(model: Any, names: tuple[str, ...]) -> int | None:
 
 
 def model_vocab_size(model: Any) -> int | None:
-    return _model_int(model, ("vocab_size",))
+    """What the args say, else the rows of the token embedding; None where the
+    model has tables of several lengths and does not say which is the tokens'."""
+    named = _model_int(model, ("vocab_size", "num_vocab"))
+    if named is not None:
+        return named
+    tables = nn.Embedding, nn.QuantizedEmbedding
+    rows = {m.weight.shape[0] for m in model.modules() if isinstance(m, tables)}
+    return rows.pop() if len(rows) == 1 else None
 
 
 def model_context_length(model: Any) -> int | None:
-    return _model_int(model, ("max_position_embeddings", "max_seq_len", "n_positions"))
+    names = "max_position_embeddings", "max_seq_len", "n_positions"
+    return _model_int(model, (*names, "model_max_length", "block_size"))
 
 
 def _logits_processors(p: SamplingParams):
@@ -165,7 +173,7 @@ def memory_snapshot() -> dict:
     since start or the last `reset_peak_memory`."""
     return {
         "active": int(mx.get_active_memory()),
-        "peak": int(mx.get_peak_memory()),
+        "peak": PEAK.highest(),
         "cache": int(mx.get_cache_memory()),
     }
 
@@ -175,7 +183,7 @@ def reset_peak_memory() -> dict:
     zeroes the peak rather than seeding it with `active`, so the window's
     peak is what the next allocations reach."""
     before = memory_snapshot()
-    mx.reset_peak_memory()
+    PEAK.reset()
     return before
 
 
@@ -217,6 +225,7 @@ class Engine:
         prefill_step_size: int = 2048,
         prefill_slice: int = 512,
         decode_share: float = 0.5,
+        decode_buffer: DecodeBuffer | None = None,
         prompt_cache_size: int = 16,
         prompt_cache_bytes: int | None = None,
         checkpoint_stride: int = 2048,
@@ -289,8 +298,10 @@ class Engine:
                 exact_verify if exact_verify in ("kernels", "positions") else "block"
             )
         # The prefill valve: the next call's peak estimated from the calls
-        # before, held under min(recommended working set, held + free).
-        self.prefill_valve = PrefillValve()
+        # before, held under min(recommended working set, held + pool + free).
+        self.prefill_valve = PrefillValve(
+            narrowest=min(MIN_WIDTH, prefill_slice, prefill_step_size)
+        )
         # Prompts refused because the stall could not end (health).
         self.stalls_refused = 0
         # Recurrent-state checkpoints inside a long prefill, every ``stride``
@@ -318,6 +329,12 @@ class Engine:
         self.max_queued = max_queued
         self._rejected_queue_full = 0
         self.vocab_size = model_vocab_size(model)
+        if self.vocab_size is None:
+            logger.warning(
+                "%s names no vocabulary size: a request with token ids, logit_bias, "
+                "top_k, min_tokens_to_keep or XTC is refused",
+                type(model).__module__,
+            )
         self._dead = False
         decode_concurrency, prompt_concurrency = batch_rows(
             decode_concurrency, prompt_concurrency
@@ -331,12 +348,16 @@ class Engine:
             prefill_slice=prefill_slice,
             decode_share=decode_share,
         )
+        self.decode_buffers = DecodeBuffers(decode_buffer)
         self._gen_args = dict(
             completion_batch_size=decode_concurrency,
             prefill_batch_size=prompt_concurrency,
             prefill_step_size=prefill_step_size,
             prefill_slice=prefill_slice,
             decode_share=decode_share,
+            # In decode steps only: one buffer of a wide prefill call could run
+            # into the driver's timeout.
+            decode_config=(None if self.decode_buffers.is_mlx else self.decode_buffers),
         )
         self.prefix_store = PrefixStore(
             max_entries=prompt_cache_size,
@@ -607,6 +628,19 @@ class Engine:
             raise InvalidRequest("temperature must not be negative")
         vocab = self.vocab_size
         if vocab is None:
+            # The ids of the prompt are the tokenizer's, or the server refused them.
+            unchecked = {
+                "logit_bias": p.logit_bias,
+                "top_k": p.top_k > 0,
+                "min_tokens_to_keep": p.min_tokens_to_keep > 1,
+                "xtc_probability": p.xtc_special_tokens,
+            }
+            for name, given in unchecked.items():
+                if given:
+                    raise InvalidRequest(
+                        f"{name} is not served: the vocabulary size of this model, "
+                        "which it is checked against, is unknown"
+                    )
             return
         # Out-of-range ids reach an unchecked gather on the GPU; a top_k at or
         # above the vocabulary raises inside the sampler and kills the worker.
@@ -695,8 +729,6 @@ class Engine:
 
     def health(self) -> dict:
         gen = self._gen
-        # Read once: the worker empties the lot between two reads.
-        lot = None if gen is None else gen._parked
         counters = asdict(gen._counters) if gen is not None else None
         return {
             "alive": self.alive,
@@ -728,9 +760,12 @@ class Engine:
                 # prompts parked for a block to fit: all so far, and now.
                 "block_stalled_rounds": gen.block_stalls if gen is not None else 0,
                 "parked_rows": gen.parked_rows if gen is not None else 0,
-                "parked": 0 if lot is None else len(lot),
+                "parked": len(gen._parked) if gen is not None else 0,
             },
-            "batching": dict(self.batching),
+            "batching": {
+                **self.batching,
+                "decode_buffer": self.decode_buffers.describe(),
+            },
             # What the generator wired at start (None on a device without a
             # recommended working set) and what it found before.
             "wired_limit": {
@@ -993,7 +1028,10 @@ class Engine:
                 break
             stream.put(EngineDead(f"engine worker died: {error!r}"))
 
-    def _admit(self, gen: BatchGenerator, stream: ResultStream) -> None:
+    def _admit(
+        self, gen: BatchGenerator, stream: ResultStream, was: int | None = None
+    ) -> None:
+        """`was`: the uid under which a prompt that starts again still counts."""
         req = stream.request
         try:
             hit = self.prefix_store.fetch(self.model_key, req.cache_key)
@@ -1041,6 +1079,8 @@ class Engine:
                 stop_sequences=[stop],
             )
         except Exception as e:  # noqa: BLE001 - one bad request, not the worker
+            with self._lock:
+                self._live.pop(was, None)
             stream.put(e)
             return
         stream.prompt_cached = covered
@@ -1048,6 +1088,7 @@ class Engine:
         # The handler threads count `_live` under the lock (admission,
         # health); the worker changes it under the same lock.
         with self._lock:
+            self._live.pop(was, None)
             self._live[uid] = stream
         if req.spans:
             self._spans[uid] = tuple(req.spans)
@@ -1109,7 +1150,7 @@ class Engine:
         if stage == 1:
             batch = gen._prompt_batch
         elif stage == 3:
-            batch = gen._parked
+            batch, idx = gen._parked[idx], 0
         else:
             batch = gen._generation_batch
         caches = batch.prompt_cache
@@ -1196,6 +1237,7 @@ class Engine:
         uids = [u for u, s in self._live.items() if s.request.request_id in ids]
         if not uids:
             return
+        has_read = not set(uids).isdisjoint(gen._prompt_batch.uids)
         # What was computed so far is worth keeping: a retry of the same
         # prompt continues from here instead of from the last stored entry.
         try:
@@ -1236,6 +1278,13 @@ class Engine:
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure
                 traceback.print_exc()
+        if has_read:
+            # Rows that wait for the copy of their caches hold the buffers of the one
+            # that left. No call read them yet: they come in again.
+            for uid in reversed(gen.rows_waiting):
+                self._read_again_next(gen, uid)
+        # The step on its way ended meanwhile: the next one is no price.
+        gen._generation_batch.paused(is_idle=False)
 
     def _on_step(self, step) -> None:
         """One decode step's responses, from inside the generator before the
@@ -1289,18 +1338,22 @@ class Engine:
 
     def _relieve_stall(self, gen: BatchGenerator) -> None:
         """The valve let nobody prefill this round: one store entry goes
-        (memory the prefill may have), or the worker waits while something
+        (memory the prefill may have), or the prompt is held while something
         decodes (its finish frees memory), and only a round with neither
-        counts; after STALL_ROUNDS such rounds the widest prefilling row is
-        refused with a 400 rather than holding every prompt behind it for
-        ever. A block stall counts only when it says so (`counts`)."""
+        counts and lets the worker sleep. After STALL_ROUNDS such rounds the
+        prompts that wait give back the caches they were given; then the
+        prefilling row with the least to read again starts again when the others
+        are done, each before any does twice. A row alone starts again where that
+        takes less: without the copy of its cached prefix, which is larger while a
+        prompt is read when the entry is quantized. Else it is refused with a 400
+        rather than holding every prompt behind it for ever. A block stall counts
+        only when it says so (`counts`)."""
         if self.prefix_store.evict_one():
-            mx.clear_cache()
             gen.stall_streak = 0
             return
         if len(gen._generation_batch) > 0:
             gen.stall_streak = 0
-            time.sleep(STALL_SLEEP_S)
+            gen.hold_prefill(STALL_SLEEP_S)
             return
         block = gen.block_stall
         if block is not None and not block.counts:
@@ -1310,36 +1363,97 @@ class Engine:
         if gen.stall_streak < STALL_ROUNDS:
             time.sleep(STALL_SLEEP_S)
             return
-        batch = gen._prompt_batch
+        batch, waiting = gen._prompt_batch, gen._unprocessed_sequences
         if not batch.uids:
             return
-        i = max(range(len(batch.uids)), key=lambda j: len(batch.tokens[j]))
-        uid, prefilled = batch.uids[i], len(batch.tokens[i])
+        if any(cache.nbytes for seq in waiting for cache in seq[3]):
+            # Entries that went, and the prompts that wait still hold them.
+            for uid in [seq[0] for seq in waiting]:
+                self._read_again(gen, uid)
+            gen.stall_streak = 0
+            return
+        # A row that waits at an image block holds its cache as well.
+        parked = zip(gen._parked, gen._parked_processing, strict=True)
+        lots = [(batch, gen._currently_processing), *((b, [seq]) for b, seq in parked)]
+        rows = [
+            (seq[1], lot.uids[i], len(lot.tokens[i]), lot)
+            for lot, seqs in lots
+            for i, seq in enumerate(seqs)
+        ]
+        # The one with the least to read again: the prompt cache is empty by now, a
+        # follow-up would read its conversation too. One that started again for
+        # others before goes last, so that new prompts cannot hold it back for
+        # ever; among equals the last in the queue goes.
+        live = self._live
+        read, uid, prefilled, lot = min(
+            reversed(rows),
+            key=lambda row: (live[row[1]].restarts if row[1] in live else 0, row[2]),
+        )
         if block is not None and block.at_block:
+            whose = "its" if block.uid == uid else "another prompt's"
             why = (
-                f"its image block needs {block.need} tokens in one prefill call, "
-                "and the prefill valve found no room for them"
+                f"{whose} image block needs {block.need} tokens in one prefill "
+                "call, and the prefill valve found no room for them"
             )
         else:
-            why = "the prefill valve found no room for the narrowest call"
+            what = "the copy of its cache" if gen._apart else "the narrowest call"
+            why = f"the prefill valve found no room for {what}"
         error = ContextTooLong(
             f"the prompt does not fit in memory beside what is running "
             f"({prefilled} of it prefilled; {why})"
         )
-        gen.remove([uid])
-        with self._lock:
-            stream = self._live.pop(uid, None)
-        self._bookkeeping.pop(uid, None)
-        self._stride.pop(uid, None)
-        self._budgets.pop(uid, None)
-        self._observed.pop(uid, None)
-        self._spans.pop(uid, None)
-        self._forget_row(uid)
+        cached, has_others = prefilled - read, len(rows) > 1
+        # Alone, what has to go is the cached prefix: its copy that found no room,
+        # or its codes. Read from its start the row needs neither.
+        is_again = uid in live and (
+            has_others
+            or cached > 0
+            and (bool(gen._apart) or keeps_codes(lot.prompt_cache))
+        )
+        logger.warning(
+            "%s a prompt with %d tokens prefilled, %d of them from the prompt "
+            "cache: %s (%s)",
+            "read again" if is_again else "refused",
+            prefilled,
+            cached,
+            why,
+            self.prefill_valve.reading(),
+        )
         gen.stall_streak = 0
         gen.block_stall = None
+        if is_again:
+            live[uid].restarts += has_others
+            self._read_again_next(gen, uid)
+            gen.is_closed = has_others
+            return
         self.stalls_refused += 1
+        self._take_out(gen, uid)
+        with self._lock:
+            stream = live.pop(uid, None)
         if stream is not None:
             stream.put(error)
+
+    def _read_again_next(self, gen: BatchGenerator, uid: int) -> None:
+        """`_read_again`, and it is the next to come in, where nothing went wrong
+        with it."""
+        waiting = gen._unprocessed_sequences
+        before = len(waiting)
+        self._read_again(gen, uid)
+        waiting.rotate(len(waiting) - before)
+
+    def _read_again(self, gen: BatchGenerator, uid: int) -> None:
+        """A prompt goes back to the queue with a cache as `fetch` gives it now.
+        All the while it counts as running: nobody is admitted in its place."""
+        self._take_out(gen, uid)
+        if (stream := self._live.get(uid)) is not None:
+            self._admit(gen, stream, was=uid)
+
+    def _take_out(self, gen: BatchGenerator, uid: int) -> None:
+        """A prompt and what is kept for it leave the generator."""
+        gen.remove([uid])
+        for kept in (self._bookkeeping, self._stride, self._budgets, self._observed):
+            kept.pop(uid, None)
+        self._forget_row(uid)
 
     def _begin(self, uid: int, tokens: list[int], snapshot, covered: int = 0) -> None:
         spec = self.speculator
@@ -1371,11 +1485,15 @@ class Engine:
                     f"classes of this model ({', '.join(classes)}); leave "
                     "--prompt-cache-dir unset"
                 )
+        # Nobody makes room for a call of the warm-up that the valve would hold back.
+        gen.prefill_valve = None
+        self.prefill_valve.begin_warm_up()
         (uid,) = gen.insert([list(self.warmup_tokens)], max_tokens=[1], caches=[cache])
         while True:
             _, generated = gen.next()
             if any(r.uid == uid and r.finish_reason for r in generated):
                 break
+        self.prefill_valve.end_warm_up(len(self.warmup_tokens))
         self._forget_row(uid)
         self._applied_caches = describe_caches(cache)
         if self.speculator is not None or self.image_capabilities["position_ids"]:
@@ -1430,6 +1548,7 @@ class Engine:
                 spec.exact_verify,
                 spec.mode,
             )
+        gen.prefill_valve = self.prefill_valve
         self._last_step = time.monotonic()
 
     def _warmup_cycle(self, gen: BatchGenerator, copies: bool) -> None:
@@ -1441,9 +1560,9 @@ class Engine:
         tokens = list(self.warmup_tokens)
         (uid,) = gen.insert(
             [tokens],
-            # Room for the plain step a new width takes first and a cycle
+            # Room for the plain steps a new width takes first and a cycle
             # as wide as the widest draft (how much is a placeholder).
-            max_tokens=[spec.max_width + 2],
+            max_tokens=[spec.max_width + 1 + PLAIN_STEPS],
             caches=[make_request_cache(self.model, self.kv_policy)],
             logits_processors=[[_force_zero]] if copies else None,
         )
@@ -1504,8 +1623,8 @@ class Engine:
         prefill_batch_size = gen.prefill_batch_size
         gen.prefill_batch_size = max(prefill_batch_size, 2)
         try:
-            # Room for the plain step a new width takes first and a cycle
-            # after it (how much is a placeholder).
+            # Room for the plain steps a new width takes first and a cycle
+            # after them (how much is a placeholder).
             uids = gen.insert(
                 [list(self.warmup_tokens)] * 2,
                 max_tokens=[16 * (spec.max_width + 2)] * 2,
@@ -1665,6 +1784,9 @@ class Engine:
                         self._budgets.pop(r.uid, None)
                         self._observed.pop(r.uid, None)
                         self._forget_row(r.uid)
+                # The cache of a finished row would outlive its store entry, and
+                # stay where the store keeps none.
+                gen_responses = r = checkpoints = None
             clean = True
         finally:
             try:

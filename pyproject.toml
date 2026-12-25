@@ -27,10 +27,12 @@ dependencies = [
   # array assigned over releases its node (the quantized KV handover needs it).
   # 0.32.4: the vendored block kernels give MLX's bytes from there on
   # (2026-12-06, M4 Pro: 0 of 414 720 elements differ; 195 734 on 0.32.3).
-  "mlx>=0.32.4; sys_platform == 'darwin'",
+  # 0.32.5: mx.config, for the command buffer limits of the decode.
+  "mlx>=0.32.5; sys_platform == 'darwin'",
   # Carried by the vendored mlx-lm (tokenizers, chat templates, tool parsers).
   "transformers>=5.7,<6",
-  "huggingface_hub",
+  # 1.32.0, the oldest looked at: get_cached_repo_tree names missing files offline.
+  "huggingface_hub>=1.32.0",
   # transformers renders chat templates on 3.1; TemplateError is read as a verdict.
   "jinja2>=3.1",
   "numpy",
@@ -43,6 +45,10 @@ dependencies = [
   # 1.11.7: what transformers' tekken backend requires; the validator takes
   # a user turn after a tool turn from 1.11.1 (measured 2026-10-17).
   "mistral-common>=1.11.7",
+  # Encodes text for a checkpoint with a vocabulary in tiktoken's format.
+  # 0.13.0: a word of 160,000 letters takes 0.02 s, on 0.12.0 6.3 s
+  # (measured 2026-12-24, M5 Ultra).
+  "tiktoken>=0.13.0",
 ]
 
 [project.optional-dependencies]
@@ -110,7 +116,7 @@ dev = [
   "pre-commit>=4",
   "import-linter>=2",
   # CPU build of MLX so the tests run on Linux too (Apple silicon stays the reference).
-  "mlx[cpu]>=0.32.4; sys_platform == 'linux'",
+  "mlx[cpu]>=0.32.5; sys_platform == 'linux'",
   # The server tests drive the Responses stream through the SDK's stream helper.
   "openai>=3.6",
   "mlx-beam-vision",
@@ -137,10 +143,12 @@ layers = [
   "cli",
   "server",
   "api",
+  "download",
   "renderer : modalities : chat_formats : tokenization : tool_parsers",
   "engine",
   "_vendor",
   "mlx_kernels : families : tool_schema : package",
+  "foreign_text",
 ]
 exhaustive = true
 exhaustive_ignores = ["_version"]

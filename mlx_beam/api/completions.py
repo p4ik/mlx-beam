@@ -17,7 +17,13 @@ from mlx_beam.api.chat import (
     with_xtc_specials,
 )
 from mlx_beam.api.defaults import RequestDefaults
-from mlx_beam.api.errors import ApiError, bool_field, object_field, unsupported
+from mlx_beam.api.errors import (
+    ApiError,
+    bool_field,
+    encode_text,
+    object_field,
+)
+from mlx_beam.api.fields import COMPLETIONS, refuse_unserved
 from mlx_beam.api.text import TextAssembler, logprob_entry, stop_sequence_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 
@@ -43,19 +49,24 @@ def parse_completion_request(
 ) -> CompletionRequest:
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    if body.get("n", 1) not in (None, 1):
-        raise unsupported("n > 1", "n")
-    if body.get("best_of", 1) not in (None, 1):
-        raise unsupported("best_of", "best_of")
-    if body.get("suffix"):
-        raise unsupported("suffix (insertion)", "suffix")
+    refuse_unserved(body, COMPLETIONS)
     prompt = body.get("prompt")
+    # Not isinstance: a boolean is an int too, and MLX makes a mask of booleans.
     ok = isinstance(prompt, str) or (
-        isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt)
+        isinstance(prompt, list) and prompt and all(type(t) is int for t in prompt)
     )
     if not ok:
         raise ApiError("prompt must be a string or a list of token ids", param="prompt")
     stream_opts = object_field(body, "stream_options")
+    echo = bool_field(body, "echo")
+    logprobs = _number(body, "logprobs", None, 0, 20, int)
+    if echo and logprobs is not None:
+        raise ApiError(
+            "echo with logprobs is not supported: this server has no log "
+            "probabilities for the tokens of the prompt",
+            param="logprobs",
+            code="unsupported",
+        )
     return CompletionRequest(
         prompt=prompt,
         model=body.get("model") or default_model,
@@ -65,8 +76,8 @@ def parse_completion_request(
         sampling=parse_sampling(body, defaults),
         stream=bool_field(body, "stream"),
         stop=parse_stop(body),
-        echo=bool_field(body, "echo"),
-        logprobs=_number(body, "logprobs", None, 0, 20, int),
+        echo=echo,
+        logprobs=logprobs,
         stream_usage=bool(stream_opts.get("include_usage", False)),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
@@ -75,7 +86,7 @@ def parse_completion_request(
 
 def build_prompt(tokenizer, req: CompletionRequest) -> list[int]:
     if isinstance(req.prompt, str):
-        tokens = list(tokenizer.encode(req.prompt))
+        tokens = encode_text(tokenizer, req.prompt, "prompt")
     else:
         tokens = list(req.prompt)
     if not tokens:
@@ -103,6 +114,17 @@ def to_generation_request(
     )
 
 
+def _echo(tokenizer, tokens: list[int]) -> str:
+    try:
+        return tokenizer.decode(tokens)
+    except (LookupError, OverflowError):
+        # Each tokenizer refuses an id it does not know in its own way.
+        raise ApiError(
+            "echo cannot show the prompt: it holds a token id that has no text",
+            param="prompt",
+        ) from None
+
+
 class CompletionResponder:
     def __init__(
         self,
@@ -117,7 +139,7 @@ class CompletionResponder:
         self.created = int(time.time())
         self.prompt_tokens = prompt_tokens
         self._tokenizer = tokenizer
-        self.echo_text = tokenizer.decode(prompt_tokens) if req.echo else ""
+        self.echo_text = _echo(tokenizer, prompt_tokens) if req.echo else ""
         self._offset = len(self.echo_text)
         # The raw endpoint returns what the model wrote: markers stay in
         # the text, a tool-call block is text; no budget runs here, so

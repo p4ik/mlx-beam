@@ -3,21 +3,37 @@ VENDORED.md hold on tiny random-weight models and on the caches alone."""
 
 import ast
 import contextlib
+import dataclasses
+import importlib
+import inspect
+import pkgutil
+import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 
+import mlx_beam
 from mlx_beam._vendor import mlx_lm as vendored
 from mlx_beam._vendor.mlx_lm.generate import (
     BatchGenerator,
     PromptProcessingBatch,
-    _cache_arrays,
 )
-from mlx_beam._vendor.mlx_lm.models import qwen3_next
+from mlx_beam._vendor.mlx_lm.models import (
+    gemma4,
+    kimi_linear,
+    lille_130m,
+    qwen3_next,
+    youtu_llm,
+)
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache
+from mlx_beam.engine import Engine, InvalidRequest
+from mlx_beam.engine.core import model_context_length, model_vocab_size
+from mlx_beam.engine.request import GenerationRequest, SamplingParams
 
 TINY_HYBRID = dict(
     model_type="qwen3_next",
@@ -45,6 +61,93 @@ TINY_HYBRID = dict(
     head_dim=16,
     full_attention_interval=2,
 )
+
+
+def _model_classes():
+    folder = importlib.import_module(vendored.__name__ + ".models")
+    for module in pkgutil.iter_modules(folder.__path__, folder.__name__ + "."):
+        module = importlib.import_module(module.name)
+        if hasattr(module, "Model") and hasattr(module, "ModelArgs"):
+            yield pytest.param(module, id=module.__name__.rpartition(".")[2])
+
+
+@pytest.mark.parametrize("module", list(_model_classes()))
+def test_the_engine_finds_the_vocabulary_size_of_every_model_class(module):
+    """It checks the token ids of a request against it. The model is an empty
+    shell: its args under the name the class keeps them, and one size in them."""
+    kept = []
+    for cls in module.Model.__mro__:
+        init = vars(cls).get("__init__")
+        if init is not None and cls.__module__.startswith(vendored.__name__):
+            _, args, *_ = inspect.signature(init).parameters
+            kept += re.findall(rf"self\.(\w+) = {args}\n", inspect.getsource(init))
+    fields = {field.name for field in dataclasses.fields(module.ModelArgs)}
+    sizes = object.__new__(module.ModelArgs)
+    for name in fields & {"vocab_size", "num_vocab"}:
+        setattr(sizes, name, 64)
+    if "text_config" in fields:
+        sizes.text_config = {"vocab_size": 64}
+    assert kept
+    assert model_vocab_size(SimpleNamespace(**{kept[0]: sizes})) == 64
+
+
+def test_the_vocabulary_size_is_the_one_the_text_model_is_built_with():
+    # The wrapper has a size of its own, which the text_config replaces.
+    args = gemma4.ModelArgs(text_config={"vocab_size": 64})
+    assert args.vocab_size != 64 and args.text.vocab_size == 64
+    assert model_vocab_size(SimpleNamespace(args=args)) == 64
+
+
+YOUTU = dict(
+    vocab_size=64,
+    hidden_size=32,
+    intermediate_size=64,
+    num_hidden_layers=1,
+    num_attention_heads=2,
+    num_key_value_heads=2,
+    kv_lora_rank=16,
+    q_lora_rank=16,
+    qk_rope_head_dim=8,
+    v_head_dim=8,
+    qk_nope_head_dim=8,
+    max_position_embeddings=128,
+)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"tokens": [1, 64]},
+        {"tokens": [1], "sampling": SamplingParams(logit_bias={64: 1.0})},
+        {"tokens": [1], "sampling": SamplingParams(temperature=1.0, top_k=64)},
+    ],
+    ids=["prompt", "logit_bias", "top_k"],
+)
+def test_a_class_that_calls_its_args_config_has_its_requests_checked(fields):
+    # Checked alone: nothing is to run with such an id.
+    engine = Engine(youtu_llm.Model(youtu_llm.ModelArgs(**YOUTU)))
+    with pytest.raises(InvalidRequest, match="64"):
+        engine._validate(GenerationRequest(**fields))
+    assert engine.max_context == 128
+
+
+@pytest.mark.parametrize(
+    "module, name", [(kimi_linear, "model_max_length"), (lille_130m, "block_size")]
+)
+def test_a_context_length_under_another_name_is_found(module, name):
+    sizes = object.__new__(module.ModelArgs)
+    assert name in {field.name for field in dataclasses.fields(sizes)}
+    setattr(sizes, name, 512)
+    assert model_context_length(SimpleNamespace(args=sizes)) == 512
+
+
+@pytest.mark.parametrize("bits", [None, 4])
+def test_a_vocabulary_size_the_args_lack_is_that_of_the_embedding(bits):
+    model = tiny_hybrid()
+    model.args.vocab_size = None
+    if bits:
+        nn.quantize(model, group_size=32, bits=bits)
+    assert model_vocab_size(model) == 64
 
 
 def tiny_hybrid(seed=0):
@@ -142,7 +245,7 @@ def load_time_imports(root: Path) -> dict[str, str]:
     return found
 
 
-def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
+def test_the_core_loads_on_what_it_declares(tmp_path):
     # An import the core does not declare fails on a clean install and passes
     # in a development environment, which has the package for another reason.
     import re
@@ -154,8 +257,8 @@ def test_the_vendored_tree_loads_on_what_the_core_declares(tmp_path):
         for line in tomllib.loads(project.read_text())["project"]["dependencies"]
     }
     own = declared | sys.stdlib_module_names | {"mlx_beam"}
-    imports = load_time_imports(Path(vendored.__file__).parent)
-    assert {"mlx", "transformers", "huggingface_hub"} <= set(imports)
+    imports = load_time_imports(Path(mlx_beam.__file__).parent)
+    assert {"mlx", "tiktoken", "transformers", "huggingface_hub"} <= set(imports)
     assert {n: place for n, place in imports.items() if n not in own} == {}
     (tmp_path / "x.py").write_text(
         "import os\n"
@@ -706,8 +809,20 @@ class Gate:
     def width(self, wanted):
         return None if self.closed else wanted
 
-    def peek(self, wanted):
+    def peek(self, wanted, beside=0):
         return None if self.closed else wanted
+
+    def fits(self, tokens):
+        return not self.closed
+
+    def takes(self, tokens):
+        return tokens
+
+    def make_room(self, sizes):
+        return len(sizes)
+
+    def begin(self, tokens):
+        pass
 
     def observe(self, tokens):
         pass
@@ -726,6 +841,28 @@ def until_called(gen, uid):
         if any(r.uid == uid for r in prompt):
             return prompt
     raise AssertionError("the row never got its call")
+
+
+def test_the_decoding_rows_hear_whether_the_step_before_is_over():
+    """A prefill call waited for it. A round that the valve holds back waited
+    for nothing, and the first step of a prompt was only just sent off."""
+    gate, heard = Gate(), []
+    gen = scheduler(2, prefill_valve=gate)
+    gen.insert([list(SHORT)], max_tokens=[50])
+    while not len(gen._generation_batch):
+        gen.next()
+    gen._generation_batch.paused = lambda is_idle=True: heard.append(is_idle)
+    gen.insert([LONG[:200]], max_tokens=[2])
+    gen.next(), gen.next()  # the tokens go out before the prefill call
+    assert heard == [True]
+    gate.closed = True
+    gen.next(), gen.next()
+    assert heard == [True, False]
+    gate.closed = False
+    while gen._currently_processing:
+        gen.next()
+    gen.close()
+    assert heard[-1] is False and heard.count(False) == 2
 
 
 def test_a_guarded_call_the_valve_holds_back_is_not_counted():
@@ -753,7 +890,7 @@ def test_a_guarded_call_the_valve_holds_back_is_not_counted():
 class Blockless(PromptProcessingBatch):
     """A prompt batch without image blocks; its rows can park all the same."""
 
-    def block_widths(self, width, rows=None):
+    def block_widths(self, width, coming=()):
         return width, width, {}
 
 
@@ -814,26 +951,6 @@ def test_an_emptied_batch_keeps_no_current_tokens():
 
 
 WINDOW = 8
-
-
-def test_a_step_evaluates_the_arrays_of_the_cache(monkeypatch):
-    # Left lazy, the cache array of a step holds the one of the step before it.
-    gen = BatchGenerator(tiny_hybrid(), max_tokens=8, stop_tokens=[])
-    gen.insert([[1, 2, 3]])
-    while not gen.next()[1]:
-        pass
-    calls, real = [], mx.eval
-
-    def spy(*args):
-        calls.append({id(a) for a in args})
-        return real(*args)
-
-    monkeypatch.setattr(mx, "eval", spy)
-    gen.next()
-    monkeypatch.undo()
-    arrays = _cache_arrays(gen._generation_batch.prompt_cache)
-    gen.close()
-    assert arrays and any({id(a) for a in arrays} <= call for call in calls)
 
 
 def _window_keys(rows, positions):

@@ -9,6 +9,7 @@ import threading
 import pytest
 
 from mlx_beam.api import chat, messages
+from mlx_beam.api.default_request import check_default_request
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import initial_state
@@ -121,8 +122,15 @@ def test_responses_refuses_reasoning_off(fields, tools):
 def test_messages_refuses_reasoning_off_and_so_does_its_token_count(tools):
     fields = _with("messages", {"thinking": {"type": "disabled"}}, tools)
     err = _off("messages", fields)
-    assert err.param == "thinking" and "effort" not in str(err)
+    assert err.param == "thinking"
+    # The two have no effect beside thinking disabled.
+    enabled = "send thinking: {type: enabled} and "
+    assert f"{enabled}ask for less with output_config.effort: low or" in str(err)
     assert f"thinking.budget_tokens of at least {SMALLEST}" in str(err)
+    for more in ({}, {"budget_tokens": SMALLEST}):
+        way = {"thinking": {"type": "enabled", **more}}
+        way["output_config"] = {"effort": "low"}
+        assert _generation(HARMONY, "messages", _with("messages", way, tools)).tokens
     with pytest.raises(ApiError) as counted:
         messages.count_tokens(HARMONY, _request("messages", fields))
     assert str(counted.value) == str(err)
@@ -141,18 +149,22 @@ def test_reasoning_off_by_default_is_refused_and_names_the_switch(
     surface, switch, bound, tools
 ):
     """The server starts; a bound of the request's own does not lift the
-    default, nor does a level among the template's kwargs."""
-    chat.check_default_budget(HARMONY, OFF_BY_DEFAULT)
+    default, a level does, also among the template's kwargs."""
+    check_default_request(HARMONY, OFF_BY_DEFAULT)
     err = _off(surface, {}, OFF_BY_DEFAULT, tools)
     assert "the server's default switches it off" in str(err)
     assert f"switch it on with {switch}" in str(err)
+    # The effort of Messages asks for no thinking.
+    assert ("effort: low" in str(err)) is (surface != "messages")
     assert f"{bound} of at least {SMALLEST} bounds the reasoning" in str(err)
     limited, _, _ = _follow(surface, {}, f"give {bound} at least 100")
     if surface != "messages":
         _off(surface, limited, OFF_BY_DEFAULT, tools)
     if surface == "chat":
         level = {"chat_template_kwargs": {"reasoning_effort": "low"}}
-        _off(surface, level, OFF_BY_DEFAULT, tools)
+        fields = _with(surface, level, tools)
+        gen = _generation(HARMONY, surface, fields, OFF_BY_DEFAULT)
+        assert initial_state(HARMONY, gen.tokens) == ("frame", "")
 
 
 @WITH_AND_WITHOUT_TOOLS
@@ -242,7 +254,7 @@ def test_a_context_that_leaves_no_block_is_refused_as_too_long(room, tools):
 @WITH_AND_WITHOUT_TOOLS
 def test_a_default_budget_of_zero_is_refused_until_a_request_asks(tools):
     zero = _flags(max_reasoning_tokens=0)
-    chat.check_default_budget(HARMONY, zero)
+    check_default_request(HARMONY, zero)
     for surface, param in (
         ("chat", "enable_thinking"),
         ("messages", "thinking"),
@@ -257,9 +269,9 @@ def test_a_default_budget_of_zero_is_refused_until_a_request_asks(tools):
 
 @pytest.mark.parametrize("value", [1, 2, 3])
 def test_a_default_budget_below_the_smallest_block_stops_the_start(value):
-    with pytest.raises(ValueError, match=f"refuses a budget below {SMALLEST}"):
-        chat.check_default_budget(HARMONY, _flags(max_reasoning_tokens=value))
-    chat.check_default_budget(HARMONY, _flags(max_reasoning_tokens=SMALLEST))
+    with pytest.raises(ValueError, match=f"max_reasoning_tokens at least {SMALLEST}"):
+        check_default_request(HARMONY, _flags(max_reasoning_tokens=value))
+    check_default_request(HARMONY, _flags(max_reasoning_tokens=SMALLEST))
 
 
 @WITH_AND_WITHOUT_TOOLS
@@ -379,8 +391,8 @@ def test_a_template_with_another_end_that_opens_nothing_is_refused_too(cls, end,
     assert f"give max_reasoning_tokens at least {SMALLEST}" in str(err)
     with pytest.raises(ApiError, match=f"of at least {SMALLEST}"):
         _generation(tok, "chat", _with("chat", {"enable_thinking": False}, tools))
-    with pytest.raises(ValueError, match=f"refuses a budget below {SMALLEST}"):
-        chat.check_default_budget(tok, _flags(max_reasoning_tokens=2))
+    with pytest.raises(ValueError, match=f"max_reasoning_tokens at least {SMALLEST}"):
+        check_default_request(tok, _flags(max_reasoning_tokens=2))
 
 
 class OpensTheAnswer(Opens):
@@ -416,7 +428,7 @@ def test_a_template_that_opens_the_message_itself_takes_any_budget(
     tok = wrapper(HARMONY_SPECIALS, "gpt-oss-20b", cls=cls)
     fields = _with("chat", {"max_reasoning_tokens": value}, tools)
     assert _generation(tok, "chat", fields).reasoning.max_tokens == value
-    chat.check_default_budget(tok, _flags(max_reasoning_tokens=value))
+    check_default_request(tok, _flags(max_reasoning_tokens=value))
 
 
 HISTORY = [

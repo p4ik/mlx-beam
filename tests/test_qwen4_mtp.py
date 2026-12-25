@@ -53,6 +53,7 @@ from tests.test_qwen4_moe import (
     tiny,
 )
 from tests.test_speculative import (
+    MANIFEST_HEAD,
     OracleProposer,
     close_after_rollback,
     collect,
@@ -212,7 +213,7 @@ def head_only(folder, ckpt: dict, manifest_form=None, **said):
         entry = {"file": "mtp/weights.safetensors", "sha256": sha256_of(file)}
         entry.update(form=manifest_form, **said)
         (folder / "extras" / "manifest.json").write_text(
-            json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+            json.dumps({**MANIFEST_HEAD, "parts": {"mtp": entry}})
         )
     (folder / "config.json").write_text(json.dumps(config))
     return folder
@@ -241,6 +242,18 @@ def test_a_manifest_that_names_another_form_is_refused(tmp_path):
     folder = head_only(tmp_path, head_checkpoint_tensors(model), "qwen_mtp")
     with pytest.raises(ValueError, match="form says 'qwen_mtp'"):
         load_bundled_head(model, folder)
+
+
+def test_the_head_needs_no_weights_of_the_trunk(checkpoint):
+    """The start loads it before them."""
+    from mlx_beam.cli import model_without_weights
+
+    folder, packed_head, _ = checkpoint
+    bare = model_without_weights(folder, trust_remote_code=False)
+    head, _ = load_bundled_head(bare, folder)
+    got, want = flat(head), flat(packed_head)
+    assert got.keys() == want.keys()
+    assert all(mx.array_equal(got[k], v).item() for k, v in want.items())
 
 
 def test_the_head_loads_by_its_tensors_from_the_family_layout(checkpoint):

@@ -34,7 +34,8 @@ from mlx_beam.engine.thinking import ThinkingBudget
 from mlx_beam.server import BeamServer, Served
 from mlx_beam.tokenization import qwen4 as serving
 from mlx_beam.tool_parsers import qwen4 as tool_parser
-from mlx_beam.tool_schema import decode_value
+from mlx_beam.tool_schema import decode_value, with_resolved_references
+from tests import hub as local
 from tests import qwen4_stub as stub
 from tests.test_qwen4_moe import MOE, as_checkpoint, tiny
 from tests.test_server import call, sse_payloads
@@ -279,7 +280,7 @@ def test_the_effort_capability_is_read_from_the_native_renderer(tok):
         "levels": ["low", "high", "xhigh"],
     }
     assert renderer_reasoning_keys(tok) == ("reasoning_content",)
-    assert roles.describe(tok) == {"developer": "native"}
+    assert roles.developer_rendering(tok) == "native"
 
 
 @pytest.mark.parametrize(
@@ -336,14 +337,14 @@ def test_the_word_off_is_the_switch(tok, fields):
                 "enable_thinking": False,
                 "chat_template_kwargs": {"reasoning_effort": "high"},
             },
-            ("enable_thinking: false", "reasoning_effort: high"),
+            ("enable_thinking: false", "chat_template_kwargs.reasoning_effort: high"),
         ),
         (
             {
                 "enable_thinking": True,
                 "chat_template_kwargs": {"reasoning_effort": "off"},
             },
-            ("enable_thinking: true", "reasoning_effort: off"),
+            ("enable_thinking: true", "chat_template_kwargs.reasoning_effort: off"),
         ),
         (
             {"enable_thinking": True, "reasoning_effort": "off"},
@@ -354,15 +355,40 @@ def test_the_word_off_is_the_switch(tok, fields):
                 "chat_template_kwargs": {"enable_thinking": True},
                 "reasoning_effort": "none",
             },
-            ("enable_thinking: true", "reasoning_effort: none"),
+            ("chat_template_kwargs.enable_thinking: true", "reasoning_effort: none"),
+        ),
+        (
+            {
+                "chat_template_kwargs": {"thinking": True},
+                "reasoning": {"effort": "none"},
+            },
+            ("chat_template_kwargs.thinking: true", "reasoning.effort: none"),
         ),
     ],
 )
 def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, named):
     with pytest.raises(ApiError) as refused:
         request(tok, **fields)
-    assert refused.value.status == 400 and refused.value.param == "reasoning_effort"
-    assert all(text in str(refused.value) for text in named)
+    assert refused.value.status == 400
+    assert refused.value.param == named[1].split(":")[0]
+    assert str(refused.value).startswith(" and ".join(named))
+
+
+@pytest.mark.parametrize(
+    "sent, name",
+    [
+        ({"thinking": {"type": "enabled"}}, "thinking"),
+        (
+            {"chat_template_kwargs": {"enable_thinking": True}},
+            "chat_template_kwargs.enable_thinking",
+        ),
+    ],
+)
+def test_on_messages_the_contradiction_names_what_was_sent(tok, sent, name):
+    fields = {**sent, "output_config": {"effort": "none"}}
+    with pytest.raises(ApiError) as refused:
+        on_surface(tok, "messages", RequestDefaults(), **fields)
+    assert str(refused.value).startswith(f"{name}: true and output_config.effort: none")
 
 
 @pytest.mark.parametrize(
@@ -528,6 +554,8 @@ def on_surface(tok, surface, defaults, **fields):
 
 LOW = {"reasoning_effort": "low"}
 OFF = {"reasoning_effort": "off"}
+SWITCHED_OFF = {"enable_thinking": False}
+LOW_EFFORT = {"effort": "low"}
 
 
 @pytest.mark.parametrize(
@@ -541,6 +569,31 @@ OFF = {"reasoning_effort": "off"}
         ("responses", OFF, {"enable_thinking": True}, "high"),
         ("messages", LOW, {"thinking": {"type": "disabled"}}, "off"),
         ("messages", OFF, {"thinking": {"type": "enabled"}}, "high"),
+        # A word among the template arguments asks for thinking; thinking goes first.
+        ("messages", OFF, {"chat_template_kwargs": LOW}, "low"),
+        (
+            "messages",
+            {},
+            {"chat_template_kwargs": LOW, "thinking": {"type": "disabled"}},
+            "off",
+        ),
+        # The effort of this surface says how much, and thinking alone whether.
+        ("messages", {}, {"output_config": LOW_EFFORT}, "low"),
+        ("messages", LOW, {"output_config": {"effort": "high"}}, "high"),
+        ("messages", OFF, {"output_config": LOW_EFFORT}, "off"),
+        ("messages", SWITCHED_OFF, {"output_config": LOW_EFFORT}, "off"),
+        (
+            "messages",
+            OFF,
+            {"output_config": LOW_EFFORT, "thinking": {"type": "adaptive"}},
+            "low",
+        ),
+        (
+            "messages",
+            {},
+            {"output_config": LOW_EFFORT, "thinking": {"type": "disabled"}},
+            "off",
+        ),
         ("chat", LOW, {"enable_thinking": False}, "off"),
         ("chat", OFF, {"enable_thinking": True}, "high"),
     ],
@@ -563,7 +616,7 @@ def test_a_server_default_yields_to_the_request_on_every_surface(
         ("responses", {"reasoning_effort": "bogus"}, {"enable_thinking": True}),
         ("messages", {"reasoning_effort": "bogus"}, {}),
         ("messages", {"reasoning_effort": "bogus"}, {"thinking": {"type": "enabled"}}),
-        ("chat", {"enable_thinking": "false"}, {}),
+        ("chat", {"enable_thinking": "maybe"}, {}),
         ("chat", {"enable_thinking": False, "reasoning_effort": "low"}, {}),
     ],
 )
@@ -592,7 +645,7 @@ def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
             "chat_template_kwargs": {"reasoning_effort": "low"},
         },
     ):
-        with pytest.raises(ApiError, match="unknown reasoning_effort 'banana'"):
+        with pytest.raises(ApiError, match="unknown .*reasoning_effort 'banana'"):
             request(tok, **fields)
 
 
@@ -632,11 +685,12 @@ def test_the_other_surfaces_name_their_own_fields(tok):
 def test_a_template_argument_the_format_does_not_know_is_left_out(tok, caplog):
     plain = request(tok)
     with caplog.at_level("WARNING"):
-        extra = request(tok, chat_template_kwargs={"custom": 1, "max_length": 9})
+        extra = request(tok, chat_template_kwargs={"custom": 1})
     assert extra.tokens == plain.tokens
     assert not caplog.records
-    with pytest.raises(ApiError, match="does not support: padding"):
-        request(tok, chat_template_kwargs={"padding": True})
+    # What the format itself refuses reaches the client in its words.
+    with pytest.raises(ApiError, match="unsupported preserve_thinking value"):
+        request(tok, chat_template_kwargs={"preserve_thinking": 1})
 
 
 def test_earlier_reasoning_is_rendered_from_any_key_a_client_uses(tok):
@@ -2051,11 +2105,60 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
         ("NaN", {"type": "number"}, "NaN"),
         ("[1e999]", {"type": "array"}, "[1e999]"),
         ("Infinity", None, "Infinity"),
+        # What the reference does not know is read as for the other formats.
+        ("1.10", {"const": "1.10"}, "1.10"),
+        ("1.10", {"anyOf": [{"const": "1.10"}, {"const": "2"}]}, "1.10"),
+        ("1.10", {"type": "text"}, "1.10"),
+        ("2", {"const": 2}, 2),
+        ("1.10", {"allOf": [{"type": "string"}, {"description": "d"}]}, "1.10"),
+        ("1", {"enum": ["all", 1, 2]}, 1),
+        ("all", {"enum": ["all", 1, 2]}, "all"),
+        # Beside a text its place in the union does not count.
+        ("[1]", {"anyOf": [{"type": "string"}, {"type": "array"}]}, [1]),
+        ('{"a": 1}', {"type": ["string", "object"]}, {"a": 1}),
+        ("[1]", {"type": ["object", "array", "string"]}, [1]),
+        ("[1]", {"type": ["string", "object"]}, "[1]"),
+        ("['a']", {"type": ["array", "string"]}, "['a']"),
+        ("5", {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "5"),
+        ("true", {"type": ["boolean", "string"]}, "true"),
+        ("5", {"anyOf": [{"const": "auto"}, {"type": "integer"}]}, 5),
     ],
 )
 def test_the_schema_forms_a_value_is_typed_by(raw, schema, value):
     decoded = decode_value(raw, schema)
     assert decoded == value and type(decoded) is type(value)
+
+
+@pytest.mark.parametrize(
+    "schema, raw, value",
+    [
+        ({"enum": ["1", "2"], "type": "string"}, "1", "1"),
+        ({"type": "integer"}, "12", 12),
+        ({"type": "object"}, '{"a": 1}', {"a": 1}),
+        # Every type of a union counts, not the first one alone.
+        ({"anyOf": [{"type": "object"}, {"type": "array"}]}, "[1]", [1]),
+        # One that says nothing: any JSON value, as without the reference.
+        ({}, '{"a": 1}', {"a": 1}),
+        ({}, "1.10", 1.1),
+        (True, "[1]", [1]),
+    ],
+)
+def test_a_value_is_typed_by_the_schema_it_refers_to(schema, raw, value):
+    """The reference parser of Qwen4 knows no `$ref`."""
+    reference = {"$ref": "#/$defs/S"}
+    properties = {"x": reference, "o": {"anyOf": [reference, {"type": "null"}]}}
+    parameters = {"properties": properties, "$defs": {"S": schema}}
+    tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    markup = "".join(f"<parameter={k}>\n{raw}\n</parameter>\n" for k in "xo")
+    read = tool_parser.parse_tool_call(
+        f"<function=f>\n{markup}</function>", with_resolved_references(tools)
+    )
+    assert read["arguments"] == {"x": value, "o": value}
+
+
+def test_a_text_beside_a_reference_that_says_nothing_stays():
+    schema = {"anyOf": [{"$ref": "#/$defs/S"}, {"type": "string"}]}
+    assert decode_value("1.10", schema) == "1.10"
 
 
 # Pydantic's form of an optional parameter: the types in `anyOf`, no `type`.
@@ -2278,7 +2381,21 @@ def test_health_reports_the_native_renderer(server):
     assert status == 200 and health["alive"]
     assert health["template"] == {
         "source": "qwen4",
-        "roles": {"developer": "native"},
+        "roles": {
+            "developer": "native",
+            "system_at_start": "one by one",
+            "system_inside": {
+                "after_user": "in place",
+                "after_tool": "in place",
+                "after_assistant": "in place",
+            },
+            "system_measured": {
+                "names": 2,
+                "names_tried": 2,
+                "combinations": 4,
+                "combinations_tried": 4,
+            },
+        },
         "detokenizer": "BytePieceStreamingDetokenizer",
         "vocabulary": "tiktoken.model",
     }
@@ -2291,6 +2408,7 @@ def test_health_reports_the_native_renderer(server):
     assert health["reasoning"]["switch"] == "template"
     assert health["reasoning"]["close_tokens"] == [THINK_END]
     assert health["tools"]["parser"] == "qwen4"
+    assert health["tools"]["values_on_lines"] is True
     assert health["kv"]["quantizable_layers"] == 0
 
 
@@ -2406,7 +2524,7 @@ def test_a_template_flag_stops_the_start_before_anything_loads(
     folder, monkeypatch, caplog
 ):
     loaded = []
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     with caplog.at_level("ERROR"):
         assert (
             cli.main(serve_arguments(folder, "--chat-template", "{{ messages }}")) == 3
@@ -2419,7 +2537,7 @@ def test_the_template_flag_is_refused_before_a_wrong_template_argument(
     folder, monkeypatch, caplog
 ):
     loaded = []
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     wrong = json.dumps({"reasoning_effort": "bogus"})
     flags = ("--chat-template", "{{ messages }}", "--chat-template-args", wrong)
     with caplog.at_level("ERROR"):
@@ -2470,28 +2588,23 @@ def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
 
 
 def test_the_weights_come_from_the_commit_whose_config_was_checked(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     """A branch that moves after the check of config.json cannot give the
     load the weights of another commit."""
-    checked, moved = "1" * 40, "2" * 40
-    calls = []
-
-    def fake(repo, revision=None, allow_patterns=None):
-        calls.append(revision)
-        commit = revision or (checked if len(calls) == 1 else moved)
-        snapshot = tmp_path / "snapshots" / commit
-        snapshot.mkdir(parents=True, exist_ok=True)
-        (snapshot / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
-        return str(snapshot)
+    hub = local.Hub(tmp_path / "hub")
+    for commit in (local.FIRST, local.SECOND):
+        hub.put("config.json", {"model_type": "qwen4_moe"}, commit)
+    hub.moves_to = local.SECOND
 
     def stop(model_path, template):
         raise ValueError(f"the load stops at {model_path.name}")
 
-    monkeypatch.setattr(utils, "snapshot_download", fake)
     monkeypatch.setattr(renderer, "choose", stop)
-    assert cli.main(serve_arguments("org/model")) == 3
-    assert calls == [None, checked]
+    with local.serving(hub, monkeypatch, tmp_path / "cache"):
+        assert cli.main(serve_arguments("org/model")) == 3
+    assert hub.head == local.SECOND
+    assert f"the load stops at {local.FIRST}" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -2500,12 +2613,13 @@ def test_the_weights_come_from_the_commit_whose_config_was_checked(
         ({"enable_thinking": False, "reasoning_effort": "low"}, "contradict"),
         ({"enable_thinking": True, "reasoning_effort": "off"}, "contradict"),
         ({"reasoning_effort": "bogus"}, "unknown reasoning_effort 'bogus'"),
-        ({"reasoning_effort": 3}, "unknown reasoning_effort 3"),
+        ({"reasoning_effort": 3}, "reasoning_effort must be a word"),
         (
             {"enable_thinking": True, "reasoning_effort": "bogus"},
             "unknown reasoning_effort 'bogus'",
         ),
-        ({"enable_thinking": "false"}, "enable_thinking must be true or false"),
+        ({"enable_thinking": "maybe"}, "enable_thinking must be true or false"),
+        ({"enable_thinkng": False}, "reads no 'enable_thinkng'"),
     ],
     ids=[
         "off-and-level",
@@ -2513,7 +2627,8 @@ def test_the_weights_come_from_the_commit_whose_config_was_checked(
         "unknown-word",
         "word-of-another-type",
         "unknown-word-beside-a-switch",
-        "switch-of-another-type",
+        "switch-that-says-neither",
+        "unknown-name",
     ],
 )
 def test_server_arguments_the_format_cannot_take_stop_the_start(
@@ -2522,9 +2637,9 @@ def test_server_arguments_the_format_cannot_take_stop_the_start(
     import mlx_beam.server as server_module
 
     loaded, served = [], []
-    load = utils.load
+    load = utils.load_model
     monkeypatch.setattr(
-        utils, "load", lambda *a, **k: loaded.append(1) or load(*a, **k)
+        utils, "load_model", lambda *a, **k: loaded.append(1) or load(*a, **k)
     )
     monkeypatch.setattr(server_module, "serve", lambda s, host, port: served.append(s))
     arguments = serve_arguments(folder, "--chat-template-args", json.dumps(args))

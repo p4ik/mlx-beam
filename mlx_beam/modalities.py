@@ -24,6 +24,7 @@ from typing import Any, Protocol
 
 from mlx_beam.engine.arrays import materialize
 from mlx_beam.engine.request import ImageSpan
+from mlx_beam.foreign_text import one_line
 
 logger = logging.getLogger("beam.modalities")
 
@@ -94,14 +95,17 @@ def register(provider: Any) -> None:
     _registered.append(provider)
 
 
-def providers() -> list[Any]:
-    found = list(_registered)
+def providers() -> tuple[list[Any], str | None]:
+    """(the providers there are, why the last one that is installed and broken
+    did not load)."""
+    found, broken = list(_registered), None
     for ep in entry_points(group=ENTRY_POINT_GROUP):
         try:
             found.append(ep.load())
         except Exception as e:  # noqa: BLE001 - a broken package is reported, not fatal
-            logger.warning("modality provider %s failed to load: %s", ep.name, e)
-    return found
+            broken = f"modality provider {ep.name} failed to load: {e!r}"
+            logger.warning("%s", broken)
+    return found, broken
 
 
 def unmet_needs(model, needs: Sequence[str]) -> list[str]:
@@ -113,18 +117,34 @@ def unmet_needs(model, needs: Sequence[str]) -> list[str]:
     return [name for name in needs if not can.get(name, False)]
 
 
+def serves_images(model: Any | None, config: dict) -> bool:
+    """Whether `load_frontend` will load a tower for this checkpoint, asked before
+    its files are there. `model` needs no weights; None leaves out what the
+    provider needs of it."""
+    for provider in providers()[0]:
+        try:
+            if not provider.supports(config):
+                continue
+            stated = getattr(provider, "needs", None)
+            if model is None or not (stated and unmet_needs(model, stated(config))):
+                return True
+        except Exception:  # noqa: BLE001 - load_frontend meets it again and reports it
+            continue
+    return False
+
+
 def load_frontend(
     model, model_path, config: dict, tokenizer, *, trust_remote_code: bool = False
 ) -> tuple[Frontend | None, str | None]:
     """(frontend, reason): the first provider that supports this checkpoint
     and whose needs the model's trunk meets, loaded; else None and, when a
-    provider was refused, why - the health carries it. No provider at all:
+    provider was refused or is broken, why - the health carries it. No provider at all:
     (None, None), the core stays text-only and says so. A provider that
     states its needs up front is refused before its tower is read."""
     from mlx_beam.engine.priming import mrope_layout
 
-    reason = None
-    for provider in providers():
+    found, reason = providers()
+    for provider in found:
         name = getattr(provider, "__name__", str(provider))
         try:
             if not provider.supports(config):
@@ -148,7 +168,7 @@ def load_frontend(
                 )
                 name = frontend.name
         except Exception as e:  # noqa: BLE001 - one provider's failure is its own
-            reason = f"{name}: {e}"
+            reason = one_line(f"{name}: {e}")  # It may quote the checkpoint.
             logger.warning("modality provider %s", reason)
             continue
         if missing:

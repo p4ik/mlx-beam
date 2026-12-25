@@ -14,6 +14,7 @@ import re
 import select
 import signal
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -25,8 +26,20 @@ from mlx_beam import __version__
 from mlx_beam.api import chat, completions, messages, metrics, repair, responses, roles
 from mlx_beam.api.access import Access, check_allowed_origins
 from mlx_beam.api.defaults import RequestDefaults
-from mlx_beam.api.errors import ApiError
-from mlx_beam.api.reasoning import effort_capability, renderer_reasoning_keys
+from mlx_beam.api.errors import MAX_NESTING, ApiError, shortened, unreadable
+from mlx_beam.api.fields import (
+    CHAT,
+    COMPLETIONS,
+    MESSAGES,
+    RESPONSES,
+    IgnoredFields,
+)
+from mlx_beam.api.reasoning import (
+    effort_capability,
+    read_server_args,
+    renderer_reasoning_keys,
+)
+from mlx_beam.api.tool_support import takes_tools
 from mlx_beam.engine import (
     ContextTooLong,
     Engine,
@@ -56,6 +69,7 @@ SSE_WRITE_BATCH_BYTES = 64 << 10
 
 # An HTTP token (RFC 9110 5.6.2): the only shape a header name has.
 _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class Served:
@@ -97,6 +111,10 @@ class Served:
         # Why a provider that claimed this checkpoint was not taken (its
         # needs the text model does not meet); health carries it.
         self.vision_refused = vision_refused
+        self.ignored_fields = IgnoredFields()
+        # Measured before the first request, which would wait for it.
+        args = read_server_args(self.defaults.chat_template_args)
+        roles.measure_system_places(tokenizer, args)
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
@@ -118,7 +136,7 @@ class Served:
         t = self.tokenizer
         return {
             "chat": bool(getattr(t, "has_chat_template", True)),
-            "tools": bool(getattr(t, "has_tool_calling", False)),
+            "tools": takes_tools(t),
             "thinking": bool(getattr(t, "has_thinking", False)),
             # What the template does with reasoning_effort, measured at
             # load: the kwarg it reads, whether it checks the word, the set.
@@ -156,6 +174,9 @@ class Served:
             "start": getattr(t, "tool_call_start", None),
             "end": getattr(t, "tool_call_end", None),
             "via_label": t.think_markers.calls_via_label,
+            # As the template's own call showed it at the load, or as a built-in
+            # format has it; None: the format marks the ends of a value otherwise.
+            "values_on_lines": getattr(t, "tool_values_on_lines", None),
             # The repair ladder's counters since start: calls read as they
             # were, after the JSON was mended, after values were coerced,
             # and calls no rung made valid (returned as text).
@@ -240,7 +261,14 @@ class Handler(BaseHTTPRequestHandler):
     _last_write = 0.0
 
     def log_message(self, fmt, *args):  # one line per request, via logging
-        logger.info("%s %s", self.address_string(), fmt % args)
+        line = shortened(fmt % args)
+        # A control character in the path could rewrite the lines of a terminal.
+        line = _CONTROL.sub(lambda char: f"\\x{ord(char[0]):02x}", line)
+        logger.info("%s %s", self.address_string(), line)
+
+    def send_error(self, code, message=None, explain=None):
+        # The standard library's own refusals quote the request line.
+        super().send_error(code, message and shortened(message), explain)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -342,11 +370,26 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("chunked request bodies are not supported", status=411)
         raw = self.rfile.read(length) if length else b""
         try:
-            return json.loads(raw or b"{}")
+            body = json.loads(raw or b"{}")
         except UnicodeDecodeError as e:
             raise ApiError(f"request body is not UTF-8: {e.reason}") from None
         except json.JSONDecodeError as e:
             raise ApiError(f"invalid JSON: {e.msg}") from None
+        except RecursionError:
+            raise ApiError(
+                f"the request body is nested deeper than {MAX_NESTING} levels"
+            ) from None
+        except ValueError:
+            raise ApiError(
+                "the request body holds an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits"
+            ) from None
+        reason = unreadable(body)
+        if reason:
+            fields = body.items() if isinstance(body, dict) else ()
+            field = next((name for name, value in fields if unreadable(value)), None)
+            raise ApiError(f"{field or 'the request body'} {reason}", param=field)
+        return body
 
     # -- admission --------------------------------------------------------
 
@@ -574,8 +617,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _client_gone(self) -> bool:
         try:
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            # Not `select`, which takes no descriptor from 1024 on.
+            watch = select.poll()
+            watch.register(self.connection, select.POLLIN)
+            return (
+                bool(watch.poll(0)) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            )
         except OSError:
             return True
 
@@ -676,6 +723,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/chat/completions", body, CHAT)
         gen_request = chat.to_generation_request(
             tok,
             req,
@@ -698,6 +746,13 @@ class Handler(BaseHTTPRequestHandler):
         req = completions.parse_completion_request(
             body, self.served.model_name, self.served.defaults
         )
+        if self.served.engine.vocab_size is None and not isinstance(req.prompt, str):
+            raise ApiError(
+                "prompt must be text: the vocabulary size of this model, which token "
+                "ids are checked against, is unknown",
+                param="prompt",
+            )
+        self.served.ignored_fields.note("/v1/completions", body, COMPLETIONS)
         gen_request = completions.to_generation_request(tok, req, self.served.defaults)
         responder = completions.CompletionResponder(
             tok, req, gen_request.tokens, fingerprint=self.served.fingerprint
@@ -714,6 +769,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/messages", body, MESSAGES)
         gen_request = messages.to_generation_request(
             tok,
             req,
@@ -738,6 +794,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/messages", body, MESSAGES)
         self._send_json(
             200,
             messages.count_tokens(self.served.tokenizer, req, self.served.frontend),
@@ -753,6 +810,7 @@ class Handler(BaseHTTPRequestHandler):
             vision=self.served.frontend is not None,
             images_refused=self.served.vision_refused,
         )
+        self.served.ignored_fields.note("/v1/responses", body, RESPONSES)
         gen_request = responses.to_generation_request(
             tok,
             req,
@@ -773,18 +831,29 @@ def make_handler(served: Served):
     return type("BeamHandler", (Handler,), {"served": served})
 
 
+def listen_address(host: str, port: int) -> tuple[socket.AddressFamily, tuple]:
+    """The one address a server on `host` listens on: the IPv4 one where the
+    name has several, as clients of `localhost` expect. The check of the port
+    before the load asks here too."""
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    family, _, _, _, address = min(found, key=lambda a: a[0] != socket.AF_INET)
+    return family, address
+
+
 class BeamServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, served: Served, host: str = "127.0.0.1", port: int = 8000):
-        super().__init__((host, port), make_handler(served))
+        self.address_family, address = listen_address(host, port)
+        super().__init__(address, make_handler(served))
         self.served = served
 
 
 def serve(served: Served, host: str, port: int) -> None:
     with BeamServer(served, host, port) as httpd:
-        logger.info("listening on http://%s:%d", host, httpd.server_port)
+        shown = f"[{host}]" if ":" in host else host
+        logger.info("listening on http://%s:%d", shown, httpd.server_port)
 
         def stop(signum, frame):
             # shutdown() blocks until serve_forever returns; not from its thread.

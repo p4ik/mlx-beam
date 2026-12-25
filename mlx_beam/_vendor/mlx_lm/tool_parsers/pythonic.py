@@ -1,9 +1,16 @@
 # Copyright © 2026 Apple Inc.
 
 import ast
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import regex as re
+
+from mlx_beam.tool_schema import (
+    HeldTexts,
+    arguments_with_bare_texts,
+    declared_parameters,
+)
 
 """
 Tool parser for Pythonic function call formats.
@@ -15,11 +22,23 @@ Parses assistant responses containing tool calls in formats like:
 
 ToolCall = dict[str, Any]
 
-_tool_call_regex = re.compile(r"\[(?P<name>[\w.]+)\((?P<args>.*?)\)\]", re.DOTALL)
-_tool_args_regex = re.compile(
-    r"""(?P<key>\w+)="""
-    r"""(?:"(?P<quoted>[^"]*)"|'(?P<quoted>[^']*)'|(?P<bare>[^,]+))"""
-    r"""(?:,\s*|$)""",
+_TRIPLE = r"\"\"\"(?:[^\\]|\\.)*?\"\"\"|'''(?:[^\\]|\\.)*?'''"
+_string_regex = re.compile(
+    rf"{_TRIPLE}|\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\x00", re.DOTALL
+)
+# The same where a backslash is a character as any other.
+_literal_string_regex = re.compile(rf"{_TRIPLE}|\"[^\"]*\"|'[^']*'|\x00", re.DOTALL)
+_function_regex = re.compile(r"(?<=[\[,])([^\x00()\[\]{},=]++)(\()")
+# Behind the bracket of a function, by the identifier it has then: another one can
+# be a text's.
+_argument_regex = re.compile(r"(?<=\bname_\d+\(|,)([^\x00(){},=]++)(=)")
+# One call with a text without quotes, and an argument of it.
+_bare_call_regex = re.compile(r"\s*\[([^()\[\]{},=]+)\((.*)\)\s*\]\s*", re.DOTALL)
+_bare_argument_regex = re.compile(
+    r"\s*+(?P<key>[^\s=,()\"']++(?:\s++[^\s=,()\"']++)*+)\s*+="
+    r"(?:\s*(?|\"\"\"(?P<text>(?:(?!\"\"\").)*+)\"\"\"|'''(?P<text>(?:(?!''').)*+)'''"
+    r"|\"(?P<text>[^\"]*)\"|'(?P<text>[^']*)')\s*"
+    r"|(?P<bare>(?!\s*(?:\"[^\",]*\"|'[^',]*'))[^,]*+))(?:,|$)",
     re.DOTALL,
 )
 
@@ -45,24 +64,109 @@ def _function_name(func: ast.expr) -> str | None:
     return None
 
 
-def _parse_call(node: ast.expr) -> ToolCall | None:
+def _parse_call(
+    node: ast.expr, names: dict[str, str], tools: Any | None
+) -> ToolCall | None:
+    """The call, whose names are in `names` by the identifiers they have there."""
     if not isinstance(node, ast.Call) or node.args:
         return None
 
-    func_name = _function_name(node.func)
-    if func_name is None:
+    identifier = _function_name(node.func)
+    if identifier is None:
         return None
+    func_name = names.get(identifier, identifier)
+    declared = declared_parameters(tools, func_name)
 
     arguments = {}
     for keyword in node.keywords:
-        if keyword.arg is None:
+        name = names.get(keyword.arg, keyword.arg)
+        if name is None or name in arguments:
             return None
-        arguments[keyword.arg] = ast.literal_eval(_JSONLiterals().visit(keyword.value))
+        # One with a blank can be a part of a text without quotes as well.
+        if re.search(r"\s", name) and name not in declared:
+            return None
+        arguments[name] = ast.literal_eval(_JSONLiterals().visit(keyword.value))
 
     return {"name": func_name, "arguments": arguments}
 
 
-def _parse_pythonic_tool_call(text: str) -> ToolCall | list[ToolCall] | None:
+def _literal_value(text: str) -> Any:
+    """The value a text without quotes is in Python or JSON."""
+    try:
+        node = ast.parse(text.strip(), mode="eval")
+    except MemoryError as error:
+        raise ValueError("Nested deeper than the parser of Python follows.") from error
+    return ast.literal_eval(_JSONLiterals().visit(node))
+
+
+def _parse_bare_call(text: str, tools: Any | None) -> ToolCall:
+    if (call := _bare_call_regex.fullmatch(text)) is None:
+        raise ValueError("No function provided.")
+    name = call.group(1).strip()
+    arguments = arguments_with_bare_texts(
+        call.group(2),
+        _bare_argument_regex,
+        declared_parameters(tools, name),
+        _literal_value,
+    )
+    return {"name": name, "arguments": arguments}
+
+
+def _is_triple(string: str) -> bool:
+    return string.startswith(('"""', "'''"))
+
+
+def _is_literal(string: str) -> bool:
+    """Whether the string has a character that Python wants as an escape."""
+    return not _is_triple(string) and any(c in string[1:] for c in "\r\n\x00")
+
+
+def _literal(string: str) -> str:
+    """The string whose characters stand there as they are, as Python writes it. In
+    brackets, as Python joins two that touch: there the text has the quote itself."""
+    if _is_triple(string) or string == "\x00":
+        return string
+    quote = string[0]
+    return f"({string[1:-1].replace(chr(92) + quote, quote)!r})"
+
+
+def _as_python(
+    text: str, strings: re.Pattern, write: Callable[[str], str]
+) -> tuple[str, dict[str, str]]:
+    """The text as Python takes it, and the names of its functions and arguments
+    by the identifiers they have there, as `-n` or `from` is none. `write` gives each of
+    the `strings` as Python has it."""
+    held = HeldTexts()
+    names = {}
+
+    def name_identifier(match: re.Match) -> str:
+        if not (name := match.group(1).strip()):
+            return match.group()
+        identifier = f"name_{len(names)}"
+        names[identifier] = name
+        return identifier + match.group(2)
+
+    text = strings.sub(lambda string: held.hold(write(string.group())), text)
+    text = _function_regex.sub(name_identifier, text)
+    text = _argument_regex.sub(name_identifier, text)
+    return held.restore(text), names
+
+
+def _readings(text: str) -> Iterator[tuple[str, dict[str, str]]]:
+    """The ways to read a call as Python, the first that gives one counts."""
+    # What Python reads is not touched.
+    yield text, {}
+    if not any(map(_is_literal, _string_regex.findall(text))):
+        yield _as_python(text, _string_regex, str)
+    # What Python does not read has its strings written as they are, a backslash
+    # too. In front of a quote it can hide the end.
+    yield _as_python(text, _literal_string_regex, _literal)
+    yield _as_python(text, _string_regex, _literal)
+
+
+def _parse_pythonic_tool_call(
+    text: str, names: dict[str, str], tools: Any | None
+) -> ToolCall | list[ToolCall] | None:
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
         return None
@@ -72,44 +176,22 @@ def _parse_pythonic_tool_call(text: str) -> ToolCall | list[ToolCall] | None:
         return None
 
     # The payload can hold several calls, e.g. [a(x=1), b(y=2)].
-    calls = [_parse_call(elt) for elt in parsed.elts]
+    calls = [_parse_call(elt, names, tools) for elt in parsed.elts]
     if any(call is None for call in calls):
         return None
     return calls[0] if len(calls) == 1 else calls
 
 
 def parse_tool_call(text: str, tools: Any | None = None) -> ToolCall | list[ToolCall]:
-    try:
-        parsed = _parse_pythonic_tool_call(text)
-    except (SyntaxError, ValueError):
-        parsed = None
-    if parsed is not None:
-        return parsed
-
-    # Fall back to the regex parser for anything that is not valid Python.
-    match = _tool_call_regex.search(text)
-    if not match:
-        raise ValueError("No function provided.")
-
-    func_name = match.group("name")
-    args_str = match.group("args")
-
-    arguments = {}
-    for match in _tool_args_regex.finditer(args_str):
-        bare = match.group("bare")
-        key = match.group("key").strip()
-        value = bare.strip() if bare is not None else match.group("quoted")
-
-        # Try to parse the value using ast.literal_eval
+    for python, names in _readings(text):
         try:
-            value = ast.literal_eval(value)
-        except (ValueError, SyntaxError):
-            # If parsing fails, keep as string
-            pass
-
-        arguments[key] = value
-
-    return {"name": func_name, "arguments": arguments}
+            parsed = _parse_pythonic_tool_call(python, names, tools)
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
+            # MemoryError: nested deeper than the parser of Python follows.
+            continue
+        if parsed is not None:
+            return parsed
+    return _parse_bare_call(text, tools)
 
 
 tool_call_start = "<|tool_call_start|>"

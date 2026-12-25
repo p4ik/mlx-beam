@@ -4,9 +4,11 @@ plain greedy transcript, the caches hold exactly the committed tokens, and
 finishes inside a block cut the block short."""
 
 import copy
+import itertools
 import json
 import random
 import sys
+import time
 from functools import partial
 from pathlib import Path
 
@@ -49,6 +51,9 @@ from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from tests.lazy_arrays import Table, computed_in_another_thread, lazy
 from tests.test_engine import TINY_QWEN35_WRAPPED
 from tests.test_vendor_mlx_lm import TINY_HYBRID
+
+# What a package manifest begins with.
+MANIFEST_HEAD = {"format": "beam", "version": 2, "compatible_from": 2}
 
 
 def tiny_qwen35(seed=0):
@@ -374,6 +379,30 @@ def test_length_limit_inside_a_block():
     assert [e.token for e in events] == truth and events[-1].finish_reason == "length"
 
 
+def test_a_stop_token_as_the_last_one_allowed_is_a_stop_among_drafts_too():
+    """`length` would tell the client that the answer was cut."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13, 5]
+    truth = plain_transcript(model, prompt, 8)
+    # Inside the second block: a cycle starts on every fourth token.
+    end = next(i for i in range(5, 8) if truth[i] not in truth[:i])
+    request = GenerationRequest(
+        prompt, max_tokens=end + 1, stop_sequences=[[truth[end]]]
+    )
+    with Engine(model) as plain:
+        want = list(plain.submit(request))
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        accepted = engine.speculator.accepted
+        oracle.start(truth)
+        got = list(engine.submit(request))
+        assert engine.speculator.accepted - accepted >= 3
+    assert want[-1].finish_reason == got[-1].finish_reason == "stop"
+    assert tokens_of(got) == tokens_of(want) == truth[: end + 1]
+
+
 @pytest.mark.parametrize("right", [3, 0])
 @pytest.mark.parametrize("limit", ["stop", "length"])
 def test_a_row_its_limit_ends_counts_the_drafts_it_committed(limit, right):
@@ -645,6 +674,8 @@ def test_a_row_joining_a_speculating_batch_gets_its_own_cycles():
     # step whatever a step costs against a prefill on this machine.
     engine = run_speculative(model, oracle, decode_share=0)
     with engine:
+        # Where a cycle is dear the regulator takes the plain step instead.
+        engine.speculator.regulator.fixed = 3
         oracle.start({a[-1]: [ta], b[-1]: [tb]})
         before = engine.speculator.describe()
         sa, sb = submit_together(
@@ -1373,6 +1404,49 @@ def test_sampled_row_speculates_and_matches_its_plain_seeded_transcript(mode):
     assert spec["cycles"] > 0 and spec["accepted"] > 0
 
 
+def test_a_drafter_that_knows_the_targets_logits_is_never_refused():
+    """It draws through the row's chooser, which stands at the position each draft
+    is for: without one, or with the noise of another position, the drafts would
+    miss, and the text would be right all the same, only slower."""
+
+    class Mirror(OracleProposer):
+        """Hands out what it draws from the target's own logits, not the script."""
+
+        def propose(self, uid, hidden, token, choose=None, depth=None):
+            at = len(prompt) + self._pos.get(uid, 0)
+            script = super().propose(uid, hidden, token, choose, depth)
+            if not script.size:
+                return script
+            draw = choose or (lambda row, i: mx.argmax(row, axis=-1))
+            return mx.concatenate(
+                [draw(logits[:, at + i], i) for i in range(script.size)]
+            )
+
+    model = tiny_qwen35()
+    # No filter that could cut a token by rounding, and with the noise every draw
+    # leads the next best one by 0.46 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13], 12
+    request = GenerationRequest(
+        prompt, max_tokens=n, sampling=SamplingParams(temperature=0.9, seed=21)
+    )
+    with Engine(model) as plain:
+        truth = collect(plain.submit(request))
+    logits = model(mx.array([prompt + truth]))
+    mx.eval(logits)
+    mirror = Mirror(lambda call: 3)
+    engine = run_speculative(model, mirror)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        mirror.start(truth)
+        assert collect(engine.submit(request)) == truth
+        after = engine.speculator.describe()
+    drafted = after["drafted"] - before["drafted"]
+    # Only drafts past the length limit stay behind, in the last cycle.
+    assert drafted >= 6
+    assert drafted - (after["accepted"] - before["accepted"]) <= 3
+
+
 def test_unseeded_sampled_row_speculates():
     model = tiny_qwen35()
     # Drafts whatever the row: an oracle without a script drafts nothing.
@@ -1693,6 +1767,45 @@ def test_an_opener_behind_a_frame_ends_the_run_only_there():
     assert budget.may_open(TO)
 
 
+def test_a_budget_holds_where_the_drafts_run_across_the_end_of_a_head():
+    """The prompt ends inside the head of a block. What the model writes of it is
+    counted at once, at its end: a cycle across that end would see the budget
+    only after its last token, and the block would go over it."""
+    model = tiny_qwen35()
+    # Every choice up to the last token leads by 0.04 (2026-12-24, M5 Ultra, on the CPU).
+    prompt, n = [3, 7, 11, 13, 5], 12
+    with Engine(model) as plain:
+        free = collect(plain.submit(GenerationRequest(prompt, max_tokens=24)))
+        # The head ends on a token the model writes by itself, behind more than
+        # a cycle can hold.
+        at = next(i for i in range(5, 20) if free[i] not in free[:i])
+        start, end, label = [t for t in range(62, 0, -1) if t not in free][:3]
+        limits = ReasoningLimits(
+            (start,),
+            (end,),
+            (end,),
+            seeded=True,
+            max_tokens=at + 3,
+            labels=((label,),),
+            label_end=(free[at],),
+            label_means_reasoning=lambda ids: True,
+            head=(label,),
+        )
+        request = GenerationRequest(prompt, max_tokens=n, reasoning=limits)
+        truth = list(plain.submit(request))
+    tokens = tokens_of(truth)
+    assert truth[tokens.index(end)].forced and truth[-1].thinking_truncated
+    oracle = OracleProposer(lambda call: 3)
+    engine = run_speculative(model, oracle)
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        accepted = engine.speculator.accepted
+        oracle.start(tokens)
+        out = list(engine.submit(request))
+        assert engine.speculator.accepted > accepted
+    assert _flags(out) == _flags(truth)
+
+
 @pytest.mark.parametrize("mode", ["off", "positions"])
 @pytest.mark.parametrize("budget", [0, 6])
 def test_an_opener_inside_the_drafts_is_closed_as_in_plain_decoding(budget, mode):
@@ -1843,6 +1956,132 @@ def test_rows_that_cannot_cycle_keep_no_buffers_for_it(monkeypatch):
     assert len(kept) > 40 and not any(kept)
 
 
+def test_the_regulator_hears_of_the_work_between_two_steps():
+    """A row decodes while a longer prompt is read in slices: each slice ends
+    the forward that a plain step sent off, so the plain step behind it is no
+    price. A measured plain step comes in pairs, the second is the price."""
+    model = tiny_qwen35()
+    engine = run_speculative(model, OracleProposer(lambda call: 0), prefill_slice=4)
+    heard = []
+    with engine:
+        reg = engine.speculator.regulator
+        for name in ("observe_plain", "unmeasured_plain", "observe_cycle", "paused"):
+
+            def spy(real, name, *args, **kwargs):
+                before = dict(reg.plain_cost)
+                real(*args, **kwargs)
+                if args == (False,):
+                    name = "sent"
+                heard.append((name, reg.plain_cost != before))
+
+            setattr(reg, name, partial(spy, getattr(reg, name), name))
+        prompts = ([3, 7, 11], 60), ([5 + i % 40 for i in range(40)], 30)
+        both = [GenerationRequest(p, max_tokens=n) for p, n in prompts]
+        first, second = submit_together(engine, both)
+        assert len(collect(first)) == 60 and len(collect(second)) == 30
+    kinds = [name for name, _ in heard]
+    assert {"observe_plain", "paused"} <= set(kinds)
+    assert kinds.count("sent") == 2  # the first step of each answer
+    steps = "observe_plain", "unmeasured_plain"
+    for i, (name, is_priced) in enumerate(heard):
+        assert not is_priced or name == "observe_plain" and kinds[i - 1] in steps
+    assert any(is_priced for _, is_priced in heard)
+    assert any(
+        pair == ("paused", "observe_plain") for pair in itertools.pairwise(kinds)
+    )
+
+
+def test_the_regulator_hears_of_a_prompt_that_was_cancelled():
+    """What was read of it goes into the prompt cache, and the step on its way
+    ends meanwhile: the next one is no price."""
+    model, heard = tiny_qwen35(), []
+    prompts = ([3, 7, 11], 60), ([5 + i % 40 for i in range(200)], 2)
+    both = [GenerationRequest(p, max_tokens=n) for p, n in prompts]
+    with run_speculative(model, OracleProposer(lambda call: 0), prefill_slice=4) as e:
+        reg, insert = e.speculator.regulator, e.prefix_store.insert
+        paused = reg.paused
+        first, second = submit_together(e, both)
+        reg.paused = lambda is_idle=True: heard.append(is_idle) or paused(is_idle)
+        e.prefix_store.insert = lambda *a, **k: heard.append("insert") or insert(
+            *a, **k
+        )
+        for n, _ in enumerate(first):
+            if n == 3:
+                second.cancel()
+        assert not collect(second)
+    assert heard[heard.index("insert") + 1] is False
+
+
+def test_the_regulator_hears_of_a_step_it_did_not_choose():
+    """Two rows verify nothing position by position, so nobody asks the
+    regulator. When one ends, what is left of their last step falls into the
+    first of the other: it is behind no step of one row."""
+    model, heard = tiny_qwen35(), []
+    oracle = OracleProposer(lambda call: 0)
+    with run_speculative(
+        model, oracle, exact_verify="positions", prompt_concurrency=2
+    ) as engine:
+        reg = engine.speculator.regulator
+        for name in ("observe_plain", "unmeasured_plain"):
+
+            def spy(real, name, width, *args):
+                heard.append((name, width, reg._sent_off))
+                real(width, *args)
+
+            setattr(reg, name, partial(spy, getattr(reg, name), name))
+        requests = [GenerationRequest([3 + n, 7], max_tokens=10 + n) for n in (0, 9)]
+        for stream in submit_together(engine, requests):
+            collect(stream)
+    both = [i for i, (name, width, _) in enumerate(heard) if width == 2]
+    assert len(both) > 5 and {heard[i][0] for i in both} == {"unmeasured_plain"}
+    assert heard[both[-1] + 1] == ("observe_plain", 1, 2)
+
+
+def test_a_plain_step_behind_a_search_that_found_nothing_has_its_whole_price(
+    monkeypatch,
+):
+    """The search for drafts waits for the step before, and the plain step then
+    no longer does: its price begins with the search."""
+    times = []
+
+    def search(self, k, asked):
+        time.sleep(0.02)
+
+    model = tiny_qwen35()
+    with run_speculative(model, OracleProposer(lambda call: 0)) as engine:
+        reg = engine.speculator.regulator
+        reg.fixed = 3
+        monkeypatch.setattr(SpeculativeGenerationBatch, "_cycle", search)
+        real = reg.observe_plain
+        monkeypatch.setattr(
+            reg, "observe_plain", lambda w, s: times.append(s) or real(w, s)
+        )
+        collect(engine.submit(GenerationRequest([3, 7, 11], max_tokens=6)))
+    assert len(times) >= 4 and min(times) >= 0.02
+
+
+def test_a_plain_step_hands_its_token_on_without_waiting(tmp_path):
+    """A slice of the batch's tokens is an operation behind the step just sent
+    off: to read it is to wait for that step."""
+    model, behind = tiny_qwen35(), []
+    oracle = OracleProposer(lambda call: 0)
+
+    def follow(uid, hidden, token):
+        mx.export_to_dot(str(tmp_path / "graph.dot"), token)
+        graph = (tmp_path / "graph.dot").read_text()
+        behind.append((token.shape, graph.count("shape=rectangle")))
+        real(uid, hidden, token)
+
+    real, oracle.follow = oracle.follow, follow
+    requests = [GenerationRequest(p, max_tokens=8) for p in ([3, 7, 11], [5, 9, 13])]
+    with run_speculative(model, oracle, prompt_concurrency=2) as engine:
+        engine.speculator.regulator.fixed = 0
+        behind.clear()
+        for stream in submit_together(engine, requests):
+            collect(stream)
+    assert len(behind) >= 12 and set(behind) == {((1,), 0)}
+
+
 def test_cancel_inside_a_cycle_keeps_the_worker():
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
@@ -1959,7 +2198,7 @@ def synthetic_head_checkpoint(
         if manifest_mtp is not None:
             entry = manifest_mtp
         (tmp_path / "extras" / "manifest.json").write_text(
-            json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+            json.dumps({**MANIFEST_HEAD, "parts": {"mtp": entry}})
         )
     elif layout == "shards":
         mx.save_safetensors(
@@ -2671,7 +2910,7 @@ def nextn_checkpoint(tmp_path, model, form_in_manifest="glm_nextn"):
     if form_in_manifest:
         entry["form"] = form_in_manifest
     (tmp_path / "extras" / "manifest.json").write_text(
-        json.dumps({"format": "beam", "version": 1, "parts": {"mtp": entry}})
+        json.dumps({**MANIFEST_HEAD, "parts": {"mtp": entry}})
     )
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     return head, tmp_path

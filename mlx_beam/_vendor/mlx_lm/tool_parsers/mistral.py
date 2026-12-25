@@ -6,9 +6,10 @@ from typing import Any
 import regex as re
 
 # Matches a "name[ARGS]" or "name[CALL_ID]id[ARGS]" header, ending where the
-# JSON arguments start; the id is whatever stands between the markers.
+# JSON arguments start; the id is whatever stands between the markers. A name
+# has no character of JSON, so that a cut-off list is not read as one.
 _tool_call_header_regex = re.compile(
-    r"([\w-]+)\s*(?:\[CALL_ID\]\s*([^\[\]]*?)\s*)?\[ARGS\]\s*"
+    r"([^\[\]{}\"\n]++)\s*+(?:\[CALL_ID\]([^\[\]]*+))?\[ARGS\]\s*+"
 )
 
 tool_call_start = "[TOOL_CALLS]"
@@ -62,10 +63,10 @@ def _parse_header_calls(text: str) -> list[dict[str, Any]]:
             arguments, pos = decoder.raw_decode(text, pos)
         except json.JSONDecodeError as e:
             raise ValueError(f"Could not parse tool call from: {text}") from e
-        call = dict(name=match.group(1), arguments=arguments)
-        if match.group(2):
+        call = dict(name=match.group(1).strip(), arguments=arguments)
+        if call_id := (match.group(2) or "").strip():
             # The id the model wrote; an empty one is none.
-            call["id"] = match.group(2)
+            call["id"] = call_id
         calls.append(call)
     if calls and text[pos:].strip():
         raise ValueError(f"Could not parse tool call from: {text}")

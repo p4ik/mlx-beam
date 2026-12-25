@@ -7,9 +7,11 @@ import pytest
 
 from mlx_beam import renderer
 from mlx_beam._vendor.mlx_lm import tokenizer_utils
-from mlx_beam.api import chat
+from mlx_beam.api import chat, messages, responses
+from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler
+from mlx_beam.chat_formats import mistral_common
 from tests.stub_tokenizer import StubTokenizer
 from tests.test_qwen4_serving import write_format_files
 from tests.test_renderer import wrapped
@@ -23,9 +25,11 @@ def tokenizers(tmp_path_factory):
     folder = write_format_files(tmp_path_factory.mktemp("qwen4_format"))
     (folder / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
     arguments = dict(renderer.choose(folder).tokenizer_kwargs)
+    mistral = wrapped()
+    mistral_common.install_tool_parser(mistral)  # as the start does
     return {
         "jinja": StubTokenizer(),
-        "mistral-common": wrapped(),
+        "mistral-common": mistral,
         "qwen4": tokenizer_utils.load(folder, arguments),
     }
 
@@ -103,3 +107,41 @@ def test_a_new_id_has_the_form_the_format_takes(tokenizers, name):
         assert len(call["id"]) == 9 and call["id"].isalnum()
     else:
         assert call["id"].startswith("call_")
+
+
+@pytest.mark.parametrize("name", FORMATS)
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"chat_template": "{{ 'a' * 9 }}"},
+        {"truncation": True, "max_length": 3},
+        {"max_length": 3},
+        {"return_dict": True},
+        {"tokenizer_kwargs": {"max_length": 3}},
+    ],
+    ids=str,
+)
+def test_a_setting_of_the_renderer_is_refused_before_anything_renders(
+    tokenizers, monkeypatch, name, settings
+):
+    tok, seen = tokenizers[name], []
+    inner = getattr(tok, "_tokenizer", tok)
+    monkeypatch.setattr(
+        inner, "apply_chat_template", lambda *a, **k: seen.append(k), raising=False
+    )
+    turn = [{"role": "user", "content": "a"}]
+    said = {"chat_template_kwargs": settings}
+    for api, parse, body in (
+        (chat, chat.parse_chat_request, {"messages": turn}),
+        (messages, messages.parse_messages_request, {"messages": turn}),
+        (responses, responses.parse_responses_request, {"input": "a"}),
+    ):
+        with pytest.raises(ApiError, match="is a setting of the renderer") as refused:
+            api.to_generation_request(tok, parse({**body, **said}, "m"))
+        assert refused.value.param == "chat_template_kwargs"
+        # A server default the start would refuse renders nothing either.
+        server = RequestDefaults(chat_template_args=settings)
+        with pytest.raises(ApiError, match="--chat-template-args: ") as refused:
+            api.to_generation_request(tok, parse(body, "m", server), server)
+        assert refused.value.status == 500
+    assert not seen

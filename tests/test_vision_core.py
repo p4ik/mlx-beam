@@ -7,6 +7,7 @@ the rest; without a frontend an image is the 400 naming the extra, or the
 reason the provider was refused."""
 
 import base64
+import gc
 import hashlib
 import itertools
 import json
@@ -16,7 +17,11 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam import modalities
-from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, _cache_arrays
+from mlx_beam._vendor.mlx_lm.generate import (
+    BatchGenerator,
+    BlockStall,
+    _cache_arrays,
+)
 from mlx_beam._vendor.mlx_lm.models.cache import BatchKVCache
 from mlx_beam.api import chat
 from mlx_beam.api.errors import ApiError
@@ -25,13 +30,14 @@ from mlx_beam.engine.core import STALL_ROUNDS
 from mlx_beam.engine.kv import KVPolicy, for_prefill, for_store, make_request_cache
 from mlx_beam.engine.priming import PrimingPromptBatch
 from mlx_beam.engine.proposer import trunk
-from mlx_beam.engine.request import PromptProgress, ResultStream
+from mlx_beam.engine.request import PromptProgress, ResultStream, SamplingParams
+from mlx_beam.engine.sampling import SeededSampler
 from mlx_beam.engine.valve import PrefillValve
 from mlx_beam.modalities import Built, Image
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
 from tests.test_server import call
-from tests.test_speculative import tiny_qwen35
+from tests.test_speculative import FixedDraftProposer, tiny_qwen35
 
 PAD = 62  # the placeholder id a fake processor expands an image into
 K = 3  # placeholders per image
@@ -205,6 +211,81 @@ def test_prefill_in_slices_and_beside_a_text_row():
         ]
     assert out_a == reference(model, built.tokens, built.spans, 6)
     assert out_b == solo_b
+
+
+def test_an_image_cut_between_prefill_calls_answers_as_a_whole_one():
+    """Its features, and what comes on top of them ahead of single layers, go on
+    where the call before stopped."""
+    model = tiny_qwen35()
+    mx.random.seed(5)
+    features, extras = mx.random.normal((6, H)), {1: mx.random.normal((6, H)) * 3}
+    mx.eval(features, extras)
+    span = ImageSpan(3, 9, features, "a" * 64, extras)
+    prompt = [2, 6, 1, *[PAD] * 6, 7, 9]
+    answers = []
+    for width in (512, 2):
+        with Engine(model, prefill_slice=width) as engine:
+            request = GenerationRequest(
+                prompt, max_tokens=4, top_logprobs=64, spans=[span]
+            )
+            answers.append([dict(e.top_logprobs) for e in engine.submit(request)])
+    whole, cut = answers
+    for got, want in zip(cut, whole, strict=True):
+        # 1e-6 apart at most; features from a wrong place move them by 0.1 or more
+        # (2026-12-24, M5 Ultra, on the CPU).
+        assert got == pytest.approx(want, abs=1e-3)
+
+
+@pytest.mark.parametrize("ending", ["its last token", "a cancel"])
+def test_an_image_request_leaves_nothing_behind(ending):
+    """Neither the features, which weigh megabytes, nor the positions of its
+    prompt, nor the sampler its drafts were drawn with."""
+    size = 256
+    engine = Engine(
+        tiny_qwen35(),
+        proposer=FixedDraftProposer([1, 2, 3]),
+        prompt_cache_size=1,
+    )
+
+    def serve():
+        features = mx.ones((size, H))
+        positions = mx.stack([mx.arange(size + 4)] * 3)
+        mx.eval(features, positions)
+        request = GenerationRequest(
+            [3, *[PAD] * size, 7, 11, 13],
+            max_tokens=4 if ending == "its last token" else 200,
+            spans=[ImageSpan(1, 1 + size, features, "a" * 64)],
+            positions=positions,
+            sampling=SamplingParams(temperature=0.8, seed=1),
+        )
+        stream = engine.submit(request)
+        next(iter(stream))
+        if ending == "a cancel":
+            stream.cancel()
+        for _ in stream:
+            pass
+
+    def held():
+        """Bytes of arrays and samplers. The worker is through with every request
+        before it takes the next one, here one without an image."""
+        list(engine.submit(GenerationRequest([5], max_tokens=1)))
+        gc.collect()
+        mx.synchronize()
+        samplers = sum(type(o) is SeededSampler for o in gc.get_objects())
+        return mx.get_active_memory(), samplers
+
+    with engine:
+        for _ in range(5):
+            serve()
+        bytes_before, samplers_before = held()
+        for _ in range(20):
+            serve()
+        bytes_after, samplers_after = held()
+    # Under 2 KiB and no sampler more as it is; twenty requests that stay hold a
+    # sampler each, and their positions alone 60 KiB (2026-12-24, M5 Ultra, on the
+    # CPU).
+    assert bytes_after - bytes_before < 20 << 10
+    assert samplers_after - samplers_before < 5
 
 
 def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
@@ -464,6 +545,59 @@ def test_a_frontend_the_text_model_cannot_serve_is_refused_at_load():
                 assert error.get("code") == code, (path, error)
         finally:
             httpd.shutdown()
+
+
+def test_a_broken_provider_is_not_told_as_a_missing_one(monkeypatch):
+    """The package is installed and does not import: health and the 400 of an
+    image say that, and not that the extra is missing. Text goes on."""
+
+    class Broken:
+        name = "vision"
+
+        @staticmethod
+        def load():
+            raise ImportError("no module named torchvision")
+
+    monkeypatch.setattr(modalities, "entry_points", lambda group: [Broken])
+    tok, model = StubTokenizer(), tiny_qwen35()
+    found, why = modalities.load_frontend(model, None, {"model_type": "qwen3_5"}, tok)
+    assert found is None
+    assert "vision failed to load" in why and "no module named torchvision" in why
+    with Engine(model) as engine:
+        served = Served(engine, tok, "tiny", vision_refused=why)
+        assert served.health()["vision"] == {"refused": why}
+        path, body, _ = next(iter(refused_image_posts()))
+        httpd = BeamServer(served, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            status, _, raw = call(httpd, "POST", path, body)
+        finally:
+            httpd.shutdown()
+    assert status == 400 and why in json.loads(raw)["error"]["message"]
+
+
+def test_a_provider_that_serves_the_checkpoint_beats_a_broken_one(monkeypatch):
+    class Broken:
+        name = "other"
+
+        @staticmethod
+        def load():
+            raise ImportError("broken")
+
+    class Provider:
+        @staticmethod
+        def supports(config):
+            return True
+
+        @staticmethod
+        def load(model, model_path, config, tokenizer, *, trust_remote_code=False):
+            return FakeFrontend(tokenizer)
+
+    monkeypatch.setattr(modalities, "entry_points", lambda group: [Broken])
+    monkeypatch.setattr(modalities, "_registered", [Provider])
+    model = tiny_qwen35()
+    found, why = modalities.load_frontend(model, None, {}, StubTokenizer())
+    assert found.name == "fake" and why is None
 
 
 def refused_image_posts():
@@ -1065,24 +1199,31 @@ class Room:
     byte a token; the peak never moves, so nothing is learned), a number
     or a callable read at every decision. Under a `recommended` ceiling
     (none unless given) the room is `recommended` less what `held` reads
-    (0 unless given), when that is smaller. Every width(), peek() and
-    observe() the scheduler makes once the engine is ready is logged with
+    (0 unless given), when that is smaller; `pool` is what MLX keeps in
+    buffers beside it. Every width(), peek(), fits() and
+    begin() the scheduler makes once the engine is ready is logged with
     the labels of the rows in the prompt batch, so a test sees who ran,
     who stalled, and in which order."""
 
-    def __init__(self, tokens, held=lambda: 0, recommended=0):
+    def __init__(self, tokens, held=lambda: 0, recommended=0, pool=0):
         self.tokens = tokens
+        self.pool = pool
         self.engine = None
         self.log = []
         ticks = itertools.count(0, 2)  # every reading is past the free-memory TTL
         self.valve = PrefillValve(
             active=held,
             peak=lambda: 0,
+            pool=lambda: self.pool,
+            give_back=self.give_back,
             free=lambda: int(self.tokens() if callable(self.tokens) else self.tokens),
             recommended=recommended,
             clock=lambda: float(next(ticks)),
         )
         self.valve.bytes_per_token = 1.0
+
+    def give_back(self):
+        self.tokens, self.pool = self.tokens + self.pool, 0
 
     def rows(self):
         gen = None if self.engine is None else self.engine._gen
@@ -1100,24 +1241,52 @@ class Room:
         self._note("width", wanted, out)
         return out
 
-    def peek(self, wanted):
+    def peek(self, wanted, beside=0):
         out = self.valve.peek(wanted)
         self._note("peek", wanted, out)
         return out
 
+    def fits(self, tokens):
+        out = self.valve.fits(tokens)
+        self._note("fits", tokens, out)
+        return out
+
+    def begin_warm_up(self):
+        pass
+
+    def end_warm_up(self, tokens):
+        pass  # a byte a token is known
+
+    def takes(self, tokens):
+        return tokens
+
+    def make_room(self, sizes):
+        return len(sizes)  # the room is counted in tokens here, not in bytes
+
+    def begin(self, tokens):
+        self.valve.begin(tokens)
+        self._note("begin", tokens, None)
+
     def observe(self, tokens):
         self.valve.observe(tokens)
-        self._note("observe", tokens, None)
 
     def describe(self):
         return self.valve.describe()
+
+    def reading(self):
+        return self.valve.reading()
 
     def round(self):
         return self.valve.round()
 
     def calls(self):
         """(tokens, row labels) of every prefill call that ran."""
-        return [(t, rows) for kind, t, _, rows in self.log if kind == "observe"]
+        return [(t, rows) for kind, t, _, rows in self.log if kind == "begin"]
+
+
+def parked(gen):
+    """The rows that wait at an image block, in their order."""
+    return [batch.uids[0] for batch in gen._parked]
 
 
 def queue_before_start(engine, requests, labels):
@@ -1341,6 +1510,78 @@ def test_a_block_that_does_not_fit_stalls_instead_of_passing_the_valve():
     assert room.calls() == [(32, ["block"])]
 
 
+def test_a_row_with_a_block_runs_after_the_one_that_waits_with_its_cache(caplog):
+    """Room for the caches of both rows, not for a block beside them: the one that
+    is parked holds its cache, and counts among the others. One row starts again,
+    and does not come in while the other is brought back and read, whatever room
+    there is by then."""
+
+    def held():
+        gen = engine._gen
+        batches = (gen._prompt_batch, *gen._parked) if ready else ()
+        return sum(len(t) for batch in batches for t in batch.tokens)
+
+    def left():
+        return (10_000 if "read again" in caplog.text else 300) - held()
+
+    ready, room = [], Room(left)
+    engine = engine_with(
+        gemma_with_blocks(),
+        room,
+        prefill_step_size=64,
+        prefill_slice=64,
+        prompt_concurrency=2,
+    )
+    requests = [
+        GenerationRequest(
+            prompt_of(260, shift=3 * i), max_tokens=2, spans=[block(64, 192, i + 1)]
+        )
+        for i in range(2)
+    ]
+    streams = queue_before_start(engine, requests, ["A", "B"])
+    ready.append(True)
+    with engine:
+        errors = [outcome(stream)[2] for stream in streams]
+        assert engine.health()["prefill_valve"]["refused"] == 0
+    assert errors == [None, None]
+    ran = [rows for _, rows in room.calls()]
+    assert ran == [["A", "B"]] + [["A"]] * 3 + [["B"]] * 4
+
+
+def test_a_row_starts_again_for_others_once_not_for_each_that_comes(caplog):
+    """F parks at its block beside a long text row, reads least and starts again.
+    It comes in with the next text row, which has not started again yet: that one
+    goes, however little F has read."""
+
+    def held():
+        gen = engine._gen
+        batches = (gen._prompt_batch, *gen._parked) if ready else ()
+        return sum(len(t) for batch in batches for t in batch.tokens)
+
+    ready, room = [], Room(lambda: 450 - held())
+    engine = engine_with(
+        gemma_with_blocks(),
+        room,
+        prefill_step_size=64,
+        prefill_slice=64,
+        prompt_concurrency=2,
+    )
+    requests = [
+        GenerationRequest(prompt_of(300), max_tokens=2, spans=[block(128, 256, 1)])
+    ]
+    for i in range(4):
+        requests.append(
+            GenerationRequest(prompt_of(380, shift=3 * i + 1), max_tokens=2)
+        )
+    streams = queue_before_start(engine, requests, ["F", "T0", "T1", "T2", "T3"])
+    ready.append(True)
+    with engine:
+        assert [outcome(stream)[2] for stream in streams] == [None] * 5
+    assert "image block needs 128 tokens" in caplog.text
+    last = {label: n for n, (_, rows) in enumerate(room.calls()) for label in rows}
+    assert streams[0].restarts == 1 and last["F"] < last["T1"]
+
+
 def test_the_block_row_is_refused_not_the_text_row_with_the_longer_prefix():
     """Beside a text row the block row parks and the text row runs on;
     the text row ends, and only then is the block row refused, standing
@@ -1478,6 +1719,8 @@ def test_a_parked_row_is_not_refused_while_the_text_row_decodes(monkeypatch):
     stands in a block stall for more than STALL_ROUNDS rounds beside the
     decode, while the store gives up an entry - and is not refused, since
     those rounds do not count. Once the text row has ended, it runs."""
+    # A try behind every step, however long the machine takes for one.
+    monkeypatch.setattr("mlx_beam.engine.core.STALL_SLEEP_S", 0)
     model = gemma_with_blocks()
     engine = Engine(
         model, prefill_step_size=128, prefill_slice=128, prompt_concurrency=3
@@ -1590,10 +1833,7 @@ def test_waiting_rows_run_in_order_and_pass_only_a_blocked_front(variant, monkey
         uid = next((u for u, s in engine._live.items() if s is stream), None)
         if uid is None:
             return True
-        lot = getattr(gen, "_parked", None)
-        return uid not in gen._prompt_batch.uids and (
-            lot is None or uid not in lot.uids
-        )
+        return all(uid not in b.uids for b in (gen._prompt_batch, *gen._parked))
 
     if variant == "blocked":
         room = Room(128)
@@ -1637,6 +1877,53 @@ def test_waiting_rows_run_in_order_and_pass_only_a_blocked_front(variant, monkey
         assert first_block == "B" and b_runs < a_runs
     else:
         assert first_block == "A" and a_runs < b_runs
+
+
+@pytest.mark.parametrize("beside", ["a prefill", "a decode"])
+def test_a_later_prompt_does_not_pass_an_image_that_waits_for_room(beside):
+    """The image waits in the lot while a text row is read, or, without room as
+    long as that row lives, at the front while it decodes. There is a place for
+    another prompt then: it would push the image back, and so would the next."""
+    model = gemma_with_blocks()
+    engine = Engine(
+        model,
+        prefill_step_size=128,
+        prefill_slice=128,
+        prompt_concurrency=2,
+        decode_share=0,  # one decode step a round, however long a call takes
+    )
+    labels = ["image", "text", "later"]
+    streams = queue_before_start(
+        engine,
+        [
+            GenerationRequest(prompt_of(100), max_tokens=2, spans=[block(0, 96)]),
+            GenerationRequest(prompt_of(200, shift=5), max_tokens=4),
+            GenerationRequest(prompt_of(40, shift=9), max_tokens=2),
+        ],
+        labels,
+    )
+    text = streams[1]
+    room = Room(
+        128
+        if beside == "a prefill"
+        else lambda: 64 if text in engine._live.values() else 128
+    )
+    engine.prefill_valve = room
+    room.engine = engine
+    with engine:
+        results = [outcome(stream) for stream in streams]
+        stalled = engine.health()["prefill_valve"]["block_stalled_rounds"]
+    assert [(len(tokens), error) for _, tokens, error in results] == [
+        (2, None),
+        (4, None),
+        (2, None),
+    ]
+    assert (stalled > 0) == (beside == "a decode")
+    first = {
+        label: next(i for i, (_, rows) in enumerate(room.calls()) if label in rows)
+        for label in labels
+    }
+    assert first["text"] < first["image"] < first["later"]
 
 
 @pytest.mark.parametrize(
@@ -1732,7 +2019,7 @@ def test_a_parked_row_comes_back_intact(policy):
     without = gen.prompt_cache_nbytes
     assert hasattr(gen, "_park")  # the lot is the fix
     gen._park([1, 2])
-    assert gen._parked.uids == [uids[1], uids[2]]
+    assert parked(gen) == [uids[1], uids[2]]
     assert gen._parked_processing[0][0][0] == rest[2:-1]
     assert gen._find_uids(uids) == {
         uids[0]: (1, 0),
@@ -1742,20 +2029,20 @@ def test_a_parked_row_comes_back_intact(policy):
     }
     # The lot's caches count. The split trims the padding row 1's prefix
     # had put on the others, so the sum is below `without`.
-    lot = sum(c.nbytes for c in gen._parked.prompt_cache)
+    lot = sum(c.nbytes for batch in gen._parked for c in batch.prompt_cache)
     assert lot > 0
     assert gen.prompt_cache_nbytes == lot + sum(
         c.nbytes for c in gen._prompt_batch.prompt_cache
     )
     gen.remove([uids[2]])
-    assert gen._parked.uids == [uids[1]] and uids[2] not in gen._find_uids(uids)
+    assert parked(gen) == [uids[1]] and uids[2] not in gen._find_uids(uids)
     assert 0 < gen.prompt_cache_nbytes < without
     for _ in range(5):
         prompt_responses, _ = gen.next()
         assert all(r.progress[0] % 2 == 0 for r in prompt_responses)
     assert [len(t) for t in gen._prompt_batch.tokens] == [12, 12]
     gen._take(0)
-    assert gen._parked is None and gen._prompt_batch.uids[-1] == uids[1]
+    assert not gen._parked and gen._prompt_batch.uids[-1] == uids[1]
     assert len(gen._prompt_batch.tokens[-1]) == 6
     got, got_caches = first_step(gen, uids[1])
     assert got.token == want.token
@@ -1793,6 +2080,178 @@ def test_a_row_at_a_block_start_is_not_cut_by_the_valve():
     gen.close()
 
 
+def test_a_call_grown_over_a_block_gets_the_buffer_pool():
+    """The round's call of 8 tokens fits beside the pool, the block of 96 it
+    grows to does not: the pool goes back before that call runs."""
+    spans = {0: [block(0, 96)]}
+    room = Room(20, pool=200)
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=8,
+        prefill_slice=8,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(100)], max_tokens=[1])
+    gen.next()
+    assert room.calls() == [(96, None)] and (room.tokens, room.pool) == (220, 0)
+    gen.close()
+
+
+@pytest.mark.parametrize("start", [4, 40])
+@pytest.mark.parametrize("rows", [1, 2])
+def test_an_image_right_after_the_start_is_read_on_the_guess_of_the_warm_up(
+    rows, start
+):
+    """The few tokens before a block are no price of a token, and what the warm-up
+    took says too much. A block cannot be cut: with room for 100 tokens by that
+    guess it runs whole, of two the first alone, and gives the first price."""
+
+    def free():
+        return int(100 * valve.bytes_per_token) if valve._is_guess else 1 << 30
+
+    # An engine that ended before, collected during the warm-up, leaves no price.
+    gc.collect()
+    with Engine(gemma_with_blocks(), prompt_concurrency=rows) as engine:
+        valve = engine.prefill_valve
+        calls, begin = [], valve.begin
+        assert valve.samples == 0 and valve.bytes_per_token > 0
+        valve._free, valve._pool = free, lambda: 0
+        ticks = itertools.count(0, 2)  # every reading is past the free-memory TTL
+        valve._clock = lambda: float(next(ticks))
+        valve._total_cached = float("-inf"), None
+        valve.begin = lambda tokens: (
+            calls.append((tokens, valve._is_guess)) or begin(tokens)
+        )
+        streams = [
+            engine.submit(
+                GenerationRequest(
+                    prompt_of(400, i),
+                    max_tokens=2,
+                    spans=[block(start, start + 280, i)],
+                )
+            )
+            for i in range(rows)
+        ]
+        ends = [outcome(stream) for stream in streams]
+        assert [error for _, _, error in ends] == [None] * rows
+        assert all(len(tokens) == 2 for _, tokens, _ in ends)
+        assert engine.health()["prefill_valve"]["stalled_rounds"] == 0
+    assert next(call for call in calls if call[0] > start * rows) == (280, True)
+    assert not valve._is_guess
+
+
+def test_a_block_gets_the_buffer_pool_before_an_entry_goes():
+    """The round's call fits, the block does not by the sum of what is free and in
+    the pool. The system has more once it has the buffers back: the block runs,
+    and the prompt cache keeps its entry."""
+
+    class Shy(Room):
+        def give_back(self):
+            self.tokens, self.pool = self.tokens + 3 * self.pool, 0
+
+    room = Shy(1 << 20)
+    engine = engine_with(
+        gemma_with_blocks(), room, prefill_step_size=64, prefill_slice=64
+    )
+    with engine:
+        list(engine.submit(GenerationRequest([3, 7, 11], max_tokens=2)))
+        room.tokens, room.pool = 70, 50
+        stream = engine.submit(
+            GenerationRequest(prompt_of(200), max_tokens=2, spans=[block(0, 192)])
+        )
+        _, tokens, error = outcome(stream)
+        h = engine.health()
+    assert h["prompt_cache"]["evicted_for_memory"] == 0
+    assert error is None and len(tokens) == 2
+    assert h["prefill_valve"]["stalled_rounds"] == 0
+
+
+def test_a_prompt_comes_in_only_with_room_for_its_image_block():
+    """The prompt that is read goes on in calls of 64 tokens. The next one begins
+    with a block of 300: both rows get room for that, or it waits."""
+
+    class Told(Room):
+        def peek(self, wanted, beside=0):
+            self.asked.append(wanted)
+            return wanted if wanted < 600 else None
+
+    room, spans = Told(1 << 20), {1: [block(0, 300, 2)]}
+    room.asked = []
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=64,
+        prefill_slice=64,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(600)], max_tokens=[2])
+    for _ in range(4):
+        gen.next()
+    gen.insert([prompt_of(400, 5)], max_tokens=[2])
+    gen.next()
+    assert room.asked == [600] and len(gen._prompt_batch) == 1
+    gen.close()
+
+
+def test_a_row_that_waits_is_asked_for_no_more_than_up_to_its_next_block():
+    """B stands at a block of 40 tokens, and 6 behind it is the next one: its call
+    reads 46, for which there is room, not for the 64 a wider one takes at the
+    least. It passes A, whose block of 200 has no room, and A keeps its place
+    before C."""
+    spans = {
+        0: [block(64, 264, 1)],
+        1: [block(64, 104, 2), block(110, 300, 3)],
+        2: [block(64, 264, 4)],
+    }
+    room = Room(1 << 20)
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=128,
+        prefill_slice=128,
+        stop_tokens=[],
+        prefill_batch_size=4,
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(400, shift=n) for n in range(3)], max_tokens=[1] * 3)
+    gen.next()
+    assert [len(t) for t in gen._prompt_batch.tokens] == [64] * 3
+    room.tokens = 50
+    gen._park([0, 1, 2])
+    gen._take(0)  # A heads the queue and stalled at its block in the last round
+    gen.block_stall = BlockStall(0, 200, True, True)
+    gen.next()
+    assert room.calls()[-1] == (46, None) and gen._prompt_batch.uids == [1]
+    assert parked(gen) == [0, 2]
+    gen.close()
+
+
+def test_a_long_row_that_parks_makes_those_that_wait_no_longer():
+    """A waits at its block with 64 tokens read. T goes on alone to its own block
+    and parks behind A: each keeps a cache as long as what it has read."""
+    spans = {0: [block(64, 192, 1)], 1: [block(1024, 1152, 2)]}
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=64,
+        prefill_slice=64,
+        stop_tokens=[],
+        prefill_valve=Room(127),
+    )
+    gen.insert([prompt_of(260), prompt_of(1300, shift=5)], max_tokens=[2, 2])
+    while not (gen.block_stall and gen._prompt_batch.uids == [1]):
+        gen.next()
+    assert parked(gen) == [0] and len(gen._prompt_batch.tokens[0]) == 1024
+    before = gen.prompt_cache_nbytes
+    gen.next()
+    assert parked(gen) + gen._prompt_batch.uids == [1, 0]
+    assert gen.prompt_cache_nbytes <= before
+    gen.close()
+
+
 def test_the_query_for_a_waiting_row_asks_what_the_round_asks():
     """The lot's head needs 48 tokens for its block and the valve has room
     for 50 - under its narrowest call (64), so the round's width() for the
@@ -1827,17 +2286,17 @@ def test_the_query_for_a_waiting_row_asks_what_the_round_asks():
     # and runs, the other two park in order.
     room.tokens = 80
     gen.next()
-    assert gen._parked.uids == [uids[1], uids[2]] and room.calls()[-1] == (40, None)
+    assert parked(gen) == [uids[1], uids[2]] and room.calls()[-1] == (40, None)
     for _ in range(20):
         if uids[0] not in gen._prompt_batch.uids:
             break
         gen.next()
-    assert gen._prompt_batch.uids == [] and gen._parked.uids == [uids[1], uids[2]]
+    assert gen._prompt_batch.uids == [] and parked(gen) == [uids[1], uids[2]]
     room.tokens = 50
     gen.next()
     # The head's own call (128 wide) gets no width; the row behind it, with
     # 49 tokens left, does - and runs, its block whole.
-    assert gen.block_stall is None and gen._parked.uids == [uids[1]]
+    assert gen.block_stall is None and parked(gen) == [uids[1]]
     assert gen._prompt_batch.uids == [uids[2]] and room.calls()[-1] == (49, None)
     assert len(gen._prompt_batch.tokens[0]) == 113
     gen.next()  # the finished prompt is handed over
@@ -1846,7 +2305,7 @@ def test_the_query_for_a_waiting_row_asks_what_the_round_asks():
     stall = gen.block_stall
     assert stall.uid == uids[1] and stall.need == 48 and stall.counts
     assert not stall.at_block and gen.block_stalls == 0
-    assert gen._parked is None and gen.stall_streak == 1
+    assert not gen._parked and gen.stall_streak == 1
     gen.next()
     assert gen.block_stall.counts and gen.stall_streak == 2
     gen.close()
@@ -1877,13 +2336,40 @@ def test_a_stall_at_a_block_that_fits_is_refused_for_the_call():
     assert h["prefill_valve"]["block_stalled_rounds"] == 0
 
 
+@pytest.mark.parametrize("gone", ["parked", "in the batch"])
+def test_rows_that_part_at_a_block_hold_only_their_own_buffers(gone):
+    """Two rows have read 64 tokens and part at their image blocks. When one of
+    them goes, its memory is free, whichever it is."""
+    spans = {i: [block(64, 192, i + 1)] for i in range(2)}
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=64,
+        prefill_slice=64,
+        stop_tokens=[],
+        prefill_valve=Room(127),
+    )
+    gen.insert([prompt_of(260), prompt_of(260, shift=5)], max_tokens=[2, 2])
+    while not gen.parked_rows:
+        gen.next()
+    mx.synchronize()
+    held = mx.get_active_memory()
+    batch = gen._parked[0] if gone == "parked" else gen._prompt_batch
+    size, uids = sum(c.nbytes for c in batch.prompt_cache), list(batch.uids)
+    del batch
+    gen.remove(uids)
+    mx.synchronize()
+    assert held - mx.get_active_memory() >= 0.9 * size
+    gen.close()
+
+
 def test_a_row_without_a_block_stalling_beside_the_lot_is_refused_for_the_call():
     """B's block [0, 96) runs alone while A's [0, 192) waits; past its block,
     with the room under the narrowest call, B stalls on the valve with no
     block ahead: held like a block stall (nobody is admitted) but not
-    counted, as B does not head the queue, and refused with the valve's
-    message, not as a block stall. A, at the head, is refused first, for
-    its block; then B, for its call."""
+    counted, as B does not head the queue. A, at the head, stalls for its
+    block; having read less it starts again after B. Each is refused when it
+    is alone: B with the valve's message, for its call, A for its block."""
     model = gemma_with_blocks()
     engine = Engine(model, prefill_step_size=128, prefill_slice=128)
     a, b = queue_before_start(
@@ -1917,7 +2403,7 @@ def test_a_row_without_a_block_stalling_beside_the_lot_is_refused_for_the_call()
     assert "found no room for the narrowest call" in str(err_b)
     assert isinstance(err_a, ContextTooLong) and "needs 192 tokens" in str(err_a)
     assert h["prefill_valve"]["refused"] == 2
-    assert h["prefill_valve"]["block_stalled_rounds"] == STALL_ROUNDS
+    assert h["prefill_valve"]["block_stalled_rounds"] == 2 * STALL_ROUNDS
 
 
 def test_the_round_decides_from_the_reading_its_queries_answered_from(monkeypatch):
@@ -1935,9 +2421,9 @@ def test_the_round_decides_from_the_reading_its_queries_answered_from(monkeypatc
     class Rising(Room):
         rose = False
 
-        def peek(self, wanted):
-            out = super().peek(wanted)
-            if out == 192 and not self.rose:
+        def fits(self, tokens):
+            out = super().fits(tokens)
+            if out and tokens == 192 and not self.rose:
                 self.rose = True
                 rise.append(206)
             return out

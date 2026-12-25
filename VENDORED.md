@@ -61,21 +61,19 @@ without the dot would stay too, and
 `test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep`,
 `test_import_is_self_contained`).
 
-`sidecar download` - `utils.py`, `_download` and `package_files`: after the
-default snapshot (`*.json`, `model*.safetensors`, ...) a second
-`snapshot_download` fetches the files the checkpoint itself names beyond
-those patterns - `mtp_file` in config.json, every `parts.<name>.file` of
-a package manifest, and the weight index's shards outside
-`model*.safetensors`. Without it a Hugging Face repo id loads the trunk
-but never its draft head (`mtp/weights.safetensors`) or a tower sidecar
-(`optiq/…`), and `--draft-model bundled` fails on a fresh machine. The
-second pass asks for the commit the first resolved, the name of the Hub
-cache's snapshot folder (`snapshots/<40 hex>`), so a branch that moves
-between the passes cannot put the sidecars in another snapshot than the
-weights. It asks only for the named files that folder does not hold yet,
-so a complete cache makes no second call. A folder not named so keeps the
-revision as given and asks for every named file. Tests:
-`tests/test_cli.py`, `tests/test_qwen4_ngram.py`.
+`quantization of another tool` - `utils.py`, `stated_quantization` and
+`quantization_for_mlx`, both taken out of `load_model`, with
+`_transform_awq_weights`: what a checkpoint says about its packing, and the MLX
+settings for it, can be asked without the weights. The start refuses a format
+that is not read before it fetches them. The settings are upstream's; the errors
+are not: AWQ or GPTQ at other than 4 bits is named with its bits, where upstream
+calls them supported; either with `desc_act` is refused by its config, where
+upstream refuses the tensors; and a config without `quant_method`, or of ModelOpt
+without `quant_algo`, is a `ValueError`, as is a packed tensor without its
+scales. Upstream loads a `quant_method` of `null` unquantized; here it is refused.
+A `text_config` of `null` loads, where upstream raises a `TypeError`. Tests:
+`tests/test_foreign_quantization.py`,
+`test_a_format_the_load_cannot_read_stops_the_start`.
 
 `top-p floor` - `sample_utils.py`, `apply_top_p`: the count of dropped
 tokens is held under the vocabulary size, so the most likely token always
@@ -87,16 +85,23 @@ on any token without one. No token was left at top_p 1e-38 on Metal and at
 1e-46 on the CPU (measured 2026-12-05, M4 Pro). Test:
 `test_top_p_always_keeps_the_most_likely_token`.
 
-`cache eval` - `generate.py`, `GenerationBatch._step`: the cache state is
-evaluated after every step (`_cache_arrays`). The per-step cache assignments
-are lazy; each step's array references the previous one, and a live graph
-keeps one Metal buffer per chaining layer per token. Metal counts buffers,
-not bytes: a 48-layer recurrent model died after ~10k generated tokens
-(mlx-lm #1332, #1845, #1871). Synchronous on purpose - measured equal to the
-async variant at 125 ms/step (2026-09-02, M4 Pro, 6.23 vs 6.03 tok/s per
-request); on a machine with much shorter steps the sync may cost 15-25 % and
-the async variant should be measured again. Test:
-`test_a_step_evaluates_the_arrays_of_the_cache`.
+`cache eval` - `generate.py`, `GenerationBatch._step`: every step sends the
+state of the cache (`_cache_arrays`) off with its tokens. The per-step cache
+assignments are lazy; each step's array references the previous one, and a live
+graph keeps one Metal buffer per chaining layer per token. Metal counts
+buffers, not bytes: a 48-layer recurrent model died after ~10k generated tokens
+(mlx-lm #1332, #1845, #1871). In `async_eval`, not waited for: answers of 32 768
+tokens end well with a full, a sliding-window, a recurrent and a quantized cache
+(2026-12-24, M5 Ultra, MLX 0.33.0). MLX copies a cache for a write while the step
+before still reads it: 0.1 GiB more in a step at 30 000 tokens, and still no
+step slower than with the wait. Waiting only before the next step is sent off
+copies nothing, but costs 0.2 to 0.35 ms a step (gpt-oss 20B, Devstral 24B). The
+two evaluations of the speculative batch do the same. What is left of a forward
+when its step returns falls into the wall time of the next one, so
+`BatchGenerator` tells the batch when other work ran in between, and whether
+something may still be on its way, such as the first step of a prompt
+(`GenerationBatch.paused`): the regulator's prices need it. Tests:
+`tests/test_cache_eval.py`.
 
 `row limit` - `generate.py`, `BatchGenerator.__init__` and `_next`:
 `completion_batch_size` holds as it is set, and a prompt is admitted only while
@@ -107,7 +112,6 @@ batch gives no turn to a prefill (`scheduler`): nobody could come in, and the
 round would answer with nothing, which `batch_generate` takes for the end. Tests:
 `test_no_more_rows_than_the_decode_concurrency`,
 `test_a_full_batch_decodes_on_beside_prompts_that_wait`.
-
 `buffer pool` - `generate.py`, `BatchGenerator._trim_pool`: the pool of MLX is
 cleared by the decode step that finds more in it than the KV cache of the batch
 holds, and more than `POOL_FLOOR_PER_ROW` for each row, two at the least. The KV
@@ -118,6 +122,13 @@ tokens. Under speculative decoding a sliding window is built anew in every
 cycle; the cycles use those buffers again and again, so they stay while such
 cycles run (`GenerationBatch.rebuilt_bytes`, `REBUILD_BUFFERS`). Tests:
 `tests/test_buffer_pool.py`.
+
+`decode config` - `generate.py`, `BatchGenerator`: one constructor argument,
+`decode_config`, asked before each decode step, with the bytes of the batch's
+caches, for the MLX configuration that holds while the step runs
+(`mx.config.scoped_update`) and only there. beam sends larger command buffers
+with it for the families whose recipe says so (`engine/decode_buffer.py`).
+Tests: `tests/test_decode_buffers.py`.
 
 `scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
 three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
@@ -131,7 +142,9 @@ current segment, so nobody is padded; (2) every call is at most
 `prefill_slice` tokens wide, so a newcomer waits at most one such call (512 ran
 at 125 tok/s against 114 for 2048); (3) while a prefill shares the worker,
 decode runs for `decode_share` times the last prefill call's wall time and
-hands its tokens back before the next prefill call; a burst also ends when
+hands its tokens back before the next prefill call, which waits for the forward
+the last step sent off (`cache eval`) and so has it in its wall time; a burst
+also ends when
 a row finishes, because its extracted cache is a lazy slice of the batch
 buffers until the caller evaluates it, and every further step would copy
 the whole batch KV instead of writing in place. (4) The width rule has a
@@ -244,20 +257,53 @@ is stored quantized).
 argument, `prefill_valve`, an object asked before every prefill call for
 the width the call may have (`width(tokens)`: the width, or None for no
 call this round), asked what it would answer for a call the scheduler may
-not make (`peek(tokens)`: the same answer, nothing counted and nothing
-recorded - the call grown over an image block, `block width` below) and
-told the call's width afterwards (`observe(tokens)`: the padded width
-times the rows, which is what the call cost), and asked to hold a
-round's answers to one reading of memory (`round()`: a context the
-scheduler opens before the queries that bring a waiting row back and
-closes with the round; `parking` below). The
+not make (`peek(tokens, beside)`: the same answer with `beside` more bytes
+held, nothing counted and nothing recorded - the call of several rows grown
+over an image block, `block width` below, and the call with the next prompts in
+it), asked whether a call that cannot be cut may run (`fits(tokens)`: one row at
+its image block; it may give MLX's buffers back before it says no), told
+the call's width right before it runs (`begin(tokens)`: the padded width
+times the rows, which is what the call costs) and afterwards
+(`observe(tokens)`), asked what a call would take (`takes(tokens)`) and how
+many caches have room (`make_room(sizes)`, next entry), and asked to hold a
+round's answers to one reading of memory (`round()`: a context the scheduler opens before the queries that
+bring a waiting row back and closes with the round; `parking` below). The
 engine hands in `mlx_beam.engine.valve.PrefillValve`, which estimates the
 call's peak from bytes per token learned on this machine and holds it
-under min(recommended working set, held + free), cutting the width or
+under min(recommended working set, held + pool + free), cutting the width or
 stalling the round instead of letting Metal fail. `stalled_calls` counts
 the rounds held back; `stall_streak` counts them in a row and is reset by
-a prefill call that ran, not by the valve's answer. With the argument
-left out nothing changes. Tests: `tests/test_valve.py`.
+a prefill call that ran, not by the valve's answer. After a round held back
+the caller can hold the next one (`hold_prefill(seconds)`): the rows that
+decode go on meanwhile, two steps at the least so that the regulator can
+price one, and a row that ends or is removed ends the wait. With the argument
+left out no call is held back. Tests: `tests/test_valve.py`,
+`tests/test_held_prompt.py`.
+
+`caches of rows that join or leave` - `generate.py`, `_own_buffers`,
+`_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows
+of a prompt batch lie in one buffer a layer. Upstream copies them in the next
+model call, all layers at once: beside a long row that takes gigabytes for a call
+of a few tokens, and until then the memory of a row that left is not free. Where
+the valve has room for that, it stays so, since the copy costs no time beside the
+call. Else the caches are copied before the call, as many layers at a time as have
+room (`make_room(sizes)`), so that their old buffers are free before the next are
+copied. They get room for the next call and no more. Rows that come in wait where
+not one layer has room: the prompt cache can hold the old buffers too, and then an
+entry has to go. Where rows only parted, one layer is copied in any case, since the
+memory of the row that left is free after that alone. Only as many prompts come
+in as fit for the next call. Where the caches grow until there is no room for all,
+the engine takes a row out to start again, and `is_closed` keeps every prompt out
+until the rows that are here are read, those that wait at an image block included.
+A call that copies says nothing about the price of a token, so
+`observe` is not told of it. While rows that came in wait for their copy
+(`rows_waiting`), `remove` hands out no cache of the prompt batch: that would
+make the copy. The buffers of a row that leaves then go only with those rows, so
+the engine has them come in again. The valve is asked for what a layer takes
+with all rows, for that is computed first. The free memory is read again once for all
+layers that are copied one after the other (`round()`). Tests:
+`tests/test_valve.py`,
+`test_rows_that_part_at_a_block_hold_only_their_own_buffers`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
 `_infer_structural_markers`, `_infer_tool_parser`, `load`,
@@ -285,9 +331,9 @@ own chat templates (`tests/fixtures/gpt-oss-20b/`,
 `tests/fixtures/muse-glimmer-30b/`,
 `tests/fixtures/muse-glimmer-1.5-30b/`). Upstream has a parser of
 its own for the `<atem:invoke>` block since mlx-lm #1976
-(`tool_parsers/muse_spark.py`, values read as JSON whatever the schema
-says: a string argument that holds JSON text fails its schema, `1e3`
-comes back as `1000.0`, line breaks around a value are cut).
+(`tool_parsers/muse_spark.py`), which opens a call at the block and not at
+the recipient; here it reads the block with `atem.py` (`typed parameter`
+below).
 `_infer_tool_parser` asks for `atem` first, so a template never selects
 upstream's. The inference comes last, though: a checkpoint's
 `tokenizer_config.json` can name `muse_spark` (upstream's loader writes
@@ -351,12 +397,14 @@ for the wrapper `tests/test_layout.py`
 `block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
 decides
 the width of a prefill call first (shortest segment, step, slice, then
-`width()`); only then do the block rules apply, through the prompt
+`width()`, asked for no more than up to the next block's start); only then do
+the block rules apply, through the prompt
 batch's `block_widths`: the call is cut back to the first block start a
 row would reach into, and the cut width grows to the end of every block a
 row then stands in - the fixpoint over all rows, since one row's growth
 can reach into a block of a row visited before it. A grown call runs only
-when the valve has room for it (`peek`, `prefill valve` above); otherwise
+when the valve has room for it (`peek`, for one row `fits`, `prefill valve`
+above); otherwise
 the rows that force the growth - rows standing at a block start whose
 block is longer than the cut width - wait (`parking` below) and the rest
 run at the cut width. The valve after the block rules would narrow the
@@ -378,8 +426,9 @@ different positions. Test: `tests/test_vision_core.py`
 `parking` - `generate.py`, `BatchGenerator`: a fourth place for a row
 beside the backlog, the prompt batch and the generation batch. A row whose
 image block does not fit beside the others under the valve's ceiling
-leaves the prompt batch (`split`) for the lot (`_parked`, with its
-`_currently_processing` entries beside it) and comes back (`extend`) when
+leaves the prompt batch for the lot (`_parked`, a list of batches of one row,
+with their `_currently_processing` entries beside it: in one buffer every row
+would take what the longest takes) and comes back (`extend`) when
 nothing else prefills - the prompt batch is empty, or holds only the row a
 block stall left there. The lot is a queue in arrival order: its head
 comes back as soon as it fits alone, asked with `peek` what the round asks
@@ -399,8 +448,9 @@ its call does not, is held and counted towards the refusal the same way,
 but refused with the valve's message and left out of `block_stalls`): the
 round counts `stalled_calls` and `stall_streak` like a valve stall,
 `block_stalls` as well, and the engine relieves it as it relieves a valve
-stall (store eviction, waiting while something decodes, refusal after the
-stall rounds) - but only rounds in which the stall row heads the queue and
+stall (store eviction, waiting while something decodes, and after the stall
+rounds a row that starts again, or the refusal of one that is alone) - but only
+rounds in which the stall row heads the queue and
 no query saw room count towards the refusal; any other stall row joins the
 back of the queue the next round. Admission pauses while the lot holds
 rows or the last round was a block stall (`scheduler`, rule 5). When all
@@ -408,7 +458,7 @@ rows of a call force the growth, the first in batch order that fits alone
 runs alone and the others park; when none fits, the first stays alone: a
 block stall. A finished prompt is handed over before a row is brought
 back. The lot's rows are known to `_find_uids` (stage 3), `extract_cache`,
-`remove` and `prompt_cache_nbytes`; the batch `split` makes is never
+`remove` and `prompt_cache_nbytes`; a batch in the lot is never
 prefilled itself (`_copy` carries the base class's fields only), rows
 return into the prompt batch through `extend`. Counted for /health:
 `block_stalls`, `parked_rows`, and the rows parked now. Tests:
@@ -684,45 +734,157 @@ evidence of a switch or of an opened block. Tests: `tests/test_api.py`
 `tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`),
 `tests/test_harmony_without_reasoning.py`.
 
-`parameter end` - `tool_parsers/qwen3_coder.py`, `_parameter_bodies` and
-`_closed_parameters`: upstream cuts every parameter at the first
-`</parameter>` (`<parameter=(.*?)</parameter>`), so a value that contains the
-tag literally - a file with this markup, HTML - comes back shortened, with no
-error. A parameter now ends at the last `</parameter>` before the next
-`<parameter=` or the end of the call, and a parameter without an end tag is
-an error (the call was cut short) instead of a silently missing argument. A
-literal `<parameter=name>` inside a value cannot be told from a second
-parameter, so a name seen twice, one a schema with `additionalProperties:
-false` rules out, or text left between a parameter's end tag and the next
-tag (a literal tag split the value) raises instead of overwriting or
-dropping part of an argument; the engine then returns the call as text.
-Unescaped markup stays ambiguous, so the promise is "never silently", not
-"always parsed". Stays after the pin bump unless upstream fixes it.
-Tests: `test_qwen_literal_end_tag_in_a_value`,
+`parameter end` - `split_values` and `tagged_values` in
+`mlx_beam/tool_schema.py`, for the parsers of `tool_parsers/` whose format
+writes a parameter between tags (`atem.py`, `glm47.py` and `laguna.py` through
+it, `longcat.py`, `minicpm5.py`, `minimax_m2.py`, `muse_spark.py`,
+`qwen3_coder.py`): upstream cuts every parameter at the first end tag, so a
+value that contains the tag literally - a file with this markup, HTML - comes
+back shortened, with no error. A parameter now ends at the last end tag before
+the next parameter or the end of the call, and a parameter without an end tag
+is an error (the call was cut short) instead of a silently missing argument. An
+opening tag inside a value that has not ended is text where the tool has no
+parameter of its name (not for Qwen3-Coder). Any other cannot be told from a
+second parameter, so a name seen twice, one a schema with
+`additionalProperties: false` rules out, or text left outside of all parameters
+(a literal tag split the value) raises instead of overwriting or dropping part
+of an argument; the engine then returns the call as text. MiniCPM5 writes a
+text with markup in a CDATA block: where a value begins with one, `minicpm5.py`
+takes the tags in it for text. Unescaped markup stays ambiguous, so the promise
+is "never silently", not "always parsed". Stays after the pin bump unless
+upstream fixes it. Tests:
+`test_qwen_literal_end_tag_in_a_value`,
 `test_qwen_parameter_tag_inside_a_value_is_refused_not_silently_split`,
-`test_qwen_text_between_parameters_is_an_error_not_dropped`.
+`test_qwen_text_between_parameters_is_an_error_not_dropped`,
+`test_a_value_that_holds_the_end_marker_is_whole`,
+`test_a_tag_of_no_parameter_in_a_value_is_text`,
+`test_minicpm_takes_the_tags_in_cdata_for_text`,
+`test_no_argument_is_lost_without_a_word`.
 
-`typed parameter` - `tool_parsers/qwen3_coder.py`, `_convert_param_value` with
-`_json_type`, `_named_types`, `_read_typed`, `_read_untyped` and the readers
-`_json`, `_number` and `_boolean`: upstream reads an integer through `float()`
-(every digit past 2**53 is lost), any boolean but `true` as false, and `null`
-as None before it looks at the schema. The schema now decides, whether it names
-its types in `type`, in `anyOf` / `oneOf` or by an `enum` or a `const`. A
-parameter that may be a string keeps its text. Any other named type takes the value of that type,
-whole numbers with every digit, also as upstream reads it beside JSON: `True`
-in any case, a raw line break in a JSON string and one value for a list; for a
-list, an object or a `type` that is a list of types also Python's spelling.
-What a JSON string holds there goes to the API's check as it did, except a
-number, which is read here with every digit. A value of none of the types makes
-the call text again. `null` is None where the schema admits null, and so is
-`None`, which a template writes through Python, unless `anyOf` admits a string
-too. A schema that leaves a type open - it names none, a branch names none (a
-`$ref`), or JSON does not know the name - keeps upstream's rule (mlx-lm #1910:
-without a `type`, a list or an object is read as JSON). Tests:
+`typed parameter` - `typed_arguments` with `read_json_first`, `read_text_first`
+and `read_text_strictly` in `mlx_beam/tool_schema.py`, for the same parsers and
+the `key=value` call of `glm47.py`: upstream has a reader of its own in each
+parser. They cut the white space at both ends of a text (a file loses its last
+line break), look at the `type` of a schema alone, so a text for an optional
+parameter (`anyOf` with null) becomes the number or the object it looks like,
+fail on a schema that is `true`, read an integer through `float()` (every digit
+past 2**53 is lost), any boolean but `true` as false, and `null` as None before
+they look at the schema. The schema now decides, whether it names its types in
+`type`, in `anyOf` / `oneOf`, in `allOf`, by an `enum` or a `const`, or in the
+schema that a local `$ref` names. A parameter that may be any string keeps its
+text, white space included; `null` is None there where the schema admits null,
+and a text that is a JSON list or object in full is one where the schema names
+that type beside the string. Where the schema names each of its strings
+(`enum`, `const`), a text that is none of them has the type that is left: `5`
+for `int | "auto"` is the number. A branch no value fits (`{"not": {}}`) does
+not count. Any other named type takes the value of that type, whole numbers
+with every digit, also as upstream reads it beside JSON: `True` in any case, a
+raw line break in a JSON string, one value for a list, Python's spelling and a
+value in quotes. The parser of Qwen3-Coder is stricter: it reads JSON alone for
+one plain type. MiniMax and MiniCPM5 take `yes`, `on` and `1` and their
+opposites for a boolean where nothing else fits. A text of none of the types
+goes to the API as it is, whose check mends it or makes the call text again.
+Where a schema leaves the type open - it names none, a branch names none, or
+JSON does not know the name - each format keeps the rule of its reference: any
+JSON value (GLM, LongCat, Muse), or the text and, unless the schema is `{}`,
+only a list or an object as JSON (Qwen3-Coder, mlx-lm #1910; MiniMax and
+MiniCPM5). The templates of Qwen3-Coder and MiniCPM5 write a null through
+Python, so their parsers take `None` too. Tests:
 `test_qwen_types_a_value_by_its_schema_and_loses_nothing`,
 `test_qwen_a_value_no_branch_of_a_union_takes_is_no_call`,
 `test_qwen_text_stays_a_string_where_the_schema_admits_one`,
-`test_qwen_parameter_without_any_type_is_read_as_json`.
+`test_qwen_parameter_without_any_type_is_read_as_json`,
+`test_a_text_reaches_the_client_as_the_model_wrote_it`,
+`test_the_type_of_a_value_comes_from_the_schema`,
+`test_a_list_or_an_object_beside_a_text_is_read`,
+`test_a_value_beside_fixed_texts_has_the_type_it_fits`,
+`test_a_fixed_text_has_no_white_space_or_quotes_around_it`,
+`test_a_branch_that_no_value_fits_leaves_the_type_to_the_others`,
+`test_a_text_that_is_never_a_list_is_not_read_as_one`,
+`test_a_number_in_quotes_or_in_hexadecimal_is_one`,
+`test_a_boolean_in_other_words_is_one_where_nothing_else_fits`,
+`test_a_local_reference_is_read_as_the_schema_it_names`,
+`test_a_type_is_an_integer_by_its_whole_name`,
+`test_a_reference_can_lead_through_a_list`,
+`test_a_reference_that_leads_nowhere_says_nothing`,
+`test_a_reference_to_a_schema_that_says_nothing_leaves_the_type_open`,
+`test_every_type_of_a_union_behind_a_reference_counts`,
+`test_all_of_names_the_type_its_branches_name`,
+`test_a_schema_that_says_nothing_about_a_parameter_is_no_error`.
+
+`names as written` - the parsers of `tool_parsers/`: upstream takes the
+letters, digits and a few marks for the name of a tool or a parameter, so a
+call with `-n`, a dot or a blank in a name is text, or reaches the client under
+a part of the name. A name now ends where the format ends it: at its marker
+(`gemma4.py`, `function_gemma.py`, `mistral.py`, `pythonic.py`,
+`qwen3_coder.py`), or behind the longest name the request declares where a
+blank can follow it (`harmony.py`, `glm47.py` for a call without arguments).
+The name of a parameter with a blank counts only where the tool declares it,
+for Gemma, pythonic calls and Qwen3-Coder: it can be a part of a text without
+quotes, or the start of a value behind a tag whose bracket the model dropped.
+Qwen4's reference takes any name in front of a line break. In the bare keys of
+Gemma 4 a character of the syntax counts likewise; a nested key can have a
+blank. `atem.py` undoes what the template escapes in an attribute. Tests:
+`test_a_parameter_has_the_name_the_model_wrote`,
+`test_a_tool_has_the_name_the_model_wrote`,
+`test_gemma_does_not_take_a_part_of_a_text_for_a_name`,
+`test_gemma_calls_no_tool_by_a_part_of_its_name`,
+`test_pythonic_does_not_take_a_part_of_a_text_for_a_name`,
+`test_qwen_a_value_behind_a_dropped_bracket_is_no_part_of_the_name`,
+`test_harmony_calls_the_longest_name_the_request_declares`,
+`test_muse_reads_a_name_out_of_its_attribute`.
+
+`calls by their tags` - `tokenizer_utils.py`, `_infer_tool_parser` and `load`;
+`tool_parsers/qwen3_coder.py`, `parser_for`: upstream knows the format of
+Qwen3-Coder by `<tool_call>` and `<function=` with a line break between them. A
+template without one (MiMo V2.6) got the parser of JSON calls, which reads none
+of its calls. The three tags of the format decide now; of several named
+templates, those in the one that renders a request with tools. Such a template
+also writes a value right between its tags, so a line break there is the
+value's: `parser_for` renders a past call once at the load to see which of the
+two it is; the start log and `/health.tools` say which. Tests:
+`test_the_tags_choose_the_parser_and_the_template_says_what_is_the_value_s`,
+`test_a_named_template_chooses_the_parser_of_a_request_with_tools`,
+`test_a_start_says_how_the_template_writes_the_values_of_a_tool_call`.
+
+`calls outside the format` - `tool_parsers/glm47.py`, `tool_parsers/longcat.py`:
+a JSON list in a GLM call gives every call of it, where upstream takes the
+first. Text that is no call is an error; upstream makes an argument `raw` of
+it. A LongCat call without arguments is one, not an `AttributeError`. Tests:
+`test_glm_reads_every_call_of_a_json_list`, `test_glm_invents_no_argument`,
+`test_longcat_reads_a_call_without_arguments`.
+
+`quoted strings` - `tool_parsers/gemma4.py`, `tool_parsers/function_gemma.py`:
+both formats are one, with other quotes around a string (`STRING_QUOTES` in
+`mlx_beam/tool_schema.py`), and are read by one parser. Upstream's for
+FunctionGemma ends a call at the first brace, also in a string, and cuts a list
+at its comma. A text without quotes is read for FunctionGemma alone, as upstream
+does: a comma ends it, and what follows is an argument only where the tool has
+the name. The calls of a block follow each other, so none is taken out of a
+string. What Python writes otherwise (`None`, a string in its quotes) the API
+mends. Tests: `test_function_gemma_reads_braces_and_nested_values`,
+`test_function_gemma_reads_a_text_without_quotes`,
+`test_gemma_makes_no_parameter_out_of_a_text_without_quotes`,
+`test_gemma_4_strings_and_literals_of_python_are_mended`,
+`test_gemma_takes_no_call_out_of_a_string`.
+
+`call that is no Python` - `tool_parsers/pythonic.py`, `_readings` and
+`_parse_bare_call`: for a text `ast` does not read (a raw line break in a
+string, a text without quotes) upstream searches for `key=value`. It reads a
+string in quotes once more as Python, so `"12345"` is a number, and skips what
+it does not find. A text that is Python is not touched. One with a name Python
+does not take gets another for `ast`. In one with a raw line break, or with
+another string Python does not read, every string stays as it is written, as with
+upstream: a template that writes the line break raw writes a backslash raw too.
+Only `\"` and `\'` are undone, where they hide the end of the string. A call with
+a text without quotes is read argument by argument, and a rest is an error, as is
+a name given twice. Tests:
+`test_pythonic_text_that_is_no_python_keeps_its_strings`,
+`test_pythonic_text_that_is_no_python_keeps_its_backslashes`,
+`test_pythonic_reads_a_text_in_triple_quotes`,
+`test_pythonic_reads_what_stands_beside_a_line_break`,
+`test_pythonic_reads_a_text_without_quotes`,
+`test_pythonic_loses_no_argument_and_no_call`.
 
 `byte pieces` - `tokenizer_utils.py`, `BytePieceStreamingDetokenizer` and
 `load`: a streaming detokenizer over the tokenizer's own byte pieces, chosen
@@ -795,6 +957,21 @@ files and encodes itself, and `mlx_beam.renderer.choose` hands its loader in und
 Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
 (`test_no_code_of_the_checkpoint_runs_at_load`,
 `test_a_start_with_remote_code_allowed_runs_none_of_it`).
+
+`return_dict` - `tokenizer_utils.py`, `TokenizerWrapper.apply_chat_template`: a
+true `return_dict` is a `ValueError`. Upstream sets it to false, so a caller
+that asked for a dict got ids. Test: `tests/test_request_fields.py`
+(`test_the_wrapper_refuses_an_output_it_does_not_give`).
+
+`renderer settings` - `chat_templates/deepseek_v32.py`,
+`apply_chat_template`: an argument of `encode_messages` that is no variable of
+the template is a `ValueError`. Upstream passes every one on, so a request's
+`chat_template_kwargs` could leave out the begin marker
+(`add_default_bos_token`) or put turns in front of the conversation
+(`context`). A renderer names its variables in `VARIABLES` and the rest in
+`SETTINGS`, which the start and the API refuse too. Test:
+`tests/test_request_fields.py`
+(`test_a_renderer_in_python_takes_its_variables_alone`).
 
 `qwen4 positions` - `models/qwen4_exp/layers.py` (`Positions`, `QSAIndexer`,
 `Attention`, `DecoderLayer`) and `models/qwen4_exp/model.py`

@@ -19,25 +19,28 @@ from typing import Any
 from mlx_beam.api.chat import (
     DEFAULTS,
     ChatRequest,
+    Place,
     _normalise_messages,
     _number,
+    ask_thinking,
     completion_details,
-    effort_field,
     parse_sampling,
-    parse_thinking,
-    requested_thinking,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
     bool_field,
+    check_schema,
     missing_extra,
     object_field,
+    schema_key,
     text_field,
     unsupported,
 )
-from mlx_beam.api.reasoning import EFFORT_KWARGS, read_aliases
+from mlx_beam.api.fields import RESPONSES, refuse_unserved
+from mlx_beam.api.reasoning import read_aliases
+from mlx_beam.api.roles import SYSTEM_ROLES
 from mlx_beam.api.text import TextAssembler, TextDelta
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -54,24 +57,22 @@ class ResponsesRequest:
     tool_choice: str = "auto"
 
 
-def _content_parts(content: Any, item_index: int):
+def _content_parts(content: Any, where: str):
     """A message's content as the chat path takes it: text, or the list of
     parts, which `_normalise_messages` folds (text) or decodes (an image,
-    refused without a frontend)."""
+    refused without a frontend). `where`: its place, for an error."""
     if content is None or isinstance(content, str):
         return content
     if not isinstance(content, list):
-        raise ApiError(
-            f"input[{item_index}].content must be text or parts", param="input"
-        )
+        raise ApiError(f"{where} must be text or parts", param="input")
     parts: list[dict] = []
-    for part in content:
+    for j, part in enumerate(content):
         kind = part.get("type") if isinstance(part, dict) else None
         if kind in ("input_text", "output_text", "text"):
             parts.append(
                 {
                     "type": "text",
-                    "text": text_field(part, "text", f"input[{item_index}]"),
+                    "text": text_field(part, "text", f"{where}[{j}]"),
                 }
             )
         elif kind == "input_image":
@@ -80,21 +81,32 @@ def _content_parts(content: Any, item_index: int):
             raise unsupported(f"input part {kind}", "input")
         else:
             raise ApiError(
-                f"input[{item_index}] has an unknown part type {kind!r}", param="input"
+                f"{where}[{j}] has an unknown part type {kind!r}", param="input"
             )
     return parts
 
 
-def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
+def items_to_messages(
+    inp: Any, instructions: str | None, places: list[Place]
+) -> list[dict]:
+    """The items as messages; `places` gets the place of each."""
     messages: list[dict] = []
     if instructions:
         messages.append({"role": "system", "content": instructions})
+        places.append(Place("instructions"))
     if isinstance(inp, str):
         messages.append({"role": "user", "content": inp})
+        places.append(Place("input"))
         return messages
     if not isinstance(inp, list):
         raise ApiError("input must be a string or a list of items", param="input")
+    # A system message between a call and its output, which this API does not
+    # forbid, goes behind the outputs: no template writes one between them.
+    held: list[tuple[dict, Place]] = []
+    unanswered: set[str] = set()  # call ids, which can be of any type, as text
     pending_calls: list[dict] = []
+    # The items of the pending calls.
+    called_by: list[str] = []
     pending_reasoning = ""
     pending_calls_reasoning = ""
 
@@ -106,14 +118,22 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
         if pending_calls_reasoning:
             turn["reasoning_content"] = pending_calls_reasoning
         messages.append(turn)
+        calls = tuple(f"{item}.arguments" for item in called_by)
+        places.append(Place(called_by[0], calls=calls))
+        called_by.clear()
         pending_calls, pending_calls_reasoning = [], ""
+
+    def release() -> None:
+        for message, place in held:
+            messages.append(message)
+            places.append(place)
+        held.clear()
 
     for i, item in enumerate(inp):
         if not isinstance(item, dict):
             raise ApiError(f"input[{i}] must be an object", param="input")
         kind = item.get("type", "message")
         if kind == "message":
-            flush_calls()
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
                 raise ApiError(
@@ -123,17 +143,34 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
                 # `developer` stays: the template decides how it renders
                 # (chat.build_prompt, roles.for_template).
                 "role": role,
-                "content": _content_parts(item.get("content"), i),
+                "content": _content_parts(item.get("content"), f"input[{i}].content"),
             }
+            if role in SYSTEM_ROLES and unanswered:
+                held.append((message, Place(f"input[{i}]")))
+                continue
+            flush_calls()
+            release()
+            unanswered = set()
             if role == "assistant" and pending_reasoning:
                 message["reasoning_content"] = pending_reasoning
                 pending_reasoning = ""
             messages.append(message)
+            places.append(Place(f"input[{i}]"))
         elif kind == "function_call":
+            if not pending_calls:
+                # Behind a result a new turn begins: a call that never got its own
+                # holds nothing back any longer.
+                release()
+                unanswered = set()
+            elif held:
+                # What stands in front of the message stays a turn of its own.
+                flush_calls()
             if pending_reasoning:
                 # The block preceded the call: it belongs to that turn.
                 pending_calls_reasoning = pending_reasoning
                 pending_reasoning = ""
+            called_by.append(f"input[{i}]")
+            unanswered.add(repr(item.get("call_id")))
             pending_calls.append(
                 {
                     "id": item.get("call_id") or item.get("id") or f"call_{i}",
@@ -147,12 +184,14 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
         elif kind == "function_call_output":
             flush_calls()
             output = item.get("output")
+            parts: tuple[str, ...] = ()
             if isinstance(output, list):
+                parts = tuple(f"input[{i}].output[{j}]" for j in range(len(output)))
                 # A tool's result may be parts (text, an image a screenshot
                 # tool took): the same conversion as a message's content,
                 # so the image reaches the frontend instead of the prompt
                 # as serialized base64.
-                output = _content_parts(output, i)
+                output = _content_parts(output, f"input[{i}].output")
             elif not isinstance(output, str):
                 output = json.dumps(output)
             messages.append(
@@ -162,36 +201,47 @@ def items_to_messages(inp: Any, instructions: str | None) -> list[dict]:
                     "content": output,
                 }
             )
+            places.append(Place(f"input[{i}]", parts))
+            unanswered.discard(repr(item.get("call_id")))
+            if not unanswered:
+                release()
         elif kind == "reasoning":
             # The client hands the earlier think block back; a template that
             # reads reasoning_content gets it on the assistant turn that
             # follows (mirror_reasoning fills the other keys).
-            parts = item.get("content") or []
-            if not isinstance(parts, list):
+            thought = item.get("content") or []
+            if not isinstance(thought, list):
                 raise ApiError(f"input[{i}].content must be a list", param="input")
             text = "".join(
-                text_field(part, "text", f"input[{i}]")
-                for part in parts
+                text_field(part, "text", f"input[{i}].content[{j}]")
+                for j, part in enumerate(thought)
                 if isinstance(part, dict)
             )
             if text:
                 pending_reasoning = text
             continue
+        elif kind == "item_reference":
+            raise ApiError(
+                f"input[{i}]: item_reference is not supported: this server keeps no "
+                "state; send store: false, and a client that sends references sends "
+                "the items themselves",
+                param="input",
+                code="unsupported",
+            )
         else:
             raise unsupported(f"input item type {kind}", "input")
     flush_calls()
+    release()
     if not messages:
         raise ApiError("input is empty", param="input")
     return messages
 
 
-def _tools_to_chat(tools: Any) -> list[dict] | None:
+def _tools_to_chat(tools: list) -> list[dict] | None:
     if not tools:
         return None
-    if not isinstance(tools, list):
-        raise ApiError("tools must be a list", param="tools")
     out = []
-    for t in tools:
+    for i, t in enumerate(tools):
         kind = t.get("type") if isinstance(t, dict) else None
         if kind != "function":
             raise ApiError(
@@ -202,6 +252,9 @@ def _tools_to_chat(tools: Any) -> list[dict] | None:
         }
         if "function" in t and isinstance(t["function"], dict):
             fn = {**t["function"], **fn}
+        key = schema_key(fn)
+        nested = "" if key == "parameters" and key in t else ".function"
+        check_schema(fn.get(key), f"tools[{i}]{nested}.{key}")
         out.append({"type": "function", "function": fn})
     return out
 
@@ -216,56 +269,44 @@ def parse_responses_request(
     """`vision` and `images_refused` say how images are served (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    for key in ("previous_response_id", "conversation"):
-        if body.get(key):
+    refuse_unserved(body, RESPONSES)
+    include = body.get("include") or []
+    if not isinstance(include, list):
+        raise ApiError("include must be a list", param="include")
+    for item in include:
+        # The reasoning goes out as text, which a client sends back as it is.
+        if item != "reasoning.encrypted_content":
             raise ApiError(
-                f"{key} is not supported: this server keeps no state, send the full input",
-                param=key,
+                f"include {item!r} is not supported: the response has no such part",
+                param="include",
                 code="unsupported",
             )
-    if body.get("n", 1) not in (None, 1):
-        raise unsupported("n > 1", "n")
-    if body.get("background"):
-        # A background response is a stored one polled later: a service.
-        raise unsupported("background: true", "background")
-    # `store` is accepted either way and answered as `store: false` - the
-    # response object says what this server keeps, which is nothing.
     text_format = object_field(object_field(body, "text"), "format", "text").get("type")
     if text_format not in (None, "text"):
         raise missing_extra("text.format", "structured")
     tool_choice = body.get("tool_choice") or "auto"  # null is the default too
     if tool_choice not in ("auto", "none"):
         raise unsupported("tool_choice other than auto or none", "tool_choice")
-    tools = _tools_to_chat(body.get("tools")) if tool_choice != "none" else None
+    # The answer repeats the tools, also when the model may not call them.
+    declared = [] if body.get("tools") is None else body["tools"]
+    if not isinstance(declared, list):
+        raise ApiError("tools must be a list", param="tools")
+    tools = _tools_to_chat(declared) if tool_choice != "none" else None
+    bool_field(body, "parallel_tool_calls")
     max_tokens = _number(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
     )
-    template_kwargs: dict[str, Any] = dict(defaults.chat_template_args)
     aliases = read_aliases(body)
-    # A refusal names the surface's field, whichever spelling the word came in.
-    level, thinking = parse_thinking(aliases, effort_field("responses"))
-    if thinking is not None:
-        template_kwargs["enable_thinking"] = thinking
-    if level is not None:
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
-        # A word asks for thinking: it beats a server default that switched
-        # it off (the request is the more specific), not the request's own
-        # enable_thinking.
-        if thinking is None:
-            template_kwargs.pop("enable_thinking", None)
-    elif "reasoning_effort" in aliases:
-        # Effort none: off, and no server-default effort word either.
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
+    places: list[Place] = []
     chat = ChatRequest(
         messages=_normalise_messages(
-            items_to_messages(body.get("input"), body.get("instructions")),
+            items_to_messages(body.get("input"), body.get("instructions"), places),
             images,
             parts,
             images_refused,
+            places,
         ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
@@ -275,7 +316,6 @@ def parse_responses_request(
         # so the responder reads no `TextDelta.steps`.
         stop=[],
         tools=tools,
-        reasoning_effort=level,
         max_reasoning_tokens=_number(
             aliases,
             "max_reasoning_tokens",
@@ -287,13 +327,18 @@ def parse_responses_request(
         ),
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
-        template_kwargs=template_kwargs,
         images=images or [],
         surface="responses",
-        thinking_requested=requested_thinking(thinking, level),
-        asked_switch=aliases.get("enable_thinking"),
-        asked_effort=aliases.get("reasoning_effort"),
         text_parts=parts,
+        places=places,
+        # A refusal names the surface's field, whichever spelling the word came in.
+        **ask_thinking(
+            body,
+            aliases,
+            defaults,
+            ("enable_thinking", "reasoning.effort"),
+            "responses",
+        ),
     )
     return ResponsesRequest(
         chat=chat,
@@ -301,7 +346,7 @@ def parse_responses_request(
         instructions=body.get("instructions") or None,
         tool_choice=tool_choice,
         metadata=object_field(body, "metadata"),
-        tools=list(body.get("tools") or []),
+        tools=declared,
     )
 
 

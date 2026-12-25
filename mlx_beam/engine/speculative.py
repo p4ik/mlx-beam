@@ -671,11 +671,16 @@ class SpeculativeGenerationBatch(GenerationBatch):
         self._next_logprobs = list(logprobs)
         before = self._hidden_slot
         self._hidden_slot = hidden[:, -1:, :]
+        # The state of the cache goes along, never left lazy (VENDORED.md,
+        # cache eval).
         mx.async_eval(
-            self._next_tokens, self._next_logprobs, self._hidden_slot, token_context
+            self._next_tokens,
+            self._next_logprobs,
+            self._hidden_slot,
+            token_context,
+            _cache_arrays(self.prompt_cache),
         )
         mx.eval(inputs, self._current_logprobs)
-        mx.eval(*_cache_arrays(self.prompt_cache))
         inputs = inputs.tolist()
         for sti, ti in zip(self.tokens, inputs, strict=True):
             sti.append(ti)
@@ -683,10 +688,11 @@ class SpeculativeGenerationBatch(GenerationBatch):
             self.speculator.count_plain(len(self.uids))
             if before is not None:
                 # The pair this step went through, so the proposer's
-                # history stays in step: the state before it, the token fed.
+                # history stays in step: the state before it, the token fed. A
+                # slice of the batch's tokens would wait for the step sent off.
                 for e, uid in enumerate(self.uids):
                     self.speculator.proposer.follow(
-                        uid, before[e : e + 1], self._current_tokens[e : e + 1]
+                        uid, before[e : e + 1], mx.array(inputs[e : e + 1])
                     )
         return inputs, self._current_logprobs
 
@@ -738,11 +744,16 @@ class SpeculativeGenerationBatch(GenerationBatch):
         windows = [c for c in self.prompt_cache if isinstance(c, BatchRotatingKVCache)]
         return sum(c.nbytes for c in windows)
 
-    def _plain(self, width: int):
+    def paused(self, is_idle=True):
+        if self.speculator is not None:
+            self.speculator.regulator.paused(is_idle)
+
+    def _plain(self, width: int, tic: float | None = None):
         """One plain step; its wall time is the regulator's depth 0 at this
-        width."""
+        width. `tic`: when the cycle began that came to nothing before it, since
+        the search for drafts waits for the step before."""
         self._plain_run += 1
-        tic = time.perf_counter()
+        tic = time.perf_counter() if tic is None else tic
         out = super().next()
         self.speculator.regulator.observe_plain(width, time.perf_counter() - tic)
         return out
@@ -751,7 +762,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         if not self._may_cycle():
             self._plain_run += 1
             if self.speculator is not None:
-                self.speculator.regulator.unmeasured_step()
+                self.speculator.regulator.unmeasured_plain(len(self.uids))
             return super().next()
         spec = self.speculator
         width = len(self.uids)
@@ -783,7 +794,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         if cycle is None:
             if k:
                 spec.regulator.skipped(width)
-            return self._plain(width)
+            return self._plain(width, tic)
         # Position by position a cycle is so many plain steps.
         self._plain_run = self._plain_run + 1 if spec.mode == "positions" else 0
         responses, lengths, accepted, rejected, sources = cycle
@@ -1087,8 +1098,12 @@ class SpeculativeGenerationBatch(GenerationBatch):
         self._next_tokens = mx.concatenate(next_tokens)
         self._next_logprobs = next_logprobs
         self._hidden_slot = mx.concatenate(slots)
-        mx.async_eval(self._next_tokens, self._next_logprobs, self._hidden_slot)
-        mx.eval(*_cache_arrays(self.prompt_cache))
+        mx.async_eval(
+            self._next_tokens,
+            self._next_logprobs,
+            self._hidden_slot,
+            _cache_arrays(self.prompt_cache),
+        )
         out = []
         for i, uid in enumerate(uids):
             for token, lp, fin in responses[i]:

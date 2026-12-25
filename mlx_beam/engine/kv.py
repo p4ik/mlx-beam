@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,12 +59,13 @@ class KVPolicy:
     prefill_source: str = "default"
 
     def __post_init__(self):
+        # `type`: 8.0 equals 8, and mx.quantize takes no float.
         for b in (self.bits, *self.layers.values()):
-            if b is not None and b not in VALID_BITS:
-                raise ValueError(f"kv bits must be one of {VALID_BITS}, got {b}")
-        if self.group_size not in VALID_GROUP_SIZES:
+            if b is not None and (type(b) is not int or b not in VALID_BITS):
+                raise ValueError(f"kv bits must be one of {VALID_BITS}, got {b!r}")
+        if type(self.group_size) is not int or self.group_size not in VALID_GROUP_SIZES:
             raise ValueError(
-                f"kv group size must be one of {VALID_GROUP_SIZES}, got {self.group_size}"
+                f"kv group size must be one of {VALID_GROUP_SIZES}, got {self.group_size!r}"
             )
         if self.prefill not in PREFILL_MODES:
             raise ValueError(
@@ -91,6 +93,11 @@ def _write_packed(dst, src, row: int, start: int):
         d[row : row + 1, :, start : start + n] = s_
 
 
+def _packed_bytes(prefixes: Iterable[Any]) -> int:
+    """The bytes of the codes kept for restored prefixes, None for none."""
+    return sum(a.nbytes for p in prefixes if p for part in p for a in part)
+
+
 class DeferredQuantizedKVCache(KVCache):
     """A plain cache for the prefill that knows it will be quantized.
 
@@ -109,6 +116,10 @@ class DeferredQuantizedKVCache(KVCache):
         self.pending_group_size = group_size
         # (packed keys, packed values) of the restored prefix, or None
         self.packed_prefix = None
+
+    @property
+    def nbytes(self) -> int:
+        return super().nbytes + _packed_bytes([self.packed_prefix])
 
     @classmethod
     def merge(cls, caches):
@@ -148,6 +159,10 @@ class DeferredBatchKVCache(BatchKVCache):
     pending_bits = 8
     pending_group_size = 64
     packed_prefixes: list = []
+
+    @property
+    def nbytes(self) -> int:
+        return super().nbytes + _packed_bytes(self.packed_prefixes)
 
     def filter(self, batch_indices):
         super().filter(batch_indices)
@@ -214,6 +229,12 @@ def for_prefill(caches: list[Any], policy: KVPolicy) -> list[Any]:
     ]
 
 
+def keeps_codes(caches: list[Any]) -> bool:
+    """Whether a row of a prompt batch holds the codes of a restored prefix
+    beside that prefix at model precision."""
+    return any(p is not None for c in caches for p in getattr(c, "packed_prefixes", ()))
+
+
 def for_store(caches: list[Any]) -> list[Any]:
     """A cache list as the store keeps it: every deferred layer quantized."""
     return [
@@ -275,9 +296,18 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     ``make_cache``) and swaps only plain ``KVCache`` entries the model can
     serve quantized (``kv_exceptions``); bits on an excepted layer are an
     error here, at start, not a dead worker at the first decode step, and
-    so are bits that no layer of the model takes.
+    so are bits that no layer of the model takes or for a layer it does not
+    have.
     """
     caches = make_prompt_cache(model)
+    # A layer that reads another one's cache has none of its own.
+    layers = max(len(caches), len(getattr(model, "layers", [])))
+    unknown = sorted(i for i in policy.layers if not 0 <= i < layers)
+    if unknown:
+        raise ValueError(
+            f"kv policy names layer {unknown[0]}, and the model has the layers 0 to "
+            f"{layers - 1}; take it out of the kv_config"
+        )
     excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
     quantized = [
         i

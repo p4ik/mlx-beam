@@ -13,6 +13,9 @@ import pytest
 
 from mlx_beam import __version__
 from mlx_beam.cli import doctor, main
+from tests.stub_tokenizer import StubTokenizer
+from tests.test_quantized_kv import TINY_LLAMA
+from tests.test_qwen4_moe import MOE
 
 PEP440 = re.compile(
     r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?(\+[0-9A-Za-z.]+)?$"
@@ -289,7 +292,8 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
         json.dumps(
             {
                 "format": "beam",
-                "version": 1,
+                "version": 2,
+                "compatible_from": 2,
                 "parts": {
                     "kv_config": {
                         "file": "extras/kv_config.json",
@@ -340,169 +344,6 @@ def test_kv_prefill_from_the_package_manifest_only_for_its_own_kv_config(tmp_pat
     assert (policy.prefill, policy.prefill_source) == ("exact", "default")
 
 
-def test_package_files_names_what_the_default_download_misses(tmp_path):
-    """A repo id downloads `model*.safetensors`; a package keeps its draft
-    head and tower sidecars in subfolders the pattern never matches. The
-    second pass asks for exactly those, and nothing already covered."""
-    import json
-
-    from mlx_beam._vendor.mlx_lm.utils import package_files
-
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "mtp_file": "mtp/weights.safetensors",
-                "extras": {"manifest": "extras/manifest.json"},
-            }
-        )
-    )
-    (tmp_path / "extras").mkdir()
-    (tmp_path / "extras" / "manifest.json").write_text(
-        json.dumps(
-            {
-                "parts": {
-                    "mtp": {"file": "mtp/weights.safetensors"},
-                    "vision": {"file": "optiq/optiq_vision.safetensors"},
-                }
-            }
-        )
-    )
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    "a": "model-00001-of-00002.safetensors",
-                    "b": "optiq/optiq_vision.safetensors",
-                }
-            }
-        )
-    )
-    assert package_files(tmp_path) == [
-        "mtp/weights.safetensors",
-        "optiq/optiq_vision.safetensors",
-    ]
-    assert package_files(tmp_path / "nowhere") == []
-
-
-def test_a_download_makes_a_second_pass_for_the_package_files(tmp_path, monkeypatch):
-    import json
-
-    from mlx_beam._vendor.mlx_lm import utils
-
-    calls = []
-
-    def fake(repo, revision=None, allow_patterns=None):
-        calls.append((repo, revision, list(allow_patterns)))
-        config = {"mtp_file": "mtp/weights.safetensors"}
-        (tmp_path / "config.json").write_text(json.dumps(config))
-        return str(tmp_path)
-
-    monkeypatch.setattr(utils, "snapshot_download", fake)
-    assert utils._download("org/model", revision="r1") == tmp_path
-    assert calls == [
-        ("org/model", "r1", utils.DEFAULT_ALLOW_PATTERNS),
-        ("org/model", "r1", ["mtp/weights.safetensors"]),
-    ]
-
-
-def test_the_second_pass_asks_for_the_commit_of_the_first(tmp_path, monkeypatch):
-    """The Hub cache names a snapshot folder after its commit: a branch that
-    moves between the two passes cannot put the package files in another
-    snapshot than the weights. A local folder is not downloaded."""
-    import json
-
-    from mlx_beam._vendor.mlx_lm import utils
-
-    commit = "0123456789abcdef0123456789abcdef01234567"
-    snapshot = tmp_path / "snapshots" / commit
-    calls = []
-
-    def fake(repo, revision=None, allow_patterns=None):
-        calls.append((repo, revision, list(allow_patterns)))
-        snapshot.mkdir(parents=True, exist_ok=True)
-        config = {"mtp_file": "mtp/weights.safetensors"}
-        (snapshot / "config.json").write_text(json.dumps(config))
-        return str(snapshot)
-
-    monkeypatch.setattr(utils, "snapshot_download", fake)
-    assert utils._download("org/model", revision="main") == snapshot
-    assert calls == [
-        ("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS),
-        ("org/model", commit, ["mtp/weights.safetensors"]),
-    ]
-    assert utils._download(str(snapshot)) == snapshot
-    assert len(calls) == 2
-
-
-COMMIT = "0123456789abcdef0123456789abcdef01234567"
-NAMED = ["mtp/weights.safetensors", "optiq/optiq_vision.safetensors"]
-
-
-def named_checkpoint(folder, calls, present):
-    """A stand-in for `snapshot_download` that fills `folder` with a
-    checkpoint naming `NAMED`; of those, only `present` is in the folder."""
-
-    def fake(repo, revision=None, allow_patterns=None):
-        calls.append((repo, revision, list(allow_patterns)))
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "config.json").write_text(json.dumps({"mtp_file": NAMED[0]}))
-        index = {"weight_map": {"a": "model.safetensors", "b": NAMED[1]}}
-        (folder / "model.safetensors.index.json").write_text(json.dumps(index))
-        for name in present:
-            (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            (folder / name).write_bytes(b"x")
-        return str(folder)
-
-    return fake
-
-
-def test_a_complete_snapshot_makes_no_second_pass(tmp_path, monkeypatch):
-    """A file in the folder of a commit is the file of that commit."""
-    from mlx_beam._vendor.mlx_lm import utils
-
-    snapshot = tmp_path / "snapshots" / COMMIT
-    calls = []
-    fake = named_checkpoint(snapshot, calls, present=NAMED)
-    monkeypatch.setattr(utils, "snapshot_download", fake)
-    assert utils._download("org/model", revision="main") == snapshot
-    assert calls == [("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS)]
-
-
-def test_a_missing_file_comes_from_the_commit_of_the_first_pass(tmp_path, monkeypatch):
-    from mlx_beam._vendor.mlx_lm import utils
-
-    snapshot = tmp_path / "snapshots" / COMMIT
-    calls = []
-    fake = named_checkpoint(snapshot, calls, present=NAMED[:1])
-    monkeypatch.setattr(utils, "snapshot_download", fake)
-    assert utils._download("org/model", revision="main") == snapshot
-    assert calls == [
-        ("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS),
-        ("org/model", COMMIT, NAMED[1:]),
-    ]
-
-
-@pytest.mark.parametrize(
-    "parent, name", [("cache", COMMIT), ("snapshots", COMMIT + "0")]
-)
-def test_a_folder_not_named_after_a_commit_keeps_the_revision(
-    tmp_path, monkeypatch, parent, name
-):
-    """Only the Hub cache's `snapshots/<40 hex>` names a commit. Elsewhere a
-    file in the folder can be of another revision: all named files are asked."""
-    from mlx_beam._vendor.mlx_lm import utils
-
-    folder = tmp_path / parent / name
-    calls = []
-    fake = named_checkpoint(folder, calls, present=NAMED[:1])
-    monkeypatch.setattr(utils, "snapshot_download", fake)
-    assert utils._download("org/model", revision="main") == folder
-    assert calls == [
-        ("org/model", "main", utils.DEFAULT_ALLOW_PATTERNS),
-        ("org/model", "main", NAMED),
-    ]
-
-
 def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
     """A typo in the template path, a draft flag that is not 'bundled', a
     default out of range, an occupied port: every one of them is exit 3
@@ -514,7 +355,7 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
     loaded = []
     import mlx_beam._vendor.mlx_lm.utils as utils
 
-    monkeypatch.setattr(utils, "load", lambda *a, **k: loaded.append(1) or (None, None))
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: loaded.append(1))
     # A file that is not there, named like one.
     args = serve_args("--chat-template", str(tmp_path / "missing.jinja"))
     with pytest.raises(Exception, match="no such file"):
@@ -527,6 +368,10 @@ def test_startup_checks_come_before_the_load(tmp_path, monkeypatch, caplog):
     assert main(["serve", "--model", "x", *more_prompts]) == 3
     assert "--prompt-concurrency 2" in caplog.text
     assert "--decode-concurrency 1" in caplog.text
+    with monkeypatch.context() as environment:
+        environment.setenv("MLX_MAX_OPS_PER_BUFFER", "many")
+        assert main(["serve", "--model", "x"]) == 3
+    assert "MLX_MAX_OPS_PER_BUFFER must be a whole number" in caplog.text
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen(1)
@@ -568,8 +413,9 @@ def test_the_start_logs_a_concurrency_other_than_the_default(
     def load(*args, **kwargs):
         raise Loading
 
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(utils, "load", load)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: StubTokenizer())
+    monkeypatch.setattr(utils, "load_model", load)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
@@ -588,12 +434,11 @@ def test_the_start_logs_a_concurrency_other_than_the_default(
 def test_a_default_budget_without_room_for_a_block_stops_the_start(
     tmp_path, monkeypatch, caplog
 ):
-    """After the load, serve checks the default budget against the model:
-    on Muse 2 is exit 3 with the reason in the log, 0 and 3 go on."""
+    """Before the weights, serve checks the default budget against the
+    tokenizer: on Muse 2 is exit 3 with the reason in the log, 0 and 3 go on."""
     import socket
 
     import mlx_beam._vendor.mlx_lm.utils as utils
-    from mlx_beam import modalities
     from tests.test_families import MUSE
 
     class Past(Exception):
@@ -602,9 +447,10 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     def past(*a, **k):
         raise Past
 
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(utils, "load", lambda *a, **k: (None, MUSE))
-    monkeypatch.setattr(modalities, "load_frontend", past)
+    config = {**TINY_LLAMA, "vocab_size": 4096}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: MUSE)
+    monkeypatch.setattr(utils, "load_model", past)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
@@ -617,8 +463,49 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
             return "past"
 
     assert start("2") == 3
-    assert "request defaults: max_reasoning_tokens from flag is 2" in caplog.text
+    assert "the server's default budget of 2 holds none" in caplog.text
+    assert "max_reasoning_tokens=2 (flag)" in caplog.text
     assert start("0") == "past" and start("3") == "past"
+
+
+@pytest.mark.parametrize(
+    "config, has_limits", [(MOE, True), (TINY_LLAMA, False)], ids=["qwen4_moe", "llama"]
+)
+def test_serve_hands_the_familys_buffer_limits_to_the_engine(
+    config, has_limits, tmp_path, monkeypatch
+):
+    import socket
+
+    import mlx_beam._vendor.mlx_lm.utils as utils
+    from mlx_beam import engine, families, modalities
+    from tests.stub_tokenizer import StubTokenizer
+
+    class Built(Exception):
+        """The start came as far as the engine."""
+
+    real = engine.Engine
+
+    def build(*args, **kwargs):
+        # The engine that only checks the flags has no weights and takes no limits.
+        if "decode_buffer" not in kwargs:
+            return real(*args, **kwargs)
+        raise Built(kwargs["decode_buffer"])
+
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokenizer = StubTokenizer()
+    tokenizer.vocabulary_source, tokenizer.tool_parser_type = "tiktoken.model", None
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tokenizer)
+    monkeypatch.setattr(utils, "load_model", lambda *a, **k: (None, config))
+    monkeypatch.setattr(modalities, "load_frontend", lambda *a, **k: (None, None))
+    monkeypatch.setattr(engine, "Engine", build)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    with pytest.raises(Built) as built:
+        main(["serve", "--model", str(tmp_path), "--port", port])
+    family = families.by_model_type(config["model_type"])
+    assert built.value.args == (family.decode_buffer if has_limits else None,)
+    assert (built.value.args[0] is not None) == has_limits
 
 
 def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
@@ -630,7 +517,6 @@ def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
     import socket
 
     import mlx_beam._vendor.mlx_lm.utils as utils
-    from mlx_beam import modalities
     from tests.test_api import EuroTokenizer
 
     class Past(Exception):
@@ -642,14 +528,14 @@ def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
     whole = EuroTokenizer("bpe")
     cut = EuroTokenizer("bpe")
     cut.raw[43] = cut.raw[44] = b"\x82\xac"
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    monkeypatch.setattr(modalities, "load_frontend", past)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
+    monkeypatch.setattr(utils, "load_model", past)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
 
     def start(tok):
-        monkeypatch.setattr(utils, "load", lambda *a, **k: (None, tok))
+        monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **k: tok)
         try:
             return main(["serve", "--model", str(tmp_path), "--port", port])
         except Past:
@@ -663,8 +549,7 @@ def test_a_vocabulary_that_cannot_finish_a_character_stops_the_start(
 def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
     """--lookup alone drafts copies, beside --draft-model bundled it goes
     first; a match under two tokens or over sixteen and a cap over 32 are
-    refused before the load, a cap of 0 by argparse, and a lookup flag
-    without --lookup is a hint."""
+    refused before the load, and a cap of 0 by argparse."""
     import logging
 
     import mlx_beam._vendor.mlx_lm.utils as utils
@@ -696,17 +581,13 @@ def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
         log,
     )
     assert (widest.min_match, widest.depth) == (16, 32)
-    with caplog.at_level(logging.INFO, logger="beam-test"):
-        quiet = proposer_from_args(
-            serve_args("--max-lookup-tokens", "8"), model, path, log
-        )
-    assert quiet is None and "no effect without --lookup" in caplog.text
+    assert proposer_from_args(serve_args(), model, path, log) is None
 
     def no_load(*args, **kwargs):
         raise AssertionError("the model was loaded")
 
-    monkeypatch.setattr(utils, "_download", no_load)
-    monkeypatch.setattr(utils, "load", no_load)
+    monkeypatch.setattr(utils, "snapshot_download", no_load)
+    monkeypatch.setattr(utils, "load_model", no_load)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = str(s.getsockname()[1])
@@ -716,7 +597,9 @@ def test_lookup_flags_build_the_proposer(tmp_path, monkeypatch, caplog):
         ["--min-lookup-match", "17"],
         ["--max-lookup-tokens", "33"],
     ):
+        caplog.clear()
         assert main([*refused, "--lookup", *flags]) == 3
+        assert f"{flags[0]} must be" in caplog.text
     with pytest.raises(SystemExit) as exc:
         main(["serve", "--model", "x", "--max-lookup-tokens", "0"])
     assert exc.value.code == 2

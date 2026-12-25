@@ -1827,7 +1827,8 @@ def word_tokenizer(marks=(), template=None):
 
 def test_a_past_tool_call_renders_through_the_deepseek_renderer():
     # The API hands the arguments of a past call to a renderer as a mapping,
-    # and this renderer is Python: it takes no variable it does not know.
+    # and this renderer is Python: it takes no variable it does not know. It
+    # writes the tools into a system message.
     from mlx_beam._vendor.mlx_lm.chat_templates import deepseek_v32
 
     class Rendered:
@@ -1845,6 +1846,7 @@ def test_a_past_tool_call_renders_through_the_deepseek_renderer():
     call = {"name": "weather", "arguments": '{"city": "Paris"}'}
     body = {
         "messages": [
+            {"role": "system", "content": "brief"},
             {"role": "user", "content": "hi"},
             {
                 "role": "assistant",

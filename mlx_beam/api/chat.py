@@ -17,31 +17,46 @@ from typing import Any
 from jinja2 import Environment
 from jinja2.exceptions import TemplateError
 
-from mlx_beam.api.defaults import RequestDefaults
+from mlx_beam.api.defaults import MIN_REPETITION_PENALTY, RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
     bool_field,
+    check_schema,
+    field_of,
+    half_a_character,
+    holds_half_a_character,
     missing_extra,
     no_vision,
     object_field,
+    schema_key,
     text_field,
+    unreadable,
     unsupported,
 )
+from mlx_beam.api.fields import CHAT, refuse_unserved
 from mlx_beam.api.reasoning import (
+    EFFORT_ALIASES,
     EFFORT_KWARGS,
+    ORDINAL,
+    SWITCH_KWARGS,
+    EffortCapability,
+    check_effort,
     effort_candidates,
     effort_capability,
+    is_effort_off,
     is_effort_rejection,
     mirror_reasoning,
-    normalise_effort,
     read_aliases,
+    read_effort,
+    read_server_args,
+    read_template_args,
     refuse_named_twice,
+    refuse_own_settings,
     renderer_reasoning_keys,
     settle_effort_switch,
     translate_effort,
 )
-from mlx_beam.api.repair import declared_names
-from mlx_beam.api.roles import check_role, for_template
+from mlx_beam.api.roles import SYSTEM_ROLES, check_role, for_template, last_turn
 from mlx_beam.api.text import (
     TextAssembler,
     TextDelta,
@@ -52,6 +67,7 @@ from mlx_beam.api.text import (
     token_bytes,
     xtc_special_ids,
 )
+from mlx_beam.api.tool_support import why_no_tools
 from mlx_beam.chat_formats.mistral_common import mistral_tool_call_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 from mlx_beam.engine.thinking import (
@@ -66,11 +82,31 @@ from mlx_beam.engine.thinking import (
 from mlx_beam.engine.utf8 import UTF8Table
 from mlx_beam.modalities import Image
 from mlx_beam.renderer import prompt_format
+from mlx_beam.tool_schema import declared_names
 
 logger = logging.getLogger(__name__)
 
 # What a parser falls back to when no server defaults are handed in (tests).
 DEFAULTS = RequestDefaults()
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where the client sent what became a message, for an error to name."""
+
+    turn: str
+    # Of each content part, and of the arguments of each call, where they are
+    # not where the chat format has them.
+    parts: tuple[str, ...] = ()
+    calls: tuple[str, ...] = ()
+
+    def part(self, j: int) -> str:
+        return self.parts[j] if self.parts else f"{self.turn}.content[{j}]"
+
+    def arguments(self, j: int) -> str:
+        if self.calls:
+            return self.calls[j]
+        return f"{self.turn}.tool_calls[{j}].function.arguments"
 
 
 @dataclass
@@ -120,9 +156,24 @@ class ChatRequest:
     # The switch or word it sent both in chat_template_kwargs and at the top,
     # as ((field, value), (field, value)): such a format refuses two that differ.
     asked_twice: tuple = ()
+    # What the client called the two.
+    asked_names: tuple[str, str] = ("enable_thinking", "reasoning_effort")
+    # Each effort word it sent, with the field, for the template to judge.
+    effort_words: tuple = ()
     # The text parts of each content the parse joined, by message index: a
     # format that encodes each part apart (Qwen4) takes them as a list.
     text_parts: dict[int, list[str]] = field(default_factory=dict)
+    # Of each message, for an error of the renderer.
+    places: list[Place] = field(default_factory=list)
+
+
+def _is_finite(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer above every float
+        return False
 
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
@@ -131,17 +182,25 @@ def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
     value = body.get(key, default)
     if value is None:
         return default
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-    ):
+    if not _is_finite(value):
         raise ApiError(f"{name} must be a finite number", param=name)
+    if kind is int and int(value) != value:
+        raise ApiError(f"{name} must be a whole number", param=name)
     value = kind(value)
     if (lo is not None and value < lo) or (hi is not None and value > hi):
         bound = f"at least {lo}" if hi is None else f"between {lo} and {hi}"
         raise ApiError(f"{name} must be {bound}", param=name)
     return value
+
+
+# The largest index of an MLX slice, which has 32 bits.
+_MAX_WINDOW = 2**31 - 1
+
+
+def _window(body: dict, key: str) -> int:
+    """How many tokens a penalty looks back; one longer than every context is
+    all of the text."""
+    return min(_number(body, key, 20, 1, None, int), _MAX_WINDOW)
 
 
 def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> SamplingParams:
@@ -151,7 +210,7 @@ def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> Sampling
             if any(isinstance(v, bool) for v in logit_bias.values()):
                 raise ValueError
             logit_bias = {int(k): float(v) for k, v in logit_bias.items()}
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             raise ApiError(
                 "logit_bias must map token ids to numbers", param="logit_bias"
             ) from None
@@ -160,11 +219,9 @@ def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> Sampling
         ):
             raise ApiError("logit_bias values must be in -100..100", param="logit_bias")
     d = defaults
-    penalty = _number(body, "repetition_penalty", d.repetition_penalty, 0.0)
-    if penalty is not None and penalty <= 0.0:
-        raise ApiError(
-            "repetition_penalty must be positive", param="repetition_penalty"
-        )
+    penalty = _number(
+        body, "repetition_penalty", d.repetition_penalty, MIN_REPETITION_PENALTY
+    )
     presence = _number(body, "presence_penalty", d.presence_penalty or 0.0, -2.0, 2.0)
     frequency = _number(
         body, "frequency_penalty", d.frequency_penalty or 0.0, -2.0, 2.0
@@ -179,15 +236,11 @@ def parse_sampling(body: dict, defaults: RequestDefaults = DEFAULTS) -> Sampling
         xtc_probability=_number(body, "xtc_probability", 0.0, 0.0, 1.0),
         xtc_threshold=_number(body, "xtc_threshold", 0.1, 0.0, 0.5),
         repetition_penalty=penalty if penalty not in (None, 1.0) else None,
-        repetition_context_size=_number(
-            body, "repetition_context_size", 20, 1, None, int
-        ),
+        repetition_context_size=_window(body, "repetition_context_size"),
         presence_penalty=presence or None,
-        presence_context_size=_number(body, "presence_context_size", 20, 1, None, int),
+        presence_context_size=_window(body, "presence_context_size"),
         frequency_penalty=frequency or None,
-        frequency_context_size=_number(
-            body, "frequency_context_size", 20, 1, None, int
-        ),
+        frequency_context_size=_window(body, "frequency_context_size"),
         logit_bias=logit_bias or None,
         seed=_number(body, "seed", None, 0, 2**63 - 1, int),
     )
@@ -213,9 +266,7 @@ def parse_stop(body: dict) -> list[str]:
 
 
 def _reject_unsupported(body: dict) -> None:
-    n = body.get("n", 1)
-    if n not in (None, 1) or isinstance(n, bool):
-        raise unsupported("n > 1", "n")
+    refuse_unserved(body, CHAT)
     if object_field(body, "response_format").get("type") not in (None, "text"):
         raise missing_extra("response_format", "structured")
     if body.get("tool_choice") not in (None, "auto", "none"):
@@ -226,29 +277,29 @@ def decode_image(part: dict, where: str) -> Image:
     """The bytes of an image part: an OpenAI `image_url` (or a Responses
     `input_image`) whose url is a `data:` URL. Nothing is fetched - a
     remote URL is refused, the client sends the bytes. A `detail` field
-    is accepted and ignored: the processor decides the resolution."""
+    is ignored: the model's processor decides the size."""
     url = part.get("image_url")
     if isinstance(url, dict):
         url = url.get("url")
     if not isinstance(url, str):
-        raise ApiError(f"{where} needs an image_url", param="messages")
+        raise ApiError(f"{where} needs an image_url", param=field_of(where))
     if not url.startswith("data:"):
         raise ApiError(
             f"{where}: only data: URLs are accepted; the server fetches nothing",
-            param="messages",
+            param=field_of(where),
         )
     head, sep, payload = url[5:].partition(",")
     if not sep or ";base64" not in head:
-        raise ApiError(f"{where}: the data URL must be base64", param="messages")
+        raise ApiError(f"{where}: the data URL must be base64", param=field_of(where))
     try:
         # Line breaks between the base64 lines are how some encoders wrap.
         data = base64.b64decode("".join(payload.split()), validate=True)
     except (binascii.Error, ValueError):
         raise ApiError(
-            f"{where}: the data URL is not valid base64", param="messages"
+            f"{where}: the data URL is not valid base64", param=field_of(where)
         ) from None
     if not data:
-        raise ApiError(f"{where}: the image is empty", param="messages")
+        raise ApiError(f"{where}: the image is empty", param=field_of(where))
     return Image(data, head.split(";")[0] or "image/png")
 
 
@@ -257,6 +308,7 @@ def _normalise_messages(
     images: list[Image] | None = None,
     text_parts: dict[int, list[str]] | None = None,
     images_refused: str | None = None,
+    places: list[Place] | None = None,
 ) -> list[dict]:
     """Messages as the template renders them. Text parts fold into a
     string, and `text_parts` keeps them by message index; with `images`
@@ -264,24 +316,30 @@ def _normalise_messages(
     parts (`{"type": "image"}` in place), which is what a vision template
     renders; without it, an image is refused with the extra that serves
     it, or with `images_refused`, why the server refused its vision
-    provider for this model."""
+    provider for this model. An error names a message by `places`, which is
+    filled in the chat format's names when it is empty."""
     if not isinstance(messages, list) or not messages:
         raise ApiError("messages must be a non-empty list", param="messages")
+    places = [] if places is None else places
+    if not places:
+        places += [Place(f"messages[{i}]") for i in range(len(messages))]
     out = []
     for i, m in enumerate(messages):
+        place = places[i]
+        turn = place.turn
         if not isinstance(m, dict) or "role" not in m:
-            raise ApiError(f"messages[{i}] needs a role", param="messages")
+            raise ApiError(f"{turn} needs a role", param=field_of(turn))
         m = dict(m)
         # A role outside the format is refused here; how the template takes
         # `developer` is decided where the prompt is rendered (roles.py).
-        check_role(m["role"], f"messages[{i}]")
+        check_role(m["role"], turn)
         content = m.get("content")
         if isinstance(content, list):
             parts: list[dict] = []
             with_image = False
             for j, part in enumerate(content):
                 kind = part.get("type") if isinstance(part, dict) else None
-                where = f"messages[{i}].content[{j}]"
+                where = place.part(j)
                 if kind == "text":
                     parts.append(
                         {"type": "text", "text": text_field(part, "text", where)}
@@ -296,8 +354,8 @@ def _normalise_messages(
                     raise missing_extra("audio and video input", "audio")
                 else:
                     raise ApiError(
-                        f"messages[{i}].content has an unknown part type {kind!r}",
-                        param="messages",
+                        f"{turn}.content has an unknown part type {kind!r}",
+                        param=field_of(turn),
                     )
             if with_image:
                 m["content"] = parts
@@ -310,27 +368,38 @@ def _normalise_messages(
             # or concatenates it must see "", not None.
             m["content"] = ""
         elif not isinstance(content, str):
-            raise ApiError(f"messages[{i}].content must be text", param="messages")
+            raise ApiError(f"{turn}.content must be text", param=field_of(turn))
         if m.get("tool_calls"):
             if not isinstance(m["tool_calls"], list):
                 raise ApiError(
-                    f"messages[{i}].tool_calls must be a list", param="messages"
+                    f"{turn}.tool_calls must be a list", param=field_of(turn)
                 )
             m["tool_calls"] = [
-                _normalise_tool_call(tc, f"messages[{i}].tool_calls[{j}]")
+                _normalise_tool_call(tc, f"{turn}.tool_calls[{j}]", place.arguments(j))
                 for j, tc in enumerate(m["tool_calls"])
             ]
         out.append(m)
+    called = False
+    for i, m in enumerate(out):
+        if m["role"] not in (*SYSTEM_ROLES, "tool"):
+            called = bool(m.get("tool_calls"))
+        # As at OpenAI, where nothing stands between a call and its results.
+        elif called and m["role"] == "tool" and out[i - 1]["role"] in SYSTEM_ROLES:
+            raise ApiError(
+                f"{places[i - 1].turn}: a system message stands between a tool call and "
+                "its result; send it behind the results",
+                param=field_of(places[i - 1].turn),
+            )
     return out
 
 
-def _normalise_tool_call(tc: Any, where: str) -> dict:
+def _normalise_tool_call(tc: Any, where: str, arguments: str) -> dict:
     """Arguments reach the template as a mapping. The wire carries them as a
     JSON string; templates iterate them (Qwen3.8 raises on a string, Gemma 4
     on anything that is not a mapping), and a call without arguments comes
-    as "" - which is {}, not an error."""
+    as "" - which is {}, not an error. `arguments`: their place, for an error."""
     if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
-        raise ApiError(f"{where} needs a function", param="messages")
+        raise ApiError(f"{where} needs a function", param=field_of(where))
     tc = dict(tc)
     fn = dict(tc["function"])
     args = fn.get("arguments")
@@ -341,17 +410,26 @@ def _normalise_tool_call(tc: Any, where: str) -> dict:
             parsed = json.loads(args)
         except json.JSONDecodeError as e:
             raise ApiError(
-                f"{where}.function.arguments is not JSON: {e.msg}", param="messages"
+                f"{arguments} is not JSON: {e.msg}", param=field_of(arguments)
+            ) from None
+        except (ValueError, RecursionError):
+            raise ApiError(
+                f"{arguments} holds an integer of too many digits or is nested "
+                "too deep",
+                param=field_of(arguments),
             ) from None
         if not isinstance(parsed, dict):
             raise ApiError(
-                f"{where}.function.arguments must be a JSON object", param="messages"
+                f"{arguments} must be a JSON object", param=field_of(arguments)
             )
+        # As for arguments sent as an object, which are read with the body.
+        reason = unreadable(parsed)
+        if reason:
+            raise ApiError(f"{arguments} {reason}", param=field_of(arguments))
         fn["arguments"] = parsed
     elif not isinstance(args, dict):
         raise ApiError(
-            f"{where}.function.arguments must be a JSON object or string",
-            param="messages",
+            f"{arguments} must be a JSON object or string", param=field_of(arguments)
         )
     tc["function"] = fn
     return tc
@@ -383,44 +461,31 @@ def parse_chat_request(
             not isinstance(t, dict) or t.get("type") != "function" for t in tools
         ):
             raise ApiError("tools must be a list of function tools", param="tools")
+        for i, tool in enumerate(tools):
+            # A tool without the key is read as the function itself.
+            function = tool.get("function", tool)
+            if isinstance(function, dict):
+                where = f"tools[{i}]" + ".function" * ("function" in tool)
+                key = schema_key(function)
+                check_schema(function.get(key), f"{where}.{key}")
         if body.get("tool_choice") == "none":
             tools = None
-    # Server defaults, then what the request says through its aliases, then
-    # an explicit chat_template_kwargs on top of everything.
-    template_kwargs = dict(defaults.chat_template_args)
+    bool_field(body, "parallel_tool_calls")
     aliases = read_aliases(body)
-    level, thinking = parse_thinking(aliases)
-    if thinking is not None:
-        template_kwargs["enable_thinking"] = thinking
-    # The effort word reaches the template in build_prompt, translated to
-    # what the loaded template takes (effort_capability), above a server
-    # default; an explicit chat_template_kwargs entry goes through as written.
-    if level is not None:
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
-        # A word asks for thinking: it beats a server default that switched
-        # it off (the request is the more specific), not the request's own
-        # enable_thinking.
-        if thinking is None:
-            template_kwargs.pop("enable_thinking", None)
-    elif "reasoning_effort" in aliases:
-        # Effort none: off, and no server-default effort word either.
-        for name in EFFORT_KWARGS:
-            template_kwargs.pop(name, None)
-    # JSON null is no value: it replaces neither a server default nor an alias.
-    explicit = {
-        k: v
-        for k, v in object_field(body, "chat_template_kwargs").items()
-        if v is not None
-    }
-    template_kwargs.update(explicit)
-    # The switch the template gets: an explicit kwarg beats the alias.
-    switch = explicit["enable_thinking"] if "enable_thinking" in explicit else thinking
+    top_effort = (
+        "reasoning_effort"
+        if body.get("reasoning_effort") is not None
+        else "reasoning.effort"
+    )
+    thinking = ask_thinking(
+        body, aliases, defaults, ("enable_thinking", top_effort), "chat"
+    )
     stream_opts = object_field(body, "stream_options")
     parts: dict[int, list[str]] = {}
+    places: list[Place] = []
     return ChatRequest(
         messages=_normalise_messages(
-            body.get("messages"), images, parts, images_refused
+            body.get("messages"), images, parts, images_refused, places
         ),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
@@ -431,36 +496,86 @@ def parse_chat_request(
         logprobs=bool_field(body, "logprobs"),
         top_logprobs=parse_top_logprobs(body),
         stream_usage=bool(stream_opts.get("include_usage", False)),
-        reasoning_effort=level,
         max_reasoning_tokens=_number(
             aliases, "max_reasoning_tokens", None, 0, None, int
         ),
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
-        template_kwargs=template_kwargs,
         images=images or [],
-        thinking_requested=requested_thinking(switch, level),
-        asked_switch=explicit.get("enable_thinking", aliases.get("enable_thinking")),
-        asked_effort=explicit.get("reasoning_effort", aliases.get("reasoning_effort")),
-        asked_twice=_named_twice(body, explicit, aliases),
         text_parts=parts,
+        places=places,
+        **thinking,
     )
 
 
-def _named_twice(body: dict, explicit: dict, aliases: dict) -> tuple:
-    top_effort = (
-        "reasoning_effort"
-        if body.get("reasoning_effort") is not None
-        else "reasoning.effort"
+def ask_thinking(
+    body: dict,
+    fields: dict,
+    defaults: RequestDefaults,
+    names: tuple[str, str],
+    surface: str,
+) -> dict[str, Any]:
+    """The ChatRequest fields for what a request says about thinking, the same on
+    every surface. `fields`: the switch and the effort word of the surface's own
+    fields, as `read_aliases` gives them, `names` what the client called them.
+    `chat_template_kwargs` goes before those, the request before
+    `--chat-template-args`. An effort word asks for thinking, but not the field of
+    /v1/messages, which clients send with every request: there `thinking` says
+    whether, and the word how much."""
+    sent = object_field(body, "chat_template_kwargs")
+    own = read_template_args(sent, "chat_template_kwargs.")
+    template_kwargs = read_server_args(defaults.chat_template_args)
+    # A word that chat_template_kwargs replaces is still checked.
+    parse_thinking(fields, names[1])
+    words = (
+        (fields.get("reasoning_effort"), names[1]),
+        (own.get("reasoning_effort"), "chat_template_kwargs.reasoning_effort"),
     )
-    return tuple(
-        ((f"chat_template_kwargs.{name}", explicit[name]), (top, aliases[name]))
-        for name, top in (
-            ("enable_thinking", "enable_thinking"),
-            ("reasoning_effort", top_effort),
-        )
-        if explicit.get(name) is not None and aliases.get(name) is not None
+    said = dict(zip(("enable_thinking", "reasoning_effort"), names, strict=True))
+    asked = {**fields, **{k: own[k] for k in said if k in own}}
+    level, thinking = parse_thinking(asked, names[1])
+    called = {name: f"chat_template_kwargs.{name}" for name in own}
+    if "thinking" in own and sent.get("enable_thinking") is None:
+        called["enable_thinking"] = called["thinking"]
+    # An effort word for off is a switch on every surface.
+    is_depth = (
+        level is not None and surface == "messages" and "reasoning_effort" not in own
     )
+    word = None if is_depth else asked.get("reasoning_effort")
+    if "reasoning_effort" in asked:
+        for name in EFFORT_KWARGS:
+            template_kwargs.pop(name, None)
+        # A word asks for thinking: it beats a server default that switched
+        # it off (the request is the more specific), not the request's own
+        # switch.
+        if level is not None and not is_depth and thinking is None:
+            for name in SWITCH_KWARGS:
+                template_kwargs.pop(name, None)
+    template_kwargs.update(own)
+    if thinking is not None:
+        template_kwargs["enable_thinking"] = thinking
+    by_field = surface == "messages" and "enable_thinking" not in own
+    if template_kwargs.get("enable_thinking") is False and (is_depth or by_field):
+        level = word = None
+    # The word reaches the template in build_prompt, as the template takes it.
+    if "reasoning_effort" in own:
+        del template_kwargs["reasoning_effort"]
+        if level is not None:
+            template_kwargs["reasoning_effort"] = level
+    return {
+        "template_kwargs": template_kwargs,
+        "reasoning_effort": level,
+        "thinking_requested": requested_thinking(thinking, None if is_depth else level),
+        "asked_switch": asked.get("enable_thinking"),
+        "asked_effort": word,
+        "effort_words": tuple((w, field) for w, field in words if w is not None),
+        "asked_names": tuple(called.get(key, name) for key, name in said.items()),
+        "asked_twice": tuple(
+            ((f"chat_template_kwargs.{key}", own[key]), (name, fields[key]))
+            for key, name in said.items()
+            if key in own and fields.get(key) is not None
+        ),
+    }
 
 
 def parse_thinking(
@@ -473,7 +588,7 @@ def parse_thinking(
     thinking = aliases.get("enable_thinking")
     if "reasoning_effort" not in aliases:
         return None, thinking
-    level = normalise_effort(aliases["reasoning_effort"], field)
+    level = read_effort(aliases["reasoning_effort"], field)
     if level is None:
         return None, False if thinking is None else thinking
     return level, thinking
@@ -495,6 +610,21 @@ def _log_refusal(e: BaseException) -> None:
     logger.info("image input refused: %s: %.300s", type(e).__name__, e)
 
 
+def _turns_field(req: ChatRequest) -> str:
+    return "input" if req.surface == "responses" else "messages"
+
+
+def _field_with_half_a_character(req: ChatRequest) -> str | None:
+    texts = [
+        (field_of(place.turn), message)
+        for place, message in zip(req.places, req.messages, strict=False)
+    ]
+    for name, text in [*texts, ("tools", req.tools)]:
+        if holds_half_a_character(json.dumps(text, ensure_ascii=False)):
+            return name
+    return None
+
+
 def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     """The 400 for a renderer's refusal of the messages. With images only a
     ValueError or Jinja's TemplateError is one; anything else failed inside
@@ -510,7 +640,13 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
                 f"the image frontend failed ({type(e).__name__}: {e})"
             ) from e
         _log_refusal(e)
-    return ApiError(f"{rejected}: {e}", param="messages")
+    # The tokenizer's error names neither the text nor the reason; a frontend
+    # wraps it.
+    if isinstance(e.__cause__ or e, (TypeError, UnicodeEncodeError)):
+        name = _field_with_half_a_character(req)
+        if name:
+            return half_a_character(name)
+    return ApiError(f"{rejected}: {e}", param=_turns_field(req))
 
 
 @functools.lru_cache(maxsize=16)
@@ -537,12 +673,33 @@ def _refuse_taken_names(tokenizer, tools: list[dict]) -> None:
             )
 
 
+def place_effort(req: ChatRequest, cap: EffortCapability) -> None:
+    """Puts the effort word - the request's, else the server's - under the kwarg
+    this template reads, as it takes the word: unchanged when it does not
+    check, the nearest rung it accepts when it does. A template without the
+    kwarg gets nothing of a request field; a word among the template arguments
+    stays there, for a renderer that takes it unseen."""
+    word = req.template_kwargs.pop("reasoning_effort", None)
+    if is_effort_off(word):
+        word = None
+    if cap.takes_words:
+        word = word or req.reasoning_effort
+        # A rung the ladder settled on in an earlier render stays.
+        if word in ORDINAL or word in EFFORT_ALIASES:
+            word = translate_effort(word, cap)
+        if word:
+            req.template_kwargs.setdefault(cap.kwarg, word)
+    elif word is not None:
+        req.template_kwargs["reasoning_effort"] = word
+
+
 def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     """The prompt's token ids; with images, rendered and expanded by the
     modality frontend (which also fills `req.spans`) - through the same
     effort ladder and checks as text."""
     if not getattr(tokenizer, "has_chat_template", True):
         raise ApiError("this model has no chat template; use /v1/completions")
+    refuse_own_settings(tokenizer, req.template_kwargs, "chat_template_kwargs.")
     if req.images and frontend is None:
         raise no_vision()
     mirror_reasoning(req.messages, renderer_reasoning_keys(tokenizer))
@@ -554,36 +711,40 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         # On the request itself too: every later render reads the same.
         for i, texts in req.text_parts.items():
             req.messages[i]["content"] = [{"type": "text", "text": t} for t in texts]
+    for word, field_name in req.effort_words:
+        check_effort(tokenizer, word, field_name)
     if rendering.checks_effort_pair:
         refuse_named_twice(req.asked_twice)
+        if req.asked_effort is None and req.reasoning_effort is not None:
+            # A word that does not ask for thinking stands where the server's does.
+            req.template_kwargs["reasoning_effort"] = req.reasoning_effort
         asked = settle_effort_switch(
             req.template_kwargs,
             req.asked_switch,
             req.asked_effort,
             effort_capability(tokenizer),
-            "thinking" if req.surface == "messages" else "enable_thinking",
-            effort_field(req.surface),
+            *req.asked_names,
         )
         if asked is not None:
             # A word in chat_template_kwargs asks as the same word at the top.
             req.thinking_requested = asked
         req.reasoning_effort = req.template_kwargs.get("reasoning_effort")
+    cap = effort_capability(tokenizer)
+    effort_kwarg = cap.kwarg or "reasoning_effort"
+    place_effort(req, cap)
+    if SWITCH_KWARGS <= req.template_kwargs.keys():
+        # A template reads the switch under one of its two names.
+        req.template_kwargs["thinking"] = req.template_kwargs["enable_thinking"]
     kwargs = dict(req.template_kwargs)
     if req.tools:
         _refuse_taken_names(tokenizer, req.tools)
         kwargs["tools"] = req.tools
-    cap = effort_capability(tokenizer)
-    effort_kwarg = cap.kwarg or "reasoning_effort"
-    if req.reasoning_effort and cap.kwarg and effort_kwarg not in kwargs:
-        # The client's word, as this template takes it: unchanged when it
-        # does not check, the nearest rung it accepts when it does; a
-        # template without the kwarg gets nothing.
-        value = translate_effort(req.reasoning_effort, cap)
-        if value is not None:
-            kwargs[effort_kwarg] = value
-            req.template_kwargs[effort_kwarg] = value
 
     messages = for_template(tokenizer, req.messages)
+    if req.tools:
+        why = why_no_tools(tokenizer, messages, req.tools, req.template_kwargs)
+        if why is not None:
+            raise ApiError(why, param="tools", code="unsupported")
 
     def render(add_generation_prompt=True, **extra):
         if req.images:
@@ -609,7 +770,10 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     try:
         tokens = render()
     except Exception as e:  # noqa: BLE001 - judged in _refusal
-        if not (level and is_effort_rejection(e)):
+        # Only a word has neighbours; what a client sends under another name of
+        # the effort can be of any type.
+        is_word = isinstance(level, (str, bool)) and level
+        if not (is_word and is_effort_rejection(e)):
             raise _refusal(e, req, rejected) from None
         # The template rejects this word after all (it answers differently
         # with tools in the context, say): climb the ladder and remember
@@ -631,11 +795,11 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
                 _log_refusal(e)
             raise ApiError(
                 f"the chat template accepts none of the {effort_kwarg} levels "
-                f"{', '.join([level, *rungs])}: {e}",
+                f"{', '.join(map(str, [level, *rungs]))}: {e}",
                 param=effort_field(req.surface),
             ) from None
     if not tokens:
-        raise ApiError("the prompt is empty", param="messages")
+        raise ApiError("the prompt is empty", param=_turns_field(req))
     tokens = list(tokens)
     # The rung the ladder settled on, so this render agrees with the last.
     # With images the frontend said where the frame begins (a second build
@@ -654,8 +818,8 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     return tokens
 
 
-# Per surface: the effort field (None where the surface has none), the
-# bound, the switch as a client writes it, and the field a refusal names.
+# Per surface: the effort field, the bound, the switch as a client writes it,
+# and the field a refusal names.
 _SURFACE_FIELDS = {
     "chat": (
         "reasoning_effort",
@@ -664,7 +828,7 @@ _SURFACE_FIELDS = {
         "enable_thinking",
     ),
     "messages": (
-        None,
+        "output_config.effort",
         "thinking.budget_tokens",
         "thinking: {type: enabled}",
         "thinking",
@@ -688,11 +852,8 @@ _ROOM_FIELDS = {
 
 
 def effort_field(surface: str) -> str:
-    """The field a refused effort word is reported under: the surface's
-    own, or the chat name where the surface has none (Messages gets a
-    word from a server default only)."""
-    effort = _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])[0]
-    return effort or "reasoning_effort"
+    """The field a refused effort word is reported under."""
+    return _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])[0]
 
 
 def no_switch(
@@ -718,10 +879,10 @@ def no_switch(
         # A smaller bound is refused too (no_room).
         bound = _ROOM_FIELDS.get(surface, _ROOM_FIELDS["chat"])[0]
         bound = f"{bound} of at least {min_block(limits)}"
-    takes_words = effort is not None and effort_capability(tokenizer).takes_words
+    takes_words = effort_capability(tokenizer).takes_words
     if by_default:
         ways = f"switch it on with {switch}"
-        if takes_words:
+        if takes_words and surface != "messages":  # there it asks for nothing
             ways += f" or ask for it with {effort}: low"
         message = (
             "this model cannot switch its reasoning off, and the server's "
@@ -732,6 +893,9 @@ def no_switch(
         hint = f"bound it with {bound}"
         if takes_words:
             hint = f"ask for less with {effort}: low or {hint}"
+        if surface == "messages":
+            # With thinking off, neither of the two has an effect there.
+            hint = f"send {switch} and {hint}"
         message = (
             "this model cannot switch its reasoning off: the chat template "
             f"has no switch for it; {hint}"
@@ -783,7 +947,8 @@ def no_room(
             # Thinking off by default, which a request that asks for it lifts.
             causes.append("the server's default switches it off")
             way = f"switch it on with {switch}"
-            if effort is not None and effort_capability(tokenizer).takes_words:
+            takes_words = effort_capability(tokenizer).takes_words
+            if takes_words and req.surface != "messages":
                 way += f" or ask for it with {effort}: low"
             ways.append(way)
             param = switch_param
@@ -835,40 +1000,6 @@ def no_room(
         param=param,
         code=code,
     )
-
-
-def check_default_budget(tokenizer, defaults: RequestDefaults) -> None:
-    """Raises ValueError for a default budget of 1 up to the smallest block
-    on a model that keeps its block in the generation prompt a request
-    renders: no switch lifts it, so every request that names no budget
-    would be refused (no_room). 0 passes: it is thinking off by default,
-    which a request lifts by asking for thinking."""
-    value = defaults.max_reasoning_tokens
-    if (
-        not value
-        or not getattr(tokenizer, "has_chat_template", True)
-        or getattr(tokenizer, "thinking_switch", "template") is not None
-    ):
-        return
-    # Thinking asked for, which this template ignores: a default that
-    # switches it off is refused per request (no_switch), not here.
-    probe = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": True}
-    try:
-        req = parse_chat_request(probe, "", defaults)
-        prompt = build_prompt(tokenizer, req)
-    except ApiError:
-        return  # each request is refused with the template's own reason
-    limits = reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
-    if not keeps_its_block(tokenizer, limits):
-        return
-    needed = min_block(limits)
-    if value < needed:
-        raise ValueError(
-            f"max_reasoning_tokens from {defaults.sources.get('max_reasoning_tokens')} "
-            f"is {value}; this model cannot switch its reasoning off and refuses a "
-            f"budget below {needed}, its smallest reasoning block, so every request "
-            "that names none would fail"
-        )
 
 
 def _assistant_start(tokenizer, render, tokens: list[int], extra: dict) -> int:
@@ -943,7 +1074,7 @@ def boundaries_and_system_end(
         ends.add(system_end)
     user_idx = [i for i, m in enumerate(messages) if m["role"] == "user"]
     for i in user_idx[-BOUNDARY_TURNS:]:
-        if i == len(messages) - 1:
+        if all(m["role"] in SYSTEM_ROLES for m in messages[i + 1 :]):
             # The last user turn ends where the generation prompt begins.
             # The prompt end itself is no boundary the next round shares:
             # a template renders the finished turn differently from the
@@ -951,8 +1082,7 @@ def boundaries_and_system_end(
             # from the history), and a recurrent layer resumes only from
             # a checkpoint at or before where the two agree.
             ends.add(
-                req.assistant_start
-                or _common_prefix(render(messages[: i + 1], False), prompt)
+                req.assistant_start or _common_prefix(render(messages, False), prompt)
             )
             continue
         ends.add(_common_prefix(render(messages[: i + 1], True), prompt))
@@ -1054,12 +1184,16 @@ def to_generation_request(
         system_end = None
     else:
         bounds, system_end = boundaries_and_system_end(tokenizer, req, prompt)
-    is_after_user = req.messages[-1]["role"] == "user"
+    is_after_user = last_turn(for_template(tokenizer, req.messages)) == "user"
     return GenerationRequest(
         tokens=prompt,
         max_tokens=req.max_tokens,
         sampling=with_xtc_specials(tokenizer, req.sampling),
-        stop_sequences=stop_sequence_ids(tokenizer, req.stop),
+        stop_sequences=stop_sequence_ids(
+            tokenizer,
+            req.stop,
+            "stop_sequences" if req.surface == "messages" else "stop",
+        ),
         boundaries=bounds,
         # A template may write the turn after a user message another way than its
         # prompt asked for; most write the next call of a tool loop as it did.

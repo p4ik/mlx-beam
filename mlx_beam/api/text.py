@@ -17,10 +17,16 @@ from dataclasses import dataclass, field
 
 from mlx_beam import renderer
 from mlx_beam.api import repair
+from mlx_beam.api.errors import encode_text
 from mlx_beam.api.text_state_machine import TextStateMachine
 from mlx_beam.chat_formats.mistral_common import mistral_tool_call_id
 from mlx_beam.engine.request import TokenEvent
-from mlx_beam.tool_schema import schema_for
+from mlx_beam.tool_schema import (
+    STRING_QUOTES,
+    declared_names,
+    schema_for,
+    with_resolved_references,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,11 +133,14 @@ def marker_stand_ins(tokenizer) -> dict[str, str]:
 STOPPED = "\udcff"
 
 
-def stop_sequence_ids(tokenizer, stop_words: list[str] | None) -> list[tuple]:
-    """EOS ids plus the encoded stop words, for the engine's stop matcher."""
+def stop_sequence_ids(
+    tokenizer, stop_words: list[str] | None, param: str = "stop"
+) -> list[tuple]:
+    """EOS ids plus the encoded stop words, for the engine's stop matcher.
+    `param`: the field the client sent them in."""
     seqs = [(t,) for t in tokenizer.eos_token_ids]
     for w in stop_words or []:
-        ids = tuple(tokenizer.encode(w, add_special_tokens=False))
+        ids = tuple(encode_text(tokenizer, w, param, add_special_tokens=False))
         if ids:
             seqs.append(ids)
     return seqs
@@ -287,8 +296,8 @@ def make_state_machine(tokenizer, stop_words, tools: bool = True) -> TextStateMa
 
 
 # Tool-call dialects whose call text is JSON throughout (what the text
-# repair may mend); the XML-like and Python-literal dialects keep their
-# values outside JSON quotes.
+# repair may mend), some with quotes of their own; the XML-like and
+# Python-literal dialects keep their values outside JSON quotes.
 JSON_DIALECTS = frozenset(
     {"json_tools", "mistral", "harmony", "gemma4", "function_gemma", "kimi_k3"}
 )
@@ -317,7 +326,7 @@ class ToolCallParser:
         label_end=None,
     ):
         self._parser = tool_parser
-        self._tools = tools
+        self._tools = with_resolved_references(tools)
         self._streaming = streaming
         self._start = start or ""
         self._end = end or ""
@@ -326,6 +335,7 @@ class ToolCallParser:
         # Python (values not in JSON quotes) would have its values changed
         # by it, so the rung runs for the JSON dialects only.
         self._json = dialect in JSON_DIALECTS
+        self._quote = STRING_QUOTES.get(dialect, '"')
         # On the mistral-common renderer a fresh id takes the form its
         # validator accepts on the next turn.
         self._nine_character_ids = nine_character_ids
@@ -389,9 +399,9 @@ class ToolCallParser:
         """The text with its JSON mended; the head of a label family's call
         holds the tool's name and stays."""
         if not self._label_end:
-            return repair.repair_json_text(text)
+            return repair.repair_json_text(text, self._quote)
         head, end, body = text.partition(self._label_end)
-        return head + end + repair.repair_json_text(body)
+        return head + end + repair.repair_json_text(body, self._quote)
 
     def _parse(self, text: str, closed: bool = True) -> list[dict] | None:
         """The repair ladder: the parser's own reading, validated against
@@ -439,7 +449,7 @@ class ToolCallParser:
                     args = decoded
                     own.append("arguments decoded")
             schema = schema_for(self._tools, tc["name"])
-            if schema is None and repair.declared_names(self._tools):
+            if schema is None and declared_names(self._tools):
                 # A tool the request never declared: the model's text, not a
                 # call the client could run.
                 logger.warning("tool call to an undeclared tool %r", tc["name"])
@@ -601,7 +611,7 @@ class TextAssembler:
         self._label_out = ""
         # The names of the tools where the label is a name, read as it is.
         by_name = tools_enabled and markers.label_names == "recipient"
-        names = repair.declared_names(tools) if by_name else ()
+        names = declared_names(tools) if by_name else ()
         self._tool_names = {name.strip() for name in names}
         # The label's opener as the model wrote it (Harmony's channel or
         # recipient), or the prompt, when the client gets the prompt's part:
