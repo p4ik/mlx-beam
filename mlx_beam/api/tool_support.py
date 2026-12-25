@@ -5,7 +5,7 @@ from __future__ import annotations
 _USER = {"role": "user", "content": "hi"}
 # Some templates write the tools into the system message and nowhere else.
 _PROBES = ([_USER], [{"role": "system", "content": "hi"}, _USER])
-_TOOL = {
+PROBE_TOOL = {
     "type": "function",
     "function": {
         "name": "probe",
@@ -32,7 +32,7 @@ def _probed(tokenizer) -> frozenset:
     after the first call."""
     cached = getattr(tokenizer, "_shows_tools", None)
     if cached is None:
-        cached = frozenset(_shows(tokenizer, m, [_TOOL], {}) for m in _PROBES)
+        cached = frozenset(_shows(tokenizer, m, [PROBE_TOOL], {}) for m in _PROBES)
         try:
             tokenizer._shows_tools = cached
         except AttributeError:

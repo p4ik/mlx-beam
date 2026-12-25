@@ -7,10 +7,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ## [Unreleased]
 
 ### Added
+- `/v1/messages` takes a system message inside the conversation, as Claude Code
+  sends it; `/health.template.roles.system_inside` says where the prompt has it
+  ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/health.template.roles.system_measured` counts the variables of the chat
+  template and their combinations with which the server measured these places
+  ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Changed
+- A system message between a tool call and its result is now a 400 on
+  `/v1/chat/completions` ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - `/health.tools` says in `values_on_lines`, and the start log too, whether the
   template puts each value of a tool call on lines of its own
   ([#134](https://github.com/p4ik/mlx-beam/pull/134))
@@ -111,6 +119,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Fixed
+- gpt-oss never saw a system message inside the conversation, and Qwen3.5,
+  Qwen3.8 and Mistral refused it ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- gpt-oss never saw the second of two system messages at the start, such as
+  `instructions` and a `developer` message on `/v1/responses`, and Qwen3.5
+  refused them ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- Muse Glimmer 30B wrote all tools again behind each further system message
+  ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - `enable_thinking: "false"` and `reasoning_effort: "none"` in
   `chat_template_kwargs` or `--chat-template-args` left thinking on
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))

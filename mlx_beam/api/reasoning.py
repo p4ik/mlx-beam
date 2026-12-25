@@ -306,6 +306,7 @@ THINKING_ARGS = ("enable_thinking", "thinking", *EFFORT_KWARGS)
 
 
 def _names_read(template: str) -> set[str]:
+    """What a template takes from outside, also where it assigns the name too."""
     return meta.find_undeclared_variables(_JINJA.parse(template))
 
 
@@ -494,6 +495,48 @@ def render_settings() -> Mapping[str, Any]:
             if p.kind is not p.VAR_KEYWORD and p.name not in _VARIABLES:
                 settings.setdefault(p.name, None if p.default is p.empty else p.default)
     return MappingProxyType({**settings, **_PASSED})
+
+
+# The functions a template finds there.
+_FUNCTIONS = ("raise_exception", "strftime_now")
+
+
+def _names_assigned(template: str) -> set[str]:
+    """What a template assigns itself, without a default for a value from outside
+    or a test for being there."""
+    tree = _JINJA.parse(template)
+    asked = [
+        *(t.node for t in tree.find_all(nodes.Test) if t.name.endswith("defined")),
+        *(f.node for f in tree.find_all(nodes.Filter) if f.name in ("default", "d")),
+    ]
+    assigned = {n.name for n in tree.find_all(nodes.Name) if n.ctx != "load"}
+    return assigned - {node.name for node in asked if isinstance(node, nodes.Name)}
+
+
+def template_variables(tokenizer) -> tuple[str, ...]:
+    """The names that the renderer of this tokenizer may read beside the messages,
+    the tools, the effort word and its own settings. Those that its template also
+    assigns come last: few of them have a value from outside."""
+    renderer = getattr(tokenizer, "_chat_template", None)
+    template = getattr(tokenizer, "chat_template", None)
+    read: set[str] = set()
+    assigned: set[str] = set()
+    if callable(renderer):
+        module = inspect.getmodule(renderer)
+        read = {*getattr(module, "VARIABLES", ()), "enable_thinking"}
+    elif isinstance(template, (str, dict)):
+        # Named templates: the tools of a request decide which one renders.
+        for text in template.values() if isinstance(template, dict) else [template]:
+            with contextlib.suppress(TemplateSyntaxError):  # It renders nothing.
+                read |= _names_read(text)
+                assigned |= _names_assigned(text)
+    else:
+        inner = getattr(tokenizer, "_tokenizer", tokenizer)
+        read = set(inspect.signature(inner.apply_chat_template).parameters)
+    own = {*render_settings(), *EFFORT_KWARGS, *_JINJA.globals, *_FUNCTIONS}
+    own |= {"args", "kwargs"}
+    own |= set(getattr(tokenizer, "special_tokens_map", None) or ())
+    return tuple(sorted(read - own, key=lambda name: (name in assigned, name)))
 
 
 def _refuse_setting(name: str, prefix: str) -> ApiError:

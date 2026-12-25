@@ -34,7 +34,11 @@ from mlx_beam.api.fields import (
     RESPONSES,
     IgnoredFields,
 )
-from mlx_beam.api.reasoning import effort_capability, renderer_reasoning_keys
+from mlx_beam.api.reasoning import (
+    effort_capability,
+    read_server_args,
+    renderer_reasoning_keys,
+)
 from mlx_beam.api.tool_support import takes_tools
 from mlx_beam.engine import (
     ContextTooLong,
@@ -108,6 +112,9 @@ class Served:
         # needs the text model does not meet); health carries it.
         self.vision_refused = vision_refused
         self.ignored_fields = IgnoredFields()
+        # Measured before the first request, which would wait for it.
+        args = read_server_args(self.defaults.chat_template_args)
+        roles.measure_system_places(tokenizer, args)
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
