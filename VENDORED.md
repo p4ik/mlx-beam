@@ -1133,6 +1133,12 @@ model's own forward (`check_head`). Without the keyword the call is
 upstream's. Tests: `tests/test_qwen4_mtp.py`
 (`test_the_trunk_hands_out_the_streams_and_its_head_gives_the_model_s_logits`).
 
+`router in float32` - `models/qwen4_exp/layers.py`, `SparseMoeBlock.__call__`:
+a comment alone, the code is upstream's. It gives the reason why the router
+departs from the reference, which computes the logits in the type of the
+model. Test: `tests/test_accuracy.py`
+(`test_a_step_loses_no_more_than_the_roundings_of_its_type`).
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`
