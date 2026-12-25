@@ -225,6 +225,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   bits were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- `--prefill-slice` is `auto` by default: a prompt is read in calls sized by the time
+  they take, and a number still sets the most
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- `/health.prefill_valve.last_call` replaces `bytes_per_token`: what the last prefill
+  call was expected to take, and what it took
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
   large: a step sends more work to the GPU at once, and
   `/health.batching.decode_buffer` names its limits
@@ -506,6 +512,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A stop that had no time left to save the prompt cache emptied its folder; the
   entries of the last start now stay
   ([#168](https://github.com/p4ik/mlx-beam/pull/168))
+- A prompt could take more memory than was free where a call was narrower, or its
+  context much longer, than those before, on models such as GLM-4.7-Flash
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- Models with a sliding window, such as Gemma 4, kept all tokens of the last prefill
+  call in memory and in the prompt cache, not the window alone
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- `--prefill-slice` above 2048 read 2048 tokens at once unless
+  `--prefill-step-size` was raised too
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 
 ## [0.1.0a13] - 2026-12-19
 

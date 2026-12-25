@@ -147,7 +147,7 @@ Tests: `tests/test_decode_buffers.py`.
 
 `scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and
 three constructor arguments (`prefill_slice=512`, `decode_share=0.5`,
-`on_step`). Upstream right-pads every
+`on_step`; the slice gives way to a `prefill pace`, below). Upstream right-pads every
 prompt of a prefill batch to the longest slice, runs one uninterruptible call
 of `prefill_step_size` width, and gives decoding sequences one token per such
 call. Measured on a 27B GDN hybrid (2026-09-13, M4 Pro 64 GB): a 281-token
@@ -279,12 +279,15 @@ it), asked whether a call that cannot be cut may run (`fits(tokens)`: one row at
 its image block; it may give MLX's buffers back before it says no), told
 the call's width right before it runs (`begin(tokens)`: the padded width
 times the rows, which is what the call costs) and afterwards
-(`observe(tokens)`), asked what a call would take (`takes(tokens)`) and how
+(`observe(tokens)`), told before each of these how many tokens the cache holds
+before the call (`context`, the longest row's times the rows) and over how many
+rows it goes (`batch_rows`; both set in `_tell_valve`: what a call takes goes by
+them), asked what a call would take (`takes(tokens)`) and how
 many caches have room (`make_room(sizes)`, next entry), and asked to hold a
 round's answers to one reading of memory (`round()`: a context the scheduler opens before the queries that
 bring a waiting row back and closes with the round; `parking` below). The
 engine hands in `mlx_beam.engine.valve.PrefillValve`, which estimates the
-call's peak from bytes per token learned on this machine and holds it
+call's peak from the calls measured on this machine and holds it
 under min(recommended working set, held + pool + free), cutting the width or
 stalling the round instead of letting Metal fail. `stalled_calls` counts
 the rounds held back; `stall_streak` counts them in a row and is reset by
@@ -315,8 +318,30 @@ waits behind the layers before it (`engine/late_rows.py`,
 `mlx_kernels/wait_for_host.py`). Without such an object nothing is called, and the
 table in memory does not read the argument. Tests: `tests/test_late_rows.py`.
 
+`prefill pace` - `generate.py`, `BatchGenerator._widest_call`: one constructor
+argument, `prefill_pace`, an object asked for the width of a prefill call in
+place of `prefill_slice` (`width(rows, context, is_alone)`: tokens for each row,
+from the rows of the call, the tokens before it of the longest row, and whether
+nobody decodes beside it) and told how long the call took
+(`observe(tokens, context, seconds)`: the padded width times the rows, the tokens
+of the longest row after it). `prefill_step_size` still limits the width, then
+the valve cuts it. A prompt that waits for its place does not make the calls
+smaller: all that can come in are in before a call, and the rest wait for prompts to
+end, which small calls only delay. The call of the starvation guard is the exception,
+since it keeps prompts out that could come in. A call that also copies caches is not told of,
+as for the valve. The starvation guard of `scheduler` goes on by `prefill_slice`
+where the pace is above it: a call can be as wide as a whole prompt, and no row
+would have a whole one to go. The engine hands in
+`mlx_beam.engine.pace.PrefillPace` for `--prefill-slice auto`; with that argument
+left out the widths are those of the slice. `last_prefill` names the tokens, the rows
+and the limit of the last call, for the engine's health. `_next_call` says for every
+question about the next call which rows read and how wide it may be; it asks the valve
+first, so that the buffers of rows that come in have no room for a width it cuts.
+Tests: `tests/test_prefill_pace.py`,
+`test_the_buffers_of_a_follow_up_are_no_longer_than_the_call_that_fits`.
+
 `caches of rows that join or leave` - `generate.py`, `_own_buffers`,
-`_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows
+`_put_together`, `_part`, `_room_to_join`, `_next_call`: the caches of all rows
 of a prompt batch lie in one buffer a layer. Upstream copies them in the next
 model call, all layers at once: beside a long row that takes gigabytes for a call
 of a few tokens, and until then the memory of a row that left is not free. Where
@@ -447,7 +472,7 @@ for the wrapper `tests/test_layout.py`
 
 `block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
 decides
-the width of a prefill call first (shortest segment, step, slice, then
+the width of a prefill call first (shortest segment, step, slice or pace, then
 `width()`, asked for no more than up to the next block's start); only then do
 the block rules apply, through the prompt
 batch's `block_widths`: the call is cut back to the first block start a
@@ -764,6 +789,15 @@ gets a copy of its recurrent state, as the other caches give one of its keys and
 values. Upstream hands out a slice, which holds the arrays of all rows for as long
 as somebody keeps it, the prompt cache for one. Test:
 `test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only`.
+
+`rotating window` - `models/cache.py`, `BatchRotatingKVCache.keep_window`, called
+by `generate.py`, `_keep_windows`, after each prefill call: a call of several tokens
+leaves up to its own length beyond the window, which only the next one would let
+go of. The cache now keeps the window alone, in buffers of its own. The next call
+reads the same as before; a restore point and the prompt cache hold no more, and the
+valve measures what a call takes and not what it gives back meanwhile. Tests:
+`test_a_wide_call_leaves_no_more_than_the_window_in_the_cache`,
+`test_a_window_without_what_is_beyond_it_goes_on_as_before` (`tests/test_valve.py`).
 
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in

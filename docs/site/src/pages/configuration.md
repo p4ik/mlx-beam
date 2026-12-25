@@ -79,8 +79,8 @@ Used when the client sends nothing; a flag beats the model's generation_config.j
 |---|---|---|---|
 | `--decode-concurrency` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="sequences in one batch, those still prefilled included (default: 8, or --prompt-concurrency where that is more)">sequences in one batch, those still prefilled included</span> |
 | `--prompt-concurrency` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="prompts prefilled in one batch, at most --decode-concurrency (default: 2, or --decode-concurrency where that is less)">prompts prefilled in one batch, at most --decode-concurrency</span> |
-| `--prefill-step-size` | integer ≥ 1 | `2048` | prompt tokens per model call while prefilling |
-| `--prefill-slice` | integer ≥ 1 | `512` | prompt tokens a prefill runs before decode gets a turn |
+| `--prefill-step-size` | integer ≥ 1 | — | <span class="hint" tabindex="0" data-tip="the most prompt tokens per model call while prefilling (default: 2048, or --prefill-slice where that is more; no limit beside &#x27;auto&#x27;)">the most prompt tokens per model call while prefilling</span> |
+| `--prefill-slice` | `auto` / `TOKENS` | `auto` | <span class="hint" tabindex="0" data-tip="prompt tokens a prefill runs before decode gets a turn: &#x27;auto&#x27; takes as many as the model reads in about 1 s (at least 512 for each prompt) or, while an answer is written, 0.5 s (at least 256), and at most what memory has room for; a number sets the most; /health.prefill_call names what the last call read">prompt tokens a prefill runs before decode gets a turn</span> |
 | `--decode-share` | `SHARE` | `0.5` | <span class="hint" tabindex="0" data-tip="share of the worker&#x27;s time decode keeps while a prefill runs (0-1)">share of the worker's time decode keeps while a prefill runs</span> |
 
 ### Speculative decoding
@@ -151,7 +151,7 @@ Every weight is held in memory unless a flag here leaves a part in the checkpoin
 | `min_tokens_to_keep` | integer ≥ 1 | Tokens `min_p` may never filter away. |
 | `xtc_probability` | 0-1 | <span class="hint" tabindex="0" data-tip="Exclude-top-choices sampling; eos and newline are never cut.">Exclude-top-choices sampling</span> |
 | `xtc_threshold` | 0-0.5 | The probability above which a token counts as a top choice. |
-| `seed` | integer | A seeded call samples with its own random key, so it repeats. |
+| `seed` | integer | <span class="hint" tabindex="0" data-tip="A seeded call samples with its own random key, the same for each position. The logits can still round differently with the prompts beside it and the size of the prefill calls: with a number for --prefill-slice the calls are alike while memory has room for them.">A seeded call samples with its own random key</span> |
 | `repetition_penalty` | ≥ 0.01 (1 = off) | Sign-aware multiplicative penalty on tokens seen in the last *n*. |
 | `repetition_context_size` | integer ≥ 1 (20) | The *n* the repetition penalty looks back. |
 | `presence_penalty` | -2 to 2 | Additive penalty on tokens present in the last *n*. |

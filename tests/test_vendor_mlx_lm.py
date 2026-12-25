@@ -1109,7 +1109,9 @@ def test_a_joined_row_matches_its_solo_run_after_a_one_token_call(name, tail):
             i = gen._prompt_batch.uids.index(ub)
             assert window.rotated is (tail == 2)
             assert tail == 3 or window._idx == 1
-            assert window.left_padding.tolist()[i] == 7
+            # In the window are its own first tokens, and padding before them.
+            own = window.keys.shape[2] - window.left_padding.tolist()[i]
+            assert own == mine[0][0] == tail - 1
         progress += mine
     assert progress == ([(1, 6), (5, 6)] if tail == 2 else [(2, 6), (5, 6)])
     batched = caches_of(gen, ub)

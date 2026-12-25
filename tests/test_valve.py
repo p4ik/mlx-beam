@@ -17,6 +17,7 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
+from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam.engine.core import memory_snapshot
 from mlx_beam.engine.valve import GRID, MIN_WIDTH, PEAK, PrefillValve
 from tests.test_engine import tiny_hybrid
@@ -31,7 +32,7 @@ class Memory:
 
     def valve(self):
         ticks = iter(range(0, 10_000, 2))  # every reading is past the cache's TTL
-        return PrefillValve(
+        valve = PrefillValve(
             active=lambda: self.active,
             peak=lambda: self.peak,
             begin_peak=lambda: setattr(self, "peak", 0),
@@ -42,6 +43,8 @@ class Memory:
             clock=lambda: float(next(ticks)),
             outside=lambda: self.outside,
         )
+        valve.context = 0
+        return valve
 
     def give_back(self):
         self.free, self.pool = self.free + self.pool, 0
@@ -53,6 +56,11 @@ class Memory:
         valve.begin(tokens)
         self.peak = self.active + takes
         valve.observe(tokens)
+
+
+# So many tokens before a call that its own make the cache no longer: what it takes
+# goes by its tokens alone.
+LONG = 10**9
 
 
 def test_learns_from_calls_that_move_the_peak_and_cuts_to_what_fits():
@@ -71,9 +79,15 @@ def test_learns_from_calls_that_move_the_peak_and_cuts_to_what_fits():
     assert v.samples == 1
     # Ceiling = held + pool + free: room for 100_000 / 10 tokens, more than asked.
     assert v.width(2048) == 2048 and v.last_ceiling == 101_000
-    # Less free memory: 3000 bytes of room fit 300 tokens, on the grid 256.
+    # Less free memory: 3000 bytes of room may fit 300 tokens, on the grid 256. That
+    # fewer tokens take less was not measured yet: the narrowest call shows it.
     mem.free = 3_000
-    assert v.width(2048) == 256 and v.shrunk_calls == 1
+    v.context = LONG
+    assert v.width(2048) == MIN_WIDTH and v.shrunk_calls == 1
+    v.begin(MIN_WIDTH)
+    mem.peak = 1_000 + MIN_WIDTH * 10
+    v.observe(MIN_WIDTH)
+    assert v.width(2048) == 256 and v.shrunk_calls == 2
     # Below the narrowest width: stall.
     mem.free = 500
     assert v.width(2048) is None and v.stalled_calls == 1
@@ -88,6 +102,7 @@ def test_what_is_held_beside_mlx_takes_room_but_is_no_price_of_a_token():
     mem = Memory(active=1_000, free=10**6, recommended=1_000 + 640 * 10)
     v = mem.valve()
     mem.outside = 128 * 10
+    v.context = LONG
     mem.call(v, 512, takes=512 * 10)
     assert v.bytes_per_token == 10
     assert v.width(2048) == v.peek(2048) == 512
@@ -98,7 +113,7 @@ def test_what_is_held_beside_mlx_takes_room_but_is_no_price_of_a_token():
     assert v.width(2048) == 640
 
 
-def test_smoothing_and_unknown_readers():
+def test_the_last_call_in_health_and_unknown_readers():
     # recommended=0: no device size known - on a Mac the default would read
     # the device's own working set and there would be a ceiling after all.
     mem = Memory(active=0, peak=0, free=None, recommended=0)
@@ -109,7 +124,8 @@ def test_smoothing_and_unknown_readers():
     v.begin(100)
     mem.peak = 3_000  # a bigger transient: 30 a token against 10 before
     v.observe(100)
-    assert 10 < v.bytes_per_token < 30 and v.samples == 2
+    assert v.takes(100) == 3_000 and v.samples == 2
+    assert v.describe()["last_call"] == {"tokens": 100, "estimated": 1000, "took": 3000}
     # No free reading and no recommended size: nothing to hold against.
     assert v.ceiling() is None and v.width(4096) == 4096
     assert MIN_WIDTH == GRID
@@ -144,19 +160,25 @@ def test_narrow_calls_that_grow_a_cache_do_not_raise_the_price(tail):
     grows. A new prompt still has room for a full call."""
     mem = Memory(active=20 * GIB, free=14 * GIB, recommended=0)
     v = mem.valve()
+    v.context = LONG
     for _ in range(4):
         mem.call(v, 512, 512 * MIB)
     for _ in range(25):
         mem.call(v, tail, 700 * MIB)
-    assert MIB <= v.bytes_per_token < 5 * MIB
+    assert v.takes(512) <= 512 * MIB
     mem.free = 2600 * MIB
     assert v.width(512) == 512
     for _ in range(10):
         mem.call(v, 512, 512 * MIB)
     assert v.bytes_per_token == pytest.approx(MIB, rel=0.2)
-    # A full call that does not fit is cut, and stalls below the narrowest.
+    # A full call that does not fit is cut, once narrow ones showed that they take
+    # less, and stalls below the narrowest.
     mem.free = 400 * MIB
-    assert v.width(512) in (320, 384)
+    tried = 0
+    while (width := v.width(512)) == MIN_WIDTH and tried < 8:
+        mem.call(v, MIN_WIDTH, MIN_WIDTH * MIB)
+        tried += 1
+    assert tried and width in (320, 384)
     mem.free = 50 * MIB
     assert v.width(512) is None
 
@@ -176,11 +198,548 @@ def test_caches_are_put_together_only_where_they_fit():
     assert v.peek(512, beside=2000 * MIB) is None
 
 
+# What calls of GLM-4.7-Flash took: the tokens before the call, its width, MiB. MLX has
+# no kernel for its attention and writes out a score for each pair (2026-12-25, M5 Ultra).
+MEASURED = [
+    *((0, 128, 147), (128, 128, 157), (256, 256, 312), (512, 2048, 1489)),
+    *((2560, 4096, 4487), (6656, 4096, 6699), (10752, 8192, 22067)),
+    *((18944, 256, 1519), (19200, 64, 1052), (19264, 512, 2552)),
+    *((19776, 2048, 8324), (21824, 8192, 34452), (30016, 512, 3908)),
+    *((30528, 64, 1340), (30592, 1024, 7504), (31616, 1024, 7107)),
+    *((32640, 2048, 13106), (34688, 256, 2731), (34944, 2048, 13962)),
+]
+
+
+def glm_takes(tokens, end):
+    """The same as a formula, within a quarter: bytes of a call that ends at `end`."""
+    pairs = 1.423e-4 * tokens * end
+    return int((137 + 0.0357 * end + 0.213 * tokens + pairs) * MIB)
+
+
+def test_the_estimate_follows_the_context_as_measured_calls_do():
+    """Before each call the valve knows those before it. The estimate is never more
+    than 1 % short, for calls of up to 34 GiB."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v, estimates = mem.valve(), []
+    for context, width, took in MEASURED:
+        v.context = context
+        estimates.append(v.takes(width) / (took * MIB))
+        mem.call(v, width, took * MIB)
+    assert min(estimates[1:]) > 0.99
+
+
+def test_a_call_behind_a_much_longer_context_takes_no_more_than_there_is():
+    """Short chats, then a talk of 100,000 tokens from the prompt cache."""
+    mem = Memory(active=20 * GIB, free=8 * GIB, recommended=0)
+    v = mem.valve()
+    for _ in range(6):
+        mem.call(v, 300, glm_takes(300, 300))
+    context = 100_000
+    for _ in range(4):
+        v.context = context
+        width = v.width(4096)
+        context += width
+        took = glm_takes(width, context)
+        assert took <= mem.free
+        v.begin(width)
+        mem.peak = mem.active + took
+        v.observe(width)
+    assert v.stalled_calls == 0
+
+
+def read_512(mem, v, context, tokens, takes):
+    """A prompt read in calls of 512 tokens behind `context`, and what is left of it."""
+    for start in range(0, tokens, 512):
+        width = min(512, tokens - start)
+        v.context = context + start
+        v.begin(width)
+        mem.peak = mem.active + takes(width, v.context + width)
+        v.observe(width)
+
+
+def unpacks_all(tokens, end):
+    """GLM-4.7-Flash with its attention in one call: each unpacks the whole cache, 256
+    tokens as much as 512, 64 a third of that (2026-12-25, M5 Ultra)."""
+    part = min(1.0, (tokens / 256) ** 0.74)
+    return int((300 + 0.052 * end * part + 0.06 * tokens) * MIB)
+
+
+def by_tokens(tokens, end):
+    """A model that MLX has a kernel for: Qwen3.8 27B, nearly."""
+    return int(0.6 * tokens * MIB)
+
+
+def goes_on(mem, v, wanted, takes, calls):
+    """The widths of the next `calls` calls of a prompt. Each has to fit, and none may
+    be held up where the narrowest fits."""
+    widths = []
+    for _ in range(calls):
+        width = v.width(wanted)
+        if width is None:
+            assert takes(MIN_WIDTH, v.context + MIN_WIDTH) > mem.free
+            break
+        took = takes(width, v.context + width)
+        assert took <= mem.free
+        v.begin(width)
+        mem.peak = mem.active + took
+        v.observe(width)
+        v.context += width
+        widths.append(width)
+    return widths
+
+
+@pytest.mark.parametrize("read", [512, 2048])
+@pytest.mark.parametrize("first", [256, None])
+@pytest.mark.parametrize(
+    ("takes", "rooms"),
+    [
+        (glm_takes, (1.7, 2, 2.4, 3, 6)),
+        (unpacks_all, (1.0, 1.5, 1.7, 2.4, 4)),
+        (by_tokens, (0.05, 0.1, 0.2, 0.5, 1)),
+    ],
+)
+def test_calls_of_256_after_wider_ones_fit(read, first, takes, rooms):
+    """An answer begins, and the long prompt beside it goes on in calls of 256 tokens:
+    all it had were wider ones, but for its first. With `first=None` not even that."""
+    for room in rooms:
+        mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+        v = mem.valve()
+        for width in (*[first] * bool(first), *[read] * (30_000 // read)):
+            mem.call(v, width, takes(width, v.context + width))
+            v.context += width
+        mem.free = int(room * GIB)
+        widths = goes_on(mem, v, 256, takes, 24)
+        if takes(256, v.context) <= 0.5 * mem.free:
+            assert widths[1:] == [256] * 23
+
+
+def test_what_is_left_of_a_prompt_is_tried_before_it_is_held_up():
+    """Behind 30,000 tokens only calls of 2048 were measured, and they took 1.2 GiB.
+    The last 256 of the prompt take 154 MiB, and half a GiB is free."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    for _ in range(15):
+        mem.call(v, 2048, by_tokens(2048, 0))
+        v.context += 2048
+    mem.free = GIB // 2
+    assert goes_on(mem, v, 256, by_tokens, 3) == [64, 256, 256]
+    # 64 tokens take 38 MiB, as they did.
+    mem.free = 30 * MIB
+    assert v.width(256) is None
+
+
+def test_a_call_that_was_tried_and_did_not_fit_is_not_tried_again():
+    """A call of 64 tokens took a little more than one of 512, so the wide one bounds
+    it, and with 90 MiB free 64 tokens are tried on their share of that. They take 100
+    MiB: now they wait for as much. A new prompt is tried."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context = LONG
+    mem.call(v, 64, 110 * MIB)
+    mem.call(v, 512, 105 * MIB)
+    mem.free = 90 * MIB
+    assert v.width(256) == 64
+    v.begin(64)
+    mem.peak = mem.active + 100 * MIB
+    v.observe(64)
+    assert v.width(256) is None and not v.fits(64)
+    mem.free = 101 * MIB
+    assert v.width(256) == 64
+    # The last few tokens of the prompt take their part of that.
+    mem.free = 90 * MIB
+    assert v.width(8) == 8
+    v.context = 0
+    assert v.width(256) == 64
+
+
+def test_a_few_tokens_that_were_tried_do_not_hold_up_a_call_of_64():
+    """Each call takes 300 MiB and little for a token. The last 8 tokens of a prompt
+    run with 310 MiB free, and so do the first 64 of the next one."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context = LONG
+    mem.call(v, 512, 350 * MIB)
+    mem.free = 310 * MIB
+    mem.call(v, 8, 301 * MIB)
+    assert v.width(512) == 64
+
+
+def test_a_row_that_reads_on_alone_takes_more_than_two_together():
+    """Two rows of 512 tokens write out half the scores of one with 1024 behind as much
+    cache in all: each attends to its own. So their calls bound no call of one row."""
+
+    def takes(rows, width, context):
+        return glm_takes(rows * width, context + width) + int(
+            0.0357 * (rows - 1) * (context + width) * MIB
+        )
+
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v, ratios = mem.valve(), []
+
+    def call(rows, width, context):
+        v.batch_rows, v.context = rows, rows * context
+        took = takes(rows, width, context)
+        ratios.append(v.takes(rows * width) / took)
+        mem.call(v, rows * width, took)
+
+    for context in range(0, 35_000, 512):
+        call(2, 512, context)
+    ratios.clear()
+    for context in range(35_840, 70_000, 1024):
+        call(1, 1024, context)
+    assert min(ratios) >= 1 and max(ratios[1:]) < 1.5
+    # Nor does what one took make the calls of two seem cheaper.
+    ratios.clear()
+    for context in range(35_328, 45_000, 512):
+        call(2, 512, context)
+    assert min(ratios) >= 1
+
+
+def test_two_rows_are_tried_where_one_would_have_no_room():
+    """64 tokens of one row took 2 GiB. Of two rows they can take half of that."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context = LONG
+    mem.call(v, 64, 2 * GIB)
+    mem.free = 1200 * MIB
+    assert v.width(256) is None
+    v.batch_rows = 2
+    assert v.width(256) == 64
+
+
+def tiny_windows(window):
+    """A small Gemma 4: 12 layers, two of three with a sliding window."""
+    from mlx_beam._vendor.mlx_lm.models import gemma4_text
+    from tests.test_engine import GEMMA4_SHARED, _tiny
+
+    heads = dict(head_dim=256, global_head_dim=64, num_kv_shared_layers=0)
+    layers = dict(num_hidden_layers=12, sliding_window=window)
+    return _tiny(gemma4_text, **{**GEMMA4_SHARED, **heads, **layers})
+
+
+def test_a_wide_call_leaves_no_more_than_the_window_in_the_cache():
+    """MLX's own memory: the next call would let go of the rest while it runs, and so
+    seem to take less than it does. That stood as the bound of wide calls."""
+    from mlx_beam._vendor.mlx_lm.models.cache import BatchRotatingKVCache
+
+    valve = PrefillValve(free=lambda: 64 * GIB, recommended=0)
+    begin, observe, calls, held = valve.begin, valve.observe, [], []
+
+    def watched(tokens):
+        calls.append([tokens, valve.takes(tokens)])
+        begin(tokens)
+
+    def measured(tokens):
+        calls[-1].append(mx.get_peak_memory() - valve._before)
+        observe(tokens)
+
+    valve.begin, valve.observe = watched, measured
+    model, widths = tiny_windows(512), (2048, 64, 2048, 256, 2048, 128, 2048)
+    gc.collect()
+    mx.synchronize()
+    before = mx.get_active_memory()
+    gen = BatchGenerator(model, prefill_valve=valve, prefill_step_size=2048)
+    gen.insert([long_prompt(9000)], max_tokens=[1])
+    for width in widths:
+        gen.prefill_slice = width
+        gen.next()
+        caches = gen._prompt_batch.prompt_cache
+        held.append((mx.get_active_memory() - before, sum(c.nbytes for c in caches)))
+    windows = [c for c in caches if isinstance(c, BatchRotatingKVCache)]
+    assert len(windows) == 8 and all(c.keys.shape[2] == 512 for c in windows)
+    # In buffers of its own: a view would hold those of the whole call.
+    assert all(active < 1.1 * size + MIB for active, size in held)
+    gen.close()
+    assert [tokens for tokens, *_ in calls] == list(widths)
+    # Loose: under load the peak of a call varies.
+    assert all(estimate > 0.75 * took for _, estimate, took in calls[2:])
+
+
+@pytest.mark.parametrize("padding", [[0, 0], [3, 0]])
+def test_a_window_without_what_is_beyond_it_goes_on_as_before(padding):
+    """Its keys, values and masks are the same after calls of any width."""
+    from mlx_beam._vendor.mlx_lm.models.cache import BatchRotatingKVCache
+
+    mx.random.seed(3)
+    one, other = (BatchRotatingKVCache(16, list(padding)) for _ in range(2))
+    assert hasattr(one, "keep_window")  # cutting it is the fix
+    for tokens in (5, 40, 3, 17, 1, 1, 24, 1, 16, 15, 2, 1):
+        new = mx.random.normal((2, 2, tokens, 4))
+        masks = [c.make_mask(tokens, return_array=True) for c in (one, other)]
+        got = [c.update_and_fetch(new, 2 * new) for c in (one, other)]
+        for a, b in zip([masks[0], *got[0]], [masks[1], *got[1]], strict=True):
+            assert a.shape == b.shape and mx.array_equal(a, b)
+        one.keep_window()
+        assert one.keys.shape[2] <= 16
+    assert mx.array_equal(one.offset, other.offset)
+    assert all(
+        mx.array_equal(
+            one.extract(i).keys[..., -16:, :], other.extract(i).keys[..., -16:, :]
+        )
+        for i in range(2)
+    )
+
+
+def test_the_dearest_of_the_last_calls_counts():
+    """The peak of the same call varies: the last was a cheap one."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context = LONG
+    for took in (900, 1000, 850, 800):
+        mem.call(v, 512, took * MIB)
+    assert v.takes(512) == 1000 * MIB
+    for _ in range(2):
+        mem.call(v, 512, 800 * MIB)
+    assert v.takes(512) == 850 * MIB
+
+
+def test_a_call_of_other_size_does_not_raise_the_estimate():
+    """What is left of short prompts took 2 GiB, for the caches beside it that grew. A
+    long prompt read in calls of 512 goes on as before."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    for context, tokens, took in ((8192, 512, 512), *[(300, 80, 2048)] * 8):
+        v.context = context
+        mem.call(v, tokens, took * MIB)
+    v.context, mem.free = 8704, 700 * MIB
+    assert v.width(512) == 512
+
+
+def test_the_rows_of_a_call_count_with_all_their_cache():
+    """Two prompts of 700 tokens in one call: each token is in the cache twice."""
+    seen, valve = [], Told()
+    valve.context, begin = None, valve.begin
+    valve.batch_rows = None
+    valve.begin = lambda n: (
+        seen.append((valve.batch_rows, valve.context, n)) or begin(n)
+    )
+    gen = BatchGenerator(wide_llama(), prefill_valve=valve, prefill_slice=256)
+    gen.insert([long_prompt(700, n) for n in range(2)], max_tokens=[1] * 2)
+    while not gen.next()[1]:
+        pass
+    gen.close()
+    assert seen == [(2, 0, 512), (2, 512, 512), (2, 1024, 374)]
+
+
+@pytest.mark.parametrize("rounds", [20, 60, 80, 200])
+def test_many_short_prompts_do_not_make_a_long_context_known(rounds):
+    """100,000 tokens, short prompts, then the long talk goes on from the prompt cache:
+    by then the calls behind it are forgotten, and so is that they were measured."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    read_512(mem, v, 0, 100_352, glm_takes)
+    for n in range(rounds):
+        read_512(mem, v, 0, (200, 500, 350)[n % 3], glm_takes)
+    v.context, mem.free = 100_000, 8 * GIB
+    width = v.width(512)
+    assert width is not None and glm_takes(width, 100_000 + width) <= mem.free
+
+
+@pytest.mark.parametrize("rounds", [20, 40, 60, 100, 200])
+def test_many_short_prompts_do_not_hold_up_a_long_context(rounds):
+    """Each call takes 300 MiB beside its tokens. What is left of a prompt has a high
+    price behind the longest context of it, which looks like growth: that must not
+    refuse a call behind 100,000 tokens that takes 332 MiB."""
+
+    def takes(tokens, end):
+        return 300 * MIB + tokens * MIB // 2
+
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    read_512(mem, v, 0, 100_352, takes)
+    for n in range(rounds):
+        read_512(mem, v, 0, (600, 712, 900)[n % 3], takes)
+    v.context, mem.free, widths = 100_000, GIB, []
+    for _ in range(6):
+        widths.append(width := v.width(512))
+        assert width is not None
+        read_512(mem, v, v.context, width, takes)
+        v.context += width
+    assert widths[-1] >= 256
+
+
+def test_an_image_block_runs_behind_an_unknown_context_only_where_it_fits():
+    """It cannot be cut to a call that is measured first. By what the calls took so far
+    it has to fit; that the context may cost more does not hold it up."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    for _ in range(6):
+        mem.call(v, 512, 556 * MIB)
+    v.context = 6000
+    assert v.takes(1120) > 5 * GIB
+    took = 1120 * 556 * MIB // 512
+    mem.free = 200 * MIB
+    assert not v.fits(1120)
+    mem.free = took + MIB
+    assert v.fits(1120)
+    mem.free = took - MIB
+    assert not v.fits(1120)
+
+
+def test_a_shorter_context_is_no_reason_to_run_what_took_too_much():
+    """A part of a call can cost the same behind any context. Behind 30,000 tokens an
+    image block took 5 GiB: behind fewer it has to have as much, for it cannot be tried
+    with a smaller call. 64 tokens can."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context = 30_000
+    mem.call(v, 64, 2 * GIB)
+    mem.call(v, 1120, 5 * GIB)
+    v.context, mem.free = 20_000, 1900 * MIB
+    assert v.width(256) == 64
+    mem.free = 5 * GIB - MIB
+    for v.context in (28_000, 20_000, 3_000):
+        assert not v.fits(1120)
+    mem.free = 5 * GIB + MIB
+    assert v.fits(1120)
+
+
+def test_nobody_joins_where_not_even_a_narrow_call_has_room():
+    """64 tokens of two rows need 128 MiB by the call that was measured. Two tokens and
+    the caches of both rows would fit into what is free: that lets nobody in."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    valve = mem.valve()
+    mem.call(valve, 512, 2 * GIB)
+    valve.observe = lambda tokens: None
+    gen = BatchGenerator(wide_llama(), prefill_valve=valve, prefill_batch_size=2)
+    gen.insert([long_prompt(1500)], max_tokens=[1])
+    gen.next()
+    # The caches of both take 65 MiB and a layer.
+    mem.free = 110 * MIB
+    gen.insert([long_prompt(500, 1)], max_tokens=[1])
+    gen.next()
+    assert len(gen._prompt_batch) == 1 and len(gen._unprocessed_sequences) == 1
+    gen.close()
+
+
+def follow_up(model, tokens, cached):
+    """What `insert_segments` takes for a prompt with `cached` tokens in a cache."""
+    cache = make_prompt_cache(model)
+    model(mx.array([tokens[:cached]]), cache=cache)
+    mx.eval([c.state for c in cache])
+    segments = [part for part in (tokens[cached:-1], tokens[-1:]) if part]
+    return segments, cache, tokens[:cached]
+
+
+def test_a_row_that_is_read_counts_for_no_call():
+    """A follow-up of 900 tokens that is all in the prompt cache comes in with a new
+    prompt: the call reads the new one alone, behind no context. Alone it reads none."""
+    model, seen, valve = wide_llama(), [], Told()
+    valve.takes = lambda tokens: (
+        seen.append((tokens, valve.context, valve.batch_rows)) or 0
+    )
+    valve.context, valve.batch_rows = LONG, 7  # of an earlier call
+    hit = follow_up(model, long_prompt(901), 900)
+    new = [long_prompt(300, 1), long_prompt(301, 1)[-1:]], None, []
+    for coming, want in (([hit], (0, 0)), ([hit, new], (256, 0))):
+        gen = BatchGenerator(model, prefill_valve=valve, prefill_slice=256)
+        segments, caches, tokens = (list(part) for part in zip(*coming, strict=True))
+        gen.insert_segments(
+            segments, [2] * len(coming), caches=caches, all_tokens=tokens
+        )
+        gen.next()
+        gen.close()
+        assert seen and {asked[:2] for asked in seen} == {want}
+        assert all(rows == 1 for *_, rows in seen)
+        seen.clear()
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    valve = mem.valve()
+    mem.call(valve, 512, GIB)
+    assert valve.takes(0) == 0 < valve.takes(1)
+
+
+@pytest.mark.parametrize("room, waits", [(0.5, 1), (4, 0)])
+def test_rows_that_are_read_come_in_together_where_their_copy_has_room(room, waits):
+    """Two follow-ups that are all in the prompt cache: no call reads them, but both lie
+    in one buffer a layer from then on."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    valve, model = mem.valve(), wide_llama()
+    mem.call(valve, 512, MIB)
+    gen = BatchGenerator(model, prefill_valve=valve, prefill_batch_size=2)
+    hits = [follow_up(model, long_prompt(901, i), 900) for i in range(2)]
+    mem.free = int(room * sum(c.nbytes for _, cache, _ in hits for c in cache))
+    segments, caches, tokens = (list(part) for part in zip(*hits, strict=True))
+    gen.insert_segments(segments, [1, 1], caches=caches, all_tokens=tokens)
+    gen.next()
+    assert len(gen._unprocessed_sequences) == waits
+    gen.close()
+
+
+def test_the_buffers_of_a_follow_up_are_no_longer_than_the_call_that_fits():
+    """Its cache of 64 MiB is copied into buffers with room for the next call. One of
+    all 3,000 tokens that are left has no room, and buffers of 160 MiB have none
+    either; shorter ones do, and the call is cut."""
+    model, tokens = wide_llama(), long_prompt(5001)
+    cache = make_prompt_cache(model)
+    model(mx.array([tokens[:2000]]), cache=cache)
+    mx.eval([c.state for c in cache])
+    valve = limited(120 * MIB)
+    valve.bytes_per_token, valve.observe = 100 * 1024, lambda tokens: None
+    gen = BatchGenerator(
+        model, prefill_valve=valve, prefill_slice=3000, prefill_step_size=3000
+    )
+    rest = [tokens[2000:-1], tokens[-1:]]
+    gen.insert_segments([rest], [1], caches=[cache], all_tokens=[tokens[:2000]])
+    for _ in range(3):
+        gen.next()
+    assert gen.stalled_calls == 0 and len(gen._prompt_batch.tokens[0]) > 2000
+    gen.close()
+
+
+def test_an_unknown_context_holds_no_call_up():
+    """Behind it a token may take no more than before: the first call there runs as
+    narrow as it can be, is measured, and the next one is wide."""
+    mem = Memory(active=20 * GIB, free=GIB, recommended=0)
+    v = mem.valve()
+    for _ in range(6):
+        mem.call(v, 300, 300 * MIB)
+    v.context = 100_000
+    assert v.peek(4096) == v.width(4096) == MIN_WIDTH
+    v.begin(MIN_WIDTH)
+    mem.peak = mem.active + MIN_WIDTH * MIB
+    v.observe(MIN_WIDTH)
+    v.context += MIN_WIDTH
+    assert v.width(4096) == 960 and v.stalled_calls == 0
+
+
+def test_little_room_does_not_keep_calls_narrow_after_dear_wide_ones():
+    """Wide calls took 8 GiB. Of the next prompt, behind 8,192 tokens, a call takes 300
+    MiB and half a MiB a token. With 900 MiB free about 1,200 tokens fit, and after a
+    few calls more than a third of that is read."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    for tokens, took in ((256, 428 * MIB), *[(4096, 8 * GIB)] * 4):
+        mem.call(v, tokens, took)
+    mem.free, v.context, widths = 900 * MIB, 8192, []
+    for _ in range(12):
+        widths.append(width := v.width(4096))
+        v.begin(width)
+        mem.peak = mem.active + 300 * MIB + width * MIB // 2
+        v.observe(width)
+        v.context += width
+        assert mem.peak - mem.active <= mem.free
+    assert min(widths[4:]) >= 400 and max(widths) >= 800
+
+
+def test_the_valve_hears_how_many_tokens_lie_before_a_call():
+    contexts, valve = [], Told()
+    valve.context, begin = None, valve.begin
+    valve.begin = lambda n: contexts.append((valve.context, n)) or begin(n)
+    gen = BatchGenerator(wide_llama(), prefill_valve=valve, prefill_slice=256)
+    gen.insert([long_prompt(700)], max_tokens=[1])
+    while not gen.next()[1]:
+        pass
+    gen.close()
+    assert contexts == [(0, 256), (256, 256), (512, 187)]
+
+
 def test_a_prompt_is_cut_further_while_the_room_shrinks():
-    """Two long prompts were read together, 1024 tokens a call. One alone goes
-    on in ever narrower calls, down to the narrowest that fits."""
+    """Two long prompts were read together, 1024 tokens a call. One alone goes on:
+    the first call that may not fit is the narrowest and is measured, and then they
+    are ever narrower, down to the narrowest that fits."""
     mem = Memory(active=20 * GIB, free=64 * GIB, recommended=0)
     v = mem.valve()
+    v.context = LONG
     for _ in range(4):
         mem.call(v, 1024, 2 * GIB)
     widths = []
@@ -190,7 +749,7 @@ def test_a_prompt_is_cut_further_while_the_room_shrinks():
         v.begin(width)
         mem.peak = mem.active + width * 2 * MIB
         v.observe(width)
-    assert widths == [512, 448, 448, 320, 192, 128, 64]
+    assert widths == [64, 448, 448, 320, 192, 128, 64]
 
 
 def test_a_call_below_the_narrowest_width_gives_a_guess():
@@ -213,6 +772,7 @@ def test_a_call_below_the_narrowest_width_gives_a_guess():
     # Rows that would join bring caches of a known size.
     assert v.peek(64, beside=2 * MIB) is None
     mem.free = 200 * MIB
+    v.context = LONG
     mem.call(v, 64, 64 * MIB)
     assert v.bytes_per_token == MIB and v.width(512) == 192
     mem.call(v, 2, 5 * GIB)
@@ -356,7 +916,8 @@ def test_a_call_after_a_higher_peak_is_measured_too():
     v = mem.valve()
     mem.call(v, 512, 1024 * MIB)
     mem.call(v, 512, 512 * MIB)
-    assert v.samples == 2 and MIB < v.bytes_per_token < 2 * MIB
+    last = v.describe().get("last_call")
+    assert v.samples == 2 and last and last["took"] == 512 * MIB
 
 
 class Stalled:
@@ -863,6 +1424,33 @@ def test_the_row_with_the_least_to_read_again_starts_again():
         assert [len(list(stream)) for stream in streams] == [2, 2]
     assert [stream.restarts for stream in streams] == [1, 0]
     assert sum(read) < 2 * 1500 + 1500
+
+
+def test_a_cache_is_copied_where_no_call_fits_that_would_take_the_copy_along():
+    """Else the refusal would blame the copy, and the prompt be read again without its
+    cache, to be refused at the same place."""
+
+    class NoCall(Told):
+        def peek(self, wanted, beside=0):
+            return None
+
+        def width(self, wanted):
+            return None
+
+    gen = BatchGenerator(wide_llama(), prefill_valve=Told(), prefill_batch_size=1)
+    told = finished(gen, long_prompt(600))
+    gen.close()
+    gen = BatchGenerator(wide_llama(), prefill_valve=NoCall(), prefill_batch_size=1)
+    gen.insert(
+        [long_prompt(50, 3)],
+        max_tokens=[2],
+        caches=[told.prompt_cache],
+        all_tokens=[list(told.all_tokens)],
+    )
+    gen.next()
+    copied = not gen._apart and len(gen._prompt_batch) == 1
+    gen.close()
+    assert copied
 
 
 def test_a_follow_up_cancelled_before_its_cache_is_copied_takes_nothing():
@@ -1926,5 +2514,5 @@ def test_the_log_names_what_a_refusal_rests_on():
     v.bytes_per_token = 4.0 * MIB
     assert v.reading() == (
         "70.00 GiB held, 20.00 GiB free with the buffers MLX keeps, limit of the "
-        "device 71.00 GiB, 4.00 MiB estimated per token"
+        "device 71.00 GiB, 256 MiB estimated for 64 tokens"
     )

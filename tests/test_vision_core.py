@@ -2082,6 +2082,49 @@ def test_a_row_at_a_block_start_is_not_cut_by_the_valve():
     gen.close()
 
 
+def test_the_valve_hears_of_the_rows_that_run_not_of_those_that_wait():
+    """Two rows at 32, one of them before a block of 80 tokens that has no room: the
+    other runs alone, and the cache of the call is that of one row."""
+    room, seen = Room(100), []
+    room.batch_rows, room.context, begin = None, None, room.begin
+    room.begin = lambda n: seen.append((room.batch_rows, room.context, n)) or begin(n)
+    spans = {0: [block(32, 112)]}
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=48,
+        prefill_slice=48,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(200), prompt_of(200, shift=3)], max_tokens=[1, 1])
+    for _ in range(2):
+        gen.next()
+    assert parked(gen) == [0] and seen == [(2, 0, 64), (1, 32, 48)]
+    gen.close()
+
+
+def test_each_row_at_a_block_is_asked_for_by_its_own_tokens():
+    """Two rows whose blocks do not fit together: could the first run alone?"""
+    room, asked = Room(100), []
+    room.batch_rows, room.context, fits = None, None, room.fits
+    room.fits = lambda n: asked.append((room.batch_rows, room.context, n)) or fits(n)
+    spans = {0: [block(32, 112)], 1: [block(32, 128, 1)]}
+    gen = BatchGenerator(
+        gemma_with_blocks(),
+        prompt_batch=PrimingPromptBatch.bound(lambda uid: spans.get(uid, ())),
+        prefill_step_size=128,
+        prefill_slice=128,
+        stop_tokens=[],
+        prefill_valve=room,
+    )
+    gen.insert([prompt_of(200), prompt_of(200, shift=3)], max_tokens=[1, 1])
+    for _ in range(2):
+        gen.next()
+    assert asked and set(asked) == {(1, 32, 80)}
+    gen.close()
+
+
 def test_a_call_grown_over_a_block_gets_the_buffer_pool():
     """The round's call of 8 tokens fits beside the pool, the block of 96 it
     grows to does not: the pool goes back before that call runs."""
@@ -2194,7 +2237,8 @@ def test_a_prompt_comes_in_only_with_room_for_its_image_block():
         gen.next()
     gen.insert([prompt_of(400, 5)], max_tokens=[2])
     gen.next()
-    assert room.asked == [600] and len(gen._prompt_batch) == 1
+    # Before that it is asked how wide a call may be at all.
+    assert room.asked[-1] == 600 and len(gen._prompt_batch) == 1
     gen.close()
 
 
