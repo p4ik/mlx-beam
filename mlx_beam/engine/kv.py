@@ -299,6 +299,36 @@ def kv_exceptions(model: Any, caches: list[Any] | None = None) -> list[dict]:
     return out
 
 
+# What the models call the list that says, for each layer, whose cache it reads.
+CACHE_OF_A_LAYER = ("previous_kvs", "layer_idx_to_cache_idx")
+
+
+def _shared_exceptions(
+    model: Any, policy: KVPolicy, caches: list[Any], excepted: dict[int, str]
+) -> dict[int, str]:
+    """The layers the policy names that read a cache of `excepted`, with its reason.
+    ValueError where it names one with other bits than the cache has that it reads."""
+    shared = sorted(i for i in policy.layers if i >= len(caches))
+    if not shared:
+        return {}
+    modules = [module for _, module in model.named_modules()]
+    lists = (getattr(m, name, None) for m in modules for name in CACHE_OF_A_LAYER)
+    of = next((found for found in lists if found is not None), None)
+    if of is None:
+        raise ValueError(
+            f"kv policy names layer {shared[0]}, which has no cache of its own"
+        )
+    for i in shared:
+        asked, used = policy.bits_for(i), policy.bits_for(of[i])
+        if of[i] not in excepted and asked != used:
+            raise ValueError(
+                f"kv policy asks for {asked or 'no'} bits on layer {i}, which has no "
+                f"cache of its own: it reads that of layer {of[i]}, which gets "
+                f"{used or 'no'} bits"
+            )
+    return {i: excepted[of[i]] for i in shared if of[i] in excepted}
+
+
 def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     """A fresh per-request cache list, quantized where the policy says so.
 
@@ -319,6 +349,7 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
             f"{layers - 1}; take it out of the kv_config"
         )
     excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
+    excepted |= _shared_exceptions(model, policy, caches, excepted)
     quantized = [
         i
         for i, c in enumerate(caches)

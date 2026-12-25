@@ -505,6 +505,36 @@ GEMMA4_MEROMERO = dict(
     global_head_dim=128,
 )
 
+GEMMA3N_SHARED = dict(
+    model_type="gemma3n",
+    text_config=dict(
+        model_type="gemma3n_text",
+        hidden_size=32,
+        num_hidden_layers=6,
+        intermediate_size=64,
+        num_attention_heads=2,
+        head_dim=32,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        num_key_value_heads=1,
+        num_kv_shared_layers=2,
+        vocab_size_per_layer_input=64,
+        sliding_window=8,
+        max_position_embeddings=128,
+        rope_local_base_freq=1e4,
+        rope_theta=1e6,
+        final_logit_softcapping=30.0,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention"] * 2,
+        activation_sparsity_pattern=[0.0] * 6,
+        hidden_size_per_layer_input=16,
+        altup_num_inputs=2,
+        altup_coef_clip=120.0,
+        altup_correct_scale=True,
+        altup_active_idx=0,
+        laurel_rank=8,
+    ),
+)
+
 PLAMO2 = dict(
     model_type="plamo2",
     hidden_size=64,
@@ -558,6 +588,39 @@ def test_quantized_kv_on_kv_sharing_and_direct_sdpa_models(module_name, cfg):
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=4)))
         applied = engine.health()["kv"]["applied"]
     assert len(out) == 4 and any(a.get("bits") == 8 for a in applied), applied
+
+
+@pytest.mark.parametrize("name", ["gemma4_text", "gemma3n"])
+def test_a_layer_without_a_cache_has_the_bits_of_the_one_it_reads(name):
+    """Of 6 layers, 4 and 5 have no cache: they read those of 3, a sliding window,
+    and 2. The window takes no bits, so a profile can name both layers of it or none,
+    as long as another layer takes some."""
+    import importlib
+
+    config = {"gemma4_text": GEMMA4_SHARED, "gemma3n": GEMMA3N_SHARED}[name]
+    module = importlib.import_module(f"mlx_beam._vendor.mlx_lm.models.{name}")
+    model = _tiny(module, **config)
+    for bits, layers, said in (
+        (None, {5: 8}, "8 bits on layer 5, .* layer 2, which gets no bits"),
+        (None, {2: 8, 5: 4}, "4 bits on layer 5, .* layer 2, which gets 8 bits"),
+        (None, {4: 8}, r"8 bits on 1 layer.*sliding window; layers \[4\]"),
+    ):
+        with pytest.raises(ValueError, match=said):
+            make_request_cache(model, KVPolicy(bits=bits, layers=layers))
+    for bits, layers in (
+        (8, {}),
+        (8, {5: 8}),
+        (8, {4: 4}),
+        (None, {2: 8, 5: 8}),
+        (None, {2: 8, 3: 4, 4: 8, 5: 8}),
+    ):
+        caches = make_request_cache(model, KVPolicy(bits=bits, layers=layers))
+        assert [getattr(c, "pending_bits", None) for c in caches] == [
+            None,
+            None,
+            8,
+            None,
+        ]
 
 
 def test_a_group_size_the_head_dim_cannot_carry_names_the_policy():
