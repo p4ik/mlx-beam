@@ -1212,7 +1212,14 @@ def test_the_valve_counts_what_is_read_ahead(checkpoints, monkeypatch):
     real = ngram.NGramStream.prefill
 
     def looking(self, rows):
-        seen.append((self.ahead_bytes, valve._in_use() - valve._active()))
+        for embedding in self.embeddings.values():
+            for wave in embedding._ahead._held:
+                # What it takes changes when its read ends.
+                wave.read.exception()
+        with monkeypatch.context() as still:
+            # The GPU frees memory between two readings.
+            still.setattr(valve, "_active", lambda: 1000)
+            seen.append((self.ahead_bytes, valve._in_use() - 1000))
         return real(self, rows)
 
     monkeypatch.setattr(ngram.NGramStream, "prefill", looking)
