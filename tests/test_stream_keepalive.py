@@ -301,10 +301,6 @@ def test_a_wait_adds_events_and_changes_no_other(streamed, url):
         for out in (waited, at_once)
     )
     # What went out before the cache was read does not have its counts.
-    if url == MESSAGES:
-        whole, end = waited[-2].pop("usage"), at_once[-2].pop("usage")
-        assert whole == at_once[0]["message"]["usage"] | end
-        assert end.keys() == {"output_tokens"}
     if url == RESPONSES:
         for known, unknown in zip(at_once[:2], waited[:2], strict=True):
             assert known["response"].pop("usage")["output_tokens"] == 0
@@ -333,8 +329,8 @@ START = {
     "cache_read_input_tokens": 0,
     "cache_creation_input_tokens": 0,
 }
-# The streams of one short turn in which nothing waits.
-AS_BEFORE = {
+# The streams of one short turn, in which no event is there for a wait.
+SHORT_TURN = {
     CHAT: [
         (None, {"role": "assistant", "reasoning": "w10 "}),
         (None, {"tool_calls": [{"index": 0, "type": "function", "function": CALLED}]}),
@@ -365,7 +361,7 @@ AS_BEFORE = {
         (
             "message_delta",
             {"stop_reason": "tool_use", "stop_sequence": None},
-            {"output_tokens": 9},
+            {**START, "output_tokens": 9},
         ),
         ("message_stop", None, None),
     ],
@@ -394,12 +390,12 @@ AS_BEFORE = {
 
 
 @pytest.mark.parametrize("url", URLS)
-def test_a_stream_without_a_wait_is_as_it_was(streamed, url):
+def test_a_stream_without_a_wait_has_no_event_for_one(streamed, url):
     call_of = [TOOL_START, 20, 21, TOOL_END]
     turn = [THINK_START, 10, THINK_END, *call_of, 12, EOS]
     tokens = [10, 12, EOS] if url == COMPLETIONS else turn
     _, out = streamed(url, [(0.0, token) for token in tokens])
-    assert [gist(url, p) for _, p in out if p != "[DONE]"] == AS_BEFORE[url]
+    assert [gist(url, p) for _, p in out if p != "[DONE]"] == SHORT_TURN[url]
 
 
 # A burst whose last tokens give no event, so that the first ones wait for more.

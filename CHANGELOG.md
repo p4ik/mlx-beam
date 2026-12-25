@@ -242,6 +242,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 - `/v1/messages` read a text of `null` as the word None
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `/v1/messages` gave the input tokens of a stream only at its start, so LangChain for
+  Python, which reads the counts at the end, showed 0
+  ([#152](https://github.com/p4ik/mlx-beam/pull/152))
 - Clients such as Claude Code gave a stream up during a long prompt, queue wait or
   tool call, because the server sent nothing that they count as an event
   ([#146](https://github.com/p4ik/mlx-beam/pull/146))
