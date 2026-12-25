@@ -20,6 +20,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   tool call goes, what becomes of reasoning, and which edits of the chat template
   are active
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- The model goes on with an answer that the client begins, on chat completions with
+  `continue_final_message` ([#171](https://github.com/p4ik/mlx-beam/pull/171))
 - `/health.reasoning.default` says whether a request that names nothing about
   thinking gets it or is refused, and whether a flag or the chat template decided
   ([#144](https://github.com/p4ik/mlx-beam/pull/144))
@@ -57,6 +59,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Devstral and Mistral Small 3.2: an earlier assistant turn with neither text nor a
   tool call, such as reasoning alone, is left out of the prompt; it was a 400
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- An assistant message with text at the end of `/v1/messages` is now the beginning
+  of the answer, with no reasoning in front of it; a text that the chat template
+  changes is a 400 ([#171](https://github.com/p4ik/mlx-beam/pull/171))
+- `add_generation_prompt: false` on chat completions without
+  `continue_final_message` is now a 400
+  ([#171](https://github.com/p4ik/mlx-beam/pull/171))
 - `/health.tools` says in `values_on_lines`, and the start log too, whether the
   template puts each value of a tool call on lines of its own
   ([#134](https://github.com/p4ik/mlx-beam/pull/134))

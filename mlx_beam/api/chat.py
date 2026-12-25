@@ -161,6 +161,8 @@ class ChatRequest:
     # built (GenerationRequest.positions); None and 0 for text.
     positions: Any = None
     rope_delta: int = 0
+    # The last message is the beginning of the answer: the model goes on with it.
+    goes_on: bool = False
     # The API the request came in on (chat, messages, responses): a refusal
     # names that surface's own fields.
     surface: str = "chat"
@@ -493,6 +495,43 @@ def _normalise_tool_call(tc: Any, where: str, arguments: str) -> dict:
     return tc
 
 
+def begins_answer(messages: list[dict], parts: list[turns.Part] | None = None) -> bool:
+    """Whether the last message is the assistant's, with text to go on with. One
+    with a tool call waits for the result; one whose `parts`, where the API has
+    them in order, end in reasoning has no text at its end."""
+    last = messages[-1] if messages else {}
+    if last.get("role") != "assistant" or last.get("tool_calls"):
+        return False
+    kinds = [kind for kind, value in parts or () if value]
+    if kinds and kinds[-1] != "text":
+        return False
+    return bool(turns.text_of(last.get("content")).strip())
+
+
+def _goes_on(body: dict, messages: list[dict]) -> bool:
+    """`continue_final_message`, and `add_generation_prompt`, which clients send
+    beside it: the two say one thing."""
+    goes_on = bool_field(body, "continue_final_message")
+    if goes_on and not begins_answer(messages):
+        raise ApiError(
+            "continue_final_message needs an assistant message with text, and "
+            "without tool calls, at the end of messages",
+            param="continue_final_message",
+        )
+    if bool_field(body, "add_generation_prompt", not goes_on) == goes_on:
+        raise ApiError(
+            (
+                "add_generation_prompt: true begins a new answer; leave it out to go on "
+                "with the last message"
+                if goes_on
+                else "add_generation_prompt: false is not supported alone; send "
+                "continue_final_message: true to go on with the last message"
+            ),
+            param="add_generation_prompt",
+        )
+    return goes_on
+
+
 def parse_chat_request(
     body: dict,
     default_model: str,
@@ -548,8 +587,10 @@ def parse_chat_request(
         messages, unread = with_notes(
             messages, lambda i, j: f"messages[{i}].content[{j}]"
         )
+    messages = _normalise_messages(messages, images, parts, images_refused, places)
     return ChatRequest(
-        messages=_normalise_messages(messages, images, parts, images_refused, places),
+        messages=messages,
+        goes_on=_goes_on(body, messages),
         model=body.get("model") or default_model,
         max_tokens=max_tokens,
         sampling=parse_sampling(body, defaults),
@@ -811,20 +852,31 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
 
     check_tools()
 
+    def cut_space(tokens: list[int]) -> list[int]:
+        begun = turns.text_of(messages[-1]["content"])
+        return _cut_space(tokenizer, begun, tokens)
+
     def render(add_generation_prompt=True, **extra):
+        goes_on = req.goes_on and add_generation_prompt
+        if goes_on:
+            add_generation_prompt = False
+            extra["continue_final_message"] = True
         if req.images:
             built = frontend.build(messages, req.images, {**kwargs, **extra})
+            if goes_on:
+                built = built.with_text(cut_space(built.tokens))
             req.spans = list(built.spans)
             req.assistant_start = built.assistant_start
             req.positions = built.positions
             req.rope_delta = built.rope_delta
             return built.tokens
-        return tokenizer.apply_chat_template(
+        tokens = tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=add_generation_prompt,
             tokenize=True,
             **{**kwargs, **extra},
         )
+        return [*tokens, *cut_space(tokens)] if goes_on else tokens
 
     level = kwargs.get(effort_kwarg)
     try:
@@ -834,6 +886,8 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         # the effort can be of any type.
         is_word = isinstance(level, (str, bool)) and level
         if not (is_word and is_effort_rejection(e)):
+            if req.goes_on and _renders(render):
+                raise _cannot_go_on(req, e) from None
             raise _refusal(e, req, rejected) from None
         # The template rejects this word after all (it answers differently
         # with tools in the context, say): climb the ladder and remember
@@ -866,9 +920,13 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     # With images the frontend said where the frame begins (a second build
     # would move the spans); the probe is for text prompts.
     settled = {k: v for k, v in req.template_kwargs.items() if k == effort_kwarg}
-    if not req.images:
+    if req.goes_on and not req.images:
+        req.assistant_start = _begun_at(
+            tokenizer, messages, {**kwargs, **settled}, tokens
+        )
+    elif not req.images:
         req.assistant_start = _assistant_start(tokenizer, render, tokens, settled)
-    if kwargs.get("enable_thinking") is False:
+    if kwargs.get("enable_thinking") is False and not req.goes_on:
         # Off without a word from the request: the server's default did it.
         no_switch(
             tokenizer,
@@ -877,6 +935,52 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             prompt=tokens[req.assistant_start :],
         )
     return tokens
+
+
+def _renders(render) -> bool:
+    """Whether the template takes the messages with the last one ended."""
+    try:
+        return bool(render(add_generation_prompt=False))
+    except Exception:  # noqa: BLE001 - the template's refusal is the verdict
+        return False
+
+
+def _cannot_go_on(req: ChatRequest, e: Exception) -> ApiError:
+    logger.warning("the answer cannot go on from its beginning: %.300s", e)
+    field_name = "messages" if req.surface == "messages" else "continue_final_message"
+    return ApiError(
+        "this model's chat template changes or leaves out the text of the assistant "
+        "message at the end, so the answer cannot go on from it; change the text, "
+        "or end messages with a user message",
+        param=field_name,
+        code="unsupported",
+    )
+
+
+def _cut_space(tokenizer, begun: str, tokens: list[int]) -> list[int]:
+    """What the template cut of the white space at the end of the beginning: the
+    model goes on from the text as the client wrote it."""
+    text = begun.rstrip()
+    space = begun[len(text) :]
+    if not space:
+        return []
+    # A character has four tokens at most; one that the slice cuts stands ahead of
+    # the last of the text.
+    end = tokenizer.decode(tokens[-4 * (len(space) + 1) :])
+    kept = end[len(end.rstrip()) :]
+    rest = space[len(kept) :] if space.startswith(kept) else space
+    return list(tokenizer.encode(rest, add_special_tokens=False)) if rest else []
+
+
+def _begun_at(tokenizer, messages: list[dict], kwargs: dict, tokens: list[int]) -> int:
+    """Where the turn begins that the answer goes on in, else 0."""
+    try:
+        ahead = tokenizer.apply_chat_template(
+            messages[:-1], add_generation_prompt=False, tokenize=True, **kwargs
+        )
+    except Exception:  # noqa: BLE001 - the template's business
+        return 0
+    return min(_common_prefix(list(ahead), tokens), len(tokens) - 1)
 
 
 # Per surface: the effort field, the bound, the switch as a client writes it,
@@ -1169,9 +1273,11 @@ def boundaries_and_system_end(
         )
         system_end = _common_prefix(sys_tokens, prompt)
         ends.add(system_end)
+    # An answer that the client began stands behind the last user turn as well.
+    begun = ("assistant",) if req.goes_on and req.assistant_start else ()
     user_idx = [i for i, m in enumerate(messages) if m["role"] == "user"]
     for i in user_idx[-BOUNDARY_TURNS:]:
-        if all(m["role"] in SYSTEM_ROLES for m in messages[i + 1 :]):
+        if all(m["role"] in (*SYSTEM_ROLES, *begun) for m in messages[i + 1 :]):
             # The last user turn ends where the generation prompt begins.
             # The prompt end itself is no boundary the next round shares:
             # a template renders the finished turn differently from the
@@ -1209,9 +1315,12 @@ def to_generation_request(
             # A server budget of 0 is thinking switched off by default; a
             # request that switched it on is bound by its room alone.
             max_reasoning = None
-    markers = reasoning_limits(
-        tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
-    )
+
+    def limits_of(prompt: list[int]) -> ReasoningLimits | None:
+        turn, has_tools = prompt[req.assistant_start :], bool(req.tools)
+        return reasoning_limits(tokenizer, turn, None, has_tools, req.goes_on)
+
+    markers = limits_of(prompt)
     try:
         completion_cap, reasoning_cap = budget(
             max_context, len(prompt), req.max_tokens, min_response
@@ -1255,10 +1364,7 @@ def to_generation_request(
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
             )
-        markers = reasoning_limits(
-            tokenizer, prompt[req.assistant_start :], None, tools=bool(req.tools)
-        )
-        limits = markers
+        limits = markers = limits_of(prompt)
         if (
             limits is not None
             and opens_block(limits)
@@ -1281,7 +1387,9 @@ def to_generation_request(
         system_end = None
     else:
         bounds, system_end = boundaries_and_system_end(tokenizer, req, prompt)
-    is_after_user = last_turn(for_template(tokenizer, req.messages)) == "user"
+    # Without an answer that the client began: it is no turn that ended.
+    asked = req.messages[: -1 if req.goes_on else None]
+    is_after_user = last_turn(for_template(tokenizer, asked)) == "user"
     return GenerationRequest(
         tokens=prompt,
         max_tokens=req.max_tokens,
@@ -1290,10 +1398,11 @@ def to_generation_request(
         boundaries=bounds,
         # A template may write the turn after a user message another way than its
         # prompt asked for; most write the next call of a tool loop as it did.
-        resume_at=req.assistant_start if is_after_user else None,
+        resume_at=req.assistant_start if is_after_user or req.goes_on else None,
         # Unknown where the template writes no prompt without the opener: at the end.
         answer_start=req.assistant_start or len(prompt) - 1,
-        follows_answer=follows_answer(req.messages),
+        follows_answer=follows_answer(asked),
+        in_loop=not is_after_user,
         system_end=system_end,
         spans=tuple(req.spans),
         positions=req.positions,
@@ -1319,10 +1428,15 @@ def utf8_table(tokenizer) -> UTF8Table | None:
 
 
 def reasoning_limits(
-    tokenizer, prompt: list[int], max_tokens: int | None, tools: bool = False
+    tokenizer,
+    prompt: list[int],
+    max_tokens: int | None,
+    tools: bool = False,
+    goes_on: bool = False,
 ) -> ReasoningLimits | None:
     """The think markers as ids and the budget; None for a model without.
-    `tools`: the request offers tools, as the text assembler is told."""
+    `tools`: the request offers tools, as the text assembler is told; `goes_on`:
+    the prompt ends in the answer's text."""
     if not getattr(tokenizer, "has_thinking", False):
         return None
     start = tuple(getattr(tokenizer, "think_start_tokens", None) or ())
@@ -1405,7 +1519,7 @@ def reasoning_limits(
     def is_blank(token: int) -> bool:
         return not tokenizer.decode([token]).strip()
 
-    state, _ = initial_state(tokenizer, prompt)
+    state = "normal" if goes_on else initial_state(tokenizer, prompt)[0]
     prompt_head: tuple[int, ...] | None = None
     if state == "label" and label_end:
         # The prompt ends inside a head the budget reads: what it holds of
@@ -1445,9 +1559,10 @@ def reasoning_limits(
         mask_opener=markers.can_mask_opener,
         frame=frame,
         at_frame=at_frame,
-        head_to_come=bool(frame) or state == "frame",
+        head_to_come=not goes_on and (bool(frame) or state == "frame"),
         message=message,
         is_blank=is_blank if is_plain else None,
+        answered=goes_on and is_plain,
         opener_counted=opener_counted,
         head_may_open=head_may_open,
         tool_start=tool_start,
@@ -1519,6 +1634,7 @@ class ChatResponder:
         self.assembler = TextAssembler(
             tokenizer,
             prompt_tokens=prompt_tokens[req.assistant_start :],
+            goes_on=req.goes_on,
             stop_words=req.stop,
             tools=req.tools,
             streaming=req.stream,

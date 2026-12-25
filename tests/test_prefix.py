@@ -1306,6 +1306,17 @@ def test_a_request_says_where_its_answer_begins():
         assert built.follows_answer == (turns == ["user", "answer", "user"])
 
 
+def test_an_answer_that_the_client_began_stands_behind_its_question():
+    turns = [("user", "answer", "user", "answer"), ("user", "call", "result", "answer")]
+    for begun, follows in zip(turns, (True, False), strict=True):
+        body = {"messages": said(*begun), "continue_final_message": True}
+        req = chat.parse_chat_request(body, "m")
+        built = chat.to_generation_request(StubTokenizer(), req)
+        assert built.follows_answer is follows
+        assert built.answer_start == req.assistant_start < len(built.tokens) - 1
+        assert built.in_loop is (begun[-2] == "result")
+
+
 class ForgetfulStubTokenizer(StubTokenizer):
     """Its template writes the reasoning of an answer until the next question comes,
     as many do."""
@@ -1324,6 +1335,23 @@ class ForgetfulStubTokenizer(StubTokenizer):
             ids += [9] * len(m.get("tool_calls") or ())
         ids += [7, THINK_START] * add_generation_prompt
         return ids if tokenize else self.decode(ids)
+
+
+@pytest.mark.parametrize("make", [tiny_llama, tiny_hybrid])
+def test_a_loop_whose_answers_the_client_begins_keeps_one_entry(make):
+    tok, asked, seen = ForgetfulStubTokenizer(), said("user"), []
+    with Engine(make()) as engine:
+        for step in range(4):
+            begun = {"role": "assistant", "content": "w12"}
+            body = {"messages": [*asked, begun], "max_tokens": 6}
+            body["continue_final_message"] = True
+            request = chat.parse_chat_request(body, "m")
+            list(engine.submit(chat.to_generation_request(tok, request)))
+            seen.append(conversations(engine))
+            call, result = said("call", "result")
+            call["reasoning_content"] = f"w2{step}"
+            asked += [call, result]
+    assert seen == [1, 1, 1, 1]
 
 
 def chat_request(tok, turns):

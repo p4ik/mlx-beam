@@ -233,6 +233,8 @@ CHAT: Table = {
     "max_completion_tokens": None,
     "max_tokens": None,
     "stop": None,
+    "continue_final_message": None,
+    "add_generation_prompt": None,
     "n": Refused("this server gives one answer per request", (1, 1.0)),
     "logprobs": None,
     "top_logprobs": None,

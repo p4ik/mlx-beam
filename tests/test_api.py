@@ -3670,6 +3670,16 @@ def test_a_space_behind_that_of_the_prompt_is_text(kind):
 
 
 @pytest.mark.parametrize("kind", DETOKENIZERS)
+def test_an_answer_that_goes_on_keeps_the_space_it_starts_with(kind):
+    tok = _AnyDetokenizer(kind)
+    tok.all_special_ids = []
+    tok.raw[49:52] = [b"Say", b" there", b" now"]
+    asm = TextAssembler(tok, prompt_tokens=[49], goes_on=True)
+    text = "".join(asm.feed(TokenEvent(t, -0.1)).content for t in (50, 51))
+    assert text + asm.feed(TokenEvent(EOS, -0.1, "stop")).content == " there now"
+
+
+@pytest.mark.parametrize("kind", DETOKENIZERS)
 def test_a_prompt_with_an_id_of_no_token_is_left_to_the_engine(kind):
     """It refuses the request; the text is not read before that."""
     tok = _AnyDetokenizer(kind)

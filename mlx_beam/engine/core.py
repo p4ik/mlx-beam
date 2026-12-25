@@ -1419,7 +1419,8 @@ class Engine:
         # answer of a template that writes nothing to open it.
         last = len(request.tokens) - 1
         answer = min(request.answer_start or request.resume_at, last)
-        question = min(request.resume_at, last) if request.resume_at else None
+        is_known = request.resume_at and not request.in_loop
+        question = min(request.resume_at, last) if is_known else None
         if question is None and origin is not None and origin.question is not None:
             # A step of a loop of tools has the question of the step before it, which
             # ends at the last boundary.

@@ -264,6 +264,24 @@ def test_the_prompt_holds_one_triple_per_image_expanded_to_its_grid(front, tok):
     assert front.images_encoded - before <= 1
 
 
+def test_an_answer_with_an_image_goes_on_from_its_beginning(front, tok):
+    """The engine asks for it as it asks a text prompt; the assistant's turn is
+    located, and the image's span is the same."""
+    messages = user("look", None)
+    begun = [*messages, {"role": "assistant", "content": "It shows "}]
+    image, kwargs = png(300, 300, 2), {"enable_thinking": True}
+    plain = front.build(messages, [image], kwargs)
+    built = front.build(begun, [image], {**kwargs, "continue_final_message": True})
+    turn = tok.decode(built.tokens[built.assistant_start :])
+    assert turn == "<|im_start|>assistant\n<think></think>It shows "
+    start = plain.assistant_start
+    assert built.assistant_start == start
+    assert built.tokens[:start] == plain.tokens[:start]
+    [span], [same] = built.spans, plain.spans
+    assert (span.start, span.end) == (same.start, same.end)
+    assert np.array(built.positions).shape == (3, len(built.tokens))
+
+
 def expanded(ids, counts):
     out, counts = [], list(counts)
     for t in ids:

@@ -93,7 +93,8 @@ def _message(text: str = "", reasoning: str = "", calls: list | None = None) -> 
     return message
 
 
-def _text(content: Any) -> str:
+def text_of(content: Any) -> str:
+    """The text of a message's content, parts joined."""
     if isinstance(content, str):
         return content
     return "".join(part.get("text", "") for part in content or ())
@@ -237,7 +238,7 @@ class _Writer:
         reasoning = next((m[k] for k in REASONING_KEYS if m.get(k)), "")
         calls = m.get("tool_calls") or []
         if parts is None:
-            parts = [("reasoning", reasoning), ("text", _text(m.get("content")))]
+            parts = [("reasoning", reasoning), ("text", text_of(m.get("content")))]
             parts += [("call", i) for i in range(len(calls))]
         if not reasoning and self._keys:
             read = [p for part in parts for p in self._read_back(part)]
@@ -251,7 +252,7 @@ class _Writer:
             parts = [part for part in parts if part[1] != ""]
             yield from self._write_parts(m, parts, goes_on)
             return
-        text = _text(m.get("content"))
+        text = text_of(m.get("content"))
         place = self.places[bool(reasoning)] if text and calls else TOGETHER
         if place == APART:
             yield _without(m, "tool_calls")
@@ -294,7 +295,7 @@ class _Writer:
     def _with_call_text(self, m: dict) -> dict:
         """The answer `m`, which says when each head of a message in it is that of
         a call that did not go out as one: the model wrote it as text."""
-        heads = self._heads.finditer(_text(m.get("content")))
+        heads = self._heads.finditer(text_of(m.get("content")))
         targets = {self._target(head) for head in heads}
         return {**m, "holds_call_text": True} if targets == {"tool"} else m
 

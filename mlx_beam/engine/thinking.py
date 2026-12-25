@@ -64,6 +64,8 @@ class ReasoningLimits:
     # A block without a label opens only ahead of the answer: whether a token
     # writes a text that is none (whitespace). None: it opens anywhere.
     is_blank: Callable[[int], bool] | None = None
+    # The prompt ends in the answer's text.
+    answered: bool = False
     # Whether the opener itself is a reasoning token: a marker (`<|channel|>`)
     # is, a textual opener the assembler holds as a prefix (` to`) is not -
     # the budget counts what usage.reasoning_tokens counts.
@@ -276,7 +278,7 @@ class ThinkingBudget:
         # The head's tokens ahead of its opener; None: the message has text.
         self._ahead: list[int] | None = [] if limits.head_to_come else None
         # Whether the answer has begun: an opener behind it is its text.
-        self._answered = False
+        self._answered = limits.answered
         self._call_start = _Matcher(limits.call_start)
         self._call_end = _Matcher(limits.call_end)
         self._in_call = False

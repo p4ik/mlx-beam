@@ -20,11 +20,13 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, Protocol
+
+import numpy as np
 
 from mlx_beam.engine.arrays import materialize
 from mlx_beam.engine.request import ImageSpan
@@ -72,6 +74,15 @@ class Built:
     # for a family whose text model reads one position per token.
     positions: Any = None
     rope_delta: int = 0
+
+    def with_text(self, tokens: list[int]) -> Built:
+        """The prompt with more text at its end."""
+        positions = self.positions
+        if positions is not None:
+            begin = len(self.tokens) + self.rope_delta
+            more = np.arange(begin, begin + len(tokens), dtype=positions.dtype)
+            positions = np.concatenate([positions, np.stack([more] * 3)], axis=1)
+        return replace(self, tokens=[*self.tokens, *tokens], positions=positions)
 
 
 class Frontend(Protocol):

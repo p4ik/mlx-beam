@@ -28,6 +28,7 @@ from mlx_beam.api.chat import (
     _normalise_messages,
     _number,
     ask_thinking,
+    begins_answer,
     build_prompt,
     parse_sampling,
 )
@@ -498,6 +499,8 @@ def parse_messages_request(
             "messages",
         ),
     )
+    # Anthropic's prefill: the model goes on with the text, and does not think.
+    chat.goes_on = begins_answer(chat.messages, order.get(len(chat.messages) - 1))
     return MessagesRequest(
         chat=chat,
         stream=chat.stream,
@@ -546,6 +549,7 @@ class MessagesResponder:
             # (assistant_start: set by build_prompt once the chat path carries
             # it; 0 until the branches meet.)
             prompt_tokens=prompt_tokens[getattr(req.chat, "assistant_start", 0) :],
+            goes_on=req.chat.goes_on,
             stop_words=req.chat.stop,
             tools=req.chat.tools,
             streaming=False,
