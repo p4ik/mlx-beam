@@ -1767,6 +1767,7 @@ class BatchGenerator:
         on_step=None,
         prompt_batch=None,
         prefill_valve=None,
+        prefill_scope=None,
     ):
         self.model = model
         self.max_tokens = max_tokens
@@ -1779,6 +1780,9 @@ class BatchGenerator:
         # not this round), told the width before and afterwards; VENDORED.md,
         # prefill valve.
         self.prefill_valve = prefill_valve
+        # Gives a context that holds while a prefill call runs, for its tokens and
+        # those that follow; VENDORED.md, prefill scope.
+        self.prefill_scope = prefill_scope
         self.sampler = sampler or greedy_sampler
         self.logits_processors = logits_processors or []
         self.uid_count = 0
@@ -2374,7 +2378,8 @@ class BatchGenerator:
         # Process the prompts
         self._counters.prompt_tokens += sum(len(p) for p in prompts)
         tic = time.perf_counter()
-        self._prompt_batch.prompt(prompts)
+        with self._scope_of(prompts):
+            self._prompt_batch.prompt(prompts)
         self._generation_batch.paused()
         toc = time.perf_counter()
         self._counters.prompt_time += toc - tic
@@ -2389,6 +2394,18 @@ class BatchGenerator:
         self._apart = []
 
         return prompt_responses, generation_responses
+
+    def _scope_of(self, prompts):
+        """The context for a call that reads `prompts`: per row the tokens before
+        them, they, and as many of those that follow as the widest call reads. The
+        last token, a segment of its own, is read by a decode step."""
+        if self.prefill_scope is None:
+            return contextlib.nullcontext()
+        left = [
+            list(itertools.islice(itertools.chain(*seq[0][:-1]), self._widest_call))
+            for seq in self._currently_processing
+        ]
+        return self.prefill_scope(list(zip(self._prompt_batch.tokens, prompts, left)))
 
     def _went_short(self, uids):
         """Counts a call in which the rows `uids` went short; a streak is

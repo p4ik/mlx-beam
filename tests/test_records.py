@@ -170,7 +170,7 @@ def test_a_row_past_the_end_is_an_error_and_counted(tmp_path):
     source = records.groups[0].sources[0]
     out = np.empty((1, source.stride), dtype=np.uint8)
     with pytest.raises(ReadError, match="not all within the 4"):
-        reader.read([(source, np.array([4]), out)])
+        reader.read([(source, np.array([4]), out, np.array([0]))])
 
 
 def test_a_short_read_is_an_error(tmp_path, monkeypatch):

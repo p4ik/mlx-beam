@@ -247,6 +247,10 @@ class Engine:
         # Parts of the model read from the checkpoint's files as it runs, by
         # name: each reports itself to /health and is closed with the worker.
         self.streamed = dict(streamed or {})
+        # The one that reads for a prefill call and the next before they run.
+        self._ahead = next(
+            (part for part in self.streamed.values() if hasattr(part, "prefill")), None
+        )
         self.kv_policy = kv_policy or KVPolicy()
         # Speculative decoding: a proposer drafts, the verify cycle in
         # SpeculativeGenerationBatch checks.
@@ -300,7 +304,8 @@ class Engine:
         # The prefill valve: the next call's peak estimated from the calls
         # before, held under min(recommended working set, held + pool + free).
         self.prefill_valve = PrefillValve(
-            narrowest=min(MIN_WIDTH, prefill_slice, prefill_step_size)
+            narrowest=min(MIN_WIDTH, prefill_slice, prefill_step_size),
+            outside=lambda: 0 if self._ahead is None else self._ahead.ahead_bytes,
         )
         # Prompts refused because the stall could not end (health).
         self.stalls_refused = 0
@@ -1293,6 +1298,7 @@ class Engine:
             # extract runs before any mutation, so the plain remove is safe.
             partial = {}
             gen.remove(uids)
+        self._let_go_of_rows(gen)
         for u, stream in zip(uids, streams, strict=True):
             covered, checkpoints = self._bookkeeping.pop(u, (0, {}))
             self._stride.pop(u, None)
@@ -1327,6 +1333,13 @@ class Engine:
                 self._read_again_next(gen, uid)
         # The step on its way ended meanwhile: the next one is no price.
         gen._generation_batch.paused(is_idle=False)
+
+    def _let_go_of_rows(self, gen: BatchGenerator) -> None:
+        """After rows left: when none of the others reads a prompt, nobody takes
+        what was read ahead."""
+        if self._ahead is None or gen._currently_processing or gen._parked:
+            return
+        self._ahead.let_go()
 
     def _on_step(self, step) -> None:
         """One decode step's responses, from inside the generator before the
@@ -1379,17 +1392,21 @@ class Engine:
         )
 
     def _relieve_stall(self, gen: BatchGenerator) -> None:
-        """The valve let nobody prefill this round: one store entry goes
-        (memory the prefill may have), or the prompt is held while something
-        decodes (its finish frees memory), and only a round with neither
-        counts and lets the worker sleep. After STALL_ROUNDS such rounds the
-        prompts that wait give back the caches they were given; then the
-        prefilling row with the least to read again starts again when the others
-        are done, each before any does twice. A row alone starts again where that
-        takes less: without the copy of its cached prefix, which is larger while a
-        prompt is read when the entry is quantized. Else it is refused with a 400
-        rather than holding every prompt behind it for ever. A block stall counts
-        only when it says so (`counts`)."""
+        """The valve let nobody prefill this round: the rows read ahead go, which
+        can be read again, or one store entry goes (memory the prefill may have),
+        or the prompt is held while something decodes (its finish frees memory),
+        and only a round with none of them counts and lets the worker sleep. After
+        STALL_ROUNDS such rounds the prompts that wait give back the caches they
+        were given; then the prefilling row with the least to read again starts
+        again when the others are done, each before any does twice. A row alone
+        starts again where that takes less: without the copy of its cached prefix,
+        which is larger while a prompt is read when the entry is quantized. Else it
+        is refused with a 400 rather than holding every prompt behind it for ever.
+        A block stall counts only when it says so (`counts`)."""
+        if self._ahead is not None and self._ahead.ahead_bytes:
+            gen.stall_streak = 0
+            self._ahead.give_back()
+            return
         if self.prefix_store.evict_one():
             gen.stall_streak = 0
             return
@@ -1496,6 +1513,7 @@ class Engine:
     def _take_out(self, gen: BatchGenerator, uid: int) -> None:
         """A prompt and what is kept for it leave the generator."""
         gen.remove([uid])
+        self._let_go_of_rows(gen)
         for kept in (self._bookkeeping, self._stride, self._budgets, self._observed):
             kept.pop(uid, None)
         self._forget_row(uid)
@@ -1718,6 +1736,7 @@ class Engine:
                 on_step=self._on_step,
                 prompt_batch=self._prompt_batch_class(),
                 prefill_valve=self.prefill_valve,
+                prefill_scope=None if self._ahead is None else self._ahead.prefill,
                 **self._gen_args,
             )
             self._gen = gen

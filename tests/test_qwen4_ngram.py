@@ -4,31 +4,40 @@ never held, a table the reader cannot stream stops the swap, and the
 engine decodes, reports the reads, fails on a read error and closes the
 files."""
 
+import contextlib
 import copy
 import errno
+import functools
 import glob
 import json
 import os
+import random
 import re
 import shutil
 import socket
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
 from mlx_beam import cli, download, modalities
 from mlx_beam._vendor.mlx_lm import utils
+from mlx_beam._vendor.mlx_lm.generate import PromptProcessingBatch
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import NGramEmbedding
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest
+from mlx_beam.engine import ContextTooLong, Engine, EngineDead, GenerationRequest
 from mlx_beam.engine import ngram_table as ngram
+from mlx_beam.engine import records
 from mlx_beam.engine.arrays import materialize
 from tests import test_model_classes_text as classes
+from tests import test_qwen4_images as images
 from tests.hub import FIRST, SECOND, Hub, serving
 from tests.test_model_classes import SYSTEM, A, B, collect
 from tests.test_qwen4_moe import MOE, PROMPT, TABLE, as_checkpoint, packing
@@ -637,6 +646,504 @@ def test_a_read_error_fails_the_request_and_is_counted(checkpoints, tmp_path):
         health = engine.health()
     assert not health["alive"] and "ReadError" in health["error"]
     assert health["streamed"]["ngram_table"]["read_errors"] == 1
+
+
+# A slice of the prefill in these tests, and prompts of several slices with EOS
+# (1 and 2) inside.
+SLICE = 64
+
+
+def prompt_of(n: int, seed: int) -> list[int]:
+    return random.Random(seed).choices(range(64), k=n)
+
+
+def small_calls(model, stream=None, **kwargs) -> Engine:
+    parts = {} if stream is None else {"streamed": {"ngram_table": stream}}
+    return Engine(model, prefill_slice=SLICE, **parts, **kwargs)
+
+
+def events(stream) -> list[tuple[int, float]]:
+    return [(e.token, e.logprob) for e in stream if hasattr(e, "token")]
+
+
+def test_a_prompt_is_read_from_disk_beside_the_worker(checkpoints, monkeypatch):
+    """The worker itself reads for decode steps alone: the rows of a prompt are
+    read on another thread, those of the next call while this one runs."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    readers = []
+    real = os.preadv
+
+    def reading(fd, buffers, offset):
+        readers.append(threading.current_thread().name)
+        return real(fd, buffers, offset)
+
+    with small_calls(model, stream) as engine:
+        monkeypatch.setattr(os, "preadv", reading)
+        assert len(events(engine.submit(GenerationRequest(prompt_of(300, 1), 1)))) == 1
+        monkeypatch.setattr(os, "preadv", real)
+    # A step reads 3 parts of the rows of 4 heads; one more is on its way.
+    of_two_steps = 2 * 4 * 3
+    assert readers.count("beam-engine") <= of_two_steps < len(readers)
+
+
+@pytest.mark.exactness
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_call_with_its_rows_read_ahead_gives_the_resident_logits(checkpoints, device):
+    """Two rows with different tokens before them, in calls that follow the
+    announcement and in one that is cut short."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    prompts = [prompt_of(40, 2), prompt_of(40, 3)]
+    calls = [(0, 16), (16, 32), (32, 34), (34, 40)]
+    with mx.stream(getattr(mx, device)):
+        logits = []
+        for m in (resident, model):
+            cache, out = make_prompt_cache(m), []
+            for a, b in calls:
+                rows = [(p[:a], p[a:b], p[b : b + 16]) for p in prompts]
+                ids = mx.array([p[a:b] for p in prompts])
+                if m is resident:
+                    out.append(m(ids, cache=cache))
+                else:
+                    with stream.prefill(rows):
+                        out.append(m(ids, cache=cache))
+                        mx.eval(out[-1], [c.state for c in cache])
+            logits.append(out)
+        for want, got in zip(*logits, strict=True):
+            assert same_bits(got, want)
+    # Two waves for the first call and one for the next: from then on each call
+    # finds its rows and those that follow.
+    stats = stream.describe()
+    assert stats["waves"] == stats["ahead_waves"] == 3
+    stream.close()
+
+
+def test_a_padded_row_has_the_rows_of_its_padding(checkpoints):
+    """The scheduler pads the shorter rows of a call over an image block."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    calls = [[prompt_of(20, 15), prompt_of(13, 16)], [prompt_of(8, 17)] * 2]
+    states = []
+    for m in (resident, model):
+        caches = [make_prompt_cache(m) for _ in range(2)]
+        batch = PromptProcessingBatch(m, [0, 1], caches)
+        for prompts in calls:
+            rows = [(t, p, []) for t, p in zip(batch.tokens, prompts, strict=True)]
+            with contextlib.nullcontext() if m is resident else stream.prefill(rows):
+                batch.prompt(prompts)
+        states.append(
+            [a for _, a in tree_flatten([c.state for c in batch.prompt_cache])]
+        )
+    for want, got in zip(*states, strict=True):
+        assert not isinstance(want, mx.array) or same_bits(got, want)
+    stats = stream.describe()
+    assert stats["waves"] == stats["ahead_waves"] > 0
+    stream.close()
+
+
+def test_a_call_with_other_tokens_than_announced_is_an_error(checkpoints):
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    tokens = prompt_of(16, 4)
+    with pytest.raises(RuntimeError, match="are not those of its tokens"):
+        with stream.prefill([([], tokens, [])]):
+            mx.eval(model(mx.array([[*tokens[:-1], tokens[-1] ^ 1]])))
+    for other in (tokens[:-1], [*tokens, 5]):
+        with pytest.raises(RuntimeError, match="are not those of its tokens"):
+            with stream.prefill([([], tokens, [])]):
+                model(mx.array([other]))
+    # The error ends with its call.
+    with stream.prefill([([], tokens, [])]):
+        mx.eval(model(mx.array([tokens])))
+    stream.close()
+
+
+def test_a_call_that_cannot_begin_leaves_nothing_announced(checkpoints, monkeypatch):
+    """With two such layers: the first has its rows when the second fails."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+
+    class Failing:
+        _call = None
+
+        def begin(self, rows):
+            raise RuntimeError("the second layer that this test makes fail")
+
+        def end(self):
+            pass
+
+    (first,) = stream.embeddings.values()
+    monkeypatch.setitem(stream.embeddings, 99, Failing())
+    with pytest.raises(RuntimeError, match="this test makes fail"):
+        with stream.prefill([([], prompt_of(16, 4), [])]):
+            pass
+    assert first._call is None
+    monkeypatch.undo()
+    stream.close()
+
+
+def test_the_next_rows_are_read_while_a_call_runs(checkpoints):
+    """The first call has its rows and stands still until the read for the next one
+    has begun."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    has_rows, next_begins = threading.Event(), threading.Event()
+    begun, in_time = [], []
+    with small_calls(model, stream) as engine:
+        ahead = stream.embeddings[1]._ahead
+        take, fill = ahead.take, ahead._fill
+
+        def filling(wave):
+            begun.append(wave)
+            # The second is not read before the first call has its rows.
+            if len(begun) == 2 and has_rows.wait(30):
+                next_begins.set()
+            fill(wave)
+
+        def taking(wave):
+            parts = take(wave)
+            if not in_time:
+                has_rows.set()
+                in_time.append(next_begins.wait(30))
+            return parts
+
+        ahead._fill, ahead.take = filling, taking
+        events(engine.submit(GenerationRequest(prompt_of(300, 27), max_tokens=1)))
+    assert in_time == [True]
+
+
+@pytest.mark.parametrize("width", [16, 4])
+def test_a_narrow_call_works_with_its_own_rows_alone(checkpoints, monkeypatch, width):
+    """The wave has the rows of the widest call: the others are not dequantized."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    tokens, seen, real = prompt_of(65, 28), [], ngram.NGramTable.embed
+
+    def embed(self, parts, inverse, shape):
+        seen.append((len(parts[0]), int(np.prod(shape))))
+        return real(self, parts, inverse, shape)
+
+    monkeypatch.setattr(ngram.NGramTable, "embed", embed)
+    cache = make_prompt_cache(model)
+    for a in range(0, 64, width):
+        b = a + width
+        with stream.prefill([(tokens[:a], tokens[a:b], tokens[b : b + 64])]):
+            mx.eval(model(mx.array([tokens[a:b]]), cache=cache))
+    stream.close()
+    assert len(seen) == 64 // width and all(rows <= asked for rows, asked in seen)
+
+
+def test_the_token_of_the_first_step_is_not_read_ahead(checkpoints):
+    """The last token of a prompt goes to a decode step, not to a prefill call."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    told, real = [], ngram.NGramStream.prefill
+
+    def listening(self, rows):
+        told.extend((len(own), len(after)) for _, own, after in rows)
+        return real(self, rows)
+
+    with small_calls(model, stream) as engine:
+        engine._gen.prefill_scope = functools.partial(listening, stream)
+        events(engine.submit(GenerationRequest(prompt_of(100, 22), max_tokens=1)))
+    assert told == [(SLICE, 99 - SLICE), (99 - SLICE, 0)]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_prompts_read_ahead_give_the_resident_answers(checkpoints, layout):
+    """Alone, together at different lengths, cut at boundaries, joined by a third
+    while they are read, and again from the prompt cache."""
+    folder = checkpoints[layout]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    long, other = prompt_of(500, 5), prompt_of(333, 6)
+    answers = []
+    for m, part in ((resident, None), (model, stream)):
+        with small_calls(m, part, prompt_concurrency=3) as engine:
+
+            def ask(tokens, **kwargs):
+                return engine.submit(GenerationRequest(tokens, max_tokens=6, **kwargs))
+
+            alone = events(ask(long, boundaries=[70, 73, 200]))
+            again = events(ask(long))
+            follow_up = events(ask([*long, *[t for t, _ in alone], *prompt_of(90, 7)]))
+            rows = [ask(other[k:]) for k in (0, 100, 50)]
+            together = [[e.token for e in row if hasattr(e, "token")] for row in rows]
+            answers.append((alone, again, follow_up, together))
+    assert answers[0] == answers[1]
+    assert stream.describe()["ahead_waves"] > 0
+
+
+def test_an_image_prompt_read_ahead_gives_the_resident_answer(tmp_path):
+    """The model hashes the placeholder's id at an image's positions; the next
+    turn starts behind them, from the prompt cache."""
+    folder = write_checkpoint(tmp_path, ngram.ROW_SHARDS, images.CONFIG)
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    text = [t for t in prompt_of(300, 20) if t != images.IMAGE]
+    prompt, answers = [*images.PROMPT, *text], []
+    for m, part in ((resident, None), (model, stream)):
+        with small_calls(m, part) as engine:
+
+            def ask(tokens, engine=engine, m=m):
+                n = len(tokens) - images.END
+                at, delta = images.positions(images.START, images.ROWS, images.COLS, n)
+                kwargs = dict(spans=[images.span(m)], positions=at, rope_delta=delta)
+                return events(
+                    engine.submit(GenerationRequest(tokens, max_tokens=6, **kwargs))
+                )
+
+            first = ask(prompt)
+            after = ask([*prompt, *[t for t, _ in first], *text[:100]])
+            assert engine.health()["prompt_cache"]["hits"] > 0
+            answers.append((first, after))
+    assert answers[0] == answers[1]
+    assert stream.describe()["ahead_waves"] > 0
+
+
+def test_a_prompt_that_starts_again_gets_its_rows(checkpoints):
+    """As when memory runs short: it goes back to the queue while it is read."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    prompts, answers = [prompt_of(400, 18), prompt_of(300, 19)], []
+    for m, part in ((resident, None), (model, stream)):
+        with small_calls(m, part) as engine:
+            gen, again = engine._gen, []
+            next_ = gen.next
+
+            def next_and_start_again(gen=gen, next_=next_, engine=engine, again=again):
+                out, batch = next_(), gen._prompt_batch
+                if not again and batch.uids and len(batch.tokens[0]) >= 2 * SLICE:
+                    again.append(batch.uids[0])
+                    engine._read_again(gen, batch.uids[0])
+                return out
+
+            gen.next = next_and_start_again
+            asked = [engine.submit(GenerationRequest(p, max_tokens=6)) for p in prompts]
+            answers.append([collect(row) for row in asked])
+            assert again
+    assert answers[0] == answers[1]
+
+
+def test_rejected_drafts_leave_the_next_prompt_its_rows(checkpoints):
+    """The drafts are wrong most of the time and are taken back; the turn after
+    that starts behind them, from the prompt cache."""
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    first, answers = prompt_of(150, 8), []
+    for m, part in ((resident, None), (model, stream)):
+        with small_calls(m, part, proposer=FixedDraftProposer([2, 4, 6])) as engine:
+            turn = collect(engine.submit(GenerationRequest(first, max_tokens=12)))
+            beside = engine.submit(GenerationRequest(prompt_of(9, 9), max_tokens=40))
+            after = [*first, *turn, *prompt_of(140, 10)]
+            stream_after = engine.submit(GenerationRequest(after, max_tokens=12))
+            answers.append((turn, collect(stream_after), collect(beside)))
+            assert engine.speculator.describe()["cycles"] > 0
+    assert answers[0] == answers[1]
+
+
+def freed(stream) -> bool:
+    """Whether nothing that was read ahead stays in memory, once the thread knows."""
+    deadline = time.monotonic() + 30
+    while stream.ahead_bytes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return stream.ahead_bytes == 0
+
+
+def slowed_reads(monkeypatch, thread: str) -> tuple[threading.Event, threading.Event]:
+    """The reads of `thread` wait: (set once one waits, set to let them go)."""
+    waits, go = threading.Event(), threading.Event()
+    real = os.preadv
+
+    def slow(fd, buffers, offset):
+        if threading.current_thread().name.startswith(thread):
+            waits.set()
+            assert go.wait(30)
+        return real(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", slow)
+    return waits, go
+
+
+def test_a_client_that_leaves_while_its_rows_are_read_harms_nobody(
+    checkpoints, monkeypatch
+):
+    folder = checkpoints[ngram.ROW_SHARDS]
+    resident, _ = utils.load_model(folder)
+    model, stream = streamed(folder)
+    kept = prompt_of(200, 12)
+    with small_calls(resident) as engine:
+        want = events(engine.submit(GenerationRequest(kept, max_tokens=6)))
+    with small_calls(model, stream) as engine:
+        waits, go = slowed_reads(monkeypatch, "beam-read-ahead")
+        gone = engine.submit(GenerationRequest(prompt_of(500, 11), max_tokens=6))
+        assert waits.wait(30)
+        gone.cancel()
+        after = engine.submit(GenerationRequest(kept, max_tokens=6))
+        go.set()
+        assert events(gone) == [] and events(after) == want
+        health = engine.health()["streamed"]["ngram_table"]
+        assert health["ahead_bytes"] == 0 and health["read_errors"] == 0
+    assert [t for t in threading.enumerate() if "read-ahead" in t.name] == []
+
+
+def test_the_rows_of_a_client_that_left_go(checkpoints, monkeypatch):
+    """Nobody asks after it: the reads end, and nothing stays in memory."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(model, stream) as engine:
+        waits, go = slowed_reads(monkeypatch, "beam-read-ahead")
+        gone = engine.submit(GenerationRequest(prompt_of(500, 11), max_tokens=6))
+        assert waits.wait(30)
+        gone.cancel()
+        go.set()
+        assert events(gone) == []
+        assert freed(stream) and engine.alive
+
+
+def test_the_rows_of_a_refused_prompt_go(checkpoints):
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(model, stream) as engine:
+        valve = engine.prefill_valve
+        real, held = valve.width, []
+
+        def width(wanted):
+            """Room for two calls, and then for none."""
+            held.append(stream.ahead_bytes)
+            return real(wanted) if len(held) <= 2 else None
+
+        valve.width = width
+        with pytest.raises(ContextTooLong):
+            events(engine.submit(GenerationRequest(prompt_of(500, 23), max_tokens=2)))
+        assert max(held) > 0
+        assert freed(stream) and engine.alive
+
+
+def little_room(engine, stream) -> list[int]:
+    """From now on a narrow call fits beside what MLX holds, and 100 bytes. Returns
+    what was held ahead each time the valve looked."""
+    valve, price, held = engine.prefill_valve, 1000.0, []
+    mlx = valve._active
+
+    def ceiling(anew=False):
+        held.append(stream.ahead_bytes)
+        return mlx() + int(SLICE * price) + 100
+
+    valve._ceiling, valve.observe = ceiling, lambda tokens: None
+    valve.bytes_per_token, valve._is_guess = price, False
+    return held
+
+
+def test_rows_read_ahead_take_no_prompt_its_room(checkpoints):
+    """A limit under which the next call fits, but not beside the rows that are held:
+    they go, and the prompt is read to its end."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    prompt = prompt_of(500, 26)
+    with small_calls(model, stream) as engine:
+        want = events(engine.submit(GenerationRequest(prompt, max_tokens=2)))
+        engine.prefix_store.evict_one()
+        held = little_room(engine, stream)
+        got = events(engine.submit(GenerationRequest(prompt, max_tokens=2)))
+        assert engine.stalls_refused == 0
+    assert got == want and max(held) > 100
+
+
+def test_a_read_error_is_not_lost_with_rows_that_make_room(checkpoints, monkeypatch):
+    """The read for the next call fails once, and the limit holds that call up."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(model, stream) as engine:
+        little_room(engine, stream)
+        ahead, begun = stream.embeddings[1]._ahead, []
+        real = ahead._parts
+
+        def parts(wave):
+            begun.append(wave)
+            if len(begun) == 2:
+                raise records.ReadError("a read that this test makes fail")
+            return real(wave)
+
+        ahead._parts = parts
+        request = GenerationRequest(prompt_of(500, 26), max_tokens=2)
+        with pytest.raises(EngineDead, match="this test makes fail"):
+            events(engine.submit(request))
+    assert len(begun) == 2
+
+
+def test_the_rows_of_a_prompt_stay_when_another_one_leaves(checkpoints):
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(model, stream) as engine:
+        gen, seen = engine._gen, []
+        next_ = gen.next
+        leaves, stays = prompt_of(600, 24), prompt_of(500, 25)
+
+        def next_and_leave():
+            out = next_()
+            if len(gen._prompt_batch) == 2 and not seen:
+                uid = gen._prompt_batch.uids[0]
+                before = stream.embeddings[1]._ahead._held
+                engine._live[uid].cancel()
+                engine._drop_cancelled(gen)
+                seen.append((before, stream.embeddings[1]._ahead._held))
+            return out
+
+        gen.next = next_and_leave
+        running = [
+            engine.submit(GenerationRequest(prompt, max_tokens=2))
+            for prompt in (leaves, stays)
+        ]
+        assert len(collect(running[1])) == 2 and collect(running[0]) == []
+    ((before, after),) = seen
+    assert before and after == before
+
+
+def test_a_file_cut_while_a_prompt_is_read_fails_the_request(
+    checkpoints, tmp_path, monkeypatch
+):
+    """The error names the file, and nothing of the reading stays behind."""
+    folder = shutil.copytree(checkpoints[ngram.ROW_SHARDS], tmp_path / "ck")
+    model, stream = streamed(folder)
+    with small_calls(model, stream) as engine:
+        waits, go = slowed_reads(monkeypatch, "beam-read-ahead")
+        request = engine.submit(GenerationRequest(prompt_of(500, 13), max_tokens=6))
+        assert waits.wait(30)
+        for path in folder.glob("model*.safetensors"):
+            os.truncate(path, 64)
+        go.set()
+        with pytest.raises(EngineDead, match=r"ReadError.*model-0000\d"):
+            events(request)
+        deadline = time.monotonic() + 30
+        while stream.reader.open_files and time.monotonic() < deadline:
+            time.sleep(0.01)
+        health = engine.health()
+    assert not health["alive"]
+    assert health["streamed"]["ngram_table"]["read_errors"] == 1
+    assert health["streamed"]["ngram_table"]["ahead_bytes"] == 0
+    assert stream.reader.open_files == 0
+    assert [t for t in threading.enumerate() if "read-ahead" in t.name] == []
+
+
+def test_the_valve_counts_what_is_read_ahead(checkpoints, monkeypatch):
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    engine = small_calls(model, stream)
+    valve = engine.prefill_valve
+    seen = []
+    real = ngram.NGramStream.prefill
+
+    def looking(self, rows):
+        seen.append((self.ahead_bytes, valve._in_use() - valve._active()))
+        return real(self, rows)
+
+    monkeypatch.setattr(ngram.NGramStream, "prefill", looking)
+    with small_calls(model, stream) as engine:
+        valve = engine.prefill_valve
+        events(engine.submit(GenerationRequest(prompt_of(400, 14), max_tokens=1)))
+    assert all(held == counted for held, counted in seen)
+    # Between two calls the rows of the next one are held.
+    assert max(held for held, _ in seen) > 0
+
+
+def test_an_engine_without_a_table_on_disk_reads_nothing_ahead(checkpoints):
+    resident, _ = utils.load_model(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(resident) as engine:
+        assert engine._gen.prefill_scope is None
 
 
 def free_port() -> str:
