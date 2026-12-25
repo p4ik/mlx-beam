@@ -61,7 +61,8 @@ HEAD_SHARE = 0.056
 # Acceptance assumed for a position never reached: what the 27B head held
 # at positions 1..4 (0.87 / 0.79 / 0.74 / 0.66, 2026-09-19), then flat.
 PRIOR_ACCEPTANCE = (0.87, 0.79, 0.74, 0.66)
-# Cycles between probes of a neighbouring depth, so its cost stays current.
+# Cycles between probes of a neighbouring depth, so its cost stays current
+# (placeholder).
 PROBE_EVERY = 32
 # Cycles in a row of such a probe while the plain step runs: the first is no
 # price, and oMLX allows probes 15 % of the steps (placeholder).
@@ -435,13 +436,13 @@ class Regulator:
             self._drafted[width] = len(own)
         depth = max(n for n, _ in own) if shared else k
         if self._loses(width):
-            # A cycle that paid for itself is no loss: the acceptance may lag
+            # A cycle that paid for itself ends the streak: the acceptance may lag
             # behind drafts that hold again. Rows of another part do not count.
             rows = sum(kind in (None, self.applies_to) for kind in sources)
             tokens = 1 + sum(m for _, m in own) / rows
             price = self.cost(width, min(depth, self.cap))
-            if tokens * self.plain_cost[width] < price:
-                self.losses[width] += 1
+            is_loss = tokens * self.plain_cost[width] < price
+            self.losses[width] = self.losses[width] + 1 if is_loss else 0
             if self.losses[width] >= PARK_AFTER:
                 self._park(width)
             return

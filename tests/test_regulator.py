@@ -166,7 +166,7 @@ def test_a_row_that_copies_is_no_row_whose_drafts_failed():
         reg.observe_cycle(
             2, 16, [16, 1], 2.0, [False, False], ["lookup", "mtp"], [16, 1]
         )
-    assert reg.losses[2] == PARK_AFTER - 1 and not reg.parked[2]
+    assert reg.losses[2] == 0 and not reg.parked[2]
 
 
 def test_two_dips_with_a_good_stretch_between_start_no_park():
@@ -522,6 +522,19 @@ def test_the_first_cycle_of_a_width_and_depth_is_no_cost():
     assert reg.cost(2, 3) == 0.005 and reg.losses[2] == 0
     reg.observe_cycle(2, 3, [3, 3], 0.101, [False, False])
     assert reg.cost(2, 3) == pytest.approx(0.011)
+
+
+def test_a_cycle_that_pays_ends_the_losing_streak():
+    """The acceptance lags behind drafts that hold again: the plain step still counts
+    as the faster one, and a few more losses did not make one streak of both."""
+    reg = loaded(cap=1, acceptance=(0.1,), costs={1: 1.8})
+    lose(reg, 1, 1, 1.8, PARK_AFTER - 1)
+    reg.observe_cycle(1, 1, [1], 1.8, [False])
+    assert reg.losses[1] == 0 and reg.rate(1, 1) < reg.rate(1, 0)
+    lose(reg, 1, 1, 1.8, PARK_AFTER - 1)
+    assert not reg.parked[1]
+    lose(reg, 1, 1, 1.8)
+    assert reg.parked[1]
 
 
 def test_losses_park_and_the_cooldown_doubles_until_a_win():
