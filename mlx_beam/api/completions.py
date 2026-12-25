@@ -20,7 +20,7 @@ from mlx_beam.api.chat import (
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError, bool_field, object_field
 from mlx_beam.api.fields import COMPLETIONS, refuse_unserved
-from mlx_beam.api.text import TextAssembler, logprob_entry, stop_sequence_ids
+from mlx_beam.api.text import TextAssembler, eos_sequences, logprob_entry
 from mlx_beam.engine.request import GenerationRequest, SamplingParams
 
 
@@ -99,7 +99,7 @@ def to_generation_request(
         tokens=build_prompt(tokenizer, req),
         max_tokens=req.max_tokens,
         sampling=with_xtc_specials(tokenizer, req.sampling),
-        stop_sequences=stop_sequence_ids(tokenizer, req.stop),
+        stop_sequences=eos_sequences(tokenizer),
         top_logprobs=req.logprobs or 0,
         max_prompt_tokens=req.max_prompt_tokens,
         min_response_tokens=(

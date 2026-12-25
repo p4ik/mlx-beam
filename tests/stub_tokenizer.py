@@ -25,6 +25,8 @@ class StubDetokenizer:
     """mlx-lm's contract: ``last_segment`` is the text since it was last
     read; ``finalize`` flushes what was held back (nothing here)."""
 
+    dropped_space = False
+
     def __init__(self, words):
         self._words = words
         self.text = ""

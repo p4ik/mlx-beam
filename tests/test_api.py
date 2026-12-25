@@ -9,7 +9,7 @@ import pytest
 from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
 from mlx_beam.api import chat, completions, messages, responses
 from mlx_beam.api.errors import ApiError
-from mlx_beam.api.text import TextAssembler, initial_state, stop_sequence_ids
+from mlx_beam.api.text import TextAssembler, initial_state
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from mlx_beam.families import Markers
@@ -458,17 +458,7 @@ def test_a_stop_word_only_the_text_finds_books_every_token(
             "<think>ab",
             [1, 0, 0],
         ),
-        (
-            [THINK_START],
-            True,
-            ["abcdx", "cde"],
-            ["ab", "cd", "ef"],
-            None,
-            "|ab",
-            [0, 0, 0],
-        ),
         ([THINK_START], True, ["STOP"], ["x</think>hiSTOP"], None, "hi|x", [1]),
-        ([], True, ["STOP"], ["hi<think>xSTOP"], None, "hi|x", [1]),
         ([THINK_START], True, ["STOP"], ["</think", ">aSTOP"], None, "a|", [0, 1]),
         (
             [THINK_START],
@@ -499,9 +489,7 @@ def test_a_stop_word_only_the_text_finds_books_every_token(
         "a-token-that-is-the-stop",
         "cut-by-the-length",
         "behind-the-prompt-s-opener",
-        "routed-in-the-block",
         "routed-block-end-in-the-token",
-        "routed-block-start-in-the-token",
         "routed-block-end-split",
         "unrouted-block-end-split",
         "routed-block-end-split-in-the-marker",
@@ -661,7 +649,10 @@ def test_a_stop_word_after_the_label_end_in_one_segment_keeps_the_text_before_it
     )
     deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (CHANNEL_OPEN, 40)]
     got = "".join(d.reasoning for d in deltas), "".join(d.content for d in deltas)
-    assert got == (("hello ", "") if route else ("", "<|channel>thought\nhello "))
+    if route:  # no text of the answer
+        assert got == ("hello STOP", "") and not asm.stopped
+        return
+    assert got == ("", "<|channel>thought\nhello ")
     assert asm.stopped and deltas[-1].finish_reason == "stop"
 
 
@@ -766,17 +757,6 @@ def test_a_cut_channel_label_counts_what_the_budget_booked():
     assert tracker.reasoning_tokens == 0
     assert asm.reasoning_tokens == 0
     assert not asm.thinking_truncated and asm.response_truncated
-
-
-def test_a_stop_word_inside_a_block_counts_its_last_token():
-    tok = StubTokenizer()
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["w11"])
-    evs = tracked_events(
-        limits_for(tok, [6, 1, 7]), [THINK_START, 10, 11], finish="stop", eos=None
-    )
-    assert texts(asm, evs) == ("w10 ", "") and asm.stopped
-    # The token that completes the stop word was observed inside the block.
-    assert asm.reasoning_tokens == 3 == sum(e.reasoning_counted for e in evs)
 
 
 def test_a_harmony_head_cut_before_its_end_counts_nothing():
@@ -996,53 +976,6 @@ def test_the_prompt_s_opener_comes_before_held_text_a_marker_releases(
     ],
 )
 @pytest.mark.parametrize(
-    "ids, stops",
-    [
-        ([30, 31], ["<tool_call"]),
-        ([30], ["<tool"]),
-        ([30], ["<to"]),
-        ([30, 32], ["X"]),
-    ],
-    ids=[
-        "across-the-opener",
-        "the-whole-first-part",
-        "inside-the-first-part",
-        "right-after-the-opener",
-    ],
-)
-def test_a_stop_in_a_held_opener_leaves_the_prompt_s_opener_unshown(
-    tok, prompt, ids, stops
-):
-    """Reasoning not routed apart: a stop string the text finds inside a
-    call's opener the automaton holds ends the answer before any text of
-    the block, so the opener the prompt wrote does not go out."""
-    tok = tok()
-    tok._words[30], tok._words[31], tok._words[32] = "<tool", "_call>", "_call>X"
-    assert not any(tok.encode(s) for s in stops)
-    prompt = [6, 1, 7] + prompt
-    asm = TextAssembler(
-        tok,
-        prompt_tokens=prompt,
-        tools=[{"type": "function"}],
-        route_thinking=False,
-        stop_words=stops,
-    )
-    evs = tracked_events(limits_for(tok, prompt, tools=True), ids, finish=None)
-    deltas = [asm.feed(e) for e in evs]
-    assert "".join(d.content for d in deltas) == ""
-    assert deltas[-1].finish_reason == "stop"
-    assert not [c for d in deltas for c in d.tool_calls]
-    assert not [e for e, shown in asm.pending_events if shown]
-
-
-@pytest.mark.parametrize(
-    "tok, prompt",
-    [
-        (StubTokenizer, [THINK_START]),
-        (ChannelStubTokenizer, [CHANNEL_OPEN, LABEL]),
-    ],
-)
-@pytest.mark.parametrize(
     "words", [["<tool", "_call>fX"], ["<tool", "x<tool_call>fX"]], ids=["empty", "text"]
 )
 def test_a_call_begun_before_a_stop_ends_no_block_the_prompt_opened(tok, prompt, words):
@@ -1132,7 +1065,6 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
             "<think>w1",
             False,
         ),
-        ([6, 1, 7, THINK_START], [10, 39], ["l>X", "X"], "<think>w10 ", False),
         ([6, 1, 7, THINK_START], [37], ["y</think>X", "X"], "", False),
         ([6, 1, 7, THINK_START], [10, 38], ["</think>X", "XY"], "<think>w10 ", False),
         ([6, 1, 7, THINK_START], [10, 30], ["k>", "X"], "<think>w10 </thin", True),
@@ -1151,7 +1083,7 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
             False,
         ),
         ([6, 1, 7, THINK_START], [36, 31], ["k>abX", "X"], "<think><</thin", True),
-        ([6, 1, 7], [36, 31], ["k>abX", "X"], "<", False),
+        ([6, 1, 7], [36, 31], ["X", "k>abX"], "<ab", True),
         (
             [6, 1, 7, THINK_START],
             [32, 33, 20, TOOL_END, 30],
@@ -1195,14 +1127,13 @@ def test_a_block_that_ends_before_a_stop_in_one_token_shows_its_end(
         "inside-the-marker-right-before-it",
         "before-the-marker",
         "an-empty-stop-string",
-        "inside-a-call-s-opener",
         "before-the-marker-on-the-first-token",
         "ends-before-the-match",
         "ends-with-the-marker",
         "the-first-to-end",
         "the-longest-that-ends-first",
         "inside-after-a-held-text",
-        "inside-a-stray-end",
+        "behind-a-stray-end",
         "after-a-call",
         "before-a-stray-end-after-a-call",
         "a-call-s-end",
@@ -1259,17 +1190,13 @@ def test_a_stop_string_in_a_shown_stray_end_marker_token_cuts_it():
 @pytest.mark.parametrize(
     "config, ids, stops, content",
     [
-        (dict(OPENED, route_thinking=True), [10, 31], ["k>abX", "X"], ""),
         (RAW, [10, 31], ["k>abX", "X"], "w10 </thin"),
         (RAW, [10, 30], ["</think>X", "X"], "w10 "),
     ],
-    ids=["routed", "completions", "completions-whole-marker"],
+    ids=["inside-the-marker", "whole-marker"],
 )
-def test_a_stop_string_in_an_end_marker_cuts_its_text_on_every_path(
-    config, ids, stops, content
-):
-    """The stop string's text behind the marker is never output: with the
-    reasoning routed apart and on /v1/completions too."""
+def test_a_stop_string_in_an_end_marker_cuts_the_raw_text(config, ids, stops, content):
+    """On /v1/completions a marker is text as any other."""
     tok = PickyTokenizer()
     tok._words[30], tok._words[31] = "</think>X", "</think>abX"
     asm = TextAssembler(tok, stop_words=stops, **config)
@@ -1308,22 +1235,16 @@ def test_an_end_marker_before_a_stop_that_is_not_content_is_not_listed(
     assert asm.pending_events[-1] == (evs[-1], False)
 
 
-@pytest.mark.parametrize(
-    "last, content, shown",
-    [
-        ("</think>X", "<think><toolx</think>", True),
-        ("<tool_call>X", "<think><toolx", False),
-    ],
-    ids=["the-block-s-end", "a-call-s-opener"],
-)
-def test_an_end_marker_after_a_call_shows_before_a_stop_as_without_it(
-    last, content, shown
-):
+def test_an_end_marker_after_a_call_shows_before_a_stop_as_without_it():
     """Reasoning not routed apart: after a call in a block the prompt
     opened, the block's end runs into a stop string in one token; it shows
     as when the stream goes on behind it, and its token is content."""
     tok = StubTokenizer()
-    tok._words[30], tok._words[31], tok._words[32] = "<tool", "x<tool_call>", last
+    tok._words[30], tok._words[31], tok._words[32] = (
+        "<tool",
+        "x<tool_call>",
+        "</think>X",
+    )
     prompt = [6, 1, 7, THINK_START]
     asm = TextAssembler(
         tok,
@@ -1335,9 +1256,9 @@ def test_an_end_marker_after_a_call_shows_before_a_stop_as_without_it(
     ids = [30, 31, 20, TOOL_END, 32]
     evs = tracked_events(limits_for(tok, prompt, tools=True), ids, finish=None)
     deltas = [asm.feed(e) for e in evs]
-    assert "".join(d.content for d in deltas) == content
+    assert "".join(d.content for d in deltas) == "<think><toolx</think>"
     assert [c["function"]["name"] for d in deltas for c in d.tool_calls] == ["w20"]
-    assert asm.pending_events[-1] == (evs[-1], shown)
+    assert asm.pending_events[-1] == (evs[-1], True)
 
 
 def test_a_call_that_ends_before_a_stop_in_one_token_is_closed():
@@ -1435,11 +1356,18 @@ def test_an_end_marker_without_a_block_is_cut(route):
     assert assembled(asm, [10, THINK_END, 11]) == ("", "w10 </think>w11 ")
 
 
-def test_a_closed_block_does_not_show_a_later_stray_end_marker():
-    tok = StubTokenizer()
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], route_thinking=False)
+def test_a_closed_block_leaves_a_later_end_marker_to_the_answer():
+    """The model writes about its markers. One that came behind a call, or
+    behind a close that the budget forced, can be the block's own."""
     ids = [THINK_START, 10, THINK_END, 11, THINK_END, 12]
-    assert assembled(asm, ids) == ("", "<think>w10 </think>w11 w12 ")
+    asm = TextAssembler(StubTokenizer(), prompt_tokens=[6, 1, 7])
+    assert assembled(asm, ids) == ("w10 ", "w11 </think>w12 ")
+    asm = TextAssembler(StubTokenizer(), prompt_tokens=[6, 1, 7])
+    evs = [TokenEvent(t, -0.1, forced=i == 2) for i, t in enumerate(ids)]
+    assert texts(asm, evs) == ("w10 ", "w11 w12 ")
+    asm = TextAssembler(StubTokenizer(), prompt_tokens=[6, 1, 7], tools=[])
+    ids = [THINK_START, 10, TOOL_START, 20, TOOL_END, 11, THINK_END, 12]
+    assert assembled(asm, ids) == ("w10 ", "w11 w12 ")
 
 
 def _held_bracket_channel():
@@ -1470,67 +1398,9 @@ def test_text_held_before_a_suppressed_opener_stays():
     assert asm.pending_events[:2] == [(evs[0], True), (evs[1], False)]
 
 
-def test_text_held_before_a_suppressed_opener_without_a_label_stays():
-    tok = XtmlStubTokenizer()
-    tok._words[30] = "<"
-    limits = limits_for(tok, [6, 1, 7], 0)
-    opener = [XTML_OPEN, XTML_THINK, XTML_SEP]
-    # The token behind the opener is drawn before the close begins.
-    wishes = [30, *opener, 10, *limits.close, 11]
-    ids = Steps(ThinkingBudget(limits), wishes).run(len(wishes))
-    assert ids == wishes
-    evs = tracked_events(limits, ids)
-    assert [e.suppressed for e in evs[:5]] == [False] * 3 + [True] * 2
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
-    assert texts(asm, evs) == ("", "<w11 ")
-    listed = [e.token for e, shown in asm.pending_events if shown]
-    assert listed == [30, 11]
-
-
-@pytest.mark.parametrize("finish", [None, "stop"], ids=["text", "engine"])
-@pytest.mark.parametrize("inside", [False, True], ids=["whole", "inside"])
 @pytest.mark.parametrize("family", ["channel", "xtml"])
-@pytest.mark.parametrize(
-    "held, stops", [("<", []), ("w12 ", ["w12 Q"])], ids=["marker", "stop-string"]
-)
-def test_a_stop_string_at_a_suppressed_opener_ends_the_output_as_without_a_budget(
-    family, held, stops, inside, finish
-):
-    """The output ends at the opener, so there is no block to hide: the text
-    held before it is written, and the start of an opener the stop string
-    cuts is text, as for a stream that ends there."""
-    if family == "channel":
-        tok = ChannelStubTokenizer()
-        limits, opener = replace(CHANNEL, max_tokens=0), [CHANNEL_OPEN]
-    else:
-        tok, opener = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP]
-        limits = limits_for(tok, [6, 1, 7], 0)
-    tok._words[30] = held
-    written = tok.decode(opener)
-    # The part of the opener's last token, so the stop string ends there too.
-    stop = {"channel": "channel", "xtml": "sep"}[family] if inside else written
-    outputs = []
-    for budget in (limits, None):
-        evs = tracked_events(budget, [30, *opener], finish=finish, eos=None)
-        assert evs[-1].suppressed == (budget is not None)
-        asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[*stops, stop])
-        text = texts(asm, evs)
-        assert asm.stopped
-        outputs.append((text, [(e.token, s) for e, s in asm.pending_events]))
-    assert outputs[0] == outputs[1]
-    content = held + written[: written.index(stop)]
-    assert outputs[0][0] == ("", content)
-    # The tokens that wrote it, and none the stop string alone took.
-    ends = [len(tok.decode([30, *opener][:n])) for n in range(len(opener) + 1)]
-    assert [s for _, s in outputs[0][1]] == [
-        end < len(content) and not (finish and n == len(opener))
-        for n, end in enumerate(ends)
-    ]
-
-
-@pytest.mark.parametrize("family", ["channel", "xtml"])
-def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
-    """The text between the opener and the stop string is the block's."""
+def test_a_stop_string_in_a_suppressed_block_ends_nothing(family):
+    """Nothing of the block is text of the answer."""
     if family == "channel":
         tok, block = ChannelStubTokenizer(), [CHANNEL_OPEN, LABEL, 30]
         limits = replace(CHANNEL, max_tokens=0)
@@ -1539,38 +1409,30 @@ def test_a_stop_string_in_a_suppressed_block_shows_none_of_it(family):
         tok, block = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP, 30]
         limits = limits_for(tok, [6, 1, 7], 0)
         tok._words[30] = "aSTOP"
-    evs = tracked_events(limits, [12, *block], finish=None)
+    tok._words[33] = "\n"
+    evs = tracked_events(limits, [33, *block], finish=None)
     assert evs[-1].suppressed
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=["STOP"])
-    assert texts(asm, evs) == ("", "w12 ") and asm.stopped
+    assert texts(asm, evs) == ("", "\n") and not asm.stopped
     assert asm.pending_events == [(e, e is evs[0]) for e in evs]
 
 
-@pytest.mark.parametrize("family", ["channel", "xtml"])
-def test_text_a_stop_string_holds_before_a_suppressed_block_stays(family):
+def test_text_a_stop_string_holds_before_a_suppressed_block_stays():
     """The answer's text before the block comes out with the opener, the
     block does not."""
-    if family == "channel":
-        tok, block = ChannelStubTokenizer(), GHOST
-        limits, opener = replace(CHANNEL, max_tokens=0), 1
-    else:
-        tok = XtmlStubTokenizer()
-        limits, opener = limits_for(tok, [6, 1, 7], 0), 3
-        block = [XTML_OPEN, XTML_THINK, XTML_SEP, 10, *limits.close]
-    ids = [12, *block, 11]
+    tok, limits = ChannelStubTokenizer(), replace(CHANNEL, max_tokens=0)
+    ids = [12, *GHOST, 11]
     evs = tracked_events(limits, ids)
-    stop = tok.decode([12, *block[:opener]]) + "Q"
+    stop = tok.decode([12, GHOST[0]]) + "Q"
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[stop])
     assert texts(asm, evs) == ("", "w12 w11 ")
     assert [e.token for e, shown in asm.pending_events if shown] == [12, 11]
 
 
-@pytest.mark.parametrize("covers", [1, 2, 3], ids=["opener", "block", "end"])
-def test_text_a_stop_string_holds_into_a_suppressed_block_stays(covers):
-    """Only with marker tokens does a stop string match across a marker: it
-    fails behind the opener, in the block or behind its end."""
+@pytest.mark.parametrize("stop", [None, "\nQ", "\n"])
+def test_what_the_close_of_a_suppressed_block_writes_never_shows(stop):
+    """Also where a stop string begins like it."""
     tok = StubTokenizer()
-    tok.marker_tokens = {THINK_START: "<think>", THINK_END: "</think>"}
     tok._words[33] = "\n"
     close = (THINK_END, 33)
     limits = ReasoningLimits(
@@ -1580,15 +1442,40 @@ def test_text_a_stop_string_holds_into_a_suppressed_block_stays(covers):
         mask_opener=False,
         max_tokens=0,
     )
-    block = [THINK_START, 10, *close]
-    evs = tracked_events(limits, [12, *block, 11])
-    assert [e.suppressed for e in evs[:6]] == [False, True, True, True, True, False]
-    stop = tok.decode([12, *block[:covers]]) + "Q"
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=[stop])
-    deltas = [asm.feed(e).content for e in evs]
-    assert deltas[covers + 1].startswith("w12 ")
-    assert "".join(deltas) == "w12 w11 "
-    assert [e.token for e, shown in asm.pending_events if shown] == [12, 11]
+    evs = tracked_events(limits, [THINK_START, 10, *close, 11])
+    assert [e.suppressed for e in evs] == [True] * 4 + [False] * 2
+    stops = [stop] if stop else None
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
+    assert texts(asm, evs) == ("", "w11 ") and not asm.stopped
+    assert [e.token for e, shown in asm.pending_events if shown] == [11]
+
+
+def test_a_hidden_character_that_two_tokens_wrote_is_one():
+    """Each of them has the whole character as its text."""
+    asm = TextAssembler(ChannelStubTokenizer(), prompt_tokens=[6, 1, 7])
+    assert asm._route and asm._decided == 0
+    halves = [TokenEvent(token, -0.1, suppressed=True) for token in (30, 31)]
+    asm._spans += [(half, 0, 1) for half in halves]
+    asm._spans.append((TokenEvent(11, -0.1), 1, 3))
+    parts = list(asm._by_writer("\N{LLAMA}Hi", opens=False))
+    assert parts == [("\N{LLAMA}", True), ("Hi", False)]
+
+
+def test_text_in_the_token_of_a_suppressed_opener_stays():
+    """What stands in front of the opener is the answer's."""
+    tok = StubTokenizer()
+    tok._words[33] = "\n<think>"
+    limits = ReasoningLimits(
+        start=(33,),
+        end=(THINK_END,),
+        close=(THINK_END,),
+        mask_opener=False,
+        max_tokens=0,
+    )
+    evs = tracked_events(limits, [33, 10, THINK_END, 11])
+    assert [e.suppressed for e in evs] == [True] * 3 + [False] * 2
+    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
+    assert texts(asm, evs) == ("", "\nw11 ")
 
 
 def test_the_tail_of_a_suppressed_block_is_no_content():
@@ -1626,24 +1513,6 @@ def test_a_suppressed_opener_inside_a_refused_call_goes_back_with_it(inside, hid
         "<tool_call>bad " + "".join(tok._words[t] for t in inside),
     )
     assert asm.pending_events == [(e, True) for e in evs]
-
-
-@pytest.mark.parametrize("family", ["channel", "xtml"])
-def test_text_held_between_two_suppressed_blocks_stays_at_a_stop_string(family):
-    """The output ends at the second opener: the first block stays hidden,
-    the text behind it does not."""
-    if family == "channel":
-        tok, opener = ChannelStubTokenizer(), [CHANNEL_OPEN]
-        limits, block = replace(CHANNEL, max_tokens=0), GHOST
-    else:
-        tok, opener = XtmlStubTokenizer(), [XTML_OPEN, XTML_THINK, XTML_SEP]
-        limits = limits_for(tok, [6, 1, 7], 0)
-        block = [*opener, 10, *limits.close]
-    stops = ["w12 Q", "w13 " + tok.decode(opener)]
-    evs = tracked_events(limits, [*block, 12, 13, *opener], finish=None)
-    assert evs[len(block) - 1].suppressed and evs[-1].suppressed
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
-    assert texts(asm, evs) == ("", "w12 ") and asm.stopped
 
 
 def test_a_marker_of_several_tokens_the_limit_cut_is_no_text():
@@ -2324,20 +2193,14 @@ class PickyTokenizer(StubTokenizer):
     "ids, kw, content, reasoning, shown",
     [
         ([30], {"route_thinking": False}, "<think>ab", "", [1]),
-        ([30], {}, "", "ab", [0]),
         ([31], {"route_thinking": False}, "<think>", "", [1]),
         ([32], {"raw": True, "route_thinking": False}, "x</think>ab", "", [1]),
-        ([33], {}, "<tool_call>bad", "", [1]),
-        ([THINK_START, 33], {}, "<tool_call>bad", "", [0, 1]),
         ([TOOL_START, 34, 35], {}, "<tool_call>bad </tool_call>ab", "", [1, 1, 1]),
     ],
     ids=[
         "a-block-opener",
-        "a-routed-block-opener",
         "a-block-opener-alone",
         "a-marker-of-the-raw-text",
-        "a-call-opener",
-        "a-call-opener-in-a-block",
         "the-end-of-a-refused-call",
     ],
 )
@@ -2351,7 +2214,7 @@ def test_a_stop_string_behind_a_marker_in_its_token_ends_the_text_there(
         "<think>abSTOP",
         "<think>STOP",
         "x</think>abSTOP",
-        "<tool_call>badSTOP",
+        "",
         "bad ",
         "</tool_call>abSTOP",
     ]
@@ -2484,13 +2347,13 @@ def test_text_around_a_marker_in_one_segment_goes_to_both_sides():
     text before the marker is the old state's, the text after it the
     new state's - for the opener, the close and a tool call alike."""
     tok = StubTokenizer()
-    tok._words[10] = "a<think>b"
+    tok._words[10] = "\n<think>b"
     tok._words[11] = "c</think>d"
     tok._words[12] = "e<tool_call>f "
     tok._words[13] = "g</tool_call>h"
     asm = TextAssembler(tok, prompt_tokens=[], tools=[])
     deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (10, 11, 12, 13)]
-    assert [d.content for d in deltas] == ["a", "d", "e", "h"]
+    assert [d.content for d in deltas] == ["\n", "d", "e", "h"]
     assert [d.reasoning for d in deltas] == ["b", "c", "", ""]
     call = deltas[-1].tool_calls[0]["function"]
     assert call["name"] == "f" and json.loads(call["arguments"]) == {"words": "g"}
@@ -2598,27 +2461,22 @@ def test_the_raw_endpoint_keeps_what_the_end_flushed_after_a_marker(text, finish
     assert d.content == text
 
 
-def test_a_stop_word_inside_a_tool_call_keeps_the_text_before_it():
-    """The call is cut at the stop word and goes back as text; what stood
-    between the last segment and the word is part of it, not lost."""
-    tok = StubTokenizer()
-    tok._words[10] = "search "
-    tok._words[11] = "beforeSTOPafter"
+def test_a_stop_word_inside_a_tool_call_ends_only_the_text_of_a_refused_one():
+    """The arguments of a call are no text of the answer; a call that does not
+    parse is."""
+    ids = (TOOL_START, 10, 11, TOOL_END, 12)
+    tok, picky = StubTokenizer(), PickyTokenizer()
+    tok._words[10], picky._words[10] = "search ", "bad "
+    tok._words[11] = picky._words[11] = "beforeSTOPafter"
     asm = TextAssembler(tok, prompt_tokens=[], stop_words=["STOP"], tools=[])
-    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (TOOL_START, 10, 11)]
-    # The stub's parser reads any text as a call, so the cut block becomes
-    # one; its arguments carry the text up to the stop word.
-    calls = [c for d in deltas for c in d.tool_calls]
-    assert deltas[-1].finish_reason == "tool_calls"
-    assert json.loads(calls[0]["function"]["arguments"]) == {"words": "before"}
-    # With a parser that refuses the cut block, the same text goes back
-    # as content.
-    picky = PickyTokenizer()
-    picky._words[10] = "bad "
-    picky._words[11] = "beforeSTOPafter"
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in ids]
+    [call] = [c for d in deltas for c in d.tool_calls]
+    arguments = json.loads(call["function"]["arguments"])
+    assert arguments == {"words": "beforeSTOPafter"} and not asm.stopped
     asm = TextAssembler(picky, prompt_tokens=[], stop_words=["STOP"], tools=[])
-    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (TOOL_START, 10, 11)]
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in ids]
     assert "".join(d.content for d in deltas) == "<tool_call>bad before"
+    assert asm.stopped_word == "STOP" and deltas[3].finish_reason == "stop"
 
 
 @pytest.mark.parametrize(
@@ -2915,7 +2773,8 @@ EURO_FAMILIES = {
 @pytest.mark.parametrize("family", list(EURO_FAMILIES))
 def test_a_stop_string_matches_the_character_the_close_waited_for(family, over, route):
     """The budget runs out inside a character; the close waits for it, so a
-    stop string on the character, or on it and the close, matches."""
+    stop string on the character, or on it and the close, matches where the
+    block is in the answer."""
     stub, prompt, opener, budget = EURO_FAMILIES[family]
     tok = with_euro_bytes(stub)
     limits = replace(limits_for(tok, prompt), max_tokens=budget)
@@ -2936,11 +2795,11 @@ def test_a_stop_string_matches_the_character_the_close_waited_for(family, over, 
         reasoning, content = reasoning + delta.reasoning, content + delta.content
         if delta.finish_reason:
             break
-    assert delta.finish_reason == "stop" and asm.stopped
-    head = "" if route else tok.decode(opener)
-    assert (reasoning, content) == (
-        ("w20 w21 ", "") if route else ("", head + "w20 w21 ")
-    )
+    assert delta.finish_reason == "stop" and asm.stopped != route
+    if route:
+        assert reasoning.startswith("w20 w21 \u20ac")
+    else:
+        assert (reasoning, content) == ("", tok.decode(opener) + "w20 w21 ")
 
 
 @pytest.mark.parametrize("route", [True, False], ids=["routed", "inline"])
@@ -3266,10 +3125,7 @@ def test_responses_cut_tail_next_to_a_recovered_call_is_the_incomplete_item():
 
 
 def test_a_multi_token_stop_sequence_leaves_no_prefix_behind():
-    # The engine matches the sequence on token ids and ends on its last
-    # token; the automaton held the start as a possible prefix. The last
-    # token goes through the detokenizer so the word completes and is cut
-    # - only an eos token is dropped unseen.
+    # What may begin the stop string is held; the engine knows nothing of it.
     tok = StubTokenizer()
     for stream in (False, True):
         req = chat.parse_chat_request(
@@ -3281,8 +3137,8 @@ def test_a_multi_token_stop_sequence_leaves_no_prefix_behind():
             "m",
         )
         gen = chat.to_generation_request(tok, req)
-        assert (20, 34) in gen.stop_sequences
-        ev = [TokenEvent(20, -0.1), TokenEvent(34, -0.1, "stop")]
+        assert gen.stop_sequences == [(EOS,)]
+        ev = [TokenEvent(20, -0.1), TokenEvent(34, -0.1), TokenEvent(35, -0.1)]
         responder = chat.ChatResponder(tok, req, gen.tokens)
         if stream:
             chunks = list(responder.stream(iter(ev), 0))
@@ -3512,24 +3368,6 @@ def test_a_held_space_the_tokenizer_drops_takes_no_text_from_the_next_token():
     assert asm.pending_events == [(e, True) for e in evs]
 
 
-def test_the_token_the_engine_stops_on_is_not_listed():
-    """The engine matches one stop string by its ids, the text an earlier one
-    inside it: the text before that one is the answer's."""
-
-    class Ids(StubTokenizer):
-        def encode(self, text, add_special_tokens=False):
-            return [30] if text == "abcd" else []
-
-    tok = Ids()
-    tok._words[30] = "abcd"
-    stops = ["bc", "abcd"]
-    assert (30,) in stop_sequence_ids(tok, stops)
-    asm = TextAssembler(tok, prompt_tokens=[6, 1, 7], stop_words=stops)
-    event = TokenEvent(30, -0.1, "stop")
-    assert asm.feed(event).content == "a" and asm.stopped
-    assert asm.pending_events == [(event, False)]
-
-
 def test_a_refused_call_keeps_every_opener_the_model_wrote():
 
     class Refuses(StubTokenizer):
@@ -3596,8 +3434,8 @@ def test_a_token_whose_space_the_tokenizer_drops_is_in_no_text(words):
 @pytest.mark.parametrize(
     "words, finish, content, shown",
     [
-        ([b"x", b"\xe2", b"\x82"], "length", "x\ufffd", [1, 1, 1]),
-        ([b"x", b"\xe2", b"\xe2"], "length", "x\ufffd\ufffd", [1, 1, 1]),
+        ([b"x", b"\xe2", b"\x82"], "length", "x", [1, 0, 0]),
+        ([b"x", b"\xe2", b"\xe2"], "length", "x\ufffd", [1, 1, 0]),
         ([b"x", b"\xf0", b"\x9f", b"\x98", b"STOP"], None, "x\ufffd", [1, 1, 1, 1, 0]),
     ],
     ids=["cut", "begun-again", "stopped"],
@@ -3605,8 +3443,8 @@ def test_a_token_whose_space_the_tokenizer_drops_is_in_no_text(words):
 def test_each_token_of_an_unfinished_character_is_in_its_text(
     kind, words, finish, content, shown
 ):
-    """U+FFFD stands for all the bytes of the character, whichever token
-    wrote them."""
+    """U+FFFD stands for all the bytes of the character, whichever token wrote
+    them. One that the output ends in is no text."""
     tok = _AnyDetokenizer(kind)
     ids = list(range(50, 50 + len(words)))
     for t, raw in zip(ids, words, strict=True):
@@ -3677,10 +3515,10 @@ def test_a_hidden_marker_takes_no_text_from_the_token_held_before_it(kind):
     tok.has_thinking = True
     tok.raw[50], tok.raw[51] = " \ufffd".encode(), b"y"
     asm = TextAssembler(tok, prompt_tokens=[6, 1, 7])
-    ids = [10, 50, THINK_START, 11, THINK_END, 51]
+    ids = [10, 50, THINK_END, 51]
     evs = [TokenEvent(t, -0.1) for t in ids]
-    assert texts(asm, evs) == ("w11 ", "w10  \ufffdy")
-    shown = [True, True, False, False, False, True]
+    assert texts(asm, evs) == ("", "w10  \ufffdy")
+    shown = [True, True, False, True]
     assert asm.pending_events == list(zip(evs, shown, strict=True))
 
 
@@ -3698,7 +3536,7 @@ def test_a_token_without_text_is_no_content():
     "words, finish, content, shown",
     [
         ([b"\xe2", b"", b"\x82", b"\xac"], None, "\u20ac", [1, 0, 1, 1]),
-        ([b"x", b"\xe2", b""], "length", "x\ufffd", [1, 1, 0]),
+        ([b"x", b"\xe2", b""], "length", "x", [1, 0, 0]),
     ],
     ids=["whole", "cut"],
 )
@@ -3749,6 +3587,94 @@ def test_a_character_that_begins_behind_a_line_break_in_one_token():
     content = "".join(asm.feed(e).content for e in evs)
     assert content == "x\n\ufffd!"
     assert asm.pending_events == [(evs[0], True), (evs[1], True)]
+
+
+@pytest.mark.parametrize("prompt", [b"Say", b" ", b"\xe2", b"\n", None])
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+def test_the_raw_text_keeps_the_space_it_starts_with(kind, prompt):
+    """It goes on from the prompt, whatever the prompt ends in. A prompt of a
+    control token alone has no text to go on from."""
+    tok = _AnyDetokenizer(kind)
+    tok.all_special_ids = [49]
+    tok.raw[49:53] = [prompt or b"<s>", b" there", b" ", b"now"]
+    if prompt is not None:
+        tok.all_special_ids = []
+    body = {"prompt": [49], "logprobs": 0, "max_tokens": 9}
+    req = completions.parse_completion_request(body, "m")
+    responder = completions.CompletionResponder(tok, req, [49])
+    evs = [TokenEvent(t, -0.1) for t in (50, 51, 52)]
+    choice = responder.complete(iter([*evs, TokenEvent(EOS, -0.1, "stop")]), 0)
+    choice = choice["choices"][0]
+    drops = prompt is None and kind in ("bpe", "spm")
+    assert choice["text"] == (" there now".removeprefix(" ") if drops else " there now")
+    if not drops:
+        offsets = choice["logprobs"]["text_offset"]
+        spelled = [
+            choice["text"][a:b] for a, b in zip(offsets, offsets[1:], strict=False)
+        ]
+        assert spelled[:3] == choice["logprobs"]["tokens"][:3]
+
+
+@pytest.mark.parametrize("kind", ["bpe", "spm", "bytes"])
+@pytest.mark.parametrize("raw", [False, True], ids=["chat", "raw"])
+@pytest.mark.parametrize(
+    "words, stop, content, shown",
+    [
+        ([b" The", b" end"], " The", "", [0]),
+        ([b" ", b"The", b" end"], " The", "", [0, 0]),
+        ([b" Th", b"at", b" ok"], " The", " That ok", [1, 1, 1]),
+        ([b" Th"], " The", " Th", [1]),
+        ([b" A", b" The"], " The", " A", [1, 0]),
+        ([b"The", b" end"], " The", "The end", [1, 1]),
+    ],
+    ids=["one", "two", "begun", "cut", "later", "no space"],
+)
+def test_a_stop_string_can_begin_with_the_first_space(
+    kind, raw, words, stop, content, shown
+):
+    """Two of the detokenizers drop it from the text; the model wrote it."""
+    tok = _AnyDetokenizer(kind)
+    tok.all_special_ids = [49]
+    tok.raw[49:53] = [b"<s>", *words, *[b"!"] * (3 - len(words))]
+    asm = TextAssembler(tok, prompt_tokens=[49], stop_words=[stop], raw=raw)
+    got = ""
+    for token in [*range(50, 50 + len(words)), EOS]:
+        end = "stop" if token == EOS else None
+        got += asm.feed(TokenEvent(token, -0.1, end)).content
+    assert got == (content if kind == "bytes" else content.removeprefix(" "))
+    assert asm.stopped == (content in ("", " A"))
+    known = [known for _, known in asm.pending_events]
+    assert known[: len(shown)] == [bool(k) for k in shown]
+
+
+@pytest.mark.parametrize("prompt", [[49], [49, 51], [48, 51], [49, 51, 51]])
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+def test_the_space_of_the_prompt_begins_no_stop_string(kind, prompt):
+    """A token of a word has it, or it is a token of its own, also behind a marker."""
+    tok = _AnyDetokenizer(kind)
+    tok.all_special_ids = [48]
+    tok.raw[48:52] = [b"<s>", b" Say", b"The", b" "]
+    asm = TextAssembler(tok, prompt_tokens=prompt, stop_words=[" The"], raw=True)
+    evs = [TokenEvent(50, -0.1), TokenEvent(EOS, -0.1, "stop")]
+    assert "".join(asm.feed(e).content for e in evs) == "The" and not asm.stopped
+
+
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+def test_a_space_behind_that_of_the_prompt_is_text(kind):
+    tok = _AnyDetokenizer(kind)
+    tok.all_special_ids = []
+    tok.raw[49:52] = [b"Say", b" ", b" The"]
+    asm = TextAssembler(tok, prompt_tokens=[49, 50], raw=True)
+    evs = [TokenEvent(51, -0.1), TokenEvent(EOS, -0.1, "stop")]
+    assert "".join(asm.feed(e).content for e in evs) == " The"
+
+
+@pytest.mark.parametrize("kind", DETOKENIZERS)
+def test_a_prompt_with_an_id_of_no_token_is_left_to_the_engine(kind):
+    """It refuses the request; the text is not read before that."""
+    tok = _AnyDetokenizer(kind)
+    req = completions.parse_completion_request({"prompt": [9999]}, "m")
+    assert completions.CompletionResponder(tok, req, [9999]).echo_text == ""
 
 
 def test_the_naive_detokenizer_decodes_the_line_once_per_token():
@@ -3816,8 +3742,8 @@ def test_a_space_the_detokenizer_held_is_its_own_token_s_at_a_text_stop():
 @pytest.mark.parametrize(
     "ids, stops, content",
     [
-        ([TOOL_START, 10, 11], ["STOP"], "<tool_call>bad before"),
-        ([TOOL_START, 10, 12, 13], ["STOP"], "<tool_call>bad before"),
+        ([TOOL_START, 10, 11, TOOL_END], ["STOP"], "<tool_call>bad before"),
+        ([TOOL_START, 10, 12, 13, TOOL_END], ["STOP"], "<tool_call>bad before"),
         ([TOOL_START, 10, 12, TOOL_END, EOS], None, "<tool_call>bad be</tool_call>"),
         ([TOOL_START, 10, 12], None, "<tool_call>bad be"),
     ],
@@ -3859,7 +3785,8 @@ def test_logprobs_list_the_tokens_of_a_call_that_goes_back_as_text(
         got = choice["message"]["content"]
         entries = choice["logprobs"]["content"]
     assert got == content
-    listed = [e.logprob for e in events if e.token != EOS]
+    hidden = {EOS, TOOL_END} if stops else {EOS}  # behind the stop string
+    listed = [e.logprob for e in events if e.token not in hidden]
     assert [e["logprob"] for e in entries] == listed
 
 

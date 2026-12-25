@@ -95,6 +95,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Muse: `recipient` and `end_turn` in an assistant message of a request are no longer
   read; the server says itself which part of a turn a message is
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- A stop string that names a marker the answer does not show, such as `</think>`
+  or `<tool_call>`, does not end the answer; `/v1/completions` shows markers and
+  ends at them ([#167](https://github.com/p4ik/mlx-beam/pull/167))
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
@@ -276,6 +279,25 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Gemma 4 and Muse: in a tool loop of hundreds of turns, each request spent
   seconds on writing its prompt
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- A stop string in the reasoning ended the request without an answer, for Gemma 4
+  `"\n"` every time, and one in the arguments of a tool call cut the call
+  ([#167](https://github.com/p4ik/mlx-beam/pull/167))
+- `/v1/messages` could name another stop sequence than the one that ended the
+  answer ([#167](https://github.com/p4ik/mlx-beam/pull/167))
+- `/v1/completions` missed a stop string that begins inside a marker, and dropped
+  the space that the text starts with, behind a prompt that ends in text
+  ([#167](https://github.com/p4ik/mlx-beam/pull/167))
+- An answer about `<think>` or `</think>` lost the markers, and the rest of it
+  became reasoning ([#167](https://github.com/p4ik/mlx-beam/pull/167))
+- gpt-oss and Muse: when the model left out the end of its reasoning, the answer
+  was reasoning too and the client got none
+  ([#167](https://github.com/p4ik/mlx-beam/pull/167))
+- gpt-oss: reasoning behind a stray `commentary` channel stood in the answer, and a
+  reasoning budget could close a tool call in its arguments
+  ([#167](https://github.com/p4ik/mlx-beam/pull/167))
+- When `max_tokens` cut the output behind the opener of a tool call, the opener was
+  missing, and inside a character the answer ended in `�`
+  ([#167](https://github.com/p4ik/mlx-beam/pull/167))
 - `enable_thinking: "false"` and `reasoning_effort: "none"` in
   `chat_template_kwargs` or `--chat-template-args` left thinking on
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))

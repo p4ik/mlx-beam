@@ -75,10 +75,10 @@ from mlx_beam.api.roles import (
 from mlx_beam.api.text import (
     TextAssembler,
     TextDelta,
+    eos_sequences,
     initial_state,
     logprob_entry,
     route_label,
-    stop_sequence_ids,
     token_bytes,
     xtc_special_ids,
 )
@@ -298,13 +298,20 @@ def parse_top_logprobs(body: dict) -> int:
 
 def parse_stop(body: dict) -> list[str]:
     stop = body.get("stop")
-    if stop is None or stop == []:
+    if stop is None:
         return []
     if isinstance(stop, str):
-        return [stop]
-    if isinstance(stop, list) and all(isinstance(s, str) for s in stop):
-        return stop
-    raise ApiError("stop must be a string or a list of strings", param="stop")
+        stop = [stop]
+    if not isinstance(stop, list) or any(not isinstance(s, str) for s in stop):
+        raise ApiError("stop must be a string or a list of strings", param="stop")
+    return whole_strings(stop, "stop")
+
+
+def whole_strings(stop: list[str], field: str) -> list[str]:
+    """The stop strings of `field`; one no answer can hold is refused."""
+    if holds_half(stop):
+        raise half_a_character(field)
+    return stop
 
 
 def _reject_unsupported(body: dict) -> None:
@@ -1279,11 +1286,7 @@ def to_generation_request(
         tokens=prompt,
         max_tokens=req.max_tokens,
         sampling=with_xtc_specials(tokenizer, req.sampling),
-        stop_sequences=stop_sequence_ids(
-            tokenizer,
-            req.stop,
-            "stop_sequences" if req.surface == "messages" else "stop",
-        ),
+        stop_sequences=eos_sequences(tokenizer),
         boundaries=bounds,
         # A template may write the turn after a user message another way than its
         # prompt asked for; most write the next call of a tool loop as it did.
@@ -1385,11 +1388,23 @@ def reasoning_limits(
         )
         labels = (label,) + ((spaced,) if spaced and spaced != label else ())
 
-        def verdict(ids: tuple[int, ...]) -> bool:
-            return route_label(tokenizer, tokenizer.decode(list(ids))) == "reasoning"
+        def verdict(ids: tuple[int, ...], ahead: tuple[int, ...] = ()) -> bool:
+            text, opener = tokenizer.decode(list(ids)), ""
+            before = tokenizer.decode(list(ahead)) if ahead else ""
+            to = (markers.recipient_opener or "").strip()
+            if to and before.strip().startswith(to):
+                # The recipient opened the head, as the assembler reads it.
+                opener = markers.recipient_opener
+                text = before.strip()[len(to) :] + markers.start + text
+            return route_label(tokenizer, text, opener) == "reasoning"
 
     else:
         label_end = ()
+    message = tuple(tokenizer.encode(markers.frame or "", add_special_tokens=False))
+
+    def is_blank(token: int) -> bool:
+        return not tokenizer.decode([token]).strip()
+
     state, _ = initial_state(tokenizer, prompt)
     prompt_head: tuple[int, ...] | None = None
     if state == "label" and label_end:
@@ -1408,6 +1423,15 @@ def reasoning_limits(
         # the tool opener (make_state_machine).
         tool_start = tuple(getattr(tokenizer, "tool_call_start_tokens", None) or ())
 
+    is_plain = not (label_end or markers.label_end)
+    call: tuple[tuple[int, ...], ...] = ((), ())
+    if is_plain and tools and getattr(tokenizer, "has_tool_calling", False):
+        ends = (
+            getattr(tokenizer, f"tool_call_{name}_tokens", None)
+            for name in ("start", "end")
+        )
+        call = tuple(tuple(ids or ()) for ids in ends)
+
     return ReasoningLimits(
         start=start,
         end=end,
@@ -1422,9 +1446,13 @@ def reasoning_limits(
         frame=frame,
         at_frame=at_frame,
         head_to_come=bool(frame) or state == "frame",
+        message=message,
+        is_blank=is_blank if is_plain else None,
         opener_counted=opener_counted,
         head_may_open=head_may_open,
         tool_start=tool_start,
+        call_start=call[0] if call[1] else (),
+        call_end=call[1],
         head=prompt_head,
         utf8=utf8_table(tokenizer),
     )

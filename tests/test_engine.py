@@ -116,6 +116,17 @@ def test_next_event_is_terminal_after_the_end(ending):
         raise AssertionError("next_event waited on an ended stream") from None
 
 
+def wait_for_an_entry(engine):
+    """The conversation goes into the store last, behind the stream's end."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if engine.health()["prompt_cache"]["entries"]:
+            time.sleep(0.05)
+            return
+        time.sleep(0.01)
+    raise AssertionError("nothing was stored")
+
+
 def test_cancel_drops_the_request(monkeypatch):
     """The worker waits behind the first token until the cancel is there: the
     request ends then, and does not run on to its limit."""
@@ -139,6 +150,61 @@ def test_cancel_drops_the_request(monkeypatch):
         assert engine.health()["in_flight"] == 0
     assert len(rest) <= 1
     assert all(event.finish_reason is None for event in [first, *rest])
+
+
+@pytest.mark.parametrize("make", [tiny_hybrid, tiny_llama])
+@pytest.mark.parametrize("ending", ["stop token", "stop string"])
+def test_the_system_block_is_an_entry_of_its_own_however_the_answer_ends(make, ending):
+    """The API ends a row at a stop string of the client as it does when the
+    client is gone."""
+    model, system = make(), list(range(1, 13))
+
+    def ask(engine, **kw):
+        tokens = [*system, 21, 22, 23]
+        n = len(system)
+        return engine.submit(
+            GenerationRequest(tokens, boundaries=[n], system_end=n, **kw)
+        )
+
+    with Engine(model) as engine:
+        [first] = collect(ask(engine, max_tokens=1))
+    with Engine(model) as engine:
+        if ending == "stop token":
+            stream = ask(engine, max_tokens=9, stop_sequences=[[first]])
+            assert collect(stream) == [first]
+        else:
+            stream = ask(engine, max_tokens=400)
+            next(iter(stream))
+            stream.cancel()
+            assert len(collect(stream)) < 400
+        wait_for_an_entry(engine)
+        assert engine.prefix_store.has(engine.model_key, system)
+
+
+def test_a_prompt_cut_in_the_prefill_leaves_no_system_block():
+    """What it computed is one entry, for a retry."""
+    system = [1, 2, 3]
+    with Engine(tiny_llama(), prefill_step_size=4) as engine:
+        steps = threading.Event()
+        inner = engine._gen.next
+        stream = None
+
+        def cut(*args, **kw):
+            out = inner(*args, **kw)
+            if stream is not None:
+                stream.cancel()
+            steps.set()
+            return out
+
+        engine._gen.next = cut
+        request = GenerationRequest(
+            [*system, *range(20, 60)], max_tokens=9, system_end=len(system)
+        )
+        stream = engine.submit(request)
+        assert steps.wait(5) and collect(stream) == []
+        wait_for_an_entry(engine)
+        assert not engine.prefix_store.has(engine.model_key, system)
+        assert engine.health()["prompt_cache"]["entries"] == 1
 
 
 def test_health_reports_the_kv_layout_actually_built():

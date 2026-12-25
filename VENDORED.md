@@ -535,6 +535,13 @@ renamed keys already, which is why it never sees this. Tests:
 `tests/test_model_classes.py`
 (`test_a_dense_granite_quantized_under_hf_names_loads`).
 
+`marker tokens` - `tokenizer_utils.py`, `TokenizerWrapper.marker_tokens`: the
+control tokens the markers are written with, by id, from the tokenizer's added and
+special tokens. `mlx_beam/api/text.py` reads a marker where that token stands and
+the same text from ordinary tokens as text, as vLLM's parsers do ("the model
+quoting it"); upstream matches the text. Test: `tests/test_markers_in_text.py`
+(`test_the_text_of_a_marker_from_ordinary_tokens_is_text`).
+
 `opener token forms` - `tokenizer_utils.py`, `TokenizerWrapper`: the
 reasoning label's token form is read from the encoding of opener plus
 label, not of the label alone; where the vocabulary merges the two
@@ -993,7 +1000,10 @@ each detokenizer, `continued`, `_split_held`, `_continues`, `_decode_line` of
 the naive detokenizer, `_encode_pieces` (out of `_decode_bytes`),
 `_maybe_trim_space` of the SPM detokenizer (out of `_try_flush`): the text a detokenizer holds back for the next token (a lone
 space, the bytes of a character) and whether an unfinished character follows
-it; `continued` says whether the last token went on with that character. The API
+it; `continued` says whether the last token went on with that character, and
+`dropped_space` (set in `_add`) that the text began with a space which the
+detokenizer dropped: a stop string can begin with it.
+`trim_space` is off for a text that goes on from a prompt's: it drops none there. The API
 reads them to tell which token wrote which part of the text, for
 `logprobs.content`. Upstream keeps it in private fields that differ by class.
 The naive detokenizer decodes its line once per token for both reads.
@@ -1002,7 +1012,8 @@ Tests: `tests/test_api.py`
 `test_a_replacement_character_in_several_tokens_is_the_text_of_each`,
 `test_each_of_two_unfinished_characters_is_its_own_token_s`,
 `test_each_token_of_an_unfinished_character_is_in_its_text`,
-`test_the_naive_detokenizer_decodes_the_line_once_per_token`).
+`test_the_naive_detokenizer_decodes_the_line_once_per_token`,
+`test_a_stop_string_can_begin_with_the_first_space`).
 
 `call ids` - `tool_parsers/mistral.py`, `_tool_call_header_regex` and
 `_parse_header_calls`: the header may carry `[CALL_ID]<id>` between the name
@@ -1174,30 +1185,26 @@ tiles - fp16 stops resolving the sum past a few thousand tokens. Tests:
 `test_prefill_takes_the_tiled_path`.
 
 `mlx_beam/api/text_state_machine.py` - `_build_trie` and `TextStateMachine`
-as mlx-lm's `generate.py` had them at `dcbcf78`, plus `step_pieces`. mlx-lm
+as mlx-lm's `generate.py` had them at `dcbcf78`, with another `step`. mlx-lm
 replaced the class with a reader over five fixed states that returns content,
 reasoning and tool calls (mlx-lm #1973, `ab7f704`). `mlx_beam/api/text.py`
-drives states of its own (`frame`, `label`), ends the text on the state `None`
-and routes by piece; the reader offers none of that, and beam does not use it.
-`step_pieces`: `step` released
-the text before a marker and the text after it as one string with only the
-end state, so a `<` held back inside a think block came out with the block's
-close and was read as the answer's, and the raw endpoint had no way to give
-a structural marker back. `step_pieces` returns the released text as
-(text, kind, state) pieces - text by the state it was released in, markers
-as their own pieces - and `step` is `step_pieces` joined. Tests: `tests/test_api.py`
+drives states of its own (`frame`, `label`) and decides at each marker where the
+text behind it goes; the reader offers none of that, and beam does not use it.
+`step` goes up to the first control sequence and returns the text in front of it
+and the sequence; what follows waits for the next step. Upstream's released the
+text around a marker as one string with only the end state, so a `<` held back
+inside a think block came out with the block's close and was read as the
+answer's. `step` also reads the held text once: the class
+went on from the node the held text had reached and walked that text a second
+time, so a stop word whose start repeats (`\n\n`, `###`, `  x`), or that begins
+where another stop word or a marker ends, could leave part of itself in the text
+or match text that was not there. A caller can say how much of the text's start is
+text whatever it spells (`plain`). `flush` and `discard` are left out. Tests:
+`tests/test_api.py`
 (`test_a_marker_prefix_held_back_before_the_close_stays_in_the_block`,
 `test_text_around_a_marker_in_one_segment_goes_to_both_sides`,
-`test_the_raw_endpoint_keeps_structural_markers`). `step_pieces` also
-matches the held text again from the trie's root: the class went on from
-the node the held text had reached and walked that text a second time, so
-a stop word whose start repeats (`\n\n`, `###`, `  x`), or that begins
-where another stop word or a marker ends, could leave part of itself in
-the text (`\n\n` as two tokens left one line break), or all of itself and
-the next character (`  ` over ` ` and ` \nb` left `  \n`), repeat text,
-and match a stop word or a marker the text did not hold (`  x` after `a `
-and `x`). Tests: `tests/test_api.py`
-(`test_a_stop_word_begun_in_an_earlier_token_matches_as_written`).
+`test_a_stop_word_begun_in_an_earlier_token_matches_as_written`),
+`tests/test_stop_strings.py`.
 
 ## mlx-vlm
 

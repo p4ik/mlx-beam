@@ -4,6 +4,8 @@
 
 from collections import deque
 
+_LINKS = ("__fail__", "__match__", "__open__")
+
 
 def _build_trie(sequences):
     """Build an Aho-Corasick trie from the provided sequences
@@ -24,19 +26,23 @@ def _build_trie(sequences):
             node = node.setdefault(seq, {})
             node["__match__"] = ((seq,), idx)
 
-    # BFS to set failure links and propagate matches.
+    # BFS to set failure links and propagate matches. (Local) `__open__`: how
+    # many of the last characters can still begin a sequence.
+    trie["__open__"] = 0
     queue = deque()
     for key, child in trie.items():
-        if key == "__match__":
+        if key in _LINKS:
             continue
         child["__fail__"] = trie
-        queue.append(child)
+        queue.append((child, 1))
     while queue:
-        parent = queue.popleft()
-        for key, child in parent.items():
-            if key in ("__fail__", "__match__"):
+        parent, depth = queue.popleft()
+        goes_on = any(key not in _LINKS for key in parent)
+        parent["__open__"] = depth if goes_on else parent["__fail__"]["__open__"]
+        for key, child in list(parent.items()):
+            if key in _LINKS:
                 continue
-            queue.append(child)
+            queue.append((child, depth + 1))
             fail = parent["__fail__"]
             while key not in fail and fail is not trie:
                 fail = fail["__fail__"]
@@ -84,80 +90,40 @@ class TextStateMachine:
         return (initial, self._states[initial][0], self._states, "")
 
     @staticmethod
-    def step(state, text):
-        """Consume a chunk of decoded text.
+    def step(state, text, plain=None):
+        """Consume a chunk of decoded text up to the first control sequence.
 
-        Returns (new_state, emittable_text, current_state_name) where
-        emittable_text is the text safe to show (control sequences stripped,
-        possible partial matches held back in the buffer).
+        Returns (new_state, the text before it that is safe to show, the
+        control sequence or None). What follows a control sequence waits in the
+        new state's buffer, and a step without text goes on with it; so does
+        text that may begin one. ``plain(text)`` says how many characters at the
+        start are text whatever they spell; with it no more is held than can begin
+        a sequence.
         """
-        state, pieces, s = TextStateMachine.step_pieces(state, text)
-        return state, "".join(t for t, kind, _ in pieces if kind == "text"), s
-
-    @staticmethod
-    def step_pieces(state, text):
-        """Like step, but keeps the released text apart by the state it was
-        released in. Returns (new_state, pieces, current_state_name) with
-        pieces a list of (text, kind, state_name): kind "text" is text safe
-        to show, released while in state_name; kind "marker" is a control
-        sequence that matched while in state_name and switched away from
-        it. A consumer can tell text held back before a marker (the
-        previous state's) from text after it, and give a marker back where
-        it was cut. (Local: the assembler routes by piece.)
-        """
-        s, _, states, buf = state
-        buf += text
-        trie = states[s][0]
-        # The held text is matched again from the root (Local): from the
-        # node it already reached, its characters would count twice.
-        n = trie
-        pieces = []
-        # buf[:consumed] has been emitted or discarded; buf[consumed:] pending.
-        consumed = 0
-
-        def release(text, kind, state_name):
-            if not text:
-                return
-            if kind == "text" and pieces and pieces[-1][1:] == ("text", state_name):
-                pieces[-1] = (pieces[-1][0] + text, "text", state_name)
-            else:
-                pieces.append((text, kind, state_name))
-
-        for i in range(len(buf)):
-            ch = buf[i]
+        s, n, states, held = state
+        buf = held + text
+        trie, targets = states[s]
+        # The node stands behind the held text, or at the root in front of it: what
+        # follows a control sequence is not read yet.
+        if not held:
+            n = trie
+        read = 0 if n is trie else len(held)
+        safe = 0
+        is_text = plain(buf) if plain else 0
+        for i, ch in enumerate(buf[read:], read):
             while ch not in n and n is not trie:
                 n = n["__fail__"]
             if ch in n:
                 n = n[ch]
-
             match = n.get("__match__")
-            if match is not None:
-                match_start = i + 1 - len(match[0])
-                release(buf[consumed:match_start], "text", s)
-                release("".join(match[0]), "marker", s)
-                consumed = i + 1
-                s = states[s][1][match[1]]
-                if s is None:
-                    return (s, None, states, buf[consumed:]), pieces, s
-                trie = states[s][0]
-                n = trie
-            elif n is trie:
+            if match and i >= is_text:
+                start = i + 1 - len(match[0])
+                s = targets[match[1]]
+                state = (s, states[s][0], states, buf[i + 1 :])
+                return state, buf[:start], buf[start : i + 1]
+            if n is trie:
                 # At the root: no partial match in progress, everything is safe.
-                release(buf[consumed : i + 1], "text", s)
-                consumed = i + 1
-
-        return (s, n, states, buf[consumed:]), pieces, s
-
-    @staticmethod
-    def flush(state):
-        """Emit the remaining buffer (use on finish_reason="length")."""
-        s, _, states, buf = state
-        trie = states[s][0] if s is not None else None
-        return (s, trie, states, ""), buf, s
-
-    @staticmethod
-    def discard(state):
-        """Drop the remaining buffer (use on finish_reason="stop")."""
-        s, _, states, _ = state
-        trie = states[s][0] if s is not None else None
-        return (s, trie, states, ""), s
+                safe = i + 1
+        if plain:
+            safe = len(buf) - n["__open__"]
+        return (s, n, states, buf[safe:]), buf[:safe], None

@@ -26,7 +26,7 @@ from mlx_beam.api.reasoning import (
     is_effort_rejection,
     renderer_reasoning_keys,
 )
-from mlx_beam.api.text import TextAssembler, ToolCallParser, stop_sequence_ids
+from mlx_beam.api.text import TextAssembler, ToolCallParser
 from mlx_beam.chat_formats import qwen4 as chat_format
 from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
@@ -932,8 +932,6 @@ WEATHER = {"name": "get_weather", "arguments": {"city": "Köln", "days": 3}}
 # Where the API's contract is not the reference parser's, by case: what the
 # API answers, and why.
 OWN_CONTRACT = {
-    # A block the model opens later in its answer is reasoning as well.
-    "think-not-first": {"reasoning_content": "denke", "content": "xAntwort"},
     # A block that never closes is reasoning to its end, not an error.
     "missing-close": {"reasoning_content": "denke ohne Ende", "content": ""},
     # An end marker with no block open is not part of the answer.
@@ -1251,21 +1249,13 @@ def test_logprobs_cover_the_content_where_markers_are_spelled_out(tok, stream):
     assert content == SHOWN_CALL + REPLY
 
 
-def engine_events(tok, ids: list[int], stop, end: str = "eos") -> list[TokenEvent]:
-    """The events of the generated `ids` as the engine gives them: it stops
-    at the last id of an encoded stop string, else at the stop id after them
-    (`end` "eos") or at the length on the last of them ("length")."""
-    sequences = stop_sequence_ids(tok, stop)
-    out = []
-    for token in [*ids, IM_END] if end == "eos" else ids:
-        out.append(token)
-        if any(tuple(out[-len(s) :]) == s for s in sequences if len(s) <= len(out)):
-            return [TokenEvent(t, -0.1) for t in out[:-1]] + [
-                TokenEvent(out[-1], -0.1, "stop")
-            ]
-    return [TokenEvent(t, -0.1) for t in out[:-1]] + [
-        TokenEvent(out[-1], -0.1, "length")
-    ]
+def engine_events(ids: list[int], end: str = "eos") -> list[TokenEvent]:
+    """The events of the generated `ids` as the engine gives them: it stops at
+    the stop id after them (`end` "eos") or at the length on the last of them
+    ("length"); of the client's stop strings it knows nothing."""
+    *body, last = [*ids, IM_END] if end == "eos" else ids
+    reason = "stop" if end == "eos" else "length"
+    return [*(TokenEvent(t, -0.1) for t in body), TokenEvent(last, -0.1, reason)]
 
 
 def client_answer(
@@ -1382,9 +1372,7 @@ def expected_answer(tok, surface, reasoning: str, content: str, end) -> dict:
 def stopped_answer(tok, surface, stream, ids, stop, tools) -> dict:
     """What chat or messages gives for the generated `ids` (the prompt
     opened the block) under the client's stop strings."""
-    return client_answer(
-        tok, surface, stream, engine_events(tok, ids, stop), stop, tools
-    )
+    return client_answer(tok, surface, stream, engine_events(ids), stop, tools)
 
 
 def chat_logprobs(tok, surface, content: str) -> dict:
@@ -1410,13 +1398,16 @@ STOPS = [
     ("call-opener-then-text-tools-off", ["<tool_call>x"], False, "plan", "Hello "),
     ("call-opener-then-text", ["<tool_call>x"], True, "plan", "Hello "),
     ("call-opener-then-other-token", ["<tool_call>x"], False, "plan", "Hello "),
-    ("head-of-the-call-opener", ["<tool"], True, "plan", "Hello "),
-    ("end-marker", ["</think>"], True, "plan", ""),
-    ("text-and-end-marker", ["ns</think>"], True, "begi", ""),
-    ("text-and-end-marker-other-tokens", ["ns</think>"], True, "begi", ""),
-    ("end-marker-and-text", ["</think>\n\nAns"], True, "plan", ""),
-    ("inside-the-end-marker", ["think>"], True, "plan", ""),
-    ("end-marker-written-out", ["</think>"], True, "The end is spelled ", ""),
+]
+
+# Of the text that holds the block, with `--reasoning-field none`.
+BLOCK_STOPS = [
+    ("end-marker", "</think>", "plan"),
+    ("text-and-end-marker", "ns</think>", "begi"),
+    ("text-and-end-marker-other-tokens", "ns</think>", "begi"),
+    ("end-marker-and-text", "</think>\n\nAns", "plan"),
+    ("inside-the-end-marker", "think>", "plan</"),
+    ("end-marker-written-out", "</think>", "The end is spelled "),
 ]
 
 
@@ -1426,12 +1417,6 @@ def stop_case_ids(tok, name: str) -> list[int]:
         "call-opener-then-text-tools-off": [*head, TOOL_CALL, *plain(tok, "x y")],
         "call-opener-then-text": [*head, TOOL_CALL, *plain(tok, "x y")],
         "call-opener-then-other-token": [*head, TOOL_CALL, piece(tok, "x1")],
-        "head-of-the-call-opener": [
-            *head,
-            TOOL_CALL,
-            *plain(tok, WEATHER_BODY),
-            TOOL_CALL_END,
-        ],
         "end-marker": [*plain(tok, "plan"), THINK_END, *plain(tok, "Answer")],
         "text-and-end-marker": [*plain(tok, "begins"), THINK_END, *plain(tok, "Yes")],
         "text-and-end-marker-other-tokens": [
@@ -1462,6 +1447,23 @@ def test_a_stop_string_matches_the_text_across_a_marker_s_control_token(
     got = stopped_answer(tok, surface, stream, stop_case_ids(tok, name), stop, tools)
     end = "stop" if surface == "chat" else ("stop_sequence", stop[0])
     assert got == expected_answer(tok, surface, reasoning, content, end)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("name, stop, shown", BLOCK_STOPS, ids=lambda v: v)
+def test_a_stop_string_ends_the_text_of_a_block_only_where_the_answer_holds_it(
+    tok, stream, name, stop, shown
+):
+    events = engine_events(stop_case_ids(tok, name))
+    held = client_answer(
+        tok, "chat", stream, events, [stop], True, reasoning_field="none"
+    )
+    assert (held["content"], held["end"]) == ("<think>" + shown, "stop")
+    routed = [
+        client_answer(tok, "chat", stream, events, stops, True)
+        for stops in ([stop], None)
+    ]
+    assert routed[0] == routed[1] and routed[0]["content"]
 
 
 CALL_TEXT = "<tool_call>" + WEATHER_BODY + "</tool_call>"
@@ -1538,8 +1540,8 @@ def test_a_stop_string_that_never_completes_changes_nothing(
     tok, surface, stream, name, stop, thinking, end, want
 ):
     ids = held_case_ids(tok, name)
-    events = engine_events(tok, ids, stop, end)
-    assert events == engine_events(tok, ids, None, end)
+    events = engine_events(ids, end)
+    assert events == engine_events(ids, end)
     held = client_answer(tok, surface, stream, events, stop, True, thinking)
     plain_answer = client_answer(tok, surface, stream, events, None, True, thinking)
     assert held == plain_answer
@@ -1561,7 +1563,7 @@ ORDER = [
         SPLIT,
         False,
         ["i<think>Q"],
-        [("text", "Hi"), ("thinking", "r"), ("text", "X")],
+        [("text", "Hi<think>r</think>X")],
         ("end_turn", None),
     ),
     (
@@ -1569,7 +1571,7 @@ ORDER = [
         SPLIT,
         False,
         ["i<think>r</think>XQ"],
-        [("text", "Hi"), ("thinking", "r"), ("text", "X")],
+        [("text", "Hi<think>r</think>X")],
         ("end_turn", None),
     ),
     (
@@ -1577,7 +1579,7 @@ ORDER = [
         ["plan", THINK_END, "Hi", THINK, "r"],
         True,
         ["i<think>Q"],
-        [("thinking", "plan"), ("text", "Hi"), ("thinking", "r")],
+        [("thinking", "plan"), ("text", "Hi<think>r")],
         ("end_turn", None),
     ),
     (
@@ -1606,7 +1608,7 @@ ORDER = [
         ["Hi", THINK, "rs", "X", "tail"],
         False,
         ["i<think>rsQ", "sX"],
-        [("text", "Hi"), ("thinking", "r")],
+        [("text", "Hi<think>r")],
         ("stop_sequence", "sX"),
     ),
     (
@@ -1614,7 +1616,7 @@ ORDER = [
         ["Hi", THINK, "rs", "X", "tail"],
         False,
         ["i<think>rQ", "sX"],
-        [("text", "Hi"), ("thinking", "r")],
+        [("text", "Hi<think>r")],
         ("stop_sequence", "sX"),
     ),
 ]
@@ -1629,7 +1631,7 @@ ORDER = [
 def test_messages_puts_out_held_text_in_the_order_it_was_written(
     tok, stream, parts, thinking, stop, blocks, end
 ):
-    events = engine_events(tok, chat_ids(tok, parts), stop)
+    events = engine_events(chat_ids(tok, parts))
     got = client_answer(tok, "messages", stream, events, stop, True, thinking)
     assert got == {"blocks": blocks, "end": end}
     if end[0] != "stop_sequence":
@@ -1654,9 +1656,8 @@ def test_a_stop_id_that_is_a_marker_ends_the_answer_unread(
     end_marker_eos, surface, stream, stop
 ):
     tok = end_marker_eos
-    ids = [*plain(tok, "plan"), THINK_END, *plain(tok, "Answer")]
-    events = engine_events(tok, ids, stop)
-    assert events[-1] == TokenEvent(THINK_END, -0.1, "stop")
+    events = [TokenEvent(t, -0.1) for t in plain(tok, "plan")]
+    events.append(TokenEvent(THINK_END, -0.1, "stop"))
     got = client_answer(tok, surface, stream, events, stop, True)
     end = "stop" if surface == "chat" else ("end_turn", None)
     assert got == expected_answer(tok, surface, "plan", "", end)
@@ -1673,17 +1674,15 @@ def client_text(tok, where: str, stop) -> str:
         req = completions.parse_completion_request(body, "m")
         prompt = completions.to_generation_request(tok, req).tokens
         responder = completions.CompletionResponder(tok, req, prompt)
-        events = engine_events(tok, ids, stop)
+        events = engine_events(ids)
         return responder.complete(iter(events), 0)["choices"][0]["text"]
     if where == "chat-without-tools":
         ids = [*plain(tok, "plan"), THINK_END, *plain(tok, "Hello "), TOOL_CALL]
         ids += plain(tok, "x y")
-        got = client_answer(
-            tok, "chat", False, engine_events(tok, ids, stop), stop, False
-        )
+        got = client_answer(tok, "chat", False, engine_events(ids), stop, False)
         return got["content"]
     ids = [*plain(tok, "plan"), THINK_END, *plain(tok, "Yes please")]
-    events = engine_events(tok, ids, stop)
+    events = engine_events(ids)
     got = client_answer(tok, "chat", False, events, stop, True, reasoning_field="none")
     return got["content"]
 
@@ -1773,7 +1772,7 @@ LISTED = [
 def test_logprobs_list_each_token_whose_text_shows_before_a_stop_string(
     tok, stream, name, parts, stop, tools, field, content, listed
 ):
-    events = engine_events(tok, chat_ids(tok, parts), stop)
+    events = engine_events(chat_ids(tok, parts))
     got = client_answer(tok, "chat", stream, events, stop, tools, reasoning_field=field)
     assert (got["content"], got["listed"], got["end"]) == (content, listed, "stop")
 
@@ -1812,22 +1811,23 @@ REJECTED = [
 def test_logprobs_list_the_tokens_of_a_call_that_goes_back_as_text(
     tok, stream, name, parts, stop, content, listed
 ):
-    events = engine_events(tok, chat_ids(tok, parts), stop)
+    events = engine_events(chat_ids(tok, parts))
     got = client_answer(tok, "chat", stream, events, stop, True)
     assert (got["content"], got["listed"], got["end"]) == (content, listed, "stop")
 
 
 # Ids, thinking, end; the content and the tokens logprobs.content lists.
 UNFORMED = [
-    ("eos", ["plan", THINK_END, "Hi", CUT], True, "eos", "Hi�", ["H", "i", "�"]),
-    ("length", ["plan", THINK_END, "Hi", CUT], True, "length", "Hi�", ["H", "i", "�"]),
+    # A character the output ends in is no text.
+    ("eos", ["plan", THINK_END, "Hi", CUT], True, "eos", "Hi", ["H", "i"]),
+    ("length", ["plan", THINK_END, "Hi", CUT], True, "length", "Hi", ["H", "i"]),
     (
         "before-a-marker",
         ["Hi", CUT, THINK_END, "Yes"],
         False,
         "eos",
-        "Hi�Yes",
-        ["H", "i", "�", "Y", "es"],
+        "Hi�</think>Yes",
+        ["H", "i", "�", "</think>", "Y", "es"],
     ),
 ]
 
@@ -1841,7 +1841,7 @@ UNFORMED = [
 def test_bytes_that_form_no_character_are_listed_as_without_a_stop_string(
     tok, stream, name, parts, thinking, end, content, listed
 ):
-    events = engine_events(tok, chat_ids(tok, parts), None, end)
+    events = engine_events(chat_ids(tok, parts), end)
     got = client_answer(tok, "chat", stream, events, ["zz"], True, thinking)
     assert got == client_answer(tok, "chat", stream, events, None, True, thinking)
     assert (got["content"], got["listed"]) == (content, listed)
@@ -1876,7 +1876,7 @@ def completion(tok, events, stop, stream=False) -> tuple[str, list[str]]:
 def test_the_completions_endpoint_lists_every_token_a_stop_string_held(
     tok, stream, stop, text, listed
 ):
-    events = engine_events(tok, chat_ids(tok, ["a b", THINK_END, "c"]), stop)
+    events = engine_events(chat_ids(tok, ["a b", THINK_END, "c"]))
     assert completion(tok, events, stop, stream) == (text, listed)
 
 
@@ -1884,7 +1884,7 @@ def forced_close_events(tok, stop) -> list[TokenEvent]:
     """The reasoning budget closes the block after a byte that forms no
     character; a call marker is text inside the block."""
     ids = chat_ids(tok, ["plan", TOOL_CALL, "ab", INVALID, THINK_END, "Yes"])
-    events = engine_events(tok, ids, stop)
+    events = engine_events(ids)
     events[ids.index(THINK_END)] = TokenEvent(THINK_END, -0.1, forced=True)
     return events
 
@@ -1928,13 +1928,13 @@ def test_a_stop_string_matches_an_invalid_byte_and_the_forced_close(tok, field, 
     # stop string matches, also right before the forced close.
     ids = chat_ids(tok, ["plan", INVALID, "b", INVALID, THINK_END, "Yes"])
     stop = ["�bQ", "b�</think>"]
-    events = engine_events(tok, ids, stop)
+    events = engine_events(ids)
     events[ids.index(THINK_END)] = TokenEvent(THINK_END, -0.1, forced=True)
     got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
     if field == "none":
         assert (got["content"], got["end"]) == ("<think>plan�", "stop")
     else:
-        assert (got["reasoning"], got["content"], got["end"]) == ("plan�", "", "stop")
+        assert (got["reasoning"], got["content"]) == ("plan�b�", "Yes")
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
@@ -1942,14 +1942,13 @@ def test_a_stop_string_matches_an_invalid_byte_and_the_forced_close(tok, field, 
 def test_a_stop_at_the_forced_close_keeps_the_invalid_byte(tok, field, stream):
     ids = chat_ids(tok, ["plan", INVALID, THINK_END, "Yes"])
     stop = ["</think>", "zzQ"]
-    events = engine_events(tok, ids, stop)
-    assert events[-1].token == THINK_END and events[-1].finish_reason == "stop"
-    events[-1] = TokenEvent(THINK_END, -0.1, "stop", forced=True)
+    events = engine_events(ids)
+    events[ids.index(THINK_END)] = TokenEvent(THINK_END, -0.1, forced=True)
     got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
     if field == "none":
         assert (got["content"], got["end"]) == ("<think>plan�", "stop")
     else:
-        assert (got["reasoning"], got["content"], got["end"]) == ("plan�", "", "stop")
+        assert (got["reasoning"], got["content"]) == ("plan�", "Yes")
 
 
 # The client's stop, what it leaves of the reasoning, the answer and the end.
@@ -1980,12 +1979,14 @@ def test_a_stop_string_matches_the_character_the_forced_close_waited_for(
     ids = Steps(tracker, wishes, vocab, prompt[-1:]).run(len(wishes))
     assert ids == [*block, CUT, INVALID, THINK_END, *plain(tok, "Yes")]
     assert tracker.reasoning_tokens == len(block) + 2
-    events = engine_events(tok, ids, stop)
+    events = engine_events(ids)
     at = ids.index(THINK_END)
     if at < len(events):
         events[at] = replace(events[at], forced=True)
     got = client_answer(tok, "chat", stream, events, stop, True, reasoning_field=field)
     assert got["end"] == end
+    if field == "reasoning":  # no text of the answer
+        reasoning, answer = "plan\u00e9", "Yes"
     if field == "none":
         close = "</think>" if answer else ""
         assert got["content"] == "<think>" + reasoning + close + answer

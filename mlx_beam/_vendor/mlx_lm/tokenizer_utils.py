@@ -72,6 +72,11 @@ class StreamingDetokenizer(abc.ABC):
 
     # (Local) Whether the last token went on with the character held before it.
     continued = False
+    # (Local) False for a text that goes on from another one: its first space stands
+    # between two words.
+    trim_space = True
+    # (Local) Whether the space that the text starts with was dropped.
+    dropped_space = False
 
     @property
     def last_segment(self):
@@ -80,6 +85,12 @@ class StreamingDetokenizer(abc.ABC):
         segment = text[self.offset :]
         self.offset = len(text)
         return segment
+
+    def _add(self, text):
+        """(Local) `text` behind the text so far."""
+        trimmed = self._maybe_trim_space(text)
+        self.dropped_space |= len(trimmed) < len(text)
+        self.text += trimmed
 
 
 def _split_held(data: bytes) -> tuple[str, bool]:
@@ -205,6 +216,7 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
 
     def reset(self):
         self.offset = 0
+        self.dropped_space = False
         self._unflushed = b""
         self.text = ""
         self.tokens = []
@@ -225,7 +237,7 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
         text = self._unflushed.replace(self._sep, b" ").decode("utf-8", "replace")
         if not force and text.endswith("\ufffd"):
             return
-        self.text += self._maybe_trim_space(text)
+        self._add(text)
         self._unflushed = b""
 
     def add_token(self, token):
@@ -281,6 +293,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
 
     def reset(self):
         self.offset = 0
+        self.dropped_space = False
         self._unflushed = ""
         self.text = ""
         self.tokens = []
@@ -311,7 +324,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
             return current_text
         elif current_text[0] != " ":
             return current_text
-        elif not self.text:
+        elif not self.text and self.trim_space:
             return current_text[1:]
         return current_text
 
@@ -331,7 +344,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
         if not text.endswith("\ufffd") and not (
             len(v) == 1 and _byte_decoder().get(v[0]) == 32
         ):
-            self.text += self._maybe_trim_space(text)
+            self._add(text)
             self._unflushed = ""
 
     def finalize(self):
@@ -340,7 +353,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
             "utf-8",
             "replace",
         )
-        self.text += self._maybe_trim_space(current_text)
+        self._add(current_text)
         self._unflushed = ""
 
 
@@ -641,6 +654,27 @@ class TokenizerWrapper:
             self._tool_call_end_tokens = tuple(
                 tokenizer.encode(tool_call_end, add_special_tokens=False)
             )
+        # (Local) A tokenizer of ours names them itself; else found when asked.
+        self._marker_tokens = getattr(tokenizer, "marker_tokens", None)
+
+    def _find_marker_tokens(self) -> Dict[int, str]:
+        """(Local) The control tokens that the markers are written with, by id.
+        Line breaks are none: some vocabularies have them as added tokens and
+        write them with others too."""
+        inner = self._tokenizer
+        markers = [*self._think_markers.openers, *self._structural_markers]
+        markers += [self._think_end, self._think_markers.label_end]
+        markers += [self._tool_call_start, self._tool_call_end]
+        control = dict(getattr(inner, "get_added_vocab", dict)())
+        special = getattr(inner, "all_special_tokens", ())
+        control.update(zip(special, getattr(inner, "all_special_ids", ())))
+        return {
+            token: text
+            for text, token in control.items()
+            if text.strip()
+            and any(text in marker for marker in markers if marker)
+            and inner.decode([token]) == text
+        }
 
     def apply_chat_template(self, *args, tokenize=True, return_dict=False, **kwargs):
         if return_dict:
@@ -807,6 +841,14 @@ class TokenizerWrapper:
     @property
     def structural_markers(self):
         return self._structural_markers
+
+    @property
+    def marker_tokens(self) -> Dict[int, str]:
+        """(Local) The control tokens in the markers, by id: the same text
+        from ordinary tokens is text."""
+        if self._marker_tokens is None:
+            self._marker_tokens = self._find_marker_tokens()
+        return self._marker_tokens
 
     @property
     def response_transitions(self) -> Dict[str, List[Tuple[str, str]]]:
