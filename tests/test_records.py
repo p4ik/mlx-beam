@@ -343,8 +343,10 @@ def test_a_page_is_read_when_none_came_from_the_disk_for_long(tmp_path, monkeypa
 def test_a_page_that_is_not_in_memory_is_found_in_a_sample(tmp_path, monkeypatch):
     """However large the table is and however much of it is in memory, no more pages
     are asked about than the sample has."""
-    a = write(tmp_path / "model-1.safetensors", [("a", rows(3000, 16, 1))])
-    b = write(tmp_path / "model-2.safetensors", [("b", rows(9000, 16, 2))])
+    # 48 pages, however large a page is here: with 1,000 picks none of them is missed.
+    in_page = mmap.PAGESIZE // 64
+    a = write(tmp_path / "model-1.safetensors", [("a", rows(12 * in_page - 9, 16, 1))])
+    b = write(tmp_path / "model-2.safetensors", [("b", rows(36 * in_page - 9, 16, 2))])
     reader = RecordReader(TensorIndex(tmp_path))
     files = [a, b]
     starts = [reader._map(path) for path in files]
