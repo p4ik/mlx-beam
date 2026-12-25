@@ -923,6 +923,8 @@ def cache_identity(model_path: Path, frontend, proposer) -> dict:
             # An editable checkout keeps its version over a moved tower pin.
             "vendored": described.get("vendored"),
             "processor": described.get("processor"),
+            # What the frontend does to an image ahead of the processor.
+            "images": described.get("images"),
             "preprocessor_config": digest("preprocessor_config.json"),
             "processor_config": digest("processor_config.json"),
             "package": _named_version(top, package),

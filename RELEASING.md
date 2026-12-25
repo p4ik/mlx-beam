@@ -20,7 +20,9 @@ in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - The commit that gets the tag has a green CI run on `main`, with every Python version
   on the Mac: a pull request runs there on the newest alone. A run on `main` that a
-  later merge replaced in the queue is cancelled and says nothing.
+  later merge replaced in the queue is cancelled and says nothing. A push to a
+  `release-0.y` branch runs no tests: there the last pull request has to be green, with
+  the newest Python on the Mac, and the tag itself runs the tests on 3.12.
 
 ## Patch releases
 

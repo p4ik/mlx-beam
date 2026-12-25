@@ -167,6 +167,8 @@ jobs:
         || format('mac-{0}-{1}', github.sha, matrix.python) }}
       cancel-in-progress: false
     strategy:
+      # The result of one Python says nothing about the other.
+      fail-fast: false
       matrix:
         python: ["3.12", "3.14"]
     steps:
@@ -195,7 +197,7 @@ jobs:
           path: tests.xml
           if-no-files-found: error
 
-  test-linux:
+  test-linux-part:
     needs: changes
     if: >-
       !cancelled()
@@ -203,6 +205,10 @@ jobs:
       && needs.changes.outputs.tests != 'false'
     # No MLX here: packaging, CLI and the tests that do not need the device.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -213,11 +219,36 @@ jobs:
       - run: uv sync
       - run: uv run beam --version
       - run: uv run pytest -q -rfEs --junitxml=tests.xml
+        env:
+          # tests/conftest.py reads it.
+          TESTS_PART: ${{ matrix.part }}/${{ strategy.job-total }}
       - uses: actions/upload-artifact@v7
         with:
-          name: tests-linux-3.12
+          name: tests-linux-3.12-part-${{ matrix.part }}
           path: tests.xml
           if-no-files-found: error
+
+  test-linux:
+    # The check that main requires, for all parts. A skipped job would pass it, so
+    # this one runs also when a part or the whole run is cancelled. The push of a
+    # branch skips it under another name, or that would pass while the parts run.
+    name: >-
+      ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      && 'test-linux' || 'test-linux (only on pull requests and main)' }}
+    needs: [changes, test-linux-part]
+    if: >-
+      always()
+      && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every part passed, or the change needs no tests
+        env:
+          PASSED: >-
+            ${{ needs.changes.result == 'success'
+            && (needs.test-linux-part.result == 'success'
+            || (needs.test-linux-part.result == 'skipped'
+            && needs.changes.outputs.tests == 'false')) }}
+        run: test "$PASSED" = true
 
   build:
     needs: changes

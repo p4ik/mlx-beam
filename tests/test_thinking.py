@@ -50,6 +50,7 @@ from tests.stub_tokenizer import (
     XtmlStubTokenizer,
 )
 from tests.test_engine import collect, tiny_hybrid
+from tests.test_speculative import submit_together
 from tests.tracked import limits_for, tracked_events
 
 START, END, NL, NL2 = 50, 51, 52, 53
@@ -1831,30 +1832,23 @@ def test_the_wait_for_a_character_changes_nothing_else(family):
         assert flags[0] <= budget + reserve, (budget, wishes, out)
 
 
-def _rows(model, prompts, limits, stops=()):
-    """Runs the prompts in one engine at once, each with its limits; the
-    events of each, with the top two log probabilities."""
-    with Engine(model) as engine:
-        streams = [
-            engine.submit(
-                GenerationRequest(
-                    p,
-                    max_tokens=14,
-                    reasoning=r,
-                    top_logprobs=2,
-                    stop_sequences=stops,
-                )
-            )
-            for p, r in zip(prompts, limits, strict=True)
-        ]
-        return [list(s) for s in streams]
+def _rows(engine, prompts, limits, stops=()):
+    """Runs the prompts at once, each with its limits; the events of each,
+    with the top two log probabilities."""
+    requests = [
+        GenerationRequest(
+            p, max_tokens=14, reasoning=r, top_logprobs=2, stop_sequences=stops
+        )
+        for p, r in zip(prompts, limits, strict=True)
+    ]
+    return [list(s) for s in submit_together(engine, requests)]
 
 
 @dataclass(frozen=True)
 class BudgetEnd:
     """One row of a group at a budget, and what the model writes there."""
 
-    model: object = field(repr=False)
+    engine: Engine = field(repr=False)
     group: list[list[int]]
     row: int
     limits: ReasoningLimits
@@ -1867,15 +1861,22 @@ class BudgetEnd:
         the group has no budget."""
         rows = [replace(self.limits, max_tokens=None)] * len(self.group)
         rows[self.row] = replace(self.limits, **changes)
-        return _rows(self.model, self.group, rows, stops)[self.row]
+        return _rows(self.engine, self.group, rows, stops)[self.row]
 
 
 @pytest.fixture(scope="module")
-def budget_ends():
+def engine_without_a_prompt_cache():
+    """One for every run of the budgets: nothing of a run is left for the next."""
+    with Engine(tiny_hybrid(), prompt_cache_size=0) as engine:
+        yield engine
+
+
+@pytest.fixture(scope="module")
+def budget_ends(engine_without_a_prompt_cache):
     """Where budgets of 3 to 5 tokens end in what the tiny model writes, for
     one row and for each row of two: three tokens on from there that differ
     from each other and from the markers."""
-    model = tiny_hybrid()
+    engine = engine_without_a_prompt_cache
     unbounded = ReasoningLimits((60,), (61,), (62, 61, 63), seeded=True)
     prompts = [[3, 7, 11, p] for p in range(20, 32)]
     groups = [([p], 0) for p in prompts]
@@ -1883,14 +1884,14 @@ def budget_ends():
     ends = []
     for group, k in groups:
         rows = [unbounded] * len(group)
-        events = _rows(model, group, rows)[k]
+        events = _rows(engine, group, rows)[k]
         # A budget moves a row's logits in a pair by up to 0.0021 (18.12.2026,
         # M5 Ultra): judge only where the model's choice leads by 0.05.
         lead = [a[1] - b[1] for a, b in (e.top_logprobs for e in events)]
         wish = tuple(e.token for e in events)
         for limit in (3, 4, 5):
             rows[k] = limits = replace(unbounded, max_tokens=limit)
-            forced = [e.forced for e in _rows(model, group, rows)[k]]
+            forced = [e.forced for e in _rows(engine, group, rows)[k]]
             if True not in forced:
                 continue
             free = forced.index(True) - 1
@@ -1900,7 +1901,7 @@ def budget_ends():
             if min(lead[: free + 3]) < 0.05 or len(unit) < 3:
                 continue
             if not unit & {60, 61, 62, 63}:
-                ends.append(BudgetEnd(model, group, k, limits, wish, free))
+                ends.append(BudgetEnd(engine, group, k, limits, wish, free))
     # One row and two, or the tests on these say nothing about a batch.
     assert {len(e.group) for e in ends} == {1, 2}
     return ends

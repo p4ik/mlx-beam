@@ -44,6 +44,9 @@ the model can ask for the image in another form. The same note stands for every 
 in a tool result where the model's prompt format takes none there, as Devstral's.
 Images that do not fit in the context are a 400 in both.
 
+The model gets an image as a person sees it, whatever the family: turned as its
+EXIF orientation says, what is transparent on white, 16-bit grey scaled to 8 bit.
+
 The package installs torch and torchvision: the processors transformers
 ships for these families (the template rendering and the image-to-patches
 step) are written on them. The towers themselves run on MLX; torch does no
@@ -53,5 +56,6 @@ Every family is exercised in the tests on a tiny random tower against a
 direct forward; the real towers and processors are validated on Apple
 silicon with the checkpoints themselves.
 
-`/health.vision` reports the family, the tower, the processor and the
-feature cache (encoder outputs by image digest, bounded in bytes).
+`/health.vision` reports the family, the tower, the processor, what is done to
+an image ahead of it (`images`) and the feature cache (encoder outputs by image
+digest, bounded in bytes).
