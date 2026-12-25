@@ -17,7 +17,7 @@ from types import ModuleType
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_beam_vision.weights import load_prefixed
+from mlx_beam_vision.weights import INDEX, load_prefixed, shards_for
 
 
 @dataclass
@@ -82,6 +82,20 @@ ROOTS = ("model.", "")
 mlx-vlm's conversions do not."""
 
 
+def prefixes(parts: Iterable[str]) -> tuple[str, ...]:
+    return tuple(f"{root}{part}" for root in ROOTS for part in parts)
+
+
+def files(family: str, model_path: Path) -> list[str]:
+    """The files that `Loaded` reads for the family's tower, by the index alone:
+    they need not be there. Without an index it reads the model's own file."""
+    if not (model_path / INDEX).is_file():
+        return []
+    shards = shards_for(model_path, prefixes(module_for(family).PARTS))
+    # What is no name is for the load to report.
+    return sorted(shard for shard in shards if isinstance(shard, str))
+
+
 class Loaded:
     """The tensors of the named parts (`vision_tower`, `embed_vision`, ...)
     under either root, the root stripped, the shards they came from
@@ -94,8 +108,7 @@ class Loaded:
         self, model_path: Path, parts: Iterable[str], config: dict | None = None
     ):
         parts = tuple(parts)
-        prefixes = tuple(f"{root}{part}" for root in ROOTS for part in parts)
-        raw, self.shards, self.index = load_prefixed(model_path, prefixes)
+        raw, self.shards, self.index = load_prefixed(model_path, prefixes(parts))
         if not raw:
             raise FileNotFoundError(
                 f"{model_path}: no tensors under {parts}; the checkpoint ships "

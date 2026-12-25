@@ -52,6 +52,12 @@ def needs(config: dict) -> tuple[str, ...]:
     return families.needs(family, config)
 
 
+def files(model_path, config: dict) -> list[str]:
+    """The files of the checkpoint that `load` will read the tower from."""
+    family = family_for(config)
+    return [] if family is None else families.files(family, Path(model_path))
+
+
 def load(model, model_path, config: dict, tokenizer, *, trust_remote_code=False):
     kind = config.get("model_type")
     reason = unserved(config)

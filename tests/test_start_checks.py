@@ -838,6 +838,21 @@ def test_a_draft_file_that_is_no_name_stops_the_start(start):
     assert said == "--draft-model bundled: config.json: mtp_file is 7, not a file name"
 
 
+def test_a_tokenizer_with_code_of_its_own_is_refused_and_nobody_is_asked(
+    start, monkeypatch
+):
+    """transformers has no class for it, and would ask on the terminal."""
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda text="": asked.append(text) or "n")
+    own = {"AutoTokenizer": ["tokenization_own.OwnTokenizer", None]}
+    named = {"tokenizer_class": "OwnTokenizer", "auto_map": own}
+    config = {**LLAMA, "model_type": "xverse"}
+    files = {"tokenizer_config.json": named}
+    said = start(config=config, files=files, real="load_tokenizer")
+    assert asked == []
+    assert said.startswith("tokenizer: ") and "--trust-remote-code" in said
+
+
 def test_a_model_path_that_is_not_there_stops_the_start(caplog):
     argv = ["serve", "--model", "/no/such/folder", "--port", free_port()]
     assert cli.main(argv) == 3
@@ -857,7 +872,7 @@ def test_the_draft_head_is_missed_before_the_weights_are_fetched(
     snapshot = tmp_path / "snapshots" / ("1" * 40)
     snapshot.mkdir(parents=True)
 
-    def fetch(repo, revision=None, allow_patterns=None):
+    def fetch(repo, *, allow_patterns, **kwargs):
         fetched.extend(allow_patterns)
         (snapshot / "config.json").write_text(json.dumps(LLAMA))
         return str(snapshot)

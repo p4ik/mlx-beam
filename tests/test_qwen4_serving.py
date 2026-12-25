@@ -2645,7 +2645,7 @@ def test_a_refused_flag_is_said_before_the_weights_of_a_repo_are_fetched(
 ):
     fetched = []
 
-    def fake(repo, revision=None, allow_patterns=None):
+    def fake(repo, *, allow_patterns, **kwargs):
         fetched.append((repo, list(allow_patterns)))
         (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
         return str(tmp_path)

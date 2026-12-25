@@ -6,14 +6,23 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fnmatch import fnmatch
+from functools import partial
 from glob import escape
+from os.path import isfile
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
-from huggingface_hub import HfApi, constants, get_cached_repo_tree
+from huggingface_hub import (
+    HfApi,
+    constants,
+    get_cached_repo_tree,
+    get_hf_file_metadata,
+    hf_hub_url,
+    snapshot_download,
+)
 from huggingface_hub.errors import (
     CachedRepoTreeNotFoundError,
     HfHubHTTPError,
@@ -25,60 +34,143 @@ from mlx_beam import modalities
 from mlx_beam._vendor.mlx_lm import utils
 from mlx_beam.engine.proposer import bundled_head_names
 from mlx_beam.foreign_text import one_line
-from mlx_beam.package import read_manifest, read_object
+from mlx_beam.package import read_object
 
 logger = logging.getLogger("beam.download")
+
+# Questions to the Hub before it counts as gone (placeholder).
+ATTEMPTS = 2
+NO_CONNECTION = "there is no connection to the Hub"
+# MLXLM_USE_MODELSCOPE puts another source in its place, which has its own rules.
+IS_FROM_THE_HUB = utils.snapshot_download is snapshot_download
 
 INDEX = "model.safetensors.index.json"
 # What the loader reads of the weights, in the checkpoint's root only.
 TRUNK = "model*.safetensors"
-WITHOUT_WEIGHTS = [p for p in utils.DEFAULT_ALLOW_PATTERNS if p != TRUNK]
+CODE = "*.py"
+# Nothing here reads a *.jsonl file.
+WITHOUT_WEIGHTS = [
+    p for p in utils.DEFAULT_ALLOW_PATTERNS if p not in (TRUNK, CODE, "*.jsonl")
+]
 
 
-def fetch_config(model: str) -> Path:
-    """The folder of the model, or for a repo id the snapshot of its newest
-    commit with config.json in it."""
+def fetch_config(model: str) -> tuple[Path, Exception | None]:
+    """The folder of the model, or for a repo id the snapshot of its newest commit
+    with config.json in it, or the newest that the cache knows. Behind it the error of
+    the Hub at this first question, or why it gave no answer, for the next steps."""
     path = Path(model)
     if path.exists():
-        return path
+        return path, None
     if model.startswith(("/", ".", "~")):
         raise FileNotFoundError(f"--model {model}: no such folder")
+    config = partial(utils.snapshot_download, model, allow_patterns=["config.json"])
+    newest: list[str | None] = []
+
+    def ask() -> None:
+        """As the library asks, which sets no limit for this question."""
+        info = HfApi().repo_info(
+            model,
+            revision=constants.DEFAULT_REVISION,
+            timeout=constants.HF_HUB_ETAG_TIMEOUT,
+        )
+        newest.append(info.sha)
+
+    first = error = _error_of(ask) if IS_FROM_THE_HUB else None
+    if error is None:
+        try:
+            folder = Path(config())
+        except Exception as e:  # noqa: BLE001 - see _refusal
+            # An error of the Hub, as it is or as what kept the library from an
+            # answer, or any other than these: the connection broke.
+            is_behind = isinstance(
+                e, (HfHubHTTPError, LocalEntryNotFoundError)
+            ) or not isinstance(e, (OSError, ValueError))
+            if not (is_behind and IS_FROM_THE_HUB):
+                raise _refusal(model, e, _text(e)) from e
+            error = e
+            if isinstance(e, LocalEntryNotFoundError) and e.__cause__:
+                error = e.__cause__
+        else:
+            if newest and newest[-1] not in (None, folder.name):
+                # After an error the library takes the last commit without a word.
+                said = (
+                    f"--model {model}: the Hub names commit {newest[-1]}, but the "
+                    f"start uses commit {folder.name}"
+                )
+                logger.warning("%s", one_line(said))
+            return folder, None
+    why = _because(_trouble(error), error)
     try:
-        return Path(utils.snapshot_download(model, allow_patterns=["config.json"]))
+        folder = Path(config(local_files_only=True))
     except Exception as e:  # noqa: BLE001 - see _refusal
-        raise _refusal(model, e) from e
+        said = f"config.json is not in the cache, and {why}"
+        raise _refusal(model, e, said) from error
+    said = f"--model {model}: {why}; the start uses commit {folder.name} from the cache"
+    logger.warning("%s", one_line(said))
+    # Not a connection that broke once behind the question: the next step asks again.
+    return folder, first
 
 
-def fetch_without_weights(model: str, folder: Path) -> Path:
-    """`folder`, from `fetch_config`, with every file but the weights: enough for
-    the checks of the start, and there in seconds."""
-    return _fetch(model, folder, WITHOUT_WEIGHTS)
+def fetch_without_weights(
+    model: str, folder: Path, *, runs_code: bool, error: Exception | None = None
+) -> Path:
+    """`folder`, from `fetch_config` as `error` is, with every file but the weights:
+    enough for the checks of the start, and there in seconds. The checkpoint's code
+    only when it may run."""
+    code = [CODE] if runs_code else []
+    folder = _fetch(model, folder, [*WITHOUT_WEIGHTS, *code], error=error)
+    if not Path(model).exists() and _commit(folder) and _listed(model, folder) is None:
+        said = (
+            f"--model {model}: there is no listing of commit {folder.name}, so the "
+            "start cannot tell which files are missing"
+        )
+        logger.warning("%s", one_line(said))
+    return folder
 
 
-def fetch_weights(model: str, folder: Path, *, bare_model: Any, drafts: bool) -> Path:
+def fetch_weights(
+    model: str,
+    folder: Path,
+    *,
+    bare_model: Any,
+    drafts: bool,
+    error: Exception | None = None,
+) -> Path:
     """`folder` with the weights: the model's own, the draft head it bundles and,
     where an installed package serves its images, their part. When the last two
     cannot be had, a start goes on without them, unless `drafts` asks for the
     head. OSError says what is missing."""
-    head = _head_files(folder)
+    head, missed = _head_files(folder), []
     if not Path(model).exists():
-        names = [*head, *_image_files(folder, bare_model)]
-        try:
-            folder = _fetch(model, folder, [TRUNK], names)
-        except NotCached as e:
-            needed = head if drafts else []
-            if any(_is_trunk(name) or name in needed for name in e.missing):
-                raise
-            logger.warning("%s; the start goes on without", one_line(e))
-            return folder
-    absent = [name for name in head if not (folder / name).is_file()]
+        listed = _listed(model, folder)
+        absent = [n for n in head if not isfile(folder / n)]
+        unknown = [n for n in absent if listed is not None and n not in listed]
+        if unknown and drafts:
+            # Before gigabytes come that this start cannot use.
+            raise FileNotFoundError(_no_head(model, unknown))
+        folder = _fetch(model, folder, [TRUNK], head if drafts else [], error=error)
+        # Each part alone: a file that does not come ends the download of all that
+        # were asked for with it.
+        for names in (head, _image_files(folder, bare_model)):
+            try:
+                if names:
+                    folder = _fetch(model, folder, [], names, error=error)
+            except OSError as e:
+                logger.warning("%s; the start goes on without", one_line(e))
+                missed += names
+    # Not Path.is_file, which raises for a long name before Python 3.14.
+    absent = [n for n in head if n not in missed and not isfile(folder / n)]
     if absent and not drafts:
-        said = (
-            f"--model {model}: the checkpoint names {_some(absent)} for its draft "
-            "head and does not have it"
-        )
-        logger.warning("%s; the start goes on without", one_line(said))
+        said = one_line(_no_head(model, absent))
+        logger.warning("%s; the start goes on without", said)
     return folder
+
+
+def _no_head(model: str, names: list[str]) -> str:
+    return (
+        f"--model {model}: the checkpoint names {_some(names)} for its draft head and "
+        "does not have it"
+    )
 
 
 class NotCached(IncompleteSnapshotError):
@@ -93,8 +185,8 @@ class NotCached(IncompleteSnapshotError):
         cause: BaseException,
     ):
         super().__init__(
-            f"--model {model}: {_some(missing)} not in the cache, and {why} "
-            f"({type(cause).__name__}: {cause})",
+            f"--model {model}: {_some(missing)} not in the cache, and "
+            f"{_because(why, cause)}",
             str(folder),
         )
         self.missing = missing
@@ -105,22 +197,44 @@ def _some(names: list[str]) -> str:
     return ", ".join(names[:3]) + more
 
 
-def _refusal(model: str, error: Exception) -> OSError:
+def _trouble(error: BaseException | None) -> str:
+    is_answer = isinstance(error, HfHubHTTPError)
+    return "the Hub answers with an error" if is_answer else NO_CONNECTION
+
+
+def _because(why: str, cause: BaseException) -> str:
+    return f"{why} ({type(cause).__name__}: {_text(cause)})"
+
+
+def _text(error: BaseException) -> str:
+    """Without the query of an address: that of a signed one is a key for a time."""
+    return re.sub(r"(https?://[^\s?]*)\?\S*", r"\1", str(error))
+
+
+def _refusal(model: str, error: Exception, said: str) -> OSError:
     """The library's error with the flag in front: its own class where files are
-    not in the cache, one class for all that the network and the Hub raise."""
+    not in the cache, which `said` puts into words, one class for all that the
+    network and the Hub raise."""
     if isinstance(error, IncompleteSnapshotError):
-        return IncompleteSnapshotError(f"--model {model}: {error}", error.snapshot_path)
+        return IncompleteSnapshotError(f"--model {model}: {said}", error.snapshot_path)
     if isinstance(error, LocalEntryNotFoundError):
-        return LocalEntryNotFoundError(f"--model {model}: {error}")
+        return LocalEntryNotFoundError(f"--model {model}: {said}")
     return ConnectionError(
-        f"--model {model}: cannot be fetched: {type(error).__name__}: {error}"
+        f"--model {model}: cannot be fetched: {type(error).__name__}: {_text(error)}"
     )
 
 
 def _fetch(
-    model: str, folder: Path, patterns: list[str], names: Sequence[str] = ()
+    model: str,
+    folder: Path,
+    patterns: list[str],
+    names: Sequence[str] = (),
+    *,
+    error: Exception | None,
 ) -> Path:
-    """`folder` with every file that matches and those of the names."""
+    """`folder` with every file that matches and those of the names. `error` is what
+    `fetch_config` gave: after no answer the Hub is not asked again, and after an
+    error only for a file that is known to be missing."""
     if Path(model).exists():
         return folder
     missing = _missing(model, folder, patterns, names)
@@ -128,7 +242,11 @@ def _fetch(
         return folder
     # Without a listing the library sees what the patterns stand for.
     wanted = [*patterns, *names] if missing is None else [escape(n) for n in missing]
-    why, cause = "there is no connection to the Hub", _no_connection(model, folder)
+    if missing is not None and isinstance(error, HfHubHTTPError):
+        error = None
+    asked = (missing or names or ["config.json"])[0]
+    cause = error or _no_connection(model, folder, asked)
+    why = _trouble(cause)
     if cause is None:
         try:
             return Path(
@@ -138,8 +256,9 @@ def _fetch(
             )
         except Exception as e:  # noqa: BLE001 - see _refusal
             missing = _missing(model, folder, patterns, names)
-            if missing is None:
-                raise _refusal(model, e) from e
+            # Some versions of the library pass on the Hub's error for a listing.
+            if missing is None and not isinstance(e, HfHubHTTPError):
+                raise _refusal(model, e, _text(e)) from e
             why, cause = "the download failed", e
             if isinstance(e, LocalEntryNotFoundError) and e.__cause__:
                 # Its own text says no more than to check the network.
@@ -148,31 +267,35 @@ def _fetch(
         # Not the shards in the root: an index of another conversion names some
         # that never were there, and the load tells which it needs.
         missing = [
-            name
-            for name in names
-            if not _is_trunk(name) and not (folder / name).is_file()
+            name for name in names if not _is_trunk(name) and not isfile(folder / name)
         ]
     if missing:
         raise NotCached(model, folder, missing, why, cause) from cause
     return folder
 
 
-def _no_connection(model: str, folder: Path) -> Exception | None:
-    """Why the Hub cannot be reached, or None when it answers, with an error too:
-    the library tries again after one. Asked first, since without a connection
-    the library waits 23 s for a file (2026-12-08) and names none; and asked
-    again, since one broken connection is no lost network."""
+def _no_connection(model: str, folder: Path, name: str) -> Exception | None:
+    """Why the Hub gives no answer for this file, or None when it does. Asked first,
+    since without an answer the library waits 23 s between its tries (2026-12-08) and
+    up to 60 s in each, and names no file."""
     commit = _commit(folder)
     if commit is None:
         return None
+    url, limit = hf_hub_url(model, name, revision=commit), constants.HF_HUB_ETAG_TIMEOUT
+    error = _error_of(partial(get_hf_file_metadata, url, timeout=limit))
+    # An error is an answer: the library tries again after one.
+    return None if isinstance(error, HfHubHTTPError) else error
+
+
+def _error_of(ask: Callable[[], Any]) -> Exception | None:
+    """The error that the Hub answers with, or why it does not answer. Asked again
+    then, since one broken connection is no lost network."""
     lost = None
-    for _ in range(2):
+    for _ in range(ATTEMPTS):
         try:
-            HfApi().repo_info(
-                model, revision=commit, timeout=constants.HF_HUB_ETAG_TIMEOUT
-            )
-        except HfHubHTTPError:
-            return None
+            ask()
+        except HfHubHTTPError as e:
+            return e
         except Exception as e:  # noqa: BLE001 - a transport's have no class in common
             lost = e
         else:
@@ -185,11 +308,8 @@ def _missing(
 ) -> list[str] | None:
     """The files of the commit that were asked for and are not in its folder, by
     the listing the library keeps; None without one."""
-    if _commit(folder) is None:
-        return None
-    try:
-        listed = [f.path for f in get_cached_repo_tree(model, revision=folder.name)]
-    except CachedRepoTreeNotFoundError:
+    listed = _listed(model, folder)
+    if listed is None:
         return None
     # A `*` reaches into folders too, where the loader reads no weights.
     asked = [
@@ -198,7 +318,16 @@ def _missing(
         if file in names
         or any(_is_trunk(file) if p == TRUNK else fnmatch(file, p) for p in patterns)
     ]
-    return [file for file in asked if not (folder / file).is_file()]
+    return [file for file in asked if not isfile(folder / file)]
+
+
+def _listed(model: str, folder: Path) -> list[str] | None:
+    if _commit(folder) is None:
+        return None
+    try:
+        return [f.path for f in get_cached_repo_tree(model, revision=folder.name)]
+    except CachedRepoTreeNotFoundError:
+        return None
 
 
 def _commit(folder: Path) -> str | None:
@@ -216,22 +345,10 @@ def _head_files(folder: Path) -> list[str]:
 
 
 def _image_files(folder: Path, bare_model: Any) -> list[str]:
-    """The files of the image part outside the model's own, when something here
-    serves them: the one the package manifest names, and what the index names,
-    which the image package reads, and no one else is known to read."""
+    """The files outside the model's own that the image package will read here."""
     config = read_object(folder / "config.json")
-    if not modalities.serves_images(bare_model, config):
-        return []
-    parts = (read_manifest(folder) or {}).get("parts", {})
-    named = {
-        name: entry["file"]
-        for name, entry in parts.items()
-        if isinstance(entry, dict) and isinstance(entry.get("file"), str)
-    }
-    images = {named.pop("vision")} if "vision" in named else set()
-    others = {*_head_files(folder), *named.values()}
-    files = images | (set(_weight_map(folder).values()) - others)
-    return sorted(file for file in files if not _is_trunk(file))
+    files = modalities.image_files(bare_model, folder, config)
+    return [file for file in files if not _is_trunk(file)]
 
 
 def _weight_map(folder: Path) -> dict[str, str]:
@@ -263,7 +380,7 @@ def missing_shards(folder: Path) -> list[str]:
     another conversion names files that never were there."""
     weight_map = _weight_map(folder)
     files = sorted({f for f in weight_map.values() if _is_trunk(f)})
-    absent = [f for f in files if not (folder / f).is_file()]
+    absent = [f for f in files if not isfile(folder / f)]
     if not absent:
         return []
     present: set[str] = set()

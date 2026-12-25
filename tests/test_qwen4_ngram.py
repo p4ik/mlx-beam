@@ -1452,7 +1452,9 @@ def test_the_format_weights_and_table_come_from_one_download(
     weights = [name for name in hub.sent if name.endswith(".safetensors")]
     others = [name for name in hub.sent if name not in weights]
     assert hub.sent == [*others, *weights] and others[0] == "config.json"
-    assert sorted(hub.sent) == sorted(hub.files(FIRST))
+    # Its code never runs, so it does not come.
+    whole = [name for name in hub.files(FIRST) if not name.endswith(".py")]
+    assert sorted(hub.sent) == sorted(whole)
 
 
 def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
