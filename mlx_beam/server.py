@@ -54,8 +54,10 @@ from mlx_beam.renderer import prompt_format
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 64 << 20
-# Seconds of silence on a stream before an SSE comment goes out: while the
-# prompt prefills, and while a tool call is decoded without a chunk.
+# Seconds of silence on a stream before a keepalive goes out: while the prompt
+# waits or prefills, and while a tool call is decoded without a chunk. Half of the
+# shortest limit a client has: Claude Code can be set to end a silent stream after
+# 10 s, and held with 5 s (measured 2026-12-24, M5 Ultra, Claude Code 2.1.355).
 KEEPALIVE_S = 5.0
 # A socket that neither delivers the body nor takes the stream for this long
 # is given up: the request is cancelled instead of holding a batch slot.
@@ -579,9 +581,8 @@ class Handler(BaseHTTPRequestHandler):
         A plain request waits for the first event before any header goes
         out, so one the worker rejects gets a proper error status; a stream
         opens with the 200 at once and reports a rejection as an error event.
-        While a long prefill runs, a streaming client gets SSE comments with
-        the progress so proxies and clients do not give up on an idle
-        connection."""
+        During a silence the responder's keepalive goes out, so proxies and
+        clients do not give the stream up."""
         result = self.served.engine.submit(gen_request)
         self._sse_events = sse_events
         # Known before the headers go out: a failure after them is its stream's end.
@@ -591,11 +592,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._start_sse()
                 self._streaming = True
                 self._last_write = time.monotonic()
+                self._pending = bytearray()
                 first = self._await_first(result, keepalive=True)
                 if first is None:
                     raise ApiError("the engine produced nothing", status=500)
                 events = self._events(first, result)
-                self._pending = bytearray()
                 try:
                     for payload in responder.stream(events, result.prompt_cached):
                         self._pending += self._sse_bytes(
@@ -621,7 +622,7 @@ class Handler(BaseHTTPRequestHandler):
                 first = self._await_first(result, keepalive=False)
                 if first is None:
                     raise ApiError("the engine produced nothing", status=500)
-                events = self._events(first, result, comment=False)
+                events = self._events(first, result, keepalive=False)
                 self._send_json(200, responder.complete(events, result.prompt_cached))
         finally:
             # A text-level stop word or an exception may end the response
@@ -641,69 +642,82 @@ class Handler(BaseHTTPRequestHandler):
 
     def _await_first(self, result, keepalive: bool):
         """The first event; while it is awaited a streaming client gets a
-        comment per wait, but only while the worker keeps stepping - a hung
+        keepalive per wait, but only while the worker keeps stepping - a hung
         worker must not look busy (see _events)."""
         engine = self.served.engine
-        seen_step = engine.last_step
+        self._seen_step = engine.last_step
         while True:
             try:
                 return result.next_event(timeout=KEEPALIVE_S)
             except queue.Empty:
                 if self._client_gone():
                     raise ConnectionResetError("client went away") from None
-                if keepalive and engine.last_step != seen_step:
-                    seen_step = engine.last_step
-                    p = result.progress
-                    self._comment(
-                        f"prefill {p.processed}/{p.total}" if p else "waiting"
-                    )
+                if keepalive:
+                    self._keep_alive_if_working(result)
 
-    def _events(self, first, result, comment: bool = True) -> Iterator:
-        """The token events, with an SSE comment whenever nothing went out
+    def _events(self, first, result, keepalive: bool = True) -> Iterator:
+        """The token events, with a keepalive whenever nothing went out
         for KEEPALIVE_S while the worker made progress. A tool call is
         collected until it closes, so a long one is decoded in silence and a
         client's idle timeout would give the request up in the middle of
-        it. A worker that stopped stepping gets no comment: the silence is
-        what lets a watchdog see the hang. Without `comment` (a response
+        it. A worker that stopped stepping gets no keepalive: the silence is
+        what lets a watchdog see the hang. Without `keepalive` (a response
         that is not streamed) nothing goes out while waiting, but a client
         that went away is still noticed and the row cancelled - it would
         otherwise decode to max_tokens for nobody."""
         yield first
         if first.finish_reason is not None:
             return
-        engine = self.served.engine
-        seen_step = engine.last_step
-        checked = time.monotonic()
+        checked, waited = time.monotonic(), 0.0
         while True:
+            timeout = KEEPALIVE_S
+            if keepalive:
+                if self._pending and not result.ready:
+                    # The last tokens gave no event that would have sent it.
+                    self._flush_pending()
+                # From the last write: a token that gives no event ends no silence.
+                silent_since = max(self._last_write, waited)
+                timeout = max(0.0, silent_since + KEEPALIVE_S - time.monotonic())
             try:
-                event = result.next_event(timeout=KEEPALIVE_S)
+                event = result.next_event(timeout=timeout)
             except queue.Empty:
+                waited = time.monotonic()
                 if self._client_gone():
                     raise ConnectionResetError("client went away") from None
-                if comment and engine.last_step != seen_step:
-                    seen_step = engine.last_step
-                    self._comment("keepalive")
+                if keepalive:
+                    self._keep_alive_if_working(result)
                 continue
             if event is None:
                 return
-            if not comment and time.monotonic() - checked >= DISCONNECT_CHECK_S:
+            if not keepalive and time.monotonic() - checked >= DISCONNECT_CHECK_S:
                 # Nothing is written until the end, so a socket the client
                 # closed would not be noticed by a failing write: look.
                 checked = time.monotonic()
                 if self._client_gone():
                     raise ConnectionResetError("client went away")
-            if comment and time.monotonic() - self._last_write >= KEEPALIVE_S:
-                # A chunk waited behind a tool call or a held prefix: out it
-                # goes, else a comment says the stream lives.
-                if self._pending:
-                    self._flush_pending()
-                else:
-                    self._comment("keepalive")
+            if keepalive and time.monotonic() - self._last_write >= KEEPALIVE_S:
+                self._keep_alive(result)
             yield event
 
-    def _comment(self, note: str) -> None:
-        self.wfile.write(f": {note}\n\n".encode())
-        self.wfile.flush()
+    def _keep_alive_if_working(self, result) -> None:
+        """A keepalive for a step that the client has no sign of yet, or for an
+        event that the responder says is due."""
+        step = self.served.engine.last_step
+        event_due = getattr(self._responder, "event_due", None)
+        if step != self._seen_step or event_due is not None and event_due(step):
+            self._keep_alive(result)
+
+    def _keep_alive(self, result) -> None:
+        """An event of the request's API, not an SSE comment: SDKs drop
+        comments, and clients time what the SDK hands them."""
+        if self._pending:
+            # What waited behind a tool call or a held prefix comes first, and
+            # it is a sign of life itself.
+            self._flush_pending()
+            return
+        self._seen_step = self.served.engine.last_step
+        for payload in self._responder.keepalive(result.prompt_cached):
+            self._sse(payload, payload["type"] if self._sse_events else None)
         self._last_write = time.monotonic()
 
     def _flush_pending(self) -> None:
@@ -711,6 +725,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(self._pending)
             self.wfile.flush()
             self._pending = bytearray()
+            # A token without an event does not get here: its step is still unseen.
+            self._seen_step = self.served.engine.last_step
         self._last_write = time.monotonic()
 
     def _check_model(self, body: dict) -> None:

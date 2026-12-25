@@ -75,6 +75,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Python API: a proposer that hands out more drafts than it was asked for has them
   cut, unless it sets `free_depth`
   ([#143](https://github.com/p4ik/mlx-beam/pull/143))
+- The first chunk of a stream can be empty, while the request waits: it is not the
+  first token any longer ([#146](https://github.com/p4ik/mlx-beam/pull/146))
+- Python API: `ResultStream` has no `progress` any longer
+  ([#146](https://github.com/p4ik/mlx-beam/pull/146))
 - Answers are written faster: the server no longer waits for the KV cache after
   every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
@@ -166,6 +170,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 - `/v1/messages` read a text of `null` as the word None
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- Clients such as Claude Code gave a stream up during a long prompt, queue wait or
+  tool call, because the server sent nothing that they count as an event
+  ([#146](https://github.com/p4ik/mlx-beam/pull/146))
+- A stream held finished text back while the next token could begin a stop string or
+  a tool call ([#146](https://github.com/p4ik/mlx-beam/pull/146))
 - A penalty window longer than the context, such as
   `presence_context_size: 4294967296`, counts as the whole text, and `true` among
   the token ids of `prompt` is a 400

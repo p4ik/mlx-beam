@@ -244,7 +244,6 @@ class ResultStream:
         self._queue: queue.Queue = queue.Queue()
         self._on_cancel = on_cancel
         self._cancelled = threading.Event()
-        self.progress: PromptProgress | None = None
         self.prompt_cached = 0
         # What the engine admitted: generated tokens, reasoning tokens within.
         self.completion_cap = request.max_tokens
@@ -273,7 +272,7 @@ class ResultStream:
     def next_event(self, timeout: float | None = None) -> TokenEvent | None:
         """The next token event; None once the stream has ended. Raises
         ``queue.Empty`` when ``timeout`` passes without one (progress updates
-        are folded into ``self.progress`` while waiting)."""
+        are passed over)."""
         if self._done:
             # Ended already: a finishing token leaves no sentinel behind, so
             # a further read would wait on an empty queue for ever.
@@ -288,7 +287,6 @@ class ResultStream:
                 self._done = True
                 return None
             if isinstance(item, PromptProgress):
-                self.progress = item
                 continue
             if isinstance(item, BaseException):
                 self._done = True

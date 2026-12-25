@@ -404,8 +404,14 @@ class ResponsesResponder:
         return {"type": kind, "sequence_number": self._seq, **data}
 
     def _response(
-        self, status: str, output: list[dict], cached: int, incomplete=None, error=None
+        self,
+        status: str,
+        output: list[dict],
+        cached: int | None,
+        incomplete=None,
+        error=None,
     ) -> dict:
+        """`cached`: None before the cache is read, and the usage is null then."""
         out = {
             "id": self.id,
             "object": "response",
@@ -424,14 +430,16 @@ class ResponsesResponder:
             "top_p": self.req.chat.sampling.top_p,
             "tool_choice": self.req.tool_choice,
             "tools": self.req.tools,
-            "usage": {
+            "usage": None,
+        }
+        if cached is not None:
+            out["usage"] = {
                 "input_tokens": self.prompt_len,
                 "output_tokens": self.assembler.tokens,
                 "total_tokens": self.prompt_len + self.assembler.tokens,
                 "input_tokens_details": {"cached_tokens": cached},
                 "output_tokens_details": completion_details(self.assembler),
-            },
-        }
+            }
         return out
 
     def complete(self, events, cached: int) -> dict:
@@ -442,15 +450,18 @@ class ResponsesResponder:
             final = ev
         return final["response"]
 
-    def opened(self) -> Iterator[dict]:
+    def opened(self, cached: int | None) -> Iterator[dict]:
         """The two events every stream begins with."""
-        yield self._ev(
-            "response.created", response=self._response("in_progress", [], self._cached)
-        )
-        yield self._ev(
-            "response.in_progress",
-            response=self._response("in_progress", [], self._cached),
-        )
+        for kind in ("response.created", "response.in_progress"):
+            yield self._ev(kind, response=self._response("in_progress", [], cached))
+
+    def keepalive(self, cached: int) -> list[dict]:
+        """The `keepalive` event that OpenAI's own SDK knows; the lifecycle is
+        opened first, since that SDK takes nothing before response.created. The
+        prompt waits then, so its usage is not known yet."""
+        if self._seq == 0:
+            return list(self.opened(None))
+        return [self._ev("keepalive")]
 
     def close_current(self, cut: bool = False) -> Iterator[dict]:
         """The done events of the open item, which then joins the output;
@@ -505,7 +516,7 @@ class ResponsesResponder:
         response.failed with the output so far and the error, then the
         error event. Before the first event the lifecycle is opened first:
         a client's stream helper takes nothing before response.created."""
-        events = list(self.opened()) if self._seq == 0 else []
+        events = list(self.opened(self._cached)) if self._seq == 0 else []
         events += self.close_current(cut=True)
         code = err.code or err.type
         events.append(
@@ -529,7 +540,8 @@ class ResponsesResponder:
         one item at a time (reasoning, message, function calls) with their
         part and text events, then completed or incomplete."""
         self._cached = cached
-        yield from self.opened()
+        if self._seq == 0:
+            yield from self.opened(cached)
         total = TextDelta()
         for event in events:
             d = self.assembler.feed(event)

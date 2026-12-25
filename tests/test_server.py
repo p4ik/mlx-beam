@@ -259,67 +259,39 @@ def test_client_disconnect_cancels_the_request(server):
     assert json.loads(raw)["in_flight"] == 0
 
 
-def test_keepalive_comments_while_the_prompt_prefills(server, monkeypatch):
-    import mlx_beam.server as srv
-
-    monkeypatch.setattr(srv, "KEEPALIVE_S", 0.001)
-    body = {"prompt": list(range(1, 60)) * 6, "max_tokens": 2, "stream": True}
-    status, _, raw = call(server, "POST", "/v1/completions", body)
-    assert status == 200
-    text = raw.decode()
-    assert ": prefill " in text or ": waiting" in text
-    assert text.rstrip().endswith("data: [DONE]")
-
-
-def test_keepalive_comments_while_a_tool_call_is_decoded(server, monkeypatch):
-    """A tool call is collected until it closes; while the model writes a
-    long one the stream must not fall silent, or a client's idle timeout
-    gives the request up in the middle of it."""
-    import time
-
+def test_a_step_of_the_real_worker_is_a_sign_of_life(server, monkeypatch):
+    """The prompt comes in once the handler waits, and its first token once the
+    keepalive is out, so the speed of the machine decides nothing."""
     import mlx_beam.server as srv
     from mlx_beam.engine.request import ResultStream, TokenEvent
-    from tests.stub_tokenizer import EOS, TOOL_END, TOOL_START
+
+    waits, sent = threading.Event(), threading.Event()
+    put, next_event = ResultStream.put, ResultStream.next_event
+    keep_alive = srv.Handler._keep_alive
+
+    def put_late(self, item):
+        (sent if isinstance(item, TokenEvent) else waits).wait(10)
+        put(self, item)
+
+    def wait_for_event(self, timeout=None):
+        waits.set()
+        return next_event(self, timeout)
+
+    def was_sent(self, result):
+        keep_alive(self, result)
+        sent.set()
 
     monkeypatch.setattr(srv, "KEEPALIVE_S", 0.01)
-    real_submit = server.served.engine.submit
-
-    def submit(req):
-        result = ResultStream(req, lambda _: None)
-
-        def feed():
-            tokens = [TOOL_START, 10] + [11] * 8 + [TOOL_END]
-            for t in tokens:
-                result.put(TokenEvent(token=t, logprob=0.0))
-                time.sleep(0.03)
-            result.put(TokenEvent(token=EOS, logprob=0.0, finish_reason="stop"))
-            result.put(None)
-
-        threading.Thread(target=feed, daemon=True).start()
-        return result
-
-    monkeypatch.setattr(server.served.engine, "submit", submit)
-    try:
-        body = {
-            "messages": [{"role": "user", "content": "w1"}],
-            "tools": [{"type": "function", "function": {"name": "w10"}}],
-            "max_tokens": 20,
-            "stream": True,
-        }
-        status, _, raw = call(server, "POST", "/v1/chat/completions", body)
-    finally:
-        monkeypatch.setattr(server.served.engine, "submit", real_submit)
-    assert status == 200
-    text = raw.decode()
-    assert text.count(": keepalive") >= 3
-    chunks = [json.loads(p) for p in sse_payloads(raw) if p != "[DONE]"]
-    calls = [c for c in chunks if c["choices"][0]["delta"].get("tool_calls")]
-    assert (
-        calls
-        and calls[-1]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
-        == "w10"
-    )
-    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    monkeypatch.setattr(ResultStream, "put", put_late)
+    monkeypatch.setattr(ResultStream, "next_event", wait_for_event)
+    monkeypatch.setattr(srv.Handler, "_keep_alive", was_sent)
+    body = {"prompt": list(range(1, 60)), "max_tokens": 2, "stream": True}
+    status, _, raw = call(server, "POST", "/v1/completions", body)
+    assert status == 200 and sent.is_set()
+    *chunks, done = sse_payloads(raw)
+    choices = [json.loads(chunk)["choices"][0] for chunk in chunks]
+    assert done == "[DONE]" and choices[-1]["finish_reason"]
+    assert (choices[0]["text"], choices[0]["finish_reason"]) == ("", None)
 
 
 def test_bad_token_ids_and_top_k_are_400s(server):
@@ -489,7 +461,7 @@ def test_stream_batches_ready_chunks_into_one_write(server, monkeypatch):
 
 def test_no_keepalive_while_the_worker_makes_no_progress(monkeypatch):
     """A stalled worker must leave the stream silent: the silence is what a
-    watchdog in front of the server sees. A stepping worker earns a comment."""
+    watchdog in front of the server sees. A stepping worker earns a keepalive."""
     import io
     import queue as q
 
@@ -497,6 +469,8 @@ def test_no_keepalive_while_the_worker_makes_no_progress(monkeypatch):
     from mlx_beam.engine.request import TokenEvent
 
     class Stalled:
+        prompt_cached = 0
+
         def __init__(self):
             self.calls = 0
 
@@ -509,17 +483,23 @@ def test_no_keepalive_while_the_worker_makes_no_progress(monkeypatch):
     class FakeEngine:
         last_step = 1.0
 
+    class Responder:
+        def keepalive(self, cached):
+            return [{"alive": cached}]
+
     monkeypatch.setattr(srv, "KEEPALIVE_S", 0.001)
     handler = object.__new__(srv.Handler)
+    handler._responder, handler._sse_events = Responder(), False
     handler.wfile = io.BytesIO()
     handler._pending = bytearray()
     handler._last_write = 0.0
     handler._client_gone = lambda: False
     handler.served = type("S", (), {"engine": FakeEngine()})()
     first = TokenEvent(1, -0.1)
+    handler._seen_step = FakeEngine.last_step
     assert list(handler._events(first, Stalled())) == [first]
     assert handler.wfile.getvalue() == b""
-    # The worker stepped between waits: one comment per observed step.
+    # The worker stepped between waits: one keepalive per observed step.
     stepping = Stalled()
     real = stepping.next_event
 
@@ -530,7 +510,7 @@ def test_no_keepalive_while_the_worker_makes_no_progress(monkeypatch):
     stepping.next_event = next_event
     handler.wfile = io.BytesIO()
     list(handler._events(first, stepping))
-    assert handler.wfile.getvalue().count(b": keepalive") == 3
+    assert handler.wfile.getvalue().count(b'data: {"alive"') == 3
 
 
 def test_a_failed_stream_write_is_not_retried(server, monkeypatch):
@@ -776,14 +756,14 @@ def test_bad_bodies_are_400s_and_methods_405(server):
 
 def test_no_keepalive_before_the_first_token_without_worker_progress(monkeypatch):
     """The wait for the first token follows the same rule as the stream
-    after it: a comment per wait only while the worker steps."""
+    after it: a keepalive per wait only while the worker steps."""
     import io
     import queue as q
 
     import mlx_beam.server as srv
 
     class Stalled:
-        progress = None
+        prompt_cached = 0
 
         def __init__(self):
             self.calls = 0
@@ -797,8 +777,13 @@ def test_no_keepalive_before_the_first_token_without_worker_progress(monkeypatch
     class FakeEngine:
         last_step = 1.0
 
+    class Responder:
+        def keepalive(self, cached):
+            return [{"alive": cached}]
+
     monkeypatch.setattr(srv, "KEEPALIVE_S", 0.001)
     handler = object.__new__(srv.Handler)
+    handler._responder, handler._sse_events = Responder(), False
     handler.wfile = io.BytesIO()
     handler._last_write = 0.0
     handler._client_gone = lambda: False
@@ -815,7 +800,7 @@ def test_no_keepalive_before_the_first_token_without_worker_progress(monkeypatch
     stepping.next_event = next_event
     handler.wfile = io.BytesIO()
     handler._await_first(stepping, keepalive=True)
-    assert handler.wfile.getvalue().count(b": waiting") == 3
+    assert handler.wfile.getvalue().count(b'data: {"alive"') == 3
 
 
 def test_a_non_streaming_client_that_leaves_is_cancelled(server, monkeypatch):
@@ -883,7 +868,7 @@ def _failing_after_the_first_delta(monkeypatch):
     """The engine fails after its first token: an item is open."""
     import mlx_beam.server as srv
 
-    def events(self, first, result, comment=True):
+    def events(self, first, result, keepalive=True):
         yield first
         raise RuntimeError("boom")
 

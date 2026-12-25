@@ -60,10 +60,13 @@ class MessagesRequest:
 
 # -- request -----------------------------------------------------------------
 
-# Seconds between the empty deltas of an omitted thinking block. Claude Code gives
-# a stream up after 10 minutes without an event, and comments are none; with an
-# empty delta every 5 s it held 761 s (2026-12-24, M5 Ultra, Claude Code 2.1.355).
-THINKING_PULSE_S = 5.0
+# To Claude Code a ping is no event. Without one it gives a stream up after 600 s,
+# and after 300 s with CLAUDE_ENABLE_BYTE_WATCHDOG=0 (measured 2026-12-24, M5 Ultra,
+# Claude Code 2.1.355). The next event is due while a long step still ends before.
+EVENT_LIMIT_S = 300.0
+# The longest step of the worker that is taken for work and not for a hang, where
+# an event is due (placeholder).
+LONG_STEP_S = 60.0
 
 
 # The reasoning of a block without a text comes back in its signature, since
@@ -511,6 +514,13 @@ class MessagesResponder:
             route_thinking=route_thinking,
             tools_enabled=bool(req.chat.tools),
         )
+        # On the responder, not in stream(): a keepalive goes out in between.
+        self._started = False
+        self._index = -1
+        self._open: str | None = None  # "thinking" or "text"
+        self._last_event = time.monotonic()
+        # False once a keepalive sent counts that the end has to correct.
+        self._counts_stand = True
 
     def _usage(self, cached: int) -> dict:
         # Anthropic's input_tokens are the ones not served from a cache;
@@ -549,25 +559,66 @@ class MessagesResponder:
             pass
         return self.final
 
+    def _start(self, cached: int) -> dict:
+        self._started = True
+        return {
+            "type": "message_start",
+            "message": self._message([], (None, None), cached),
+        }
+
+    def keepalive(self, cached: int) -> list[dict]:
+        """The events that tell a waiting client that the message is still
+        worked on; none of them adds content."""
+        if self._open is None and not self._is_due():
+            return [{"type": "ping"}]
+        self._last_event = time.monotonic()
+        if self._open is not None:
+            delta = {"type": f"{self._open}_delta", self._open: ""}
+            return [
+                {"type": "content_block_delta", "index": self._index, "delta": delta}
+            ]
+        self._counts_stand = False
+        if not self._started:
+            return [self._start(cached)]
+        # Only when due: LiteLLM takes a message_delta without a reason for the
+        # end. No counts: LangChain adds them up, and the last one has them all.
+        return [
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": None, "stop_sequence": None},
+                "usage": dict.fromkeys(self._usage(cached), 0),
+            }
+        ]
+
+    def _is_due(self) -> bool:
+        return time.monotonic() - self._last_event >= EVENT_LIMIT_S - LONG_STEP_S
+
+    def event_due(self, last_step: float) -> bool:
+        """Whether an event has to go out in the middle of a step: the last ping
+        answered `last_step`, but the client counts no ping."""
+        return self._is_due() and time.monotonic() - last_step < LONG_STEP_S
+
     def stream(self, events, cached: int) -> Iterator[dict]:
         """Anthropic's stream: message_start, a ping, per block start /
         delta / stop, message_delta with the stop reason and the output
         usage, message_stop. `final` holds the whole message afterwards."""
+        for payload in self._stream(events, cached):
+            if payload["type"] != "ping":
+                self._last_event = time.monotonic()
+            yield payload
+
+    def _stream(self, events, cached: int) -> Iterator[dict]:
         self.final: dict | None = None
-        yield {
-            "type": "message_start",
-            "message": self._message([], (None, None), cached),
-        }
+        if not self._started:
+            yield self._start(cached)
         yield {"type": "ping"}
         content: list[dict] = []
-        index = -1
-        current: str | None = None  # "thinking" or "text" while open
-        pulse = 0.0  # when an omitted block last gave an event
         text = ""
         finish = None
 
         def close_current():
-            nonlocal current, text
+            nonlocal text
+            current, index = self._open, self._index
             if current == "thinking" and self.req.omit_thinking:
                 signature = _sign(text)
                 content.append(
@@ -584,7 +635,7 @@ class MessagesResponder:
                 content.append({"type": "text", "text": text})
             if current is not None:
                 yield {"type": "content_block_stop", "index": index}
-            current = None
+            self._open = None
             text = ""
 
         for event in events:
@@ -592,13 +643,13 @@ class MessagesResponder:
             # One block per kind change, in the order the release wrote them.
             for step in d.steps or [d]:
                 if step.reasoning:
-                    if current != "thinking":
+                    if self._open != "thinking":
                         yield from close_current()
-                        index += 1
-                        current = "thinking"
+                        self._index += 1
+                        self._open = "thinking"
                         yield {
                             "type": "content_block_start",
-                            "index": index,
+                            "index": self._index,
                             "content_block": {
                                 "type": "thinking",
                                 "thinking": "",
@@ -606,18 +657,18 @@ class MessagesResponder:
                             },
                         }
                     # Anthropic sends one delta at least, also without a text.
-                    omitted, now = self.req.omit_thinking, time.monotonic()
-                    if not (omitted and text and now - pulse < THINKING_PULSE_S):
-                        shown, pulse = "" if omitted else step.reasoning, now
+                    omitted = self.req.omit_thinking
+                    if not (omitted and text):
+                        shown = "" if omitted else step.reasoning
                         yield {
                             "type": "content_block_delta",
-                            "index": index,
+                            "index": self._index,
                             "delta": {"type": "thinking_delta", "thinking": shown},
                         }
                     text += step.reasoning
                 for tc in step.tool_calls:
                     yield from close_current()
-                    index += 1
+                    self._index += 1
                     block = {
                         "type": "tool_use",
                         "id": tc["id"],
@@ -626,35 +677,35 @@ class MessagesResponder:
                     }
                     yield {
                         "type": "content_block_start",
-                        "index": index,
+                        "index": self._index,
                         "content_block": block,
                     }
                     yield {
                         "type": "content_block_delta",
-                        "index": index,
+                        "index": self._index,
                         "delta": {
                             "type": "input_json_delta",
                             "partial_json": tc["function"]["arguments"],
                         },
                     }
-                    yield {"type": "content_block_stop", "index": index}
+                    yield {"type": "content_block_stop", "index": self._index}
                     content.append(
                         {**block, "input": json.loads(tc["function"]["arguments"])}
                     )
                 if step.content:
-                    if current != "text":
+                    if self._open != "text":
                         yield from close_current()
-                        index += 1
-                        current = "text"
+                        self._index += 1
+                        self._open = "text"
                         yield {
                             "type": "content_block_start",
-                            "index": index,
+                            "index": self._index,
                             "content_block": {"type": "text", "text": ""},
                         }
                     text += step.content
                     yield {
                         "type": "content_block_delta",
-                        "index": index,
+                        "index": self._index,
                         "delta": {"type": "text_delta", "text": step.content},
                     }
             if d.finish_reason:
@@ -662,10 +713,13 @@ class MessagesResponder:
                 break
         yield from close_current()
         stop = self._stop(finish)
+        usage = self._usage(cached)
+        if self._counts_stand:
+            usage = {"output_tokens": self.assembler.tokens}
         yield {
             "type": "message_delta",
             "delta": {"stop_reason": stop[0], "stop_sequence": stop[1]},
-            "usage": {"output_tokens": self.assembler.tokens},
+            "usage": usage,
         }
         self.final = self._message(content, stop, cached)
         yield {"type": "message_stop"}

@@ -160,7 +160,7 @@ Every weight is held in memory unless a flag here leaves a part in the checkpoin
 | `stop` | string or list of strings | <span class="hint" tabindex="0" data-tip="Sequences that end the answer; the model&#x27;s eos ids always do.">Sequences that end the answer</span> |
 | `tools` | list of function tools | <span class="hint" tabindex="0" data-tip="Tools the template renders and the answer is parsed for. A model whose template takes no tools (/health.capabilities.tools) refuses them with 400.">Tools the template renders and the answer is parsed for.</span> |
 | `tool_choice` | `auto` or `none` | <span class="hint" tabindex="0" data-tip="none sends no tools; other values are refused.">`none` sends no tools</span> |
-| `stream` | boolean | Server-sent events. |
+| `stream` | boolean | <span class="hint" tabindex="0" data-tip="While a request waits, an event without content goes out every 5 seconds. On /v1/messages a message_delta without a stop reason is one of them, after 480 seconds before the first token or 240 between two blocks; LiteLLM&#x27;s anthropic provider takes it for the end, its openai provider has none.">Server-sent events, also while a request waits</span> |
 | `stream_options.include_usage` | boolean | With `stream`, the last event carries `usage`. |
 
 A field that the API of the endpoint has and the server cannot serve is a 400 with the reason. A field that it does not have is ignored, and the log names it once per run.
