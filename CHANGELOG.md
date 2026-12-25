@@ -224,6 +224,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 - The log names each request field that the server ignores, once per run
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- A prompt cache larger than `--prompt-cache-disk-bytes` is saved as far as it fits,
+  the newest conversations first; before, nothing was written.
+  `/health` counts what is left out in `save_skipped_over_cap`
+  ([#168](https://github.com/p4ik/mlx-beam/pull/168))
 
 ### Fixed
 - A tool result cut inside an emoji made every later request of the conversation a
@@ -441,6 +445,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With reasoning models, every turn of a conversation stayed in the prompt cache as
   its own copy: a long chat took much more memory and pushed other conversations out
   ([#155](https://github.com/p4ik/mlx-beam/pull/155))
+- `--prompt-cache-bytes` dropped conversations too early, and `/health` named too many
+  bytes: what several entries of the prompt cache share was counted in each
+  ([#168](https://github.com/p4ik/mlx-beam/pull/168))
+- A stop that had no time left to save the prompt cache emptied its folder; the
+  entries of the last start now stay
+  ([#168](https://github.com/p4ik/mlx-beam/pull/168))
 
 ## [0.1.0a13] - 2026-12-19
 

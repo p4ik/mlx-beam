@@ -1003,9 +1003,9 @@ class Engine:
         p["save_skipped_over_cap"] += report.skipped_over_cap
         p["failures"] += report.failures
         p["disk_bytes"] = report.disk_bytes
-        if not (report.skipped_no_space or report.skipped_over_cap):
-            p["last_save"] = datetime.now(UTC).isoformat(timespec="seconds")
         if report.sweep is not None:
+            # The last step: before it a save ends where nothing could be written.
+            p["last_save"] = datetime.now(UTC).isoformat(timespec="seconds")
             self._note_sweep(report.sweep)
         logger.info(
             "prompt cache: saved %d entries (%.1f MB) in %d ms to %s, skipped %d",

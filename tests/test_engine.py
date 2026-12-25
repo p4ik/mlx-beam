@@ -998,15 +998,51 @@ def test_the_save_respects_free_space(tmp_path, monkeypatch):
     assert not engine.alive and engine.health()["error"] is None
 
 
-def test_a_store_over_the_disk_cap_is_not_written(tmp_path):
-    with persistent_engine(
-        tiny_hybrid_q(), tmp_path, prompt_cache_disk_bytes=1
-    ) as engine:
+def test_nothing_under_the_disk_cap_leaves_the_folder_as_it_is(tmp_path):
+    model = tiny_hybrid_q()
+    with persistent_engine(model, tmp_path) as engine:
         wait_loaded(engine)
         run(engine, SYS + U1)
+    before = manifest(the_namespace(tmp_path))
+    assert before["entries"]
+    with persistent_engine(model, tmp_path, prompt_cache_disk_bytes=1) as engine:
+        wait_loaded(engine)
+        run(engine, SYS + U1 + [5, 6, 7])
+        entries = len(engine.prefix_store)
     h = persistent(engine)
-    assert h["save_skipped_over_cap"] == 1 and h["saved_entries"] == 0
-    assert not list(tmp_path.rglob("*.safetensors"))
+    assert h["save_skipped_over_cap"] == entries > 0 and h["saved_entries"] == 0
+    assert h["last_save"] is None
+    assert manifest(the_namespace(tmp_path)) == before
+
+
+def test_what_fits_under_the_disk_cap_is_written(tmp_path, caplog):
+    """The system block first, then the newest conversations; one that is too large
+    makes way for the next. The log and `/health` count the others."""
+    model, system = tiny_hybrid_q(), list(range(1, 21))
+    talks = [[*system, 30 + n, *range(1, 5 + 40 * (n == 2))] for n in range(4)]
+    with persistent_engine(model, tmp_path / "all") as engine:
+        wait_loaded(engine)
+        for talk in talks:
+            run(engine, talk, boundaries=[20], system_end=20)
+        sizes = {tuple(key[:21]): e.nbytes for key, e in engine.prefix_store.entries()}
+    block, *_ = [size for key, size in sizes.items() if len(key) == 20]
+    small, large = sizes[tuple(talks[3][:21])], sizes[tuple(talks[2][:21])]
+    assert large > small and len(sizes) == 5
+    cap = block + 2 * small
+    assert cap < block + small + large
+    with persistent_engine(
+        model, tmp_path / "some", prompt_cache_disk_bytes=cap
+    ) as engine:
+        wait_loaded(engine)
+        for talk in talks:
+            run(engine, talk, boundaries=[20], system_end=20)
+    h = persistent(engine)
+    assert (h["saved_entries"], h["save_skipped_over_cap"]) == (3, 2)
+    assert h["last_save"] is not None and "2 of 5 entries are not saved" in caplog.text
+    with persistent_engine(model, tmp_path / "some") as engine:
+        wait_loaded(engine)
+        kept = {tuple(key[:21]) for key, _ in engine.prefix_store.entries()}
+    assert kept == {tuple(system), tuple(talks[3][:21]), tuple(talks[1][:21])}
 
 
 def test_what_the_store_writes_is_the_owners_alone(tmp_path):
