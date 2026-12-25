@@ -7,10 +7,15 @@ which of the four each value came from, for the start banner and /health.
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+
+from mlx_beam.package import (
+    GENERATION_CONFIG,
+    generation_config_error,
+    read_generation_config,
+)
 
 # mlx-lm's defaults (sample_utils.make_sampler, server.py at the pin).
 MLX_LM_DEFAULTS = {
@@ -59,6 +64,15 @@ GENERATION_CONFIG_KEYS = {
 }
 
 
+def is_finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer above every float
+        return False
+
+
 @dataclass
 class RequestDefaults:
     max_completion_tokens: int = 512
@@ -98,15 +112,15 @@ class RequestDefaults:
         sources = {k: "mlx-lm" for k in values}
         values.update(BEAM_DEFAULTS)
         sources.update({k: "mlx-beam" for k in BEAM_DEFAULTS})
-        cfg = read_generation_config(model_path) if model_path else {}
+        cfg = read_generation_config(Path(model_path)) if model_path else {}
         for key, ours in GENERATION_CONFIG_KEYS.items():
             if key in cfg and cfg[key] is not None:
                 values[ours] = cfg[key]
-                sources[ours] = "generation_config.json"
+                sources[ours] = GENERATION_CONFIG
         if cfg.get("do_sample") is False:
             # Greedy by the model author's word; temperature 0 is greedy here.
             values["temperature"] = 0.0
-            sources["temperature"] = "generation_config.json"
+            sources["temperature"] = GENERATION_CONFIG
         for key, value in (flags or {}).items():
             if value is not None:
                 values[key] = value
@@ -118,20 +132,18 @@ class RequestDefaults:
             # The request parser's rules (chat.py): a finite number in the
             # range - a default a request could not ask for would fail every
             # request that leaves the field.
-            bad = (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-            )
-            if not bad and (
-                (lo is not None and value < lo) or (hi is not None and value > hi)
+            if (
+                is_finite_number(value)
+                and (lo is None or value >= lo)
+                and (hi is None or value <= hi)
             ):
-                bad = True
-            if bad:
-                raise ValueError(
-                    f"{key} from {sources[key]} is {value!r}; a request may use "
-                    f"{lo} to {hi if hi is not None else 'any'}"
-                )
+                continue
+            allowed = f"a request may use {lo} to {hi if hi is not None else 'any'}"
+            if sources[key] == GENERATION_CONFIG:
+                file = Path(model_path) / GENERATION_CONFIG
+                reason = f"{file}: {key} is {value!r}; {allowed}"
+                raise generation_config_error(file, reason)
+            raise ValueError(f"{key} from {sources[key]} is {value!r}; {allowed}")
         out = cls(**{k: values[k] for k in values})
         out.sources = sources
         return out
@@ -142,15 +154,3 @@ class RequestDefaults:
             for f in fields(self)
             if f.name != "sources"
         }
-
-
-def read_generation_config(model_path: str | Path) -> dict:
-    path = Path(model_path) / "generation_config.json"
-    if not path.is_file():
-        return {}
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}

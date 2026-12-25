@@ -1012,8 +1012,7 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
         )
 
 
-# What the loader reads of a folder, each a JSON object.
-CONFIG_FILES = ("config.json", "generation_config.json")
+# What the tokenizer's libraries read of a folder, each a JSON object.
 TOKENIZER_FILES = (
     "tokenizer_config.json",
     "special_tokens_map.json",
@@ -1046,7 +1045,7 @@ def read_config(folder: Path) -> dict:
     try:
         config = load_config(folder)
     except Exception as e:  # noqa: BLE001 - a file of any shape
-        raise StartupError(reason_of(e, folder, CONFIG_FILES)) from e
+        raise StartupError(reason_of(e, folder, ("config.json",))) from e
     if not isinstance(config, dict):
         raise StartupError(f"{folder / 'config.json'} holds no JSON object")
     return config
@@ -1248,7 +1247,7 @@ def serve(args) -> int:
     from mlx_beam.engine import Engine, EngineDead, batch_rows
     from mlx_beam.engine.decode_buffer import limits_of_the_environment
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
-    from mlx_beam.package import describe_version, read_manifest
+    from mlx_beam.package import check_end_tokens, describe_version, read_manifest
     from mlx_beam.server import Served
     from mlx_beam.server import serve as run_server
 
@@ -1306,7 +1305,6 @@ def serve(args) -> int:
         config_folder = fetch_config(args.model)
         renderer.check_flags(config_folder, template)
         check_template_args(renderer.native_format(config_folder), args)
-        check_kernels_coverage(config_folder, args)
         if args.stream_ngram_table:
             from mlx_beam.engine import ngram_table
 
@@ -1314,6 +1312,7 @@ def serve(args) -> int:
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
         folder = fetch_without_weights(args.model, config_folder)
+        check_kernels_coverage(folder, args)
         rendering = renderer.choose(folder, template)
         if rendering.format.is_built_in and trust_remote_code:
             # The family's format and model are the engine's own code.
@@ -1405,6 +1404,7 @@ def serve(args) -> int:
             unlimited = Engine(bare_model)
             # Cut to the model's own here, with the warning.
             max_context = limits.max_context
+            check_end_tokens(folder, limits.vocab_size)
         check_default_request(tokenizer, defaults, limits, unlimited)
     except StartupError as e:
         return _refuse(log, e)

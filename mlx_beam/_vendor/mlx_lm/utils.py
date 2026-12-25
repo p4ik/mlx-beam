@@ -40,6 +40,8 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 4096))
 
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
+from mlx_beam.package import read_generation_config
+
 # Local imports
 from .tokenizer_utils import TokenizerWrapper
 from .tokenizer_utils import load as _load_tokenizer
@@ -426,17 +428,9 @@ def load_config(model_path: Path) -> dict:
     with open(model_path / "config.json", "r") as f:
         config = _decode_tagged_floats(json.load(f))
 
-    generation_config_file = model_path / "generation_config.json"
-    if generation_config_file.exists():
-        generation_config = {}
-        try:
-            with open(generation_config_file, "r") as f:
-                generation_config = json.load(f)
-        except json.JSONDecodeError:
-            pass
-
-        if eos_token_id := generation_config.get("eos_token_id", False):
-            config["eos_token_id"] = eos_token_id
+    eos_token_id = read_generation_config(model_path).get("eos_token_id")
+    if eos_token_id not in (None, []):
+        config["eos_token_id"] = eos_token_id
 
     return config
 
