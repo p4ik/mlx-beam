@@ -133,6 +133,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   of all when the table's rows are not in the file cache of macOS yet
   ([#145](https://github.com/p4ik/mlx-beam/pull/145),
   [#147](https://github.com/p4ik/mlx-beam/pull/147))
+- An image takes less time in the vision tower of Qwen3-VL, Qwen3.5, Qwen3.8 and
+  Qwen4 ([#185](https://github.com/p4ik/mlx-beam/pull/185))
 - Several requests at once run faster on GLM-4.7-Flash, DeepSeek-V3, Kimi Linear
   and other models with latent attention (MLA), but not on Mistral Small 4
   ([#169](https://github.com/p4ik/mlx-beam/pull/169))

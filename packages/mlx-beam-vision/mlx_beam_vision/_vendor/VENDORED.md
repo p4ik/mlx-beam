@@ -50,6 +50,16 @@ before its processor was built. Upstream at `v0.8.3` still lacks the three
 names. Tests: `tests/test_qwen3_vl.py`
 (`test_the_tower_takes_every_vision_type_name_of_its_family`).
 
+`no read-back` - `qwen3_vl/vision.py`: the forward lays its graph out
+without reading an array back. Upstream does so 93 times for one image: three
+times in each of the 27 blocks for the ends of the images, and for the
+rows and weights of the position table. Each time Python waits for the GPU.
+The ends are Python numbers here, and the rest stays in arrays. The features
+are the same bit for bit; 16 images of 256 x 256 one by one take 155 ms
+instead of 226 (Qwen3.5-9B, 2026-12-25, M5 Ultra, mlx 0.33.0). Tests:
+`tests/test_vendored_towers.py`
+(`test_the_tower_is_laid_out_without_reading_an_array_back`).
+
 `base pieces` - `base.py`: three pieces of upstream's module instead of
 the module (see above), each with upstream's text, decorator included.
 `check_array_shape` is new here with `v0.8.3`: the Pixtral and Granite

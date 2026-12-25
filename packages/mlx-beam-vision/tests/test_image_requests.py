@@ -15,12 +15,14 @@ import sys
 import threading
 import time
 import tracemalloc
+import weakref
 import zlib
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 from mlx_beam_vision import families, frontend
 from mlx_beam_vision.families import Encoded
 from mlx_beam_vision.frontend import VisionFrontend
@@ -677,6 +679,202 @@ def test_the_images_of_a_request_are_prepared_one_at_a_time(monkeypatch):
     assert max(prepared) == 1 and sum(prepared) == 4
 
 
+def _steps(front, monkeypatch) -> list:
+    """What `front` does from here on: "prepare" an image, ("start", n) the GPU on
+    the features of n images, ("wait", n) for those of n."""
+    steps = []
+
+    def watched(name, whole):
+        def step(*arrays):
+            shapes = [a.shape for _, a in tree_flatten(list(arrays))]
+            steps.append((name, sum(len(s) == 2 and s[1] == 32 for s in shapes)))
+            return whole(*arrays)
+
+        return step
+
+    pixels = front._pixels
+    monkeypatch.setattr(
+        front, "_pixels", lambda image: steps.append("prepare") or pixels(image)
+    )
+    monkeypatch.setattr(mx, "async_eval", watched("start", mx.async_eval))
+    monkeypatch.setattr(mx, "eval", watched("wait", mx.eval))
+    return steps
+
+
+@pytest.mark.parametrize(
+    ("most", "groups"), [(200, [3, 2]), (192, [3, 2]), (191, [2, 2, 1]), (10, [1] * 5)]
+)
+def test_an_image_is_started_before_the_next_one_is_prepared(most, groups, monkeypatch):
+    """As many are on their way at once as have `most` tokens, here of 64 each; an
+    image with more goes alone."""
+    monkeypatch.setattr(frontend, "MAX_GROUP_TOKENS", most, raising=False)
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    images = [saved(picture(900, 900, seed)) for seed in range(5)]
+    built = front.build(ask(5), images, {})
+    steps = _steps(front, monkeypatch)
+    spans = front.encode(built)
+    want = []
+    for n in groups:
+        want += ["prepare", ("start", 1)] * n + [("wait", n)]
+    assert (steps, len(spans)) == (want, 5)
+
+
+def test_an_image_in_the_feature_cache_is_in_no_group(monkeypatch):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    one, two, three = [saved(picture(900, 900, seed)) for seed in range(3)]
+    front.encode(front.build(ask(1), [two], {}))
+    images = [one, two, three, one]
+    built = front.build(ask(4), images, {})
+    steps = _steps(front, monkeypatch)
+    spans = front.encode(built)
+    assert [s.digest for s in spans] == [i.digest for i in images]
+    assert (steps[-1], front.images_encoded) == (("wait", 2), 3)
+    cache = front.cache.describe()
+    assert (cache["hits"], cache["misses"]) == (1, 3)
+
+
+def test_a_group_that_ends_early_is_waited_for_and_not_kept(monkeypatch):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    images = [saved(picture(900, 900, seed)) for seed in range(3)]
+    built = front.build(ask(3), images, {})
+    asked = []
+
+    def proceed():
+        asked.append(1)
+        if len(asked) == 2:
+            raise ConnectionResetError("client went away")
+
+    steps = _steps(front, monkeypatch)
+    with pytest.raises(ConnectionResetError):
+        front.encode(built, proceed)
+    assert steps == ["prepare", ("start", 1), ("wait", 1)]
+    assert (front.cache.describe()["entries"], front.images_encoded) == (0, 0)
+    # Nothing holds the next request up.
+    built = front.build(ask(3), images, {})
+    assert len(front.encode(built)) == 3 and front.images_encoded == 3
+
+
+def test_a_group_goes_on_behind_an_image_that_cannot_be_decoded(monkeypatch):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    images = [saved(picture(900, 900, seed)) for seed in range(3)]
+    images[1] = cut(images[1])
+    built = front.build(ask(3), images, {})
+    # In a tool result; the format here writes it as it writes one of the user.
+    built.by_user = frozenset()
+    steps = _steps(front, monkeypatch)
+    with pytest.raises(UnreadableImages):
+        front.encode(built)
+    assert steps == ["prepare", ("start", 1), "prepare", *steps[:2], ("wait", 2)]
+    assert (front.cache.describe()["entries"], front.images_encoded) == (2, 2)
+
+
+def test_what_goes_into_the_tower_is_let_go_before_the_next_image(monkeypatch):
+    front = _front("qwen3_vl")
+    _features(front, monkeypatch)
+    built = front.build(ask(3), [saved(picture(900, 900, i)) for i in range(3)], {})
+
+    class Pixels:
+        pass
+
+    alive, pixels = weakref.WeakSet(), front._pixels
+    most = []
+
+    def prepared(image):
+        most.append(len(alive))
+        _, grids = pixels(image)
+        given = Pixels()
+        alive.add(given)
+        return given, grids
+
+    monkeypatch.setattr(front, "_pixels", prepared)
+    assert len(front.encode(built)) == 3 and most == [0, 0, 0]
+
+
+def _failing(front, monkeypatch, nth, then=lambda: None) -> list:
+    """The GPU fails with the features of the nth image; `then` is what the tower does
+    for each one behind it. The list has an entry for each image in the tower."""
+    calls = []
+
+    def encode(pixels, grids):
+        calls.append(1)
+        features = mx.ones((int(np.prod(grids.tolist())) // 4, 32))
+        if len(calls) == nth:
+            features = features * mx.linalg.inv(mx.zeros((4, 4))).sum()
+        elif len(calls) > nth:
+            then()
+        return [Encoded(features)]
+
+    monkeypatch.setattr(front.tower, "encode", encode)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("met", "nth"),
+    [
+        ("by the next image", 1),
+        ("at the end", 1),
+        ("at the end", 2),
+        ("behind a refusal", 1),
+    ],
+)
+def test_an_image_that_fails_while_it_is_computed_is_not_kept(met, nth, monkeypatch):
+    """Nor is a whole one ahead of it. MLX reports the error once, to whoever waits
+    first. A tower that reads an array back for the next image is told of this one's."""
+    front = _front("qwen3_vl")
+    reads_back = met == "by the next image"
+    then = (lambda: mx.ones(4).sum().item()) if reads_back else lambda: None
+    calls = _failing(front, monkeypatch, nth, then)
+    images = [saved(picture(900, 900, seed)) for seed in range(2)]
+    built = front.build(ask(2), images, {})
+    if met == "behind a refusal":
+        built.images[1] = cut(images[1])
+        built.by_user = frozenset()
+    with mx.stream(mx.cpu):
+        with pytest.raises(RuntimeError):
+            front.encode(built)
+        assert len(calls) == (1 if met == "behind a refusal" else 2)
+        assert (front.cache.describe()["entries"], front.images_encoded) == (0, 0)
+        (span,) = front.encode(front.build(ask(1), images[:1], {}))
+        assert mx.all(span.features == 1).item()
+
+
+def test_what_ended_a_group_is_told_and_not_what_came_later(monkeypatch, caplog):
+    front = _front("qwen3_vl")
+    calls = _failing(front, monkeypatch, 1)
+    images = [saved(picture(900, 900, seed)) for seed in range(2)]
+    built = front.build(ask(2), images, {})
+
+    def proceed():
+        if calls:
+            raise ConnectionResetError("client went away")
+
+    with mx.stream(mx.cpu), pytest.raises(ConnectionResetError):
+        front.encode(built, proceed)
+    [record] = [r for r in caplog.records if "failed too" in r.getMessage()]
+    assert record.exc_info[0] is RuntimeError
+    assert (front.cache.describe()["entries"], front.images_encoded) == (0, 0)
+
+
+def test_the_extras_of_an_image_are_started_and_counted_with_it(monkeypatch):
+    front = _front("qwen3_vl")
+
+    def encode(pixels, grids):
+        n = int(np.prod(grids.tolist())) // 4
+        return [Encoded(mx.zeros((n, 32)), {1: mx.zeros((n, 32))})]
+
+    monkeypatch.setattr(front.tower, "encode", encode)
+    built = front.build(ask(1), [saved(picture(900, 900))], {})
+    steps = _steps(front, monkeypatch)
+    (span,) = front.encode(built)
+    assert steps == ["prepare", ("start", 2), ("wait", 2)]
+    size = span.features.nbytes + span.extras[1].nbytes
+    assert front.cache.describe()["bytes"] == size
+
+
 def test_requests_at_once_have_one_image_between_them(monkeypatch):
     """From before it is decoded until the tower has it."""
     front = _front("qwen3_vl")
@@ -1054,6 +1252,21 @@ def test_a_tower_with_other_features_than_an_image_has_tokens_is_an_error(more):
     with pytest.raises(Exception, match=f"holds {n} image tokens for the") as exc:
         front.encode(built)
     assert exc.type is RuntimeError
+    # The next request does not get them from the cache.
+    assert front.cache.describe()["entries"] == 0
+    front.tower.counts = [n, n]
+    assert [len(span.features) for span in front.encode(built)] == [n, n]
+
+
+def test_extras_with_other_rows_than_an_image_has_tokens_are_an_error(monkeypatch):
+    front = _front("qwen3_vl")
+    built = front.build(ask(1), [GOOD], {})
+    n = built.tokens.count(front.tower.image_token_id)
+    short = Encoded(mx.zeros((n, 32)), {1: mx.zeros((n - 1, 32))})
+    monkeypatch.setattr(front.tower, "encode", lambda *inputs: [short])
+    with pytest.raises(RuntimeError, match=f"holds {n} image tokens for the"):
+        front.encode(built)
+    assert front.cache.describe()["entries"] == 0
 
 
 def _scans(n, preview=b"", behind=b"", coding=0xC2, fmt="JPEG", **options) -> Image:
@@ -1164,9 +1377,10 @@ def test_no_further_image_is_encoded_for_a_client_that_went_away(
     served, monkeypatch, caplog
 ):
     front = served.served.frontend
-    in_tower, is_closed = threading.Event(), threading.Event()
+    in_tower, is_closed, given = threading.Event(), threading.Event(), []
 
     def during():
+        given.append(1)
         in_tower.set()
         is_closed.wait(10)
 
@@ -1178,7 +1392,7 @@ def test_no_further_image_is_encoded_for_a_client_that_went_away(
             assert in_tower.wait(10)
         is_closed.set()
         _until(lambda: "client went away" in caplog.text or front.images_encoded == 4)
-    assert front.images_encoded == 1
+    assert given == [1]
 
 
 def _full(engine, monkeypatch):
@@ -1209,7 +1423,7 @@ def test_what_the_engine_refuses_is_refused_before_an_image_is_decoded(
             call(served, "POST", "/v1/chat/completions", body)
         )
     )
-    with served.served.frontend._one_image:
+    with served.served.frontend._one_group:
         asking.start()
         asking.join(10)
         assert answers
@@ -1225,12 +1439,14 @@ def test_no_further_image_is_encoded_once_the_engine_has_no_place(
     served, why, monkeypatch
 ):
     prepare, _, status, message = REFUSALS[why]
-    engine, front = served.served.engine, served.served.frontend
-    _features(front, monkeypatch, lambda: prepare(engine, monkeypatch))
+    engine, front, given = served.served.engine, served.served.frontend, []
+    _features(
+        front, monkeypatch, lambda: given.append(1) or prepare(engine, monkeypatch)
+    )
     images = [saved(picture(100, 100, seed)) for seed in range(3)]
     got, _, raw = call(served, "POST", "/v1/chat/completions", _body("chat", images))
     assert got == status and message in json.loads(raw)["error"]["message"], raw
-    assert front.images_encoded == 1
+    assert given == [1]
 
 
 @pytest.mark.parametrize("served", [{}], indirect=True)

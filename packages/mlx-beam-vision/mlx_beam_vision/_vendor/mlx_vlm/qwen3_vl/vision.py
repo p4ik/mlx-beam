@@ -120,7 +120,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def __call__(
-        self, x: mx.array, cu_seqlens: mx.array, rotary_pos_emb: mx.array = None
+        self, x: mx.array, cu_seqlens: list, rotary_pos_emb: mx.array = None
     ) -> mx.array:
         seq_length = x.shape[0]
         qkv = (
@@ -136,7 +136,7 @@ class Attention(nn.Module):
         v = v.transpose(0, 2, 1, 3)
 
         splits = [
-            mx.split(tensor, cu_seqlens[1:-1].tolist(), axis=2) for tensor in (q, k, v)
+            mx.split(tensor, cu_seqlens[1:-1], axis=2) for tensor in (q, k, v)
         ]
 
         attn_outputs = []
@@ -235,7 +235,7 @@ class VisionModel(nn.Module):
         merge_size = self.spatial_merge_size
 
         # Get max grid size for frequency table
-        max_hw = int(mx.max(grid_thw[:, 1:]).item())
+        max_hw = int(max(max(h, w) for _, h, w in grid_thw.tolist()))
         freq_table = self.rotary_pos_emb(max_hw)  # Shape: (max_hw, dim // 2)
 
         pos_ids = []
@@ -331,15 +331,16 @@ class VisionModel(nn.Module):
             ]
 
             for i in range(4):
-                idx_list[i].extend(indices[i].tolist())
-                weight_list[i].extend(weights[i].tolist())
+                idx_list[i].append(indices[i])
+                weight_list[i].append(weights[i])
 
-        idx_tensor = mx.array(idx_list, dtype=mx.int32)
+        idx_tensor = mx.stack([mx.concatenate(idx) for idx in idx_list])
         # Weight the rows in the dtype they come back in, not in pos_embed.weight.dtype:
         # a quantized pos_embed is an nn.QuantizedEmbedding whose weight is the packed
         # uint32 array, and casting the fractional weights to it truncates them to 0.
         pos_embeds = self.pos_embed(idx_tensor)
-        weight_tensor = mx.array(weight_list, dtype=pos_embeds.dtype)
+        weight_tensor = mx.stack([mx.concatenate(weight) for weight in weight_list])
+        weight_tensor = weight_tensor.astype(pos_embeds.dtype)
         pos_embeds = pos_embeds * weight_tensor[:, :, None]
         patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
 
@@ -391,20 +392,9 @@ class VisionModel(nn.Module):
         hidden_states = hidden_states.reshape(seq_len, -1)
         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
 
-        # Assuming grid_thw has shape (batch_size, 3)
-        batch_size = grid_thw.shape[0]
-
-        # Calculate cu_seqlens for each item in the batch
-        cu_seqlens = []
-        for i in range(batch_size):
-            seq_len = grid_thw[i, 1] * grid_thw[i, 2]
-            cu_seqlens.append(mx.repeat(seq_len, int(grid_thw[i, 0])))
-
-        # Concatenate the cu_seqlens for all items in the batch
-        cu_seqlens = mx.concatenate(cu_seqlens)
-
-        cu_seqlens = mx.cumsum(cu_seqlens.astype(mx.int32), axis=0)
-        cu_seqlens = mx.pad(cu_seqlens, (1, 0), mode="constant", constant_values=0)
+        # Python numbers: an array read back in every block waits for the GPU there.
+        seq_lens = [int(h * w) for t, h, w in grid_thw.tolist() for _ in range(int(t))]
+        cu_seqlens = [0, *accumulate(seq_lens)]
 
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
