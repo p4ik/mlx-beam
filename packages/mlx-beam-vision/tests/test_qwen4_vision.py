@@ -549,6 +549,72 @@ def test_images_in_tool_results_sent_out_of_call_order_stay_with_their_results(
         assert gen.rope_delta == delta
 
 
+@pytest.mark.parametrize("surface", list(SURFACES))
+@pytest.mark.parametrize(
+    "broken, why",
+    [
+        (Image(b"MM\0*" + bytes(40)), "not a readable PNG, JPEG, GIF or WebP image"),
+        (Image(png(300, 300, 5).data[:400]), "image file is truncated"),
+    ],
+    ids=["tiff", "cut"],
+)
+def test_the_note_for_an_unreadable_image_stands_in_its_own_result(
+    front, tok, shot_images, surface, broken, why
+):
+    """With the results out of call order, and the prompt that of the same results
+    with the note sent as text."""
+    images, alone = shot_images
+    small = images["SMALL"]
+    sent = (("c3", "OTHER", broken), ("c2", "SMALL", small), ("c1", "CUT", broken))
+    parse, api = SURFACES[surface]
+    req = parse(_shots(surface, sent), "m", vision=True)
+    gen = api.to_generation_request(tok, req, frontend=front)
+    asked = req if surface == "chat" else req.chat
+    texts = [m["content"] for m in asked.messages if m["role"] == "tool"]
+    note = texts[0][1]["text"]
+    assert note.startswith("[There was an image here") and why in note
+    first, middle, last = (tok.decode(gen.tokens).split(label)[1:] for label in LABELS)
+    assert first[0].startswith(note) and last[0].startswith(note)
+    assert middle[0].startswith("<|vision_start|>")
+    [span] = gen.spans
+    assert mx.array_equal(span.features, alone[small.digest])
+
+
+LABELS = ("CUT", "SMALL", "OTHER")
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+def test_an_answer_that_the_client_begins_goes_on_behind_a_note(front, tok, surface):
+    """The prompt is that of the same results with the note sent as text."""
+    small, broken = png(256, 256, 7), Image(png(300, 300, 5).data[:400])
+    parse, api = SURFACES[surface]
+
+    def asked(body):
+        turn = {"role": "assistant", "content": "It shows "}
+        fields = {"continue_final_message": True} if surface == "chat" else {}
+        body = {**body, "messages": [*body["messages"], turn], **fields}
+        req = parse(body, "m", vision=True)
+        made = api.to_generation_request(tok, req, frontend=front)
+        turns = (req if surface == "chat" else req.chat).messages
+        return made, [m["content"] for m in turns if m["role"] == "tool"]
+
+    body = _shots(surface, (("c1", "CUT", broken), ("c2", "SMALL", small)))
+    made, (first, _) = asked(body)
+    note = first[1]["text"]
+    assert "It was left out" in note
+    result = body["messages"][2]
+    if surface == "messages":
+        result = result["content"][0]
+    result["content"][1] = {"type": "text", "text": note}
+    same, _ = asked(body)
+    assert (made.tokens, made.resume_at) == (same.tokens, same.resume_at)
+    [span] = made.spans
+    assert tok.decode(made.tokens[made.resume_at :]) == (
+        "<|im_start|>assistant\n<think></think>It shows "
+    )
+    assert span.digest == small.digest
+
+
 def test_an_image_request_decodes_as_the_whole_forward(model, front, tok):
     req = chat.parse_chat_request(
         body_with(png(256, 256, 4), max_tokens=5), "m", vision=True

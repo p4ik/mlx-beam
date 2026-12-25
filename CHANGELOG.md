@@ -166,6 +166,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - An image in a tool result is no longer a 400 on a server that reads no images: the
   model gets a note in its place
   ([#151](https://github.com/p4ik/mlx-beam/pull/151))
+- A broken image in a tool result, or any with a prompt format that takes none
+  there, such as Devstral's, is no longer a 400: the model gets a note
+  ([#181](https://github.com/p4ik/mlx-beam/pull/181))
 - `/health.vision` is no longer `null` where the vision package is missing or does
   not serve the checkpoint: it has the reason, as has the error for an image
   ([#151](https://github.com/p4ik/mlx-beam/pull/151))
@@ -270,9 +273,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   restore points of recurrent and sliding-window layers and draft heads before a
   prompt waits; `/health.prompt_cache.checkpoints_given_up` counts them
   ([#170](https://github.com/p4ik/mlx-beam/pull/170))
-- Images must be PNG, JPEG, GIF or WebP; any other format is a 400, and so is a
-  JPEG with more than 100 scans
-  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- Images must be PNG, JPEG (up to 100 scans), GIF or WebP; anything else is a 400,
+  or a note to the model in a tool result
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177),
+  [#181](https://github.com/p4ik/mlx-beam/pull/181))
 - `/v1/messages/count_tokens` answers 400 when the images alone do not fit in the
   context ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 - `mlx-beam-vision` needs Pillow 13 or later, and there are limits for the

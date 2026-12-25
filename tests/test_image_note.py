@@ -1,5 +1,6 @@
-"""An image in a tool result on a server that reads no images: a note stands in its
-place on every endpoint, and the log says why. An image of the user is a 400."""
+"""An image in a tool result that the server cannot give the model, since it reads no
+images or not this one: a note stands in its place on every endpoint, and the log says
+why. An image of the user is a 400."""
 
 import base64
 import json
@@ -10,13 +11,16 @@ import pytest
 
 from mlx_beam import modalities
 from mlx_beam.api import chat, messages, responses
+from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.engine import Engine
+from mlx_beam.modalities import Image, UnreadableImages
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
 from tests.test_own_turns import TOKENIZERS, results_of, shown, turn_of
 from tests.test_quantized_kv import tiny_llama
 from tests.test_server import call
+from tests.test_vision_core import FakeFrontend, K
 
 CHAT, MESSAGES = "/v1/chat/completions", "/v1/messages"
 RESPONSES, COUNT = "/v1/responses", "/v1/messages/count_tokens"
@@ -302,3 +306,232 @@ def test_an_image_of_the_user_is_still_refused(serve, url):
     status, _, raw = call(serve(), "POST", url, sent)
     assert status == 400
     assert "needs the 'vision' extra" in json.loads(raw)["error"]["message"]
+
+
+BAD, CUT = b"MM\0*" + bytes(40), GIF[:20]
+WHY_NOT = {BAD: "not a format of ours", CUT: "the pixels are cut"}
+
+
+class Reads(FakeFrontend):
+    """A frontend that knows `BAD` by its header, and `CUT` when it decodes it."""
+
+    def build(self, messages, images, *args):
+        self.refuse(images, BAD)
+        self.built = messages
+        return super().build(messages, images, *args)
+
+    def encode(self, built, *args):
+        spans = super().encode(built, *args)
+        self.refuse(built.images, CUT)
+        return spans
+
+    def refuse(self, images, *which):
+        reasons = {i.digest: WHY_NOT[i.data] for i in images if i.data in which}
+        if reasons:
+            raise UnreadableImages(reasons)
+
+
+def unread(why: str, what: str = "") -> str:
+    about = f" ({what})" if what else ""
+    return f"[There was an image here{about}. It was left out: {why}.]"
+
+
+UNREAD = {
+    "by its header": (BAD, unread(WHY_NOT[BAD])),
+    "by its pixels": (CUT, unread(WHY_NOT[CUT], "GIF, 320x200")),
+}
+BUILDS = {
+    CHAT: chat.to_generation_request,
+    MESSAGES: messages.to_generation_request,
+    RESPONSES: responses.to_generation_request,
+}
+
+
+def served(url: str, sent: dict):
+    """The request as it goes to a model that sees, and what the engine gets."""
+    req = PARSERS[url](sent, "m", vision=True)
+    front = Reads(StubTokenizer())
+    asked = req if url == CHAT else req.chat
+    return asked, BUILDS[url](StubTokenizer(), req, frontend=front), front
+
+
+@pytest.mark.parametrize("url", URLS)
+@pytest.mark.parametrize("data, said", UNREAD.values(), ids=UNREAD)
+def test_a_note_stands_for_an_image_that_a_model_with_vision_cannot_read(
+    url, data, said, caplog
+):
+    with caplog.at_level("INFO"):
+        try:
+            asked, request, front = served(url, body(url, b64(data)))
+        except ApiError as e:
+            pytest.fail(f"refused: {e.message}")
+    assert asked.messages[-1]["content"] == f"w3 {said}"
+    assert asked.text_parts[len(asked.messages) - 1] == ["w3 ", said]
+    assert (asked.images, request.spans) == ([], ())
+    [line] = [r.getMessage() for r in caplog.records if "a note in" in r.getMessage()]
+    assert WHY_NOT[data] in line
+
+
+@pytest.mark.parametrize("url", URLS)
+def test_the_other_images_of_a_result_stay_where_they_are(url):
+    sent = body(url, *map(b64, (PNG, BAD, CUT, JPEG, BAD)))
+    asked, request, front = served(url, sent)
+    bad, cut = (said for _, said in UNREAD.values())
+    parts = [part.get("text", "image") for part in front.built[-1]["content"]]
+    assert parts == ["w3 ", "image", bad, cut, "image", bad]
+    seen = [Image(PNG).digest, Image(JPEG).digest]
+    assert [image.digest for image in asked.images] == seen
+    assert [span.digest for span in request.spans] == seen
+
+
+@pytest.mark.parametrize("url", URLS)
+@pytest.mark.parametrize("data", [BAD, CUT], ids=UNREAD)
+def test_an_image_of_the_user_that_cannot_be_read_is_refused(url, data):
+    with pytest.raises(ApiError) as exc:
+        served(url, body(url, b64(data), by_user=True))
+    assert exc.value.message == f"the image input was refused: {WHY_NOT[data]}"
+    # Also where a tool gave the same one.
+    sent = body(url, b64(data))
+    turns = sent["input" if url == RESPONSES else "messages"]
+    turns[0] = {"role": "user", "content": parts_of(url, b64(data))}
+    with pytest.raises(ApiError, match=WHY_NOT[data]):
+        served(url, sent)
+
+
+@pytest.mark.parametrize("url", URLS)
+def test_an_image_that_is_not_in_the_request_has_a_note_too(url, caplog):
+    """Cut in the middle, no base64, or somewhere else: the note says which, and the
+    log once for the request."""
+    remote = "https://example.invalid/a.png"
+    elsewhere = {
+        CHAT: {"type": "image_url", "image_url": {"url": remote}},
+        MESSAGES: {"type": "image", "source": {"type": "url", "url": remote}},
+        RESPONSES: {"type": "input_image", "image_url": remote},
+    }[url]
+    shown = [*parts_of(url, b64(PNG)[:-3], "?" * 80), elsewhere]
+    no_base64 = "the data URL is not valid base64"
+    whys = [unread(no_base64, "PNG, 1280x720"), unread(no_base64)]
+    fetched = "only data: URLs are accepted; the server fetches nothing"
+    nothing = fetched if url == MESSAGES else "an image_url is missing"
+    whys += [unread(fetched), unread(nothing)]
+    sent = of_parts(url, [*shown, {"type": elsewhere["type"]}])
+    with caplog.at_level("INFO"):
+        asked, _, _ = served(url, sent)
+    assert asked.messages[-1]["content"] == f"w3 {''.join(whys)}"
+    [line] = [r.getMessage() for r in caplog.records if "a note in" in r.getMessage()]
+    counts = [f"2 x {no_base64}", f"1 x {fetched}", f"1 x {nothing}"]
+    if url == MESSAGES:
+        counts[1:] = [f"2 x {fetched}"]
+    assert line.endswith("; ".join(counts))
+
+
+@pytest.mark.parametrize("url", URLS)
+def test_an_attachment_marked_as_an_image_is_refused_with_vision_too(url):
+    for data, media in ((b"%PDF-1.7", "image/png"), (b"a,b", "text/csv")):
+        with pytest.raises(ApiError, match="reads text and images only") as exc:
+            served(url, body(url, b64(data), media=media))
+        assert exc.value.message.startswith(PLACES[url])
+
+
+@pytest.mark.parametrize("url", URLS)
+@pytest.mark.parametrize("data, said", UNREAD.values(), ids=UNREAD)
+def test_the_note_of_an_unreadable_image_is_the_same_at_every_turn(url, data, said):
+    """Also when a later result has an image that the model sees."""
+    api = {CHAT: "chat", MESSAGES: "messages", RESPONSES: "responses"}[url]
+    field = "input" if url == RESPONSES else "messages"
+    turns = [{"role": "user", "content": "w1"}]
+    shown = []
+    for i, image in enumerate((data, PNG, JPEG)):
+        call_id = f"call0000{i}"
+        turns += turn_of(api, ("call", call_id, "get_weather"))
+        turns += results_of(api, **{call_id: parts_of(url, b64(image))})
+        limit = {} if api == "responses" else {"max_tokens": 1}
+        asked, request, _ = served(url, {field: turns, **limit})
+        shown.append(([m["content"] for m in asked.messages], request.tokens))
+    contents, tokens = zip(*shown, strict=True)
+    assert contents[0][-1] == said
+    # The last token opens the answer.
+    for earlier, later in ((0, 1), (1, 2)):
+        assert contents[later][: len(contents[earlier])] == contents[earlier]
+        assert tokens[later][: len(tokens[earlier]) - 1] == tokens[earlier][:-1]
+
+
+@pytest.mark.parametrize("url", URLS)
+def test_a_prompt_with_a_note_has_the_room_that_it_leaves(url):
+    """The first prompt, longer by the images, leaves no room to think, so thinking is
+    switched off for it. The one with the notes is as if the client had sent them."""
+
+    def asked_for(parts, room=None):
+        sent = of_parts(url, parts)
+        sent["max_output_tokens" if url == RESPONSES else "max_tokens"] = 100
+        if url == MESSAGES:
+            sent["thinking"] = {"type": "adaptive"}
+        else:
+            sent["enable_thinking"] = True
+        req = PARSERS[url](sent, "m", vision=True)
+        request = BUILDS[url](
+            StubTokenizer(),
+            req,
+            RequestDefaults(min_response_tokens=10),
+            room,
+            Reads(StubTokenizer()),
+        )
+        return (req if url == CHAT else req.chat).template_kwargs, request
+
+    said = unread(WHY_NOT[CUT], "GIF, 320x200")
+    notes = [{"type": "input_text" if url == RESPONSES else "text", "text": said}] * 4
+    # The answer's own, and as much as the images take.
+    room = len(asked_for(notes)[1].tokens) + 10 + 4 * K
+    kwargs, _ = asked_for(parts_of(url, *[b64(PNG)] * 4), room)
+    assert kwargs["enable_thinking"] is False
+    wanted_kwargs, wanted = asked_for(notes, room)
+    assert wanted_kwargs.get("enable_thinking") is not False
+    kwargs, request = asked_for(parts_of(url, *[b64(CUT)] * 4), room)
+    assert kwargs == wanted_kwargs
+    assert request.tokens == wanted.tokens
+    assert request.reasoning.max_tokens == wanted.reasoning.max_tokens > 0
+
+
+def test_the_type_of_a_source_says_which_one_counts():
+    """Of an image block on `/v1/messages`."""
+    remote = "https://example.invalid/a.png"
+    data = {"media_type": "image/png", "data": b64(PNG)}
+    for source, is_taken in (
+        ({"type": "base64", **data, "url": remote}, True),
+        ({"type": "url", "url": remote, **data}, False),
+        ({"type": "file", "file_id": "f", **data}, False),
+    ):
+        shown = [{"type": "image", "source": source}]
+        asked, _, _ = served(MESSAGES, of_parts(MESSAGES, shown))
+        assert [i.data for i in asked.images] == [PNG] * is_taken
+        assert ("There was an image" in str(asked.messages[-1])) != is_taken
+
+
+@pytest.mark.parametrize("url", URLS)
+def test_a_format_that_takes_no_image_in_a_result_gets_the_same_one_of_the_user(url):
+    class OfTheUser(FakeFrontend):
+        def build(self, messages, images, *args):
+            if any(m["role"] == "tool" and len(m["content"]) == 2 for m in messages):
+                raise UnreadableImages({images[0].digest: "why"}, in_results=True)
+            return super().build(messages, images, *args)
+
+    sent = body(url, b64(PNG))
+    turns = sent["input" if url == RESPONSES else "messages"]
+    turns[0] = {"role": "user", "content": parts_of(url, b64(PNG))}
+    req = PARSERS[url](sent, "m", vision=True)
+    front = OfTheUser(StubTokenizer())
+    request = BUILDS[url](StubTokenizer(), req, frontend=front)
+    asked = req if url == CHAT else req.chat
+    assert asked.messages[0]["content"] == [{"type": "image"}]
+    assert asked.messages[-1]["content"] == f"w3 {unread('why', 'PNG, 1280x720')}"
+    assert [span.digest for span in request.spans] == [Image(PNG).digest]
+
+
+def test_a_frontend_that_refuses_an_image_of_nobody_is_the_server_s_error():
+    class Wrong(FakeFrontend):
+        def build(self, *args):
+            raise UnreadableImages({"another": "why"})
+
+    req = chat.parse_chat_request(body(CHAT, b64(PNG)), "m", vision=True)
+    with pytest.raises(RuntimeError, match="not the request's"):
+        chat.build_prompt(StubTokenizer(), req, Wrong(StubTokenizer()))

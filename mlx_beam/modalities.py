@@ -58,6 +58,17 @@ class Image:
         return hashlib.sha256(self.data).hexdigest()
 
 
+class UnreadableImages(ValueError):
+    """Images that cannot be given to the model, whatever else the request holds:
+    why, by digest. `in_results`: only where they stand in a tool result; the same
+    image from the user is taken."""
+
+    def __init__(self, reasons: dict[str, str], in_results: bool = False):
+        super().__init__(next(iter(reasons.values())))
+        self.reasons = reasons
+        self.in_results = in_results
+
+
 @dataclass
 class Built:
     """A prompt with images. Its length is known before its tokens are written
@@ -73,6 +84,9 @@ class Built:
     assistant_start: int = 0
     # What the frontend keeps of each image for `Frontend.positions`.
     grids: list = field(default_factory=list)
+    # Digests of the images that the user sent. None of them can be left out: the
+    # first that cannot be decoded ends the work.
+    by_user: frozenset[str] = frozenset()
 
     def __len__(self) -> int:
         return sum(len(piece) for piece in self.pieces)
@@ -120,7 +134,9 @@ class Frontend(Protocol):
         a request that does not fit costs no more than its text. Images that
         take more than `max_image_tokens` together raise `ContextTooLong`, and
         those behind the one that is too many are not looked at; None, for a
-        model that names no context, is a bound of the frontend's. A request
+        model that names no context, is a bound of the frontend's. Images whose
+        header or size is refused raise `UnreadableImages`, all in one, and so do
+        those of tool results where the format takes none there. A request
         the template, the processor or the renderer refuses raises
         `ValueError` (or Jinja's `TemplateError`): the client's 400.
         Anything else is the server's 500."""
@@ -138,7 +154,9 @@ class Frontend(Protocol):
         encoded by the tower one at a time, so the pixels in memory are one
         image's, however many there are. `proceed` is called when the turn of
         an image has come, ahead of its decoding; what it raises ends the work
-        and is passed on as it is. Else it raises as `build` does."""
+        and is passed on as it is. An image that cannot be decoded raises
+        `UnreadableImages`: one of `by_user` at once, others in one when the rest is
+        encoded. Else it raises as `build` does."""
 
     def describe(self) -> dict: ...
 

@@ -176,7 +176,7 @@ A field that the API of the endpoint has and the server cannot serve is a 400 wi
 | `defer_loading: true` of a tool | 400: there is no tool search |
 | A tool of type `web_search` on `/v1/responses` | Left out and logged: agents offer it on their own |
 | A tool of another type, such as `custom` or `file_search` | 400, also with `tool_choice: none`: the server takes functions only |
-| An image, where the server reads none | In a tool result a note with its type stands in its place, and the log says why; on `/v1/chat/completions` that is an image in a `tool` message. An image in a user message is a 400, also when it comes from a tool. |
+| An image that cannot reach the model: the server cannot read it, or reads none, or the prompt format takes none in a tool result | In a tool result a note with its type and the reason stands in its place, and the log says it too; on `/v1/chat/completions` that is an image in a `tool` message. An image in a user message is a 400, also when it comes from a tool. |
 | `echo` with `logprobs` | 400: no log probabilities for the prompt |
 | `store: true`, `background: true`, `previous_response_id`, `conversation`, `thread`, an `item_reference` in `input` | 400: the server keeps no state. With `store: false`, a client sends the items in place of references. |
 | `service_tier` or `speed` other than the standard one | 400: one tier for every request |

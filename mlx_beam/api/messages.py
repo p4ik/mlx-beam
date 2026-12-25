@@ -111,8 +111,7 @@ def _text_blocks(content: Any, where: str) -> str | list[dict]:
 def _result_content(content: Any, where: str, vision: bool):
     """A tool result's content as the chat path takes it: text, or the
     parts, which `_normalise_messages` folds (text) or decodes (an image a
-    screenshot tool took, rendered in the tool's turn). Without `vision` a
-    note takes the place of an image, whatever its source is."""
+    screenshot tool took, rendered in the tool's turn)."""
     if content is None or isinstance(content, str):
         return content or ""
     if not isinstance(content, list):
@@ -126,8 +125,7 @@ def _result_content(content: Any, where: str, vision: bool):
             text = text_field(block, "text", f"{where}[{j}]")
             parts.append({"type": "text", "text": text})
         elif kind == "image":
-            place = f"{where}[{j}]"
-            parts.append(_image_part(block, place) if vision else _unread_image(block))
+            parts.append(_result_image(block, vision))
         else:
             raise ApiError(f"{where}[{j}] has an unsupported block type {kind!r}")
     return parts
@@ -156,16 +154,22 @@ def _image_part(block: dict, where: str) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{media};base64,{data}"}}
 
 
-def _unread_image(block: dict) -> dict:
-    """The image as the note needs it (image_note), which checks its type alone."""
+def _result_image(block: dict, vision: bool) -> dict:
+    """The image of a tool result as the chat path takes it, which judges it: a note
+    takes the place of one it cannot read. Without `vision` that needs the first bytes
+    alone (image_note)."""
     source = block.get("source")
     source = source if isinstance(source, dict) else {}
+    kind = source.get("type")
+    if vision and kind != "base64":
+        url = source.get("url") if kind == "url" else None
+        return {"type": "image_url", "image_url": url if isinstance(url, str) else ""}
     media, data = (
         value if isinstance(value, str) else ""
         for value in (source.get("media_type"), source.get("data"))
     )
-    url = f"data:{media};base64,{data[:NOTED_CHARS]}"
-    return {"type": "image_url", "image_url": url}
+    data = data if vision else data[:NOTED_CHARS]
+    return {"type": "image_url", "image_url": f"data:{media};base64,{data}"}
 
 
 def _convert_message(m: Any, i: int, places: list[Place], vision: bool) -> list[dict]:
@@ -529,8 +533,8 @@ def count_tokens(
     max_image_tokens: int | None = None,
 ) -> dict:
     """The prompt as the template renders it, counted - with images, as
-    the frontend expands it, none of them decoded. `ContextTooLong` as
-    `build_prompt` raises it."""
+    the frontend expands it, none of them decoded: an estimate where one turns out
+    to be damaged. `ContextTooLong` as `build_prompt` raises it."""
     prompt = build_prompt(tokenizer, req.chat, frontend, max_image_tokens)
     return {"input_tokens": len(prompt)}
 

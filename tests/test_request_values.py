@@ -880,6 +880,12 @@ def _past_call(arguments):
 _IMAGE = {"type": "image", "source": {"type": "base64", "data": "@"}}
 _INPUT_IMAGE = {"type": "input_image", "image_url": "data:image/png;base64,@"}
 _TEXT = {"type": "text", "text": "hi"}
+# In a tool result an image that cannot be read is no error, but a PDF is.
+_PDF = {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x"}
+_INPUT_PDF = {
+    "type": "input_image",
+    "image_url": "data:application/pdf;base64,JVBERi0x",
+}
 
 
 @pytest.mark.parametrize(
@@ -920,7 +926,7 @@ _TEXT = {"type": "text", "text": "hi"}
                     _past_call("{}"),
                     {
                         "type": "function_call_output",
-                        "output": [{"type": "input_text"}, _INPUT_IMAGE],
+                        "output": [{"type": "input_text"}, _INPUT_PDF],
                     },
                 ]
             },
@@ -1000,7 +1006,10 @@ _TEXT = {"type": "text", "text": "hi"}
                         "role": "user",
                         "content": [
                             {"type": "tool_result", "content": "hi"},
-                            {"type": "tool_result", "content": [_TEXT, _IMAGE]},
+                            {
+                                "type": "tool_result",
+                                "content": [_TEXT, {"type": "image", "source": _PDF}],
+                            },
                         ],
                     },
                 ],
