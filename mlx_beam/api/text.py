@@ -366,7 +366,7 @@ class ToolCallParser:
                         break
                 else:
                     unparsed.append(self._raw(text, end, opener))
-                    repair.STATS["failed"] += 1
+                repair.STATS["failed"] += 1
                 continue
             if parsed is None:
                 unparsed.append(self._raw(text, end, opener))
@@ -432,12 +432,12 @@ class ToolCallParser:
                 logger.warning("tool call not parseable (%s): %r", e2, text[:200])
                 return None
             actions.append("json repaired")
-        out = []
+        out, rungs = [], []
         for tc in calls:
             if "arguments" not in tc or "name" not in tc:
                 return None
             args = tc["arguments"]
-            own = list(actions)
+            own, coerced = list(actions), []
             if isinstance(args, str):
                 # The wire format's own shape (arguments as a JSON string),
                 # which Granite writes inside its block: decoded, not refused.
@@ -492,12 +492,9 @@ class ToolCallParser:
             if own:
                 item["repair_actions"] = own
             out.append(item)
-        rung = (
-            "coerced"
-            if any(len(i.get("repair_actions", ())) > len(actions) for i in out)
-            else ("repaired" if actions else "strict")
-        )
-        repair.STATS[rung] += 1
+            rungs.append("coerced" if coerced else "repaired" if actions else "strict")
+        for rung in rungs:
+            repair.STATS[rung] += 1
         if self._streaming:
             for item in out:
                 item["index"] = self._idx

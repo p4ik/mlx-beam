@@ -394,6 +394,8 @@ class Engine:
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
         self._lock = threading.Lock()
+        # Wakes an idle worker for a request in the inbox.
+        self._arrived = threading.Condition(self._lock)
         self._cancelled: set = set()
         self._live: dict[int, ResultStream] = {}
         # uid -> (tokens already covered, checkpoints collected so far)
@@ -405,8 +407,11 @@ class Engine:
         # What each budget said about a token, in order, from the step that
         # produced it (_on_step); the delivery loop takes them off the front.
         self._observed: dict[int, collections.deque] = {}
+        # Out of the inbox and not in `_live` yet.
         self._admitting: ResultStream | None = None
         self._gen: BatchGenerator | None = None
+        # What the generator had counted when the worker ended.
+        self._counted = self._count(None)
         self._last_step = 0.0
         self._applied_caches: list[dict] | None = None
         # Finished rows whose store entry could not be written (health).
@@ -505,10 +510,7 @@ class Engine:
             if self._dead or not self.alive:
                 raise EngineDead(self._death_message())
             waiting = self.waiting
-            would_wait = (
-                len(self._live) + self._inbox.qsize()
-                >= self.batching["decode_concurrency"]
-            )
+            would_wait = self._open >= self.batching["decode_concurrency"]
             if (
                 self.max_queued is not None
                 and would_wait
@@ -519,14 +521,36 @@ class Engine:
                     f"{waiting} requests are waiting, the limit is {self.max_queued}"
                 )
             self._inbox.put(stream)
+            self._arrived.notify()
         return stream
+
+    @property
+    def _open(self) -> int:
+        """Requests the engine has to answer, the one on its way from the inbox
+        to `_live` among them; read under the lock."""
+        coming = self._admitting is not None
+        return len(self._live) + coming + self._inbox.qsize()
 
     @property
     def waiting(self) -> int:
         """Requests beyond what the batch decodes at once: they wait for a
-        slot, in our inbox or in the generator's backlog."""
-        admitted = len(self._live) + self._inbox.qsize()
-        return max(0, admitted - self.batching["decode_concurrency"])
+        slot, in our inbox or in the generator's backlog. `max_queued` is
+        their limit."""
+        return max(0, self._open - self.batching["decode_concurrency"])
+
+    def _running_and_waiting(self) -> tuple[int, int]:
+        """The open requests, each once: those being prefilled or decoded, and
+        those whose prompt waits, for a slot, behind other prompts or parked at an
+        image block."""
+        gen = self._gen
+        with self._lock:
+            if gen is None:
+                return 0, self._open
+            # A row that is not in `_live` yet counts as on its way.
+            waiting = [seq[0] for seq in list(gen._unprocessed_sequences)]
+            waiting += [batch.uids[0] for batch in list(gen._parked)]
+            running = len(self._live) - sum(uid in self._live for uid in waiting)
+            return running, self._open - running
 
     def admit(self, request: GenerationRequest) -> tuple[int, int | None]:
         """(tokens this request may generate, reasoning tokens within that)
@@ -727,9 +751,18 @@ class Engine:
 
     # -- health -----------------------------------------------------------
 
+    @staticmethod
+    def _count(gen: BatchGenerator | None) -> dict:
+        names = ("starved_calls", "stalled_calls", "block_stalls", "parked_rows")
+        return {
+            "counters": None if gen is None else asdict(gen._counters),
+            **{name: getattr(gen, name, 0) for name in names},
+        }
+
     def health(self) -> dict:
         gen = self._gen
-        counters = asdict(gen._counters) if gen is not None else None
+        counted = self._counted if gen is None else self._count(gen)
+        in_flight, queued = self._running_and_waiting()
         return {
             "alive": self.alive,
             "memory": memory_snapshot(),
@@ -739,8 +772,8 @@ class Engine:
                 if self._started_at
                 else 0.0
             ),
-            "in_flight": len(self._live),
-            "queued": self.waiting,
+            "in_flight": in_flight,
+            "queued": queued,
             "max_queued": self.max_queued,
             "rejected_queue_full": self._rejected_queue_full,
             "last_step_age_s": (
@@ -748,18 +781,18 @@ class Engine:
                 if self._last_step
                 else None
             ),
-            "counters": counters,
+            "counters": counted["counters"],
             # Guarded prefill calls that ran (VENDORED.md, scheduler); a guarded
             # call the valve held back is not counted.
-            "prefill_starved_calls": gen.starved_calls if gen is not None else 0,
+            "prefill_starved_calls": counted["starved_calls"],
             "prefill_valve": {
                 **self.prefill_valve.describe(),
-                "stalled_rounds": gen.stalled_calls if gen is not None else 0,
+                "stalled_rounds": counted["stalled_calls"],
                 "refused": self.stalls_refused,
                 # Rounds a prompt alone at an image block found no room, and
                 # prompts parked for a block to fit: all so far, and now.
-                "block_stalled_rounds": gen.block_stalls if gen is not None else 0,
-                "parked_rows": gen.parked_rows if gen is not None else 0,
+                "block_stalled_rounds": counted["block_stalls"],
+                "parked_rows": counted["parked_rows"],
                 "parked": len(gen._parked) if gen is not None else 0,
             },
             "batching": {
@@ -1029,10 +1062,19 @@ class Engine:
                 break
             stream.put(EngineDead(f"engine worker died: {error!r}"))
 
-    def _admit(
-        self, gen: BatchGenerator, stream: ResultStream, was: int | None = None
-    ) -> None:
-        """`was`: the uid under which a prompt that starts again still counts."""
+    def _next_request(self, wait_s: float) -> ResultStream | None:
+        """The next request of the inbox, `_admitting` from here on: under one
+        lock, so that it counts as open all the way to `_live`."""
+        with self._arrived:
+            if wait_s and self._inbox.empty():
+                self._arrived.wait(wait_s)
+            try:
+                self._admitting = self._inbox.get_nowait()
+            except queue.Empty:
+                self._admitting = None
+            return self._admitting
+
+    def _admit(self, gen: BatchGenerator, stream: ResultStream) -> None:
         req = stream.request
         try:
             hit = self.prefix_store.fetch(self.model_key, req.cache_key)
@@ -1080,8 +1122,6 @@ class Engine:
                 stop_sequences=[stop],
             )
         except Exception as e:  # noqa: BLE001 - one bad request, not the worker
-            with self._lock:
-                self._live.pop(was, None)
             stream.put(e)
             return
         stream.prompt_cached = covered
@@ -1089,8 +1129,8 @@ class Engine:
         # The handler threads count `_live` under the lock (admission,
         # health); the worker changes it under the same lock.
         with self._lock:
-            self._live.pop(was, None)
             self._live[uid] = stream
+            self._admitting = None
         if req.spans:
             self._spans[uid] = tuple(req.spans)
         if req.positions is not None:
@@ -1127,14 +1167,14 @@ class Engine:
                 )
             except Exception as e:  # noqa: BLE001 - this row's, not the worker's
                 # Admitted a moment ago: take it back before anything runs.
-                gen.remove([uid])
                 with self._lock:
                     self._live.pop(uid, None)
+                stream.put(e)
+                gen.remove([uid])
                 self._bookkeeping.pop(uid, None)
                 self._stride.pop(uid, None)
                 self._budgets.pop(uid, None)
                 self._forget_row(uid)
-                stream.put(e)
 
     def _checkpoint(
         self, gen: BatchGenerator, uid: int, position: int, windows: bool = True
@@ -1235,9 +1275,14 @@ class Engine:
                 return
             ids = set(self._cancelled)
             self._cancelled.clear()
-        uids = [u for u, s in self._live.items() if s.request.request_id in ids]
+            # All at once and before they leave the generator: one that waits
+            # there no more would count as running.
+            uids = [u for u, s in self._live.items() if s.request.request_id in ids]
+            streams = [self._live.pop(u) for u in uids]
         if not uids:
             return
+        for stream in streams:
+            stream.put(None)
         has_read = not set(uids).isdisjoint(gen._prompt_batch.uids)
         # What was computed so far is worth keeping: a retry of the same
         # prompt continues from here instead of from the last stored entry.
@@ -1249,10 +1294,7 @@ class Engine:
             # extract runs before any mutation, so the plain remove is safe.
             partial = {}
             gen.remove(uids)
-        for u in uids:
-            with self._lock:
-                stream = self._live.pop(u)
-            stream.put(None)
+        for u, stream in zip(uids, streams, strict=True):
             covered, checkpoints = self._bookkeeping.pop(u, (0, {}))
             self._stride.pop(u, None)
             self._budgets.pop(u, None)
@@ -1444,10 +1486,13 @@ class Engine:
 
     def _read_again(self, gen: BatchGenerator, uid: int) -> None:
         """A prompt goes back to the queue with a cache as `fetch` gives it now.
-        All the while it counts as running: nobody is admitted in its place."""
+        All the while it counts as waiting: nobody is admitted in its place."""
+        with self._lock:
+            stream = self._admitting = self._live.pop(uid, None)
         self._take_out(gen, uid)
-        if (stream := self._live.get(uid)) is not None:
-            self._admit(gen, stream, was=uid)
+        if stream is not None:
+            self._admit(gen, stream)
+            self._admitting = None
 
     def _take_out(self, gen: BatchGenerator, uid: int) -> None:
         """A prompt and what is kept for it leave the generator."""
@@ -1692,23 +1737,13 @@ class Engine:
                 self._persist_loaded = True
             while not self._stop.is_set():
                 # Admit what is waiting; block only when there is nothing to do.
-                try:
-                    stream = self._inbox.get(timeout=0.1 if not self._live else 0)
-                except queue.Empty:
-                    stream = None
-                    if not self._live:
-                        continue
+                stream = self._next_request(0 if self._live else 0.1)
                 while stream is not None:
-                    self._admitting = stream
                     if stream.cancelled:
                         stream.put(None)
                     else:
                         self._admit(gen, stream)
-                    self._admitting = None
-                    try:
-                        stream = self._inbox.get_nowait()
-                    except queue.Empty:
-                        stream = None
+                    stream = self._next_request(0)
 
                 self._drop_cancelled(gen)
                 if not self._live:
@@ -1797,6 +1832,7 @@ class Engine:
                     self._save_persistent()
             finally:
                 if gen is not None:
+                    self._counted = self._count(gen)
                     gen.close()
                 self._gen = None
                 for part in self.streamed.values():

@@ -784,9 +784,9 @@ def cycles_at(spec: dict, width: int) -> int:
     return (spec.get("by_width") or {}).get(width, {}).get("cycles", 0)
 
 
-def test_a_draft_longer_than_k_widens_the_block():
-    """A proposer may hand out more drafts than the regulator asked for:
-    the block takes them all, and the acceptance table keeps its cap."""
+def test_a_regulated_draft_longer_than_asked_is_cut_to_the_depth_asked():
+    """The regulator measures the depth it chose: of eight drafts the three it
+    asked for run, and the cycle is booked at three."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
     n = 24
@@ -801,63 +801,130 @@ def test_a_draft_longer_than_k_widens_the_block():
         spec = engine.speculator.describe()
     assert out == truth
     cycles = spec["cycles"] - before["cycles"]
-    assert cycles > 0 and spec["drafted"] - before["drafted"] == 8 * cycles
-    # The first cycle starts on the transcript's first token: all eight hold.
-    assert spec["accepted"] - before["accepted"] >= 8
-    assert 8 in spec["regulator"]["cost_ms"]["cycle"][1]
-    assert len(spec["regulator"]["acceptance_by_position"]) == 3
+    assert cycles > 0 and spec["drafted"] - before["drafted"] == 3 * cycles
+    # The first cycle starts on the transcript's first token: all three hold.
+    assert spec["accepted"] - before["accepted"] >= 3
+    assert set(spec["regulator"]["cost_ms"]["cycle"][1]) == {3}
 
 
-def test_a_draft_longer_than_asked_is_cut_where_a_budget_could_arm():
-    """The row was cleared for the depth asked, not for a longer draft: one
-    that reaches past the point where its budget could arm is cut to the
-    longest block the budget leaves room for, never below the depth asked,
-    and the forced close comes where the plain run has it."""
+class ShortDraftProposer(FixedDraftProposer):
+    """Asked for three drafts it hands out one."""
+
+    def propose(self, uid, hidden, token, choose=None, depth=None):
+        return mx.array(self.drafts[: min(depth, 1)], dtype=mx.uint32)
+
+    def describe(self):
+        return {"kind": self.kind, "depth": self.depth}
+
+
+@pytest.mark.parametrize("proposer_class", [UncappedDraftProposer, ShortDraftProposer])
+def test_a_regulated_part_that_drafts_another_length_still_parks(proposer_class):
+    """Whatever it hands out, the depth chosen gets a measured price: drafts
+    that never hold at twice the price of a plain step go into a pause."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
-    n = 24
-    request = budget_that_arms(model, prompt, n)
-    with Engine(model) as plain:
-        truth = list(plain.submit(request))
-    assert any(e.forced for e in truth)
-    # What the model writes with no budget: every draft holds until the close.
-    proposer = UncappedDraftProposer(plain_transcript(model, prompt, n)[1:9])
-    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
-    engine.warmup_tokens = [1]
-    with engine:
-        engine.speculator.regulator.fixed = 3
-        before = engine.speculator.describe()
-        out = list(engine.submit(request))
-        spec = engine.speculator.describe()
-    assert spec["cycles"] > before["cycles"]
-    assert _flags(out) == _flags(truth)
-    # One cycle verified six of the eight drafts, the most the budget left
-    # room for: more than the three asked for.
-    assert (spec["drafted"] - before["drafted"]) % 8 == 6
-
-
-@pytest.mark.parametrize("room,blocks", [(8, {7}), (9, {8})])
-def test_a_longer_draft_is_cleared_for_every_position_of_its_block(room, blocks):
-    """Eight drafts and the token before them are nine positions: a row whose
-    processors hold still for nine runs them all, one that holds still for
-    eight only (a budget that arms at the ninth) the seven that fit."""
-    model = tiny_qwen35()
-    prompt = [3, 7, 11, 13]
-    n = 24
+    n = 160
     truth = plain_transcript(model, prompt, n)
-    proposer = UncappedDraftProposer(truth[1:9])
-    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    never = next(t for t in range(64) if t not in truth)
+    engine = Engine(model, proposer=proposer_class([never] * 8), max_draft_tokens=3)
     engine.warmup_tokens = [1]
     with engine:
-        spec = engine.speculator
-        spec.regulator.fixed = 3
-        cleared = spec.eligible
-        spec.eligible = lambda uid, tokens: tokens <= room and cleared(uid, tokens)
+        reg = engine.speculator.regulator
+        plain, cycle = reg.observe_plain, reg.observe_cycle
+        reg.observe_plain = lambda width, seconds: plain(width, 0.010)
+        reg.observe_cycle = lambda width, k, accepted, seconds, *rest: cycle(
+            width, k, accepted, 0.020, *rest
+        )
+        before = engine.speculator.cycles
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
-        ran = spec.describe()["regulator"]["cost_ms"]["cycle"][1]
+        spec = engine.health()["speculative"]
     assert out == truth
-    # The depths of the blocks that ran.
-    assert set(ran) == blocks
+    reg = spec["regulator"]
+    assert set(reg["cost_ms"]["cycle"][1]) <= {1, 2, 3}
+    # The plain step runs, but for the probes and what measures the depths.
+    assert spec["cycles"] - before < n // 3
+
+
+def test_a_regulated_draft_shorter_than_asked_is_a_verdict_on_the_next_position():
+    """One of three drafts came and holds: the second position added no token."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    truth = plain_transcript(model, prompt, 12)
+    engine = Engine(model, proposer=ShortDraftProposer(truth[1:4]))
+    engine.warmup_tokens = [1]
+    seen = []
+    with engine:
+        reg = engine.speculator.regulator
+        reg.fixed, observe = 3, reg.observe_cycle
+
+        def watching(*args):
+            observe(*args)
+            seen.append(list(reg._seen))
+
+        reg.observe_cycle = watching
+        collect(engine.submit(GenerationRequest(prompt, max_tokens=12)))
+    assert seen[0] == [1, 1, 0]
+
+
+def test_health_gives_the_depth_that_a_regulated_part_drafts():
+    """Not the cap, where the part hands out less than it is asked for."""
+    engine = Engine(tiny_qwen35(), proposer=ShortDraftProposer([1, 2, 3]))
+    engine.warmup_tokens = [1]
+    with engine:
+        spec = engine.health()["speculative"]
+    assert spec["cap"] == 3 and spec["proposer"]["depth"] == 1
+
+
+def test_health_gives_the_cap_while_a_part_drafts_what_it_is_asked_for():
+    """However deep the regulator asked so far: the warm-up asks for no more
+    than five of eight."""
+
+    class Obedient(ShortDraftProposer):
+        def propose(self, uid, hidden, token, choose=None, depth=None):
+            asked.append(depth)
+            return mx.array(self.drafts[:depth], dtype=mx.uint32)
+
+    asked = []
+    proposer = Obedient([1] * 8)
+    engine = Engine(tiny_qwen35(), proposer=proposer, max_draft_tokens=8)
+    engine.warmup_tokens = [1]
+    with engine:
+        spec = engine.health()["speculative"]
+    assert 0 < max(asked) < 8
+    assert spec["cap"] == spec["proposer"]["depth"] == 8
+
+
+def test_health_gives_what_a_part_drafted_at_most_once_it_fell_short():
+    """One of five in a single cycle, five of five before and after it: it does
+    not always reach what it is asked for, so the cap of eight is no depth of it."""
+
+    class Uneven(ShortDraftProposer):
+        def propose(self, uid, hidden, token, choose=None, depth=None):
+            n = depth
+            if engine._ready.is_set():
+                served.append(depth)
+                n = 1 if len(served) == 1 else depth
+            return mx.array(self.drafts[:n], dtype=mx.uint32)
+
+    served = []
+    engine = Engine(tiny_qwen35(), proposer=Uneven([1] * 8), max_draft_tokens=8)
+    engine.warmup_tokens = [1]
+    with engine:
+        engine.speculator.regulator.fixed = 5
+        assert engine.health()["speculative"]["proposer"]["depth"] == 8
+        collect(engine.submit(GenerationRequest([3, 7, 11], max_tokens=20)))
+        spec = engine.health()["speculative"]
+    assert set(served) == {5} and len(served) > 1
+    assert spec["proposer"]["depth"] == 5
+
+
+def test_a_chain_of_two_parts_of_one_kind_is_refused():
+    """The regulator, the counters and /health tell the parts by their kind."""
+    from mlx_beam.engine.lookup import ChainedProposer
+
+    parts = FixedDraftProposer([1, 2, 3]), FixedDraftProposer([4, 5, 6])
+    with pytest.raises(ValueError, match="both are of the kind 'fixed'"):
+        ChainedProposer(*parts)
 
 
 class CopyingProposer(UncappedDraftProposer):
@@ -885,6 +952,58 @@ class CopyingProposer(UncappedDraftProposer):
 
     def begin(self, uid, prompt_len, snapshot):
         self.begun.append(uid)
+
+
+def test_a_draft_longer_than_asked_is_cut_where_a_budget_could_arm():
+    """The row was cleared for the depth asked, not for a longer draft: one
+    that reaches past the point where its budget could arm is cut to the
+    longest block the budget leaves room for, never below the depth asked,
+    and the forced close comes where the plain run has it."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    request = budget_that_arms(model, prompt, n)
+    with Engine(model) as plain:
+        truth = list(plain.submit(request))
+    assert any(e.forced for e in truth)
+    # What the model writes with no budget: every draft holds until the close.
+    proposer = CopyingProposer(plain_transcript(model, prompt, n)[1:9])
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        engine.speculator.regulator.fixed = 3
+        before = engine.speculator.describe()
+        out = list(engine.submit(request))
+        spec = engine.speculator.describe()
+    assert spec["cycles"] > before["cycles"]
+    assert _flags(out) == _flags(truth)
+    # One cycle verified six of the eight drafts, the most the budget left
+    # room for: more than the three asked for.
+    assert (spec["drafted"] - before["drafted"]) % 8 == 6
+
+
+@pytest.mark.parametrize("room,blocks", [(8, {7}), (9, {8})])
+def test_a_longer_draft_is_cleared_for_every_position_of_its_block(room, blocks):
+    """Eight drafts and the token before them are nine positions: a row whose
+    processors hold still for nine runs them all, one that holds still for
+    eight only (a budget that arms at the ninth) the seven that fit."""
+    model = tiny_qwen35()
+    prompt = [3, 7, 11, 13]
+    n = 24
+    truth = plain_transcript(model, prompt, n)
+    proposer = CopyingProposer(truth[1:9])
+    engine = Engine(model, proposer=proposer, max_draft_tokens=3)
+    engine.warmup_tokens = [1]
+    with engine:
+        spec = engine.speculator
+        spec.regulator.fixed = 3
+        cleared = spec.eligible
+        spec.eligible = lambda uid, tokens: tokens <= room and cleared(uid, tokens)
+        out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
+        ran = spec.describe()["regulator"]["cost_ms"]["cycle"][1]
+    assert out == truth
+    # The depths of the blocks that ran.
+    assert set(ran) == blocks
 
 
 @pytest.mark.parametrize("room,blocks", [(1, set()), (5, {4}), (9, {8})])
@@ -921,6 +1040,47 @@ class OwnDepthProposer(CopyingProposer):
 
     def describe(self):
         return {"kind": self.kind, "depth": self.depth}
+
+
+def test_a_part_on_its_own_depth_gets_no_verdict_where_it_did_not_draft():
+    """Two rows, one drafts eight and one two, and all hold: the cycle is booked
+    at eight, but nobody asked the second row for as many."""
+    model = tiny_qwen35()
+    requests = [
+        GenerationRequest(p, max_tokens=12) for p in ([3, 7, 11, 13], [5, 9, 13, 17])
+    ]
+    a, b = (tokens_of(e) for e in plain_rows(model, requests))
+
+    class Uneven(FixedDraftProposer):
+        free_depth = True
+
+        def propose(self, uid, hidden, token, choose=None, depth=None):
+            return mx.array(rows.get(uid, self.drafts), dtype=mx.uint32)
+
+        def begin(self, uid, prompt_len, snapshot):
+            if waiting:
+                rows[uid] = waiting.pop(0)
+
+    rows, waiting, blocks, beyond = {}, [], [], []
+    engine = Engine(model, proposer=Uneven([1] * 8), max_draft_tokens=8)
+    engine.warmup_tokens = [1]
+    with engine:
+        reg = engine.speculator.regulator
+        reg.fixed, observe = 8, reg.observe_cycle
+
+        def watching(*args):
+            before, lengths = list(reg._seen), args[6]
+            observe(*args)
+            blocks.append(lengths)
+            for i, (was, now) in enumerate(zip(before, reg._seen, strict=True)):
+                beyond.append(now - was - sum(n > i for n in lengths))
+
+        reg.observe_cycle = watching
+        # The first cycle starts on the first token of each row.
+        waiting[:] = a[1:9], b[1:3]
+        for stream in submit_together(engine, requests):
+            collect(stream)
+    assert blocks[0] == [8, 2] and max(beyond) == 0
 
 
 def test_a_proposer_on_its_own_depth_keeps_it_in_health():
@@ -976,13 +1136,14 @@ def test_an_exact_mode_runs_no_block_wider_than_its_depth(mode):
 
 
 def test_the_block_verify_takes_a_draft_past_the_proposers_depth_whole():
-    """The same proposer under the block verify: the width check is
-    evidence there, not a limit, and all eight drafts run."""
+    """A part on its own depth that hands out more than that, under the block
+    verify: the width check is evidence there, not a limit, and all eight
+    drafts run."""
     model = tiny_qwen35()
     prompt = [3, 7, 11, 13]
     n = 24
     truth = plain_transcript(model, prompt, n)
-    proposer = UncappedDraftProposer(truth[1:9])
+    proposer = CopyingProposer(truth[1:9])
     proposer.depth = 3
     engine = Engine(model, proposer=proposer, max_draft_tokens=3)
     engine.warmup_tokens = [1]
@@ -1895,7 +2056,8 @@ def test_an_opener_behind_a_frame_inside_the_drafts_is_closed_too(mode):
         engine.speculator.regulator.fixed = 3
         engine.speculator.regulator.acceptance = [1.0] * 3
         before = engine.speculator.describe()
-        oracle.start(tokens)
+        # The script goes on behind the request's end: no draft is a short one.
+        oracle.start([*tokens, 1, 1, 1])
         assert _flags(list(engine.submit(request))) == _flags(truth)
         after = engine.speculator.describe()
     cycles = after["cycles"] - before["cycles"]
@@ -3908,8 +4070,8 @@ def test_uninstall_takes_only_the_list_that_install_returned():
 
 
 def test_an_ended_engine_reports_no_running_proposer():
-    """After the stop /health says that no proposer runs, and /metrics
-    renders no counters of the speculation."""
+    """After the stop /health says that no proposer runs; /metrics keeps the
+    counters of the speculation and has no state of the regulator."""
     from mlx_beam.api.metrics import render
 
     model = tiny_qwen35()
@@ -3918,7 +4080,10 @@ def test_an_ended_engine_reports_no_running_proposer():
         assert engine.health()["speculative"]["active"] is True
     health = engine.health()
     assert health["speculative"]["active"] is False
-    assert "mlx_beam_speculative_" not in render(health, "m")
+    text = render(health, "m")
+    assert f'_speculative_cycles_total{{model="m"}} {engine.speculator.cycles}' in text
+    for state in ("depth", "parked", "acceptance"):
+        assert f"mlx_beam_speculative_{state}{{" not in text
 
 
 def test_a_start_that_timed_out_never_turns_ready(monkeypatch):

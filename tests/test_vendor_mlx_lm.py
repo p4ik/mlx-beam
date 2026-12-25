@@ -4,6 +4,7 @@ VENDORED.md hold on tiny random-weight models and on the caches alone."""
 import ast
 import contextlib
 import dataclasses
+import gc
 import importlib
 import inspect
 import pkgutil
@@ -21,6 +22,7 @@ import mlx_beam
 from mlx_beam._vendor import mlx_lm as vendored
 from mlx_beam._vendor.mlx_lm.generate import (
     BatchGenerator,
+    GenerationBatch,
     PromptProcessingBatch,
 )
 from mlx_beam._vendor.mlx_lm.models import (
@@ -548,6 +550,23 @@ def scheduler(concurrency, **kw):
         decode_share=0,
         **kw,
     )
+
+
+def test_a_generator_that_was_refused_ends_without_an_error(monkeypatch):
+    """The refusal of its batch is all that is raised: nothing was wired yet,
+    so there is nothing to give back."""
+
+    class Refused(GenerationBatch):
+        @classmethod
+        def empty(cls, model, fallback_sampler):
+            raise RuntimeError("this model is not covered")
+
+    ignored = []
+    monkeypatch.setattr(sys, "unraisablehook", ignored.append)
+    with pytest.raises(RuntimeError, match="not covered"):
+        BatchGenerator(None, generation_batch=Refused)
+    gc.collect()
+    assert not [str(i.exc_value) for i in ignored]
 
 
 @pytest.mark.parametrize(

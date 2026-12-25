@@ -48,6 +48,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.speculative` names in `reason` why a batch width runs plain steps,
   also while no pause does; the depth of that width is then 0
   ([#121](https://github.com/p4ik/mlx-beam/pull/121))
+- `in_flight` in `/health` and `/metrics` leaves out requests whose prompt waits for
+  its turn: they are only in `queued`. Check both for an idle server.
+  ([#143](https://github.com/p4ik/mlx-beam/pull/143))
+- Python API: `ChainedProposer` refuses two parts of the same kind
+  ([#143](https://github.com/p4ik/mlx-beam/pull/143))
+- Python API: a proposer that hands out more drafts than it was asked for has them
+  cut, unless it sets `free_depth`
+  ([#143](https://github.com/p4ik/mlx-beam/pull/143))
 - Answers are written faster: the server no longer waits for the KV cache after
   every step ([#122](https://github.com/p4ik/mlx-beam/pull/122))
 - Qwen4: `tiktoken` 0.13.0 or later is required, and encodes the prompt faster
@@ -198,6 +206,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#134](https://github.com/p4ik/mlx-beam/pull/134))
 - gpt-oss: a tool call cut off before its arguments went out as a call without
   arguments ([#114](https://github.com/p4ik/mlx-beam/pull/114))
+- `/metrics`: the counters fell to 0 when the engine ended, and several tool calls
+  that the model wrote in one block counted as one
+  ([#143](https://github.com/p4ik/mlx-beam/pull/143))
+- `/health` and `/metrics` counted a tool call whose arguments are written as a JSON
+  text, as Granite does, as `coerced`
+  ([#143](https://github.com/p4ik/mlx-beam/pull/143))
 - Phi-3-small with a smaller vocabulary than the released checkpoints have could
   lose logits or fail to start
   ([#125](https://github.com/p4ik/mlx-beam/pull/125))
@@ -234,6 +248,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Models with a linear layer in place of attention in some blocks, such as Llama
   3.1 Nemotron 51B, did not start
   ([#132](https://github.com/p4ik/mlx-beam/pull/132))
+- `plain_steps` in `/health` and `/metrics` counted one step too many whenever
+  requests started to decode
+  ([#143](https://github.com/p4ik/mlx-beam/pull/143))
 - `--host` with an IPv6 address, such as `::1`, failed once the model was loaded
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
 - Without a network, a start waited 23 s for a missing file and did not name it;

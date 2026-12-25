@@ -46,6 +46,26 @@ def test_strict_call_passes_untouched():
     assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Oslo", "days": 2}
 
 
+def test_every_call_of_a_block_is_counted_at_its_own_rung():
+    """One block with a list of three calls, one of them coerced; and a block
+    whose first call stands while the text behind it comes back."""
+    call = {"name": "weather", "arguments": {"city": "Oslo", "days": 2}}
+    text_for_a_number = {**call, "arguments": {"city": "Oslo", "days": "2"}}
+    before = dict(repair.STATS)
+    calls, unparsed = parse(json.dumps([call, text_for_a_number, call]))
+    assert len(calls) == 3 and not unparsed
+    counted = {rung: n - before[rung] for rung, n in repair.STATS.items()}
+    assert counted == {"strict": 2, "repaired": 0, "coerced": 1, "failed": 0}
+    before = dict(repair.STATS)
+    parser = ToolCallParser(
+        json_tools.parse_tool_call, TOOLS, streaming=False, start="[CALL]"
+    )
+    calls, unparsed = parser([(f"{json.dumps(call)}[CALL]not a call", True)])
+    assert len(calls) == 1 and unparsed == ["[CALL]not a call"]
+    counted = {rung: n - before[rung] for rung, n in repair.STATS.items()}
+    assert counted == {"strict": 1, "repaired": 0, "coerced": 0, "failed": 1}
+
+
 def test_mended_json_is_read_and_reported():
     before = dict(repair.STATS)
     text = (
@@ -90,15 +110,19 @@ def test_arguments_as_a_json_string_are_decoded_and_reported():
     object is read out of the string; a string that is no object stays
     what it is and fails the schema like any other."""
     text = '{"name": "weather", "arguments": "{\\n  \\"city\\": \\"Hamburg\\"\\n}"}'
+    before = dict(repair.STATS)
     calls, unparsed = parse(text)
     assert not unparsed
     assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Hamburg"}
     assert calls[0]["repair_actions"] == ["arguments decoded"]
+    # No value changed its type.
+    assert repair.STATS == {**before, "strict": before["strict"] + 1}
     # Decoded and then coerced: both actions reported, in that order.
     calls, _ = parse(
         '{"name": "weather", "arguments": "{\\"city\\": \\"X\\", \\"days\\": \\"2\\"}"}'
     )
     assert calls[0]["repair_actions"] == ["arguments decoded", "days: str -> integer"]
+    assert repair.STATS["coerced"] == before["coerced"] + 1
     calls, unparsed = parse('{"name": "weather", "arguments": "Hamburg"}')
     assert not calls and unparsed
 

@@ -315,6 +315,11 @@ class ChainedProposer:
     free_depth = True
 
     def __init__(self, first: Any, second: Any):
+        if first.kind == second.kind:
+            raise ValueError(
+                f"the parts of a chain are told by their kind, and both are of "
+                f"the kind {first.kind!r}"
+            )
         self.first = first
         self.second = second
         # The regulator picks the head's depth.

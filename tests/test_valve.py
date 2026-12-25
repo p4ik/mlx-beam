@@ -1309,7 +1309,7 @@ def test_a_prompt_that_starts_again_keeps_its_place_in_the_queue_count():
         engine.prefill_valve = gen.prefill_valve = ForOne()
 
         def counting(*args, **kwargs):
-            seen.append(len(engine._live) + engine._inbox.qsize())
+            seen.append(engine._open)
             return insert(*args, **kwargs)
 
         gate = threading.Event()
