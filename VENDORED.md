@@ -675,6 +675,14 @@ and `test_the_chain_s_rows_keep_the_head_s_history_to_their_committed_tokens`),
 `tests/test_speculative.py`
 (`test_the_stash_holds_every_argument_the_forward_gave_the_recurrence`).
 
+`routing without a number` - `kernels/expert_routing.py` (Flint, Muse Spark): where a
+row of router logits has NaN and fewer numbers than experts to pick, a pick without a
+number names the last expert, and the weights of the row are NaN, as with plain
+operations. Upstream picks an expert a second time, and for a row of NaN alone one
+behind the last, which reads foreign memory. Where `score_eps` is no 0 (Muse Spark)
+its weight is 0 then, so the fault is seen nowhere. Test:
+`test_a_row_with_fewer_numbers_than_picks_names_experts_there_are`.
+
 `lane remainder` - `layers/recurrent.py`, `ssm_update`;
 `models/rwkv7/layers.py`, `Rwkv7TimeMixing._wkv7`: the Metal kernel runs only
 for a state size (`head_dim` on RWKV-7) that 32 divides, every other size
