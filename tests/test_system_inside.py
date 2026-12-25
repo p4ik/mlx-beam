@@ -500,9 +500,10 @@ def test_a_switch_that_counts_in_one_position_of_thinking_is_found(thinks):
     """In the one that is not the default."""
     on = "" if thinks else "not "
     keeps = f"{on}enable_thinking or keep_cots is not false"
-    shown = "{% if enable_thinking %}on {% endif %}"
+    default = f"enable_thinking | default({str(thinks).lower()})"
+    shown = f"{{% set enable_thinking = {default} %}}"
+    shown += "{% if enable_thinking %}on {% endif %}"
     tok = wrapper(shown + SWITCHED.replace("preserve_thinking is not false", keeps))
-    tok._has_thinking = thinks
     assert {"enable_thinking": not thinks, "keep_cots": False} in positions(tok)
     assert roles.system_places(tok).inside["tool"] == "in the tool result"
 

@@ -297,6 +297,15 @@ def parse_responses_request(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
     )
     aliases = read_aliases(body)
+    max_reasoning = _number(
+        aliases,
+        "max_reasoning_tokens",
+        None,
+        0,
+        None,
+        int,
+        name="reasoning.max_tokens",
+    )
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     places: list[Place] = []
@@ -316,15 +325,7 @@ def parse_responses_request(
         # so the responder reads no `TextDelta.steps`.
         stop=[],
         tools=tools,
-        max_reasoning_tokens=_number(
-            aliases,
-            "max_reasoning_tokens",
-            None,
-            0,
-            None,
-            int,
-            name="reasoning.max_tokens",
-        ),
+        max_reasoning_tokens=max_reasoning,
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         images=images or [],
@@ -335,6 +336,7 @@ def parse_responses_request(
         **ask_thinking(
             body,
             aliases,
+            max_reasoning,
             defaults,
             ("enable_thinking", "reasoning.effort"),
             "responses",

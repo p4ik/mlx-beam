@@ -28,7 +28,10 @@ MARKS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "low", "high", "n
 LEVELS = ("moderate", "brief")
 TURNS = "{% for m in messages %}{{ m.content }} {% endfor %}"
 TOOLS = "{% for t in tools or [] %}{{ t | tojson }}{% endfor %}"
-THINK = "{{ reasoning_effort or '' }} <think>{% if not enable_thinking %}</think>{% endif %}"
+THINK = (
+    "{{ reasoning_effort or '' }} <think>"
+    "{% if enable_thinking is false %}</think>{% endif %}"
+)
 
 SCHEMA = {"type": "object", "properties": {"a": {"type": "string"}}}
 FUNCTION = {"name": "f", "description": "hi", "parameters": SCHEMA}

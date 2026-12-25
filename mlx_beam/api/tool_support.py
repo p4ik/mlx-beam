@@ -27,17 +27,22 @@ def _shows(tokenizer, messages: list[dict], tools: list[dict], kwargs: dict):
         return None
 
 
-def _probed(tokenizer) -> frozenset:
-    """What the template does with a tool in each probe, kept on the tokenizer
-    after the first call."""
-    cached = getattr(tokenizer, "_shows_tools", None)
-    if cached is None:
-        cached = frozenset(_shows(tokenizer, m, [PROBE_TOOL], {}) for m in _PROBES)
+def _probed(tokenizer, thinking: bool | None = None) -> frozenset:
+    """What the template does with a tool in each probe, with the thinking switch
+    in this position; kept on the tokenizer after the first call."""
+    kept = getattr(tokenizer, "_shows_tools", None)
+    if kept is None:
+        kept = {}
         try:
-            tokenizer._shows_tools = cached
+            tokenizer._shows_tools = kept
         except AttributeError:
             pass
-    return cached
+    if thinking not in kept:
+        switch = {} if thinking is None else {"enable_thinking": thinking}
+        kept[thinking] = frozenset(
+            _shows(tokenizer, m, [PROBE_TOOL], switch) for m in _PROBES
+        )
+    return kept[thinking]
 
 
 def takes_tools(tokenizer) -> bool:
@@ -55,7 +60,7 @@ def why_no_tools(
     not call them; None when it can."""
     if not getattr(tokenizer, "has_tool_calling", False):
         return "this model takes no tools: its chat template has no tool calls"
-    if _probed(tokenizer) == {True}:
+    if _probed(tokenizer, kwargs.get("enable_thinking")) == {True}:
         return None
     # An argument of the template or a system message may be what shows them.
     if _shows(tokenizer, messages, tools, kwargs) is not False:
@@ -64,5 +69,6 @@ def why_no_tools(
         return "this model takes no tools: its chat template leaves them out"
     return (
         "the chat template of this model leaves the tools out of this "
-        "conversation; it may need a system message to write them into"
+        "conversation; it may need a system message to write them into, or "
+        "thinking off"
     )

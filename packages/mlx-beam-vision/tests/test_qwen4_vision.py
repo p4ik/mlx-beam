@@ -29,6 +29,7 @@ from mlx_beam._vendor.mlx_lm import tokenizer_utils
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
+from mlx_beam.chat_formats import qwen4 as chat_format
 from mlx_beam.engine import Engine, GenerationRequest
 from mlx_beam.engine.core import InvalidRequest
 from mlx_beam.modalities import Image
@@ -639,6 +640,34 @@ def server(model, front, tok):
     yield httpd
     httpd.shutdown()
     engine.stop()
+
+
+def test_without_a_word_in_the_request_the_format_gets_no_switch(server, monkeypatch):
+    """With an image as without one the format's own default applies, and what
+    the request says reaches it."""
+    call(server, "GET", "/health", None)  # measures the format, which renders too
+    seen, segments = [], chat_format.segments
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs["enable_thinking"], kwargs["reasoning_effort"]))
+        return segments(*args, **kwargs)
+
+    monkeypatch.setattr(chat_format, "segments", spy)
+    with_image = body_with(png(64, 64, 6), max_tokens=1)
+    without = {"messages": user("what is it?"), "max_tokens": 1}
+    for body in (with_image, without):
+        for fields, pair in (
+            ({}, (None, None)),
+            ({"max_reasoning_tokens": 5}, (True, None)),
+            ({"reasoning_effort": "low"}, (True, "low")),
+            ({"enable_thinking": False}, (False, None)),
+        ):
+            seen.clear()
+            status, _, raw = call(
+                server, "POST", "/v1/chat/completions", {**body, **fields}
+            )
+            assert status == 200, raw
+            assert set(seen) == {pair}
 
 
 @pytest.mark.parametrize(

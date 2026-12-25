@@ -13,10 +13,29 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.template.roles.system_measured` counts the variables of the chat
   template and their combinations with which the server measured these places
   ([#141](https://github.com/p4ik/mlx-beam/pull/141))
+- `/health.reasoning.default` says whether a request that names nothing about
+  thinking gets it or is refused, and whether a flag or the chat template decided
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Changed
+- The model's chat template decides whether it thinks when a request says nothing:
+  Gemma 4 thinks only when asked, by `enable_thinking`, an effort word, a budget or
+  `thinking` on `/v1/messages`
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
+- A reasoning budget above 0 in a request switches thinking on, also where
+  `--chat-template-args` switched it off
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
+- A `thinking_budget` in `chat_template_kwargs` or `--chat-template-args` limits the
+  thinking as `max_reasoning_tokens` does, unless the chat template reads it itself
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
+- `output_config.effort` with `none`, `off` or `false` is now a 400: on `/v1/messages`
+  `thinking` switches thinking off
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
+- A `thinking_budget` in `chat_template_kwargs` that is no whole number of at least 0
+  is now a 400, and in `--chat-template-args` it stops the start
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
 - A system message between a tool call and its result is now a 400 on
   `/v1/chat/completions` ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - `/health.tools` says in `values_on_lines`, and the start log too, whether the
@@ -119,6 +138,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Fixed
+- Gemma 4 ignored an effort word in a request with an image, and an image added to
+  a conversation made the server read all of it again
+  ([#144](https://github.com/p4ik/mlx-beam/pull/144))
+- NemoChonk Nano went on thinking at the level of an effort word when a request
+  switched thinking off ([#144](https://github.com/p4ik/mlx-beam/pull/144))
 - gpt-oss never saw a system message inside the conversation, and Qwen3.5,
   Qwen3.8 and Mistral refused it ([#141](https://github.com/p4ik/mlx-beam/pull/141))
 - gpt-oss never saw the second of two system messages at the start, such as

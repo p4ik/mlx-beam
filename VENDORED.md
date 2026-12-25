@@ -684,7 +684,8 @@ returns the block as text. Test:
 
 `thinking switch` - `tokenizer_utils.py`, `_infer_thinking_switch`,
 `_template_opens_thinking`, `_prompt_opens_thinking`,
-`TokenizerWrapper.has_thinking`, `thinking_switch`: upstream reports
+`TokenizerWrapper.has_thinking`, `thinking_switch`, `thinking_kwarg`,
+`apply_chat_template`: upstream reports
 `has_thinking` whenever it finds a marker pair, in the vocabulary or as
 `<think>` in the template text, and a reserved pair is no capability
 (Granite 4.0 carries `<think>` tokens, its template never writes them, the
@@ -695,7 +696,12 @@ as text or as a renderer's parameter), `None` otherwise;
 reasoning in its frame (Harmony, Muse), or the template opens the marker
 itself (distilled reasoning models). Kept from its block, a model without
 a switch reasons in the answer, so the API refuses `enable_thinking: false`
-for it (`mlx_beam/api/chat.py`, `no_switch`). For two of upstream's inferences
+for it (`mlx_beam/api/chat.py`, `no_switch`). Upstream sets the kwarg to
+`has_thinking` in every render that does not name it, which overrides a template
+whose own default is off (Gemma 4). The wrapper sets nothing: the template
+decides, and the API sets the switch where a request or the server's arguments
+ask for it. `thinking_kwarg` names the variable the template reads, for a
+frontend that renders past the wrapper. For two of upstream's inferences
 (mlx-lm #1974) the marker's name in the template is no evidence that the
 template opens it: `<think>` read from the template text when the
 vocabulary has no such token, which that same text selected, and the pair
@@ -717,7 +723,7 @@ evidence of a switch or of an opened block. Tests: `tests/test_api.py`
 `tests/test_renderer.py`
 (`test_a_think_pair_in_the_vocabulary_is_no_capability_on_ids_alone`),
 `tests/test_families.py` (`test_a_family_without_a_switch_refuses_thinking_off`),
-`tests/test_harmony_without_reasoning.py`.
+`tests/test_harmony_without_reasoning.py`, `tests/test_thinking_default.py`.
 
 `parameter end` - `split_values` and `tagged_values` in
 `mlx_beam/tool_schema.py`, for the parsers of `tool_parsers/` whose format

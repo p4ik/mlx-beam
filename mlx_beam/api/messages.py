@@ -449,7 +449,12 @@ def parse_messages_request(
         text_parts=parts,
         places=places,
         **ask_thinking(
-            body, asked, defaults, ("thinking", "output_config.effort"), "messages"
+            body,
+            asked,
+            max_reasoning,
+            defaults,
+            ("thinking", "output_config.effort"),
+            "messages",
         ),
     )
     return MessagesRequest(

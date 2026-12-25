@@ -2902,15 +2902,14 @@ def test_an_effort_word_lifts_the_server_default_on_responses():
     req = responses.parse_responses_request(
         {"input": "hi", "reasoning": {"effort": "low"}}, "m", d
     )
-    assert "enable_thinking" not in req.chat.template_kwargs
+    assert req.chat.template_kwargs["enable_thinking"] is True
     assert initial_state(MUSE, chat.build_prompt(MUSE, req.chat)) == ("frame", "")
 
 
 def test_a_refusal_from_the_server_default_names_the_switch():
     """Thinking off by the server's default on a model that cannot switch
-    it: the 400 says so and names the switch of the surface - the bound
-    alone runs into the same 400. A request that switched it off itself
-    gets the hint without the default."""
+    it: the 400 says so and names the switch of the surface. A request that
+    switched it off itself gets the hint without the default."""
     from mlx_beam.api import messages, responses
     from mlx_beam.api.defaults import RequestDefaults
     from tests.stub_tokenizer import StubTokenizer
@@ -3261,8 +3260,8 @@ def test_a_server_context_that_cannot_hold_the_room_names_its_flags():
 
 def test_a_server_budget_that_holds_no_block_is_refused_without_a_switch():
     """A server default of 0 is thinking switched off by default, which
-    this model cannot do: the refusal names the switch and the effort word,
-    each of which lifts it, and a reserve that leaves no block beside it. A
+    this model cannot do: the refusal names the switch and, where it asks for
+    thinking, the effort word, each of which lifts it, and a reserve that leaves no block beside it. A
     default of 1 or 2 is lifted by nothing but a bound of the request's
     own, so the hint names the bound."""
     zero = RequestDefaults.resolve(flags={"max_reasoning_tokens": 0})

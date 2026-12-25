@@ -35,6 +35,7 @@ from mlx_beam.api.fields import (
     IgnoredFields,
 )
 from mlx_beam.api.reasoning import (
+    default_budget,
     effort_capability,
     read_server_args,
     renderer_reasoning_keys,
@@ -158,6 +159,8 @@ class Served:
             # not at all (then capabilities.thinking is false unless the
             # template or the family opens it).
             "switch": getattr(t, "thinking_switch", None),
+            # What a request gets that says nothing about it.
+            "default": chat.thinking_default(t, self.defaults),
             "start": markers.start,
             "end": markers.end,
             "openers": list(markers.openers),
@@ -210,6 +213,16 @@ class Served:
             ],
         }
 
+    def request_defaults(self) -> dict:
+        """Each default with its source; the reasoning budget as it holds, also
+        when it stands among the template arguments."""
+        told = self.defaults.describe()
+        budget = default_budget(self.tokenizer, self.defaults)
+        if budget != self.defaults.max_reasoning_tokens:
+            source = told["chat_template_args"]["source"]
+            told["max_reasoning_tokens"] = {"value": budget, "source": source}
+        return told
+
     def health(self) -> dict:
         h = self.engine.health()
         h["model"] = self.model_name
@@ -240,7 +253,7 @@ class Served:
             h["template"]["vocabulary"] = self.tokenizer.vocabulary_source
         h["api"] = {
             "reasoning_field": self.reasoning_field,
-            "defaults": self.defaults.describe(),
+            "defaults": self.request_defaults(),
             "allowed_origins": list(self.allowed_origins),
             "auth": self.access.describe(),
             "chat_template": self.chat_template_source,
