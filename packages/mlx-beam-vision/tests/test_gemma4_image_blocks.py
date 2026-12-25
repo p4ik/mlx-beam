@@ -44,9 +44,14 @@ FAMILIES = {"gemma4": (gemma4, TOWER), "gemma4_unified": (gemma4_unified, UNIFIE
 
 
 class Processor:
-    """What a Gemma 4 processor hands back for two images."""
+    """What a Gemma 4 processor hands back for two images, the i-th 8 + i
+    pixels wide."""
 
     image_token = "<|image|>"
+
+    @staticmethod
+    def tokenizer(texts, **kwargs):
+        return {"input_ids": [[2, 6, 3, IMAGE, IMAGE, 7]]}
 
     def __init__(self, family):
         # The tower pools 3 x 3 patches to a token, the 12B has one per patch.
@@ -64,11 +69,12 @@ class Processor:
     def apply_chat_template(self, messages, **kwargs):
         return self.image_token * 2
 
-    def __call__(self, text, images=None, return_tensors="np"):
+    def __call__(self, images, text=None, **kwargs):
+        i = (getattr(images[0], "width", None) or images[0].shape[-1]) - 8
         return {
-            "input_ids": np.array([IDS]),
-            "pixel_values": self.pixels,
-            "image_position_ids": self.positions,
+            "input_ids": np.array([[61, *[IMAGE] * (6, 3)[i], 60]]),
+            "pixel_values": self.pixels[i : i + 1],
+            "image_position_ids": self.positions[i : i + 1],
         }
 
 
@@ -96,17 +102,19 @@ def served(family, setting):
     front = VisionFrontend(Processor(family), tower, family)
     parts = [{"type": "image"}, {"type": "image"}]
     messages = [{"role": "user", "content": parts}]
-    return config, model, front, front.build(messages, [png(8), png(9)], {})
+    built = front.build(messages, [png(8), png(9)], {})
+    assert built.tokens == IDS
+    return config, model, front, front.encode(built)
 
 
 @pytest.mark.parametrize("family", list(FAMILIES))
 @pytest.mark.parametrize("setting", ["vision", None])
 def test_the_text_model_s_config_says_whether_an_image_is_a_block(family, setting):
-    config, _, front, built = served(family, setting)
+    config, _, front, spans = served(family, setting)
     asks = ("input_embeddings", "block_mask") if setting else ("input_embeddings",)
     assert provider.needs(config) == asks and front.needs == asks
-    spans = [(s.start, s.end, s.block) for s in built.spans]
-    assert spans == [(*span, setting == "vision") for span in SPANS]
+    placed = [(s.start, s.end, s.block) for s in spans]
+    assert placed == [(*span, setting == "vision") for span in SPANS]
 
 
 @pytest.mark.parametrize("family", list(FAMILIES))
@@ -116,7 +124,7 @@ def test_the_masks_are_those_of_transformers(family, setting):
     from transformers import Gemma4TextConfig
     from transformers.models.gemma4 import modeling_gemma4 as reference
 
-    _, model, _, built = served(family, setting)
+    _, model, _, spans = served(family, setting)
     args, n = model.args, len(IDS)
     config = Gemma4TextConfig(
         num_hidden_layers=len(args.layer_types),
@@ -141,10 +149,10 @@ def test_the_masks_are_those_of_transformers(family, setting):
         want = reference.create_masks_for_generate(*given)
 
     ids = mx.full((1, n), -1, dtype=mx.int32)
-    for span in built.spans:
+    for span in spans:
         if span.block:
             ids[0, span.start : span.end] = span.start
-    has_blocks = any(span.block for span in built.spans)
+    has_blocks = any(span.block for span in spans)
     text = model.model
     masks = text._make_masks(
         mx.zeros((1, n, args.hidden_size)),

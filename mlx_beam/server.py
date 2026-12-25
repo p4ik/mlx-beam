@@ -666,6 +666,12 @@ class Handler(BaseHTTPRequestHandler):
             # while the engine is still generating.
             result.cancel()
 
+    def _proceed(self) -> None:
+        """Raises when the next image of a request would be for nobody."""
+        self.served.engine.check_place()
+        if self._client_gone():
+            raise ConnectionResetError("client went away")
+
     def _client_gone(self) -> bool:
         try:
             # Not `select`, which takes no descriptor from 1024 on.
@@ -807,6 +813,9 @@ class Handler(BaseHTTPRequestHandler):
             self.served.defaults,
             self.served.engine.max_context,
             frontend=self.served.frontend,
+            max_prompt_tokens=self.served.engine.max_prompt_tokens,
+            admit=self.served.engine.check,
+            proceed=self._proceed,
         )
         responder = chat.ChatResponder(
             tok,
@@ -853,6 +862,9 @@ class Handler(BaseHTTPRequestHandler):
             self.served.defaults,
             self.served.engine.max_context,
             frontend=self.served.frontend,
+            max_prompt_tokens=self.served.engine.max_prompt_tokens,
+            admit=self.served.engine.check,
+            proceed=self._proceed,
         )
         responder = messages.MessagesResponder(
             tok,
@@ -872,9 +884,13 @@ class Handler(BaseHTTPRequestHandler):
             images_refused=self.served.vision_refused,
         )
         self._log_left_out("/v1/messages", body, MESSAGES, req.chat)
+        engine = self.served.engine
+        most = chat.lowest(engine.max_context, engine.max_prompt_tokens)
         self._send_json(
             200,
-            messages.count_tokens(self.served.tokenizer, req, self.served.frontend),
+            messages.count_tokens(
+                self.served.tokenizer, req, self.served.frontend, most
+            ),
         )
 
     def _responses(self, body: dict) -> None:
@@ -894,6 +910,9 @@ class Handler(BaseHTTPRequestHandler):
             self.served.defaults,
             self.served.engine.max_context,
             frontend=self.served.frontend,
+            max_prompt_tokens=self.served.engine.max_prompt_tokens,
+            admit=self.served.engine.check,
+            proceed=self._proceed,
         )
         responder = responses.ResponsesResponder(
             tok,

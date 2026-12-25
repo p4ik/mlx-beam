@@ -379,12 +379,16 @@ class TrimmingFrontend:
     def __init__(self, tok):
         self.tok = tok
 
-    def build(self, messages, images, kwargs):
+    def build(self, messages, images, kwargs, max_image_tokens=None):
         assert kwargs["continue_final_message"]
         text = "look" + messages[-1]["content"].rstrip()
-        tokens = self.tok.encode(text)
-        at = np.arange(len(tokens)) - 2
-        return Built(tokens, [], 1, positions=np.stack([at] * 3), rope_delta=-2)
+        return Built([self.tok.encode(text)], [], 1)
+
+    def positions(self, built):
+        return np.stack([np.arange(len(built.tokens)) - 2] * 3), -2
+
+    def encode(self, built, proceed):
+        return []
 
 
 @both_apis

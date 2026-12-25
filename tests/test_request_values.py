@@ -13,7 +13,6 @@ import resource
 import socket
 import threading
 import tracemalloc
-from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -30,6 +29,7 @@ from mlx_beam.api.errors import unreadable
 from mlx_beam.api.reasoning import EFFORT_KWARGS
 from mlx_beam.engine import Engine, EngineDead, InvalidRequest
 from mlx_beam.engine.request import ResultStream, TokenEvent
+from mlx_beam.modalities import Built
 from mlx_beam.server import BeamServer, Handler, Served
 from tests.stub_tokenizer import StubTokenizer
 from tests.test_api import word_tokenizer
@@ -1040,11 +1040,9 @@ def test_half_a_character_beside_an_image_is_replaced():
     texts = []
 
     class Frontend:
-        def build(self, messages, images, template_kwargs):
+        def build(self, messages, images, template_kwargs, max_image_tokens=None):
             texts.append(messages[0]["content"][0]["text"])
-            return SimpleNamespace(
-                tokens=[1], spans=[], assistant_start=0, positions=None, rope_delta=0
-            )
+            return Built([[1]], list(images))
 
     url = {"url": "data:image/png;base64,AA=="}
     parts = [{"type": "text", "text": HALF}, {"type": "image_url", "image_url": url}]

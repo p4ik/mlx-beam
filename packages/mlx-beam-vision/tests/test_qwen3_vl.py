@@ -9,6 +9,7 @@ import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -99,26 +100,44 @@ class Rendered(str):
 
 
 class FakeProcessor:
-    """Stands in for transformers' processor: the stub tokenizer's text,
-    each image part `image_tokens` placeholders, random pixels."""
+    """Stands in for transformers' processor: the stub tokenizer's text with
+    one placeholder per image part, and for the image of column i (`png`) the
+    placeholders and random pixels of grid i."""
 
     image_token = IMAGE_TOKEN
 
     class Tok:
         bos_token = "<bos>"
 
+        def __init__(self):
+            self.calls: list[dict] = []
+
         def encode(self, text, add_special_tokens=True):
             return [7] if text == "<gen>" else [9] * len(text)
 
-    tokenizer = Tok()
+        def __call__(self, texts, **kw):
+            self.calls.append(kw)
+            ids = [2]
+            for m in texts[0].messages:
+                ids.append({"system": 5, "user": 6, "assistant": 7}[m["role"]])
+                content = (
+                    m["content"]
+                    if isinstance(m["content"], list)
+                    else [{"type": "text", "text": m["content"]}]
+                )
+                for part in content:
+                    if part["type"] == "text":
+                        ids += StubTokenizer().encode(part["text"])
+                    else:
+                        ids.append(TOWER_CONFIG["image_token_id"])
+            return {"input_ids": [ids + [7]]}
 
     def __init__(self, grids, with_bos=False, no_generation_suffix=False):
         self.grids = list(grids)
-        self.tok = StubTokenizer()
+        self.tokenizer = self.Tok()
         self.with_bos = with_bos
         # A template that ignores add_generation_prompt renders the same.
         self.no_generation_suffix = no_generation_suffix
-        self.calls: list[dict] = []
         self.template_kwargs: list[dict] = []
 
     def apply_chat_template(
@@ -129,33 +148,14 @@ class FakeProcessor:
             messages, self.with_bos, add_generation_prompt or self.no_generation_suffix
         )
 
-    def __call__(self, text, images=None, return_tensors="np", **kw):
-        self.calls.append(kw)
-        messages = text[0].messages
-        ids = [2]
-        grids = iter(self.grids)
-        used = []
-        for m in messages:
-            ids.append({"system": 5, "user": 6, "assistant": 7}[m["role"]])
-            content = (
-                m["content"]
-                if isinstance(m["content"], list)
-                else [{"type": "text", "text": m["content"]}]
-            )
-            for part in content:
-                if part["type"] == "text":
-                    ids += self.tok.encode(part["text"])
-                else:
-                    g = next(grids)
-                    used.append(g)
-                    ids += [TOWER_CONFIG["image_token_id"]] * (
-                        g[0] * g[1] * g[2] // MERGE**2
-                    )
-        ids.append(7)
-        out = {"input_ids": np.array([ids])}
-        if used:
-            out["pixel_values"] = np.concatenate([pixels(g) for g in used])
-            out["image_grid_thw"] = np.array(used)
+    def __call__(self, images, text=None, **kw):
+        (image,) = images
+        width = image.width if hasattr(image, "width") else image.shape[-1]
+        grid = self.grids[width - 8]
+        out = {"pixel_values": pixels(grid), "image_grid_thw": np.array([grid])}
+        if text is not None:
+            n = grid[0] * grid[1] * grid[2] // MERGE**2
+            out["input_ids"] = np.array([[TOWER_CONFIG["image_token_id"]] * n])
         return out
 
 
@@ -170,13 +170,14 @@ def _count(encode):
     return wrapped
 
 
-def png(seed):
+def png(seed, column=0):
     from PIL import Image as PILImage
 
     buf = io.BytesIO()
-    arr = np.random.RandomState(seed).randint(0, 255, (8, 8, 3), dtype=np.uint8)
+    size = (8, 8 + column, 3)
+    arr = np.random.RandomState(seed).randint(0, 255, size, dtype=np.uint8)
     PILImage.fromarray(arr).save(buf, format="PNG")
-    return Image(buf.getvalue(), "image/png")
+    return Image(buf.getvalue())
 
 
 def test_tower_encodes_per_image_with_deepstack():
@@ -233,9 +234,10 @@ def test_frontend_builds_the_mrope_positions_and_the_decode_delta():
     ]
     built = front.build(messages, [png(1)], {})
     n = len(built.tokens)
-    start, end = built.spans[0].start, built.spans[0].end
+    (span,) = front.encode(built)
+    start, end = span.start, span.end
     assert (end - start) == 4  # a 4 x 4 grid merged by 2
-    pos = built.positions
+    pos, delta = front.positions(built)
     assert pos.shape == (3, n)
     # Text before the image: its index on every axis.
     assert pos[:, :start].tolist() == [list(range(start))] * 3
@@ -246,11 +248,11 @@ def test_frontend_builds_the_mrope_positions_and_the_decode_delta():
     # After it: from the block's largest position plus one.
     after = list(range(start + 2, start + 2 + (n - end)))
     assert pos[:, end:].tolist() == [after] * 3
-    assert built.rope_delta == after[-1] + 1 - n == -2
+    assert delta == after[-1] + 1 - n == -2
     # A text-only prompt: every token at its index, no delta.
     plain = front.build([{"role": "user", "content": "w1"}], [], {})
-    assert plain.positions.tolist() == [list(range(len(plain.tokens)))] * 3
-    assert plain.rope_delta == 0
+    pos, delta = front.positions(plain)
+    assert pos.tolist() == [list(range(len(plain.tokens)))] * 3 and delta == 0
 
 
 def test_the_positions_match_the_transformers_reference():
@@ -292,31 +294,29 @@ def test_frontend_builds_spans_and_caches_by_digest():
             ],
         }
     ]
-    a, b = png(1), png(2)
+    a, b = png(1), png(2, 1)
     built = front.build(messages, [a, b], {})
-    assert [(s.start, s.end) for s in built.spans] == [(3, 7), (7, 10)]
+    assert front.images_encoded == 0
+    spans = front.encode(built)
+    assert [(s.start, s.end) for s in spans] == [(3, 7), (7, 10)]
     assert built.tokens[3:10] == [TOWER_CONFIG["image_token_id"]] * 7
     # The assistant's frame is the last token; the search for an open
     # think block starts there, not in the user's text.
     assert built.assistant_start == len(built.tokens) - 1
-    assert built.spans[0].digest == a.digest and built.spans[1].deepstack[1].shape == (
-        3,
-        32,
-    )
+    assert spans[0].digest == a.digest and spans[1].deepstack[1].shape == (3, 32)
     assert front.images_encoded == 2
-    again = front.build(messages, [a, b], {})
+    again = front.encode(front.build(messages, [a, b], {}))
     assert front.images_encoded == 2 and front.cache.describe()["hits"] == 2
-    assert mx.array_equal(again.spans[0].features, built.spans[0].features)
+    assert mx.array_equal(again[0].features, spans[0].features)
     # A cached entry is its own array, not a slice keeping the call's batch.
-    assert again.spans[0].features.nbytes == 4 * 4 * 32
+    assert again[0].features.nbytes == 4 * 4 * 32
     d = front.describe()
     assert d["provider"] == "mlx-beam-vision" and d["feature_cache"]["entries"] == 2
-    # One image known, one new: only the new one goes through the tower,
-    # picked out of the processor's batch (its patches and its grid).
+    # One image known, one new: only the new one goes through the tower.
     front.tower.encode = _count(front.tower.encode)
-    third = front.build(messages, [a, png(3)], {})
+    third = front.encode(front.build(messages, [a, png(3, 1)], {}))
     assert front.images_encoded == 3 and front.tower.encode.grids == [[[1, 2, 6]]]
-    assert mx.array_equal(third.spans[0].features, built.spans[0].features)
+    assert mx.array_equal(third[0].features, spans[0].features)
     # More images than image parts is the engine's mistake (it makes both
     # in one step), caught before the template renders - cold or warm.
     with pytest.raises(Exception, match="3 images for 2 image parts") as exc:
@@ -325,7 +325,7 @@ def test_frontend_builds_spans_and_caches_by_digest():
     with pytest.raises(Exception, match="3 images for 2 image parts") as exc:
         front.build(messages, [a, b, png(3)], {})
     assert exc.type is RuntimeError
-    with pytest.raises(ValueError, match="not a readable image"):
+    with pytest.raises(ValueError, match="not a readable"):
         front.build(messages, [Image(b"nope"), b], {})
 
 
@@ -363,7 +363,8 @@ class LetterProcessor:
 
     def __call__(self, text, images=None, return_tensors="np", **kw):
         t, h, w = self.grid
-        pads = [TOWER_CONFIG["image_token_id"]] * (t * h * w // MERGE**2)
+        n = t * h * w // MERGE**2 if images else 1
+        pads = [TOWER_CONFIG["image_token_id"]] * n
         before, after = text[0].split("#")
         return {
             "input_ids": np.array([[*self.encode(before), *pads, *self.encode(after)]]),
@@ -387,6 +388,23 @@ def test_an_answer_goes_on_from_its_beginning_through_a_processor():
     assert read(plain, plain.assistant_start) == "<assistant>"
 
 
+class CalledTokenizer:
+    """A tokenizer that transformers calls; an image's token is one id."""
+
+    def __init__(self, inner, image_token):
+        self.inner, self.image_token = inner, image_token
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def __call__(self, texts, **kw):
+        first, *more = map(self.inner.encode, texts[0].split(self.image_token))
+        ids = [*first]
+        for part in more:
+            ids += [TOWER_CONFIG["image_token_id"], *part]
+        return {"input_ids": [ids]}
+
+
 class TemplateProcessor:
     """A processor with the checkpoint's chat template as it is in the file, and
     a token for each character."""
@@ -394,22 +412,23 @@ class TemplateProcessor:
     image_token = "<|image|>"
 
     def __init__(self, tokenizer, template, grid):
-        self.tokenizer, self.chat_template, self.grid = tokenizer, template, grid
+        self.tokenizer = CalledTokenizer(tokenizer, self.image_token)
+        self.chat_template, self.grid = template, grid
 
     def apply_chat_template(self, messages, chat_template=None, **kw):
-        template = chat_template or self.chat_template
-        return type(self.tokenizer)([], template).apply_chat_template(messages, **kw)
+        renderer = type(self.tokenizer.inner)([], chat_template or self.chat_template)
+        return renderer.apply_chat_template(messages, **kw)
 
-    def __call__(self, text, images=None, return_tensors="np", **kw):
-        before, after = text[0].split(self.image_token)
+    def __call__(self, images, text=None, **kw):
         t, h, w = self.grid
-        pads = [TOWER_CONFIG["image_token_id"]] * (t * h * w // MERGE**2)
-        ids = [*self.tokenizer.encode(before), *pads, *self.tokenizer.encode(after)]
-        return {
-            "input_ids": np.array([ids]),
+        out = {
             "pixel_values": pixels(self.grid),
             "image_grid_thw": np.array([self.grid]),
         }
+        if text is not None:
+            n = t * h * w // MERGE**2
+            out["input_ids"] = np.array([[TOWER_CONFIG["image_token_id"]] * n])
+        return out
 
 
 @pytest.mark.parametrize("asks", [False, True], ids=["nothing asked", "thinking"])
@@ -476,7 +495,7 @@ def test_a_prompt_with_an_image_is_that_of_the_text_path(family, api, asks, capl
 
 
 def test_frontend_guards_the_prompt_and_the_pixels():
-    """The rendered template already carries the BOS: the processor must
+    """The rendered template already carries the BOS: the tokenizer must
     not add a second. A server-set chat template reaches the processor.
     An image above the pixel cap is refused before a pixel is decoded;
     EXIF orientation is applied."""
@@ -489,7 +508,7 @@ def test_frontend_guards_the_prompt_and_the_pixels():
         {"role": "user", "content": [{"type": "text", "text": "w1"}, {"type": "image"}]}
     ]
     front.build(messages, [png(1)], {"enable_thinking": False})
-    assert proc.calls == [{"add_special_tokens": False}]
+    assert proc.tokenizer.calls == [{"padding": False, "add_special_tokens": False}]
     # Rendered twice per build: with the generation prompt and, for the
     # assistant-frame probe, without - the same kwargs both times.
     assert proc.template_kwargs == [{"enable_thinking": False}] * 2
@@ -499,25 +518,25 @@ def test_frontend_guards_the_prompt_and_the_pixels():
     assert front.describe()["chat_template"] == "server"
     plain = FakeProcessor([(1, 4, 4)])
     VisionFrontend(plain, tower(), "qwen3_vl").build(messages, [png(1)], {})
-    assert plain.calls == [{}]
+    assert plain.tokenizer.calls == [{"padding": False}]
     # A template that renders the assistant's prefix either way: the frame
     # begins at the end, not at 0 - a `<think>` in the user's text is text.
     same = FakeProcessor([(1, 4, 4)], no_generation_suffix=True)
     built = VisionFrontend(same, tower(), "qwen3_vl").build(messages, [png(1)], {})
     assert built.assistant_start == len(built.tokens)
-    # The cap reads the header, not the pixels: a 8000 x 8000 PNG of one
-    # colour is a few kilobytes and would decode to 192 MB.
+    # The cap reads the header, not the pixels: a 9500 x 9500 PNG of one
+    # colour is a few kilobytes and would decode to 361 MB.
     buf = io.BytesIO()
-    PILImage.new("RGB", (8000, 8000)).save(buf, format="PNG")
+    PILImage.new("1", (9500, 9500)).save(buf, format="PNG")
     with pytest.raises(ValueError, match="pixels is above"):
-        fe.open_images([Image(buf.getvalue())])
+        front.build(messages, [Image(buf.getvalue())], {})
     # EXIF says rotated: a 8 x 4 photo stored sideways comes out 4 x 8.
     buf = io.BytesIO()
     exif = PILImage.Exif()
     exif[0x0112] = 6
     PILImage.new("RGB", (8, 4)).save(buf, format="JPEG", exif=exif)
-    (opened,) = fe.open_images([Image(buf.getvalue(), "image/jpeg")])
-    assert opened.size == (4, 8)
+    photo = Image(buf.getvalue())
+    assert fe.image_size(photo) == (8, 4) and fe.decode_image(photo).size == (4, 8)
 
 
 def test_provider_dispatches_by_model_type():
@@ -667,22 +686,27 @@ def test_mistral3_family_merges_and_deals_features_over_broken_runs():
     expected = mx.array([[grid[j % 4, j // 4] for j in range(32)]])
     assert mx.allclose(out, expected)
 
+    class Tok:
+        def __call__(self, texts, **kw):
+            return {"input_ids": [[2, 6, 3, 62, 62, 7]]}
+
     class Proc:
         image_token = "[IMG]"
+        tokenizer = Tok()
 
         def apply_chat_template(self, messages, **kw):
             return "[IMG]" * len(image_parts(messages))
 
-        def __call__(self, text, images=None, return_tensors="np"):
-            # 2x1 merged tokens as one row of two [IMG] then [IMG_BREAK] (63),
-            # then the 1x1 image: one [IMG] + [IMG_END] (60).
-            ids = [2, 6, 3, 62, 62, 63, 60, 62, 60, 7]
+        def __call__(self, images, text=None, **kw):
+            # 2 x 1 merged tokens as [IMG] [IMG_BREAK] (63) [IMG] [IMG_END]
+            # (60), then the 1 x 1 image: one [IMG] and [IMG_END].
+            width = getattr(images[0], "width", None) or images[0].shape[-1]
+            h, w, ids = [(64, 32, [62, 63, 62, 60]), (32, 32, [62, 60])][width - 8]
+            image = np.array(pv[width - 8, :h, :w]).transpose(2, 0, 1)
             return {
                 "input_ids": np.array([ids]),
-                "pixel_values": np.random.RandomState(0)
-                .randn(2, 3, 64, 64)
-                .astype(np.float32),
-                "image_sizes": np.array([[64, 32], [32, 32]]),
+                "pixel_values": image[None],
+                "image_sizes": np.array([[h, w]]),
             }
 
     front = VisionFrontend(Proc(), t, "mistral3")
@@ -696,33 +720,19 @@ def test_mistral3_family_merges_and_deals_features_over_broken_runs():
             ],
         }
     ]
-    built = front.build(messages, [png(5), png(6)], {})
-    assert [(s.start, s.end) for s in built.spans] == [(3, 5), (7, 8)]
-    assert built.spans[0].features.shape == (2, 32) and built.spans[
-        1
-    ].features.shape == (1, 32)
+    built = front.build(messages, [png(5), png(6, 1)], {})
+    assert built.tokens == [2, 6, 3, 62, 63, 62, 60, 62, 60, 7]
+    spans = front.encode(built)
+    assert [(s.start, s.end) for s in spans] == [(3, 4), (5, 6), (7, 8)]
+    # Each image alone gives the features the tower gives both in one call.
+    one, two = (e.features for e in t.encode(pv, [(64, 32), (32, 32)]))
+    want = [one[:1], one[1:], two]
+    for span, features in zip(spans, want, strict=True):
+        assert mx.allclose(span.features, features, atol=1e-5)
     assert provider.family_for(config) == "mistral3"
 
-    # The same tower behind mistral-common: the backend renders the ids
-    # and the pixel values itself, the images reach it as data URLs, and
-    # images of two sizes come back one array each - the frontend pads
-    # them to one batch with the real sizes beside, as the tower takes
-    # them. No generation prompt in Mistral's format: the assistant
-    # starts where the prompt ends.
     class MistralCommonBackend:
-        chat_template = None
-
-        def __init__(self):
-            self.seen = []
-
-        def apply_chat_template(self, messages, tokenize=True, return_dict=True, **kw):
-            self.seen.append(messages)
-            pixels = np.random.RandomState(0).randn(2, 3, 64, 64).astype(np.float32)
-            return {
-                "input_ids": [2, 6, 3, 62, 62, 63, 60, 62, 60, 7],
-                "pixel_values": [pixels[0], pixels[1][:, :32, :32]],
-                "image_sizes": [[64, 32], [32, 32]],
-            }
+        pass
 
     class Wrapper:  # mlx-lm's wrapper around the backend, as the engine hands it in
         def __init__(self, inner):
@@ -732,23 +742,15 @@ def test_mistral3_family_merges_and_deals_features_over_broken_runs():
     assert frontend.mistral_common_backend(Wrapper(backend)) is backend
     assert frontend.mistral_common_backend(Wrapper(Proc())) is None
     native = VisionFrontend(None, t, "mistral3", renderer=backend)
-    built_native = native.build(messages, [png(5), png(6)], {})
-    assert [(s.start, s.end) for s in built_native.spans] == [(3, 5), (7, 8)]
-    assert built_native.assistant_start == len(built_native.tokens) == 10
-    parts = backend.seen[0][0]["content"]
-    assert [p["type"] for p in parts] == ["text", "image_url", "image_url"]
-    assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
-    for span, want in zip(built_native.spans, built.spans, strict=True):
-        assert mx.allclose(span.features, want.features, atol=1e-5)
     assert native.describe()["processor"] == {
         "source": "mistral-common",
         "class": "MistralCommonBackend",
     }
     # A tower whose image_token_id is not the processor's placeholder: the
-    # template placed its tokens, the spans find none - the engine's error.
+    # template placed its tokens, the text holds none - the engine's error.
     t.image_token_id = 61
-    with pytest.raises(Exception, match="image tokens") as exc:
-        front.build(messages, [png(5), png(6)], {})
+    with pytest.raises(Exception, match="0 image placeholders for 2 images") as exc:
+        front.build(messages, [png(5), png(6, 1)], {})
     assert exc.type is RuntimeError
 
 
@@ -1392,18 +1394,23 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
             assert np.allclose(np.asarray(a.features), b, atol=tol)
 
     # The frontend: soft-token runs become block spans.
+    class Tok:
+        def __call__(self, texts, **kw):
+            return {"input_ids": [[2, 6, 3, 62, 62, 7]]}
+
     class Proc:
         image_token = "<|image|>"
+        tokenizer = Tok()
 
         def apply_chat_template(self, messages, **kw):
             return "<|image|>" * len(image_parts(messages))
 
-        def __call__(self, text, images=None, return_tensors="np"):
-            ids = [2, 6, 3, 61, 62, 62, 62, 62, 62, 62, 60, 61, 62, 62, 62, 60, 7]
+        def __call__(self, images, text=None, **kw):
+            i = (getattr(images[0], "width", None) or images[0].shape[-1]) - 8
             return {
-                "input_ids": np.array([ids]),
-                "pixel_values": pv,
-                "image_position_ids": pos,
+                "input_ids": np.array([[61, *[62] * (6, 3)[i], 60]]),
+                "pixel_values": pv[i : i + 1],
+                "image_position_ids": pos[i : i + 1],
             }
 
     front = VisionFrontend(Proc(), t, "gemma4_unified")
@@ -1418,8 +1425,8 @@ def test_gemma4_unified_embeds_patches_and_marks_its_spans_as_blocks(tmp_path):
             ],
         }
     ]
-    built = front.build(messages, [png(8), png(9)], {})
-    assert [(s.start, s.end, s.block) for s in built.spans] == [
+    spans = front.encode(front.build(messages, [png(8), png(9, 1)], {}))
+    assert [(s.start, s.end, s.block) for s in spans] == [
         (4, 10, True),
         (12, 15, True),
     ]
@@ -1786,7 +1793,7 @@ def test_a_processor_failure_is_the_client_s_refusal_with_its_traceback_logged(
     import logging
 
     class Choking(FakeProcessor):
-        def __call__(self, text, images=None, return_tensors="np", **kw):
+        def __call__(self, images, text=None, **kw):
             raise StopIteration()
 
     front = VisionFrontend(Choking([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
@@ -1794,7 +1801,7 @@ def test_a_processor_failure_is_the_client_s_refusal_with_its_traceback_logged(
         with pytest.raises(
             Exception, match=r"the processor refused the request \(StopIteration"
         ) as exc:
-            front.build(TWO_PARTS, [png(1), png(2)], {})
+            front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is ValueError
     (record,) = _warnings(caplog)
     assert record.exc_info[0] is StopIteration
@@ -1808,6 +1815,14 @@ def test_a_renderer_failure_is_the_client_s_refusal_too():
         pass
 
     class Backend:
+        encoder = SimpleNamespace(
+            special_ids=SimpleNamespace(img=62, img_break=63, img_end=60),
+            _image_to_num_tokens=lambda image: (1, 1),
+        )
+        tokenizer = SimpleNamespace(
+            instruct_tokenizer=SimpleNamespace(image_encoder=encoder)
+        )
+
         def apply_chat_template(self, messages, tokenize=True, return_dict=True, **kw):
             raise TokenizerException("Invalid assistant message")
 
@@ -1817,7 +1832,7 @@ def test_a_renderer_failure_is_the_client_s_refusal_too():
         Exception,
         match=r"the renderer refused the request \(TokenizerException: Invalid",
     ) as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+        front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is ValueError
 
 
@@ -1838,7 +1853,7 @@ def test_more_images_than_image_parts_are_refused_before_the_renderer():
     front = VisionFrontend(None, object(), "mistral3", renderer=backend)
     one_part = [{"role": "user", "content": [{"type": "image"}]}]
     with pytest.raises(Exception, match="2 images for 1 image parts") as exc:
-        front.build(one_part, [png(1), png(2)], {})
+        front.build(one_part, [png(1), png(2, 1)], {})
     assert exc.type is RuntimeError
     assert backend.seen == []
 
@@ -1858,8 +1873,9 @@ def test_a_tower_failure_is_the_server_s_error_whatever_its_type(raised):
         raise raised
 
     front.tower.encode = failing
+    built = front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     with pytest.raises(Exception, match="the vision tower failed") as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+        front.encode(built)
     assert exc.type is RuntimeError and exc.value.__cause__ is raised
 
 
@@ -1876,23 +1892,16 @@ def test_an_image_part_the_template_drops_is_refused_before_the_processor():
         ):
             return Rendered(messages, self.with_bos, add_generation_prompt, 1)
 
-        def __call__(self, text, images=None, return_tensors="np", **kw):
-            out = super().__call__(text, images, return_tensors, **kw)
-            ids = list(out["input_ids"][0])
-            t, h, w = self.grids[1]
-            image = TOWER_CONFIG["image_token_id"]
-            last = max(i for i, v in enumerate(ids) if v == image)
-            del ids[last + 1 - t * h * w // MERGE**2 : last + 1]
-            out["input_ids"] = np.array([ids])
-            return out
+        def __call__(self, images, text=None, **kw):
+            raise AssertionError("the processor was called")
 
     proc = Swallowing([(1, 4, 4), (1, 2, 6)])
     front = VisionFrontend(proc, tower(), "qwen3_vl")
     with pytest.raises(
         ValueError, match="the chat template placed 1 image placeholders for 2 images"
     ):
-        front.build(TWO_PARTS, [png(1), png(2)], {})
-    assert proc.calls == [] and front.images_encoded == 0
+        front.build(TWO_PARTS, [png(1), png(2, 1)], {})
+    assert proc.tokenizer.calls == [] and front.images_encoded == 0
 
 
 def test_a_grid_too_many_from_the_processor_is_the_engine_s_error():
@@ -1900,30 +1909,28 @@ def test_a_grid_too_many_from_the_processor_is_the_engine_s_error():
     confirmed: one more is the processor's fault, not the client's."""
 
     class Padding(FakeProcessor):
-        def __call__(self, text, images=None, return_tensors="np", **kw):
-            out = super().__call__(text, images, return_tensors, **kw)
+        def __call__(self, images, text=None, **kw):
+            out = super().__call__(images, text, **kw)
             extra = (1, 2, 2)
             out["pixel_values"] = np.concatenate([out["pixel_values"], pixels(extra)])
             out["image_grid_thw"] = np.concatenate([out["image_grid_thw"], [extra]])
             return out
 
     front = VisionFrontend(Padding([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
-    with pytest.raises(Exception, match="do not match the images") as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+    built = front.build(TWO_PARTS, [png(1), png(2, 1)], {})
+    with pytest.raises(Exception, match="do not match the image") as exc:
+        front.encode(built)
     assert exc.type is RuntimeError
 
 
 def test_a_tower_token_id_that_is_not_the_placeholder_is_the_engine_s_error():
-    """The template placed its placeholders (counted), the processor
-    expanded them; a tower looking for another id finds none - the
-    positions report it, as the engine's error."""
+    """The template placed its placeholders (counted); a tower looking for
+    another id finds none in the ids - the engine's error."""
     front = VisionFrontend(FakeProcessor([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
     front.tower.image_token_id = 63
-    with pytest.raises(Exception, match="the image positions failed") as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+    with pytest.raises(Exception, match="0 image placeholders for 2 images") as exc:
+        front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is RuntimeError
-    assert isinstance(exc.value.__cause__, ValueError)
-    assert "fewer image placeholders" in str(exc.value.__cause__)
 
 
 def test_the_template_s_own_verdict_passes_unwrapped_and_unlogged(caplog):
@@ -1940,28 +1947,32 @@ def test_the_template_s_own_verdict_passes_unwrapped_and_unlogged(caplog):
     front = VisionFrontend(Strict([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
     with caplog.at_level(logging.WARNING, logger="beam.vision"):
         with pytest.raises(TemplateError, match="roles must alternate") as exc:
-            front.build(TWO_PARTS, [png(1), png(2)], {})
+            front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is TemplateError and _warnings(caplog) == []
 
 
-def test_a_renderer_s_mismatched_pixel_arrays_are_the_server_s_error():
-    """mistral-common's images come back one array each and are padded to
-    one size for the tower; arrays that do not fit together (a channel
-    count that differs) are the renderer's fault, not the client's."""
+def test_a_renderer_that_writes_no_placeholder_is_the_server_s_error():
+    """mistral-common took the messages; a prompt without the mark of one of
+    its images is its output's fault, not the client's."""
+    from mistral_common.tokens.tokenizers.image import (
+        ImageConfig,
+        ImageEncoder,
+        SpecialImageIDs,
+    )
 
     class Backend:
+        encoder = ImageEncoder(ImageConfig(16, 64, 2), SpecialImageIDs(62, 63, 60))
+        tokenizer = SimpleNamespace(
+            instruct_tokenizer=SimpleNamespace(image_encoder=encoder)
+        )
+
         def apply_chat_template(self, messages, tokenize=True, return_dict=True, **kw):
-            return {
-                "input_ids": [2, 6, 62, 62, 7],
-                "pixel_values": [np.zeros((3, 4, 4)), np.zeros((2, 4, 4))],
-                "image_sizes": [[4, 4], [4, 4]],
-            }
+            return {"input_ids": [2, 6, 62, 60, 7]}
 
     front = VisionFrontend(None, object(), "mistral3", renderer=Backend())
-    with pytest.raises(Exception, match="the renderer's output failed") as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+    with pytest.raises(Exception, match="1 image placeholders for 2 images") as exc:
+        front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is RuntimeError
-    assert isinstance(exc.value.__cause__, ValueError)
 
 
 def test_a_generation_prompt_that_cannot_be_located_is_logged(caplog):
@@ -1999,8 +2010,6 @@ def test_a_generation_prompt_that_cannot_be_located_is_logged(caplog):
                     [8] if text == "<gen>" else super().encode(text, add_special_tokens)
                 )
 
-        tokenizer = Tok()
-
     cases = (
         (Refusing, "will not render without the generation prompt (ValueError"),
         (Elsewhere, "does not start"),
@@ -2010,7 +2019,7 @@ def test_a_generation_prompt_that_cannot_be_located_is_logged(caplog):
         front = VisionFrontend(cls([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="beam.vision"):
-            built = front.build(TWO_PARTS, [png(1), png(2)], {})
+            built = front.build(TWO_PARTS, [png(1), png(2, 1)], {})
         assert built.assistant_start == 0
         logged = [r.getMessage() for r in _warnings(caplog)]
         assert len(logged) == 1 and "assistant_start 0" in logged[0], logged
@@ -2032,7 +2041,7 @@ def test_a_template_failure_is_the_client_s_refusal_naming_the_template():
     with pytest.raises(
         Exception, match=r"the template refused the request \(KeyError"
     ) as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+        front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is ValueError and exc.value.__cause__.__class__ is KeyError
 
 
@@ -2041,14 +2050,14 @@ def test_a_processor_output_without_integer_ids_is_the_server_s_error():
     output's fault, the server's 500 - named as the output, not the tower."""
 
     class Garbled(FakeProcessor):
-        def __call__(self, text, images=None, return_tensors="np", **kw):
-            out = super().__call__(text, images, return_tensors, **kw)
+        def __call__(self, images, text=None, **kw):
+            out = super().__call__(images, text, **kw)
             out["input_ids"] = np.full_like(out["input_ids"], np.nan, dtype=float)
             return out
 
     front = VisionFrontend(Garbled([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
     with pytest.raises(Exception, match="the processor's output failed") as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+        front.build(TWO_PARTS, [png(1), png(2, 1)], {})
     assert exc.type is RuntimeError and isinstance(exc.value.__cause__, ValueError)
 
 
@@ -2058,16 +2067,17 @@ def test_a_processor_output_without_the_pixel_arrays_is_the_output_s_error():
     server's 500 - named as the output, not the tower."""
 
     class Gridless(FakeProcessor):
-        def __call__(self, text, images=None, return_tensors="np", **kw):
-            out = super().__call__(text, images, return_tensors, **kw)
-            del out["image_grid_thw"]
+        def __call__(self, images, text=None, **kw):
+            out = super().__call__(images, text, **kw)
+            if text is None:
+                del out["image_grid_thw"]
             return out
 
     front = VisionFrontend(Gridless([(1, 4, 4), (1, 2, 6)]), tower(), "qwen3_vl")
     with pytest.raises(
         Exception, match=r"the processor's output failed \(KeyError"
     ) as exc:
-        front.build(TWO_PARTS, [png(1), png(2)], {})
+        front.encode(front.build(TWO_PARTS, [png(1), png(2, 1)], {}))
     assert exc.type is RuntimeError and exc.value.__cause__.__class__ is KeyError
 
 
@@ -2095,7 +2105,11 @@ class ThinkOffFakeProcessor(FakeProcessor):
                 return [7, THINK_START, THINK_END]
             return super().encode(text, add_special_tokens)
 
-    tokenizer = Tok()
+        def __call__(self, texts, **kw):
+            out = super().__call__(texts, **kw)
+            if isinstance(texts[0], ThinkOffRendered):
+                out["input_ids"][0] += [THINK_START, THINK_END]
+            return out
 
     def apply_chat_template(
         self, messages, tokenize=False, add_generation_prompt=True, **kw
@@ -2106,13 +2120,6 @@ class ThinkOffFakeProcessor(FakeProcessor):
         if add_generation_prompt and kw.get("enable_thinking") is False:
             return ThinkOffRendered(rendered)
         return rendered
-
-    def __call__(self, text, images=None, return_tensors="np", **kw):
-        out = super().__call__(text, images, return_tensors, **kw)
-        if isinstance(text[0], ThinkOffRendered):
-            ids = out["input_ids"][0].tolist() + [THINK_START, THINK_END]
-            out["input_ids"] = np.array([ids])
-        return out
 
 
 def test_an_image_turn_resumes_from_the_generation_prompt():

@@ -64,12 +64,11 @@ class FakeFrontend:
         self._tok = tokenizer
         self.deepstack = deepstack
         self.block = block
-        self.builds = 0
+        self.builds = self.encoded = 0
 
-    def build(self, messages, images, template_kwargs):
+    def build(self, messages, images, template_kwargs, max_image_tokens=None):
         self.builds += 1
-        tokens, spans = [2], []
-        it = iter(images)
+        tokens = [2]
         for m in messages:
             tokens.append(
                 {"system": 5, "user": 6, "assistant": 7, "tool": 8}[m["role"]]
@@ -84,23 +83,29 @@ class FakeFrontend:
                 if part["type"] == "text":
                     tokens += self._tok.encode(part["text"])
                 else:
-                    image = next(it)
-                    feats, extras = features_for(image)
-                    spans.append(
-                        ImageSpan(
-                            len(tokens),
-                            len(tokens) + K,
-                            feats,
-                            image.digest,
-                            extras if self.deepstack else {},
-                            block=self.block,
-                        )
-                    )
                     tokens += [PAD] * K
         tokens.append(7)
         # The assistant's frame is the last token: the reasoning state is
         # searched from there, not from the user's text.
-        return Built(tokens, spans, assistant_start=len(tokens) - 1)
+        return Built([tokens], list(images), assistant_start=len(tokens) - 1)
+
+    def positions(self, built):
+        return None, 0
+
+    def encode(self, built, proceed=lambda: None):
+        starts = [i for i, t in enumerate(built.tokens) if t == PAD][::K]
+        spans = []
+        for start, image in zip(starts, built.images, strict=True):
+            proceed()
+            self.encoded += 1
+            feats, extras = features_for(image)
+            extras = extras if self.deepstack else {}
+            spans.append(
+                ImageSpan(
+                    start, start + K, feats, image.digest, extras, block=self.block
+                )
+            )
+        return spans
 
     def describe(self):
         return {"provider": "fake", "tower": "none"}
@@ -157,7 +162,7 @@ def reference(model, tokens, spans, n, positions=None):
 
 
 def png(seed: int) -> Image:
-    return Image(hashlib.sha256(str(seed).encode()).digest() * 4, "image/png")
+    return Image(hashlib.sha256(str(seed).encode()).digest() * 4)
 
 
 def request(front, images, text="w1", n=6):
@@ -169,10 +174,8 @@ def request(front, images, text="w1", n=6):
         }
     ]
     built = front.build(messages, images, {})
-    return (
-        GenerationRequest(built.tokens, max_tokens=n, spans=tuple(built.spans)),
-        built,
-    )
+    spans = tuple(front.encode(built))
+    return GenerationRequest(built.tokens, max_tokens=n, spans=spans), built
 
 
 def test_prefill_embeds_the_spans_like_a_direct_forward():
@@ -186,7 +189,7 @@ def test_prefill_embeds_the_spans_like_a_direct_forward():
             e.token
             for e in engine.submit(GenerationRequest(built.tokens, max_tokens=6))
         ]
-    assert out == reference(model, built.tokens, built.spans, 6)
+    assert out == reference(model, built.tokens, req.spans, 6)
     assert out != plain  # the placeholders' own embeddings give another text
 
 
@@ -197,7 +200,7 @@ def test_prefill_in_slices_and_beside_a_text_row():
     front = FakeFrontend(StubTokenizer())
     img = png(2)
     req, built = request(front, [img], text="w3 w5 w7 w9 w11 w13")
-    assert built.spans[0].start > 4
+    assert req.spans[0].start > 4
     with Engine(model, prefill_step_size=4, prefill_slice=4) as engine:
         a = engine.submit(req)
         b = engine.submit(GenerationRequest([3, 7, 11, 13, 5, 9], max_tokens=6))
@@ -209,7 +212,7 @@ def test_prefill_in_slices_and_beside_a_text_row():
                 GenerationRequest([3, 7, 11, 13, 5, 9], max_tokens=6)
             )
         ]
-    assert out_a == reference(model, built.tokens, built.spans, 6)
+    assert out_a == reference(model, built.tokens, req.spans, 6)
     assert out_b == solo_b
 
 
@@ -307,8 +310,8 @@ def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
     )
     front = FakeFrontend(StubTokenizer(), deepstack=False, block=True)
     req, built = request(front, [png(4)], text="w3 w5 w7 w9 w11")
-    assert built.spans[0].block and built.spans[0].start > 4
-    want = reference(model, built.tokens, built.spans, 6)
+    assert req.spans[0].block and req.spans[0].start > 4
+    want = reference(model, built.tokens, req.spans, 6)
     calls = []
     text_class = gemma4_text.model.Gemma4TextModel
     original = text_class.__call__
@@ -334,7 +337,7 @@ def test_a_block_span_is_prefilled_whole_with_the_model_s_block_ids():
     # sees the block's last one (both ways), the text before it is as
     # without the mask.
     inner, _, embed = trunk(model)
-    span = built.spans[0]
+    span = req.spans[0]
     ids = mx.array([built.tokens])
     h = embed(ids)
     h[0, span.start : span.end, :] = span.features.astype(h.dtype)
@@ -363,7 +366,7 @@ def test_the_store_keys_on_the_image_digest():
         assert built1.tokens == built2.tokens  # same placeholders
         assert req1.cache_key != req2.cache_key
         assert all(
-            k < 0 for k in req1.cache_key[built1.spans[0].start : built1.spans[0].end]
+            k < 0 for k in req1.cache_key[req1.spans[0].start : req1.spans[0].end]
         )
         first = engine.submit(req1)
         [e.token for e in first]
@@ -373,7 +376,7 @@ def test_the_store_keys_on_the_image_digest():
         assert other.prompt_cached == 0  # another image: no hit on the placeholders
         again = engine.submit(request(front, [png(3)])[0])
         [e.token for e in again]
-        assert again.prompt_cached >= built1.spans[0].end
+        assert again.prompt_cached >= req1.spans[0].end
 
 
 def test_api_decodes_data_urls_and_refuses_the_rest():
@@ -396,7 +399,7 @@ def test_api_decodes_data_urls_and_refuses_the_rest():
         chat.parse_chat_request(body, "m")
     assert exc.value.code == "extra_not_installed"
     req = chat.parse_chat_request(body, "m", vision=True)
-    assert len(req.images) == 1 and req.images[0].media_type == "image/png"
+    assert [i.data for i in req.images] == [b"\x89PNG fake"]
     assert req.messages[0]["content"] == [
         {"type": "text", "text": "w1"},
         {"type": "image"},
@@ -457,6 +460,46 @@ def test_served_reports_the_frontend_and_the_registry_finds_a_provider():
         assert found is None and why.startswith("no installed vision package serves")
     finally:
         modalities._registered.remove(Provider)
+
+
+def test_a_frontend_of_an_older_package_is_refused_at_load(monkeypatch):
+    """pip updates one of the two packages and leaves the other: an image is
+    then a 400 that says what to install, not a 500 for each request."""
+    import tests
+
+    monkeypatch.setattr(tests, "__version__", "0.1.0a13", raising=False)
+
+    class Older:
+        name = "mlx-beam-vision"
+
+        def build(self, messages, images, template_kwargs, max_image_tokens=None):
+            raise AssertionError("not asked")
+
+        def describe(self):
+            return {"provider": self.name}
+
+    class Provider:
+        @staticmethod
+        def supports(config):
+            return True
+
+        @staticmethod
+        def load(model, model_path, config, tokenizer, *, trust_remote_code=False):
+            return Older()
+
+    tok = StubTokenizer()
+    model = tiny_qwen35()
+    modalities.register(Provider)
+    try:
+        found, why = modalities.load_frontend(model, None, {}, tok)
+    finally:
+        modalities._registered.remove(Provider)
+    assert found is None
+    assert "mlx-beam-vision 0.1.0a13 is too old for mlx-beam" in why
+    assert "pip install -U mlx-beam mlx-beam-vision" in why
+    with pytest.raises(ApiError, match="too old") as exc:
+        chat.parse_chat_request(image_body(), "m", images_refused=why)
+    assert exc.value.status == 400
 
 
 def test_a_frontend_the_text_model_cannot_serve_is_refused_at_load():
@@ -990,7 +1033,7 @@ class Picky(FakeFrontend):
     """A frontend whose template takes three effort words; `boom` in the
     template kwargs is the exception its processor raises instead."""
 
-    def build(self, messages, images, template_kwargs):
+    def build(self, messages, images, template_kwargs, max_image_tokens=None):
         if template_kwargs.get("reasoning_effort") not in (
             None,
             "low",
@@ -1000,7 +1043,7 @@ class Picky(FakeFrontend):
             raise ValueError("reasoning_effort must be one of low, medium, high")
         if template_kwargs.get("boom"):
             raise template_kwargs["boom"]
-        return super().build(messages, images, template_kwargs)
+        return super().build(messages, images, template_kwargs, max_image_tokens)
 
 
 def test_an_image_path_climbs_the_effort_ladder_and_reports_the_processor():
@@ -1028,8 +1071,9 @@ def test_an_image_path_climbs_the_effort_ladder_and_reports_the_processor():
     }
     req = chat.parse_chat_request(body, "m", vision=True)
     tokens = chat.build_prompt(tok, req, Picky(tok))
-    assert req.template_kwargs["reasoning_effort"] == "high" and len(req.spans) == 1
-    assert tokens[req.spans[0].start] == PAD
+    assert req.template_kwargs["reasoning_effort"] == "high"
+    assert req.built.images == req.images and tokens is req.built
+    assert PAD in tokens.tokens
     req.template_kwargs["boom"] = RuntimeError("the processor choked")
     with pytest.raises(Exception, match="the processor choked") as exc:
         chat.build_prompt(tok, req, Picky(tok))
@@ -1095,9 +1139,9 @@ def test_unequal_prefill_rows_with_spans_are_right_padded():
 
     model = tiny_qwen35()
     front = FakeFrontend(StubTokenizer())
-    _, built = request(front, [png(7)])
+    req, built = request(front, [png(7)])
     short = [3, 7, 11, 13, 5]
-    cls = PrimingPromptBatch.bound(lambda uid: built.spans if uid == 1 else ())
+    cls = PrimingPromptBatch.bound(lambda uid: req.spans if uid == 1 else ())
 
     def state_after(uids, rows):
         caches = [make_request_cache(model, KVPolicy()) for _ in uids]
@@ -2612,10 +2656,10 @@ def test_an_exhausted_effort_ladder_with_an_image_leaves_one_log_line(caplog):
     import logging
 
     class Strict(FakeFrontend):
-        def build(self, messages, images, template_kwargs):
+        def build(self, messages, images, template_kwargs, max_image_tokens=None):
             if template_kwargs.get("reasoning_effort"):
                 raise ValueError("reasoning_effort must be one of none")
-            return super().build(messages, images, template_kwargs)
+            return super().build(messages, images, template_kwargs, max_image_tokens)
 
     tok = StubTokenizer()
     body = image_body(chat_template_kwargs={"reasoning_effort": "xhigh"})
@@ -2627,6 +2671,68 @@ def test_an_exhausted_effort_ladder_with_an_image_leaves_one_log_line(caplog):
     assert _refusals(caplog) == [
         "image input refused: ValueError: reasoning_effort must be one of none"
     ]
+
+
+def test_no_image_is_encoded_for_a_request_that_a_limit_refuses():
+    """The context and the engine's own limits are asked with the prompt built
+    and the images still as the request carried them, and again ahead of each
+    image, so that a request that is not wanted any more ends there."""
+    from mlx_beam.engine.thinking import ContextTooLong
+
+    tok = StubTokenizer()
+    front = FakeFrontend(tok)
+
+    def request(**limits):
+        req = chat.parse_chat_request(image_body(), "m", vision=True)
+        return chat.to_generation_request(tok, req, frontend=front, **limits)
+
+    with pytest.raises(ContextTooLong):
+        request(max_context=K)
+    asked = []
+
+    def refuse(gen):
+        asked.append((len(gen.tokens), len(gen.spans)))
+        raise ContextTooLong("too long")
+
+    with pytest.raises(ContextTooLong, match="too long"):
+        request(admit=refuse)
+    n = len(request().tokens)
+    assert asked == [(n, 0)] and front.encoded == 1
+
+    body = image_body()
+    body["messages"][0]["content"] *= 3
+    req = chat.parse_chat_request(body, "m", vision=True)
+    front.encoded = 0
+
+    def leave():
+        if front.encoded == 2:
+            raise ConnectionResetError("client went away")
+
+    with pytest.raises(ConnectionResetError):
+        chat.to_generation_request(tok, req, frontend=front, proceed=leave)
+    assert front.encoded == 2
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind", "message"),
+    [
+        (ValueError("not a readable image"), ApiError, "refused: not a readable image"),
+        (RuntimeError("the vision tower failed"), RuntimeError, "the vision tower"),
+        (OSError("disk gone"), RuntimeError, r"frontend failed \(OSError: disk gone"),
+    ],
+)
+def test_a_failure_while_the_images_are_encoded_is_judged_as_one_of_the_prompt(
+    failure, kind, message
+):
+    class Failing(FakeFrontend):
+        def encode(self, built, proceed):
+            raise failure
+
+    tok = StubTokenizer()
+    req = chat.parse_chat_request(image_body(), "m", vision=True)
+    with pytest.raises(Exception, match=message) as exc:
+        chat.to_generation_request(tok, req, frontend=Failing(tok))
+    assert exc.type is kind
 
 
 def test_count_tokens_with_an_image_reports_a_frontend_failure_as_the_server_s():
@@ -2687,11 +2793,13 @@ def test_an_image_request_claims_the_boundary_only_where_it_holds():
             self.where = where
             self.spans = spans
 
-        def build(self, messages, images, template_kwargs):
-            built = super().build(messages, images, template_kwargs)
-            start = self.where(len(built.tokens), built.spans[0])
-            spans = built.spans if self.spans else []
-            return Built(built.tokens, spans, assistant_start=start)
+        def build(self, messages, images, template_kwargs, max_image_tokens=None):
+            built = super().build(messages, images, template_kwargs, max_image_tokens)
+            start = self.where(len(built.tokens), super().encode(built)[0])
+            return Built(built.pieces, built.images, assistant_start=start)
+
+        def encode(self, built, proceed):
+            return super().encode(built, proceed) if self.spans else []
 
     tok = StubTokenizer()
     data = base64.b64encode(png(1).data).decode()

@@ -22,7 +22,6 @@ from mlx_beam_vision.families import (
     Loaded,
     grid_count,
     grid_inputs,
-    grid_select,
     split_by_grid,
 )
 
@@ -116,5 +115,4 @@ class Tower:
 
 
 pixel_inputs = grid_inputs
-select = grid_select
 count = grid_count

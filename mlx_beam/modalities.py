@@ -8,26 +8,27 @@ tokenizer, *, trust_remote_code=False) -> Frontend`, and may expose
 prefill - and `files(model_path, config) -> list[str]` - the files of
 the checkpoint that `load` will read a tower from -, both known before
 any weight is there; a file that is not named is not fetched. A frontend
-turns a request's messages and images into the prompt's token ids and
-the image spans the prefill embeds (`build`), and says what it is
-(`describe`). Nothing here imports a frontend: the core without the
-package answers image input with a 400 that names the extra, never with
-a guess.
+turns a request's messages and images into the prompt's token ids
+(`build`) and, once the request is known to fit, the images into the
+spans the prefill embeds (`encode`), and says what it is (`describe`).
+Nothing here imports a frontend: the core without the package answers
+image input with a 400 that names the extra, never with a guess.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from importlib.metadata import entry_points
+from itertools import chain
 from pathlib import Path
 from typing import Any, Protocol
 
-import numpy as np
-
+from mlx_beam import __version__
 from mlx_beam.engine.arrays import materialize
 from mlx_beam.engine.request import ImageSpan
 from mlx_beam.families import edit_template
@@ -50,7 +51,6 @@ class Image:
     prefix cache's key for the span it becomes."""
 
     data: bytes
-    media_type: str = "image/png"
 
     @cached_property
     def digest(self) -> str:
@@ -60,29 +60,39 @@ class Image:
 
 @dataclass
 class Built:
-    """A frontend's result: the prompt's token ids with the placeholders
-    expanded, the image spans by position, and where the assistant's own
-    turn begins in the tokens (0 when the frontend cannot tell: the whole
-    prompt is then searched for an open think block)."""
+    """A prompt with images. Its length is known before its tokens are written
+    out, so one that does not fit is refused by its length alone."""
 
-    tokens: list[int]
-    spans: list[ImageSpan] = field(default_factory=list)
+    # Text and images in turn, text first and last. A text is a list of token
+    # ids, an image whatever has a length and gives its ids.
+    pieces: list[Collection[int]]
+    # In the order of their pieces.
+    images: list[Image] = field(default_factory=list)
+    # Where the assistant's own turn begins in the tokens; 0 when the frontend
+    # cannot tell: the whole prompt is then searched for an open think block.
     assistant_start: int = 0
-    # For a text model rotating with several position axes (Qwen's MRoPE):
-    # the prompt's positions (3, len(tokens)) and the shift the decode
-    # continues with (GenerationRequest.positions, rope_delta); None and 0
-    # for a family whose text model reads one position per token.
-    positions: Any = None
-    rope_delta: int = 0
+    # What the frontend keeps of each image for `Frontend.positions`.
+    grids: list = field(default_factory=list)
+
+    def __len__(self) -> int:
+        return sum(len(piece) for piece in self.pieces)
+
+    @cached_property
+    def tokens(self) -> list[int]:
+        return list(chain.from_iterable(self.pieces))
+
+    def text_from(self, start: int) -> list[int]:
+        """The tokens from `start` on without those of the images."""
+        text, at = [], 0
+        for i, piece in enumerate(self.pieces):
+            if i % 2 == 0:
+                text += piece[max(0, start - at) :]
+            at += len(piece)
+        return text
 
     def with_text(self, tokens: list[int]) -> Built:
         """The prompt with more text at its end."""
-        positions = self.positions
-        if positions is not None:
-            begin = len(self.tokens) + self.rope_delta
-            more = np.arange(begin, begin + len(tokens), dtype=positions.dtype)
-            positions = np.concatenate([positions, np.stack([more] * 3)], axis=1)
-        return replace(self, tokens=[*self.tokens, *tokens], positions=positions)
+        return replace(self, pieces=[*self.pieces[:-1], [*self.pieces[-1], *tokens]])
 
 
 class Frontend(Protocol):
@@ -97,14 +107,38 @@ class Frontend(Protocol):
     chat_template: str | None
 
     def build(
-        self, messages: list[dict], images: Sequence[Image], template_kwargs: dict
+        self,
+        messages: list[dict],
+        images: Sequence[Image],
+        template_kwargs: dict,
+        max_image_tokens: int | None = None,
     ) -> Built:
         """The prompt for `messages` (content lists with `{"type": "image"}`
         parts in the order of `images`), rendered by the model's own
-        template and processor, the images encoded by the tower. A request
+        template and processor. An image takes the tokens it has at the size
+        the processor gives it, read from its header: no pixel is decoded, so
+        a request that does not fit costs no more than its text. Images that
+        take more than `max_image_tokens` together raise `ContextTooLong`, and
+        those behind the one that is too many are not looked at; None, for a
+        model that names no context, is a bound of the frontend's. A request
         the template, the processor or the renderer refuses raises
         `ValueError` (or Jinja's `TemplateError`): the client's 400.
         Anything else is the server's 500."""
+
+    def positions(self, built: Built) -> tuple[Any, int]:
+        """For a text model that rotates with several position axes (Qwen's
+        MRoPE): the positions of the prompt's tokens and the shift the decode
+        continues with (GenerationRequest.positions, rope_delta). None and 0
+        for a text model that reads one position per token."""
+
+    def encode(
+        self, built: Built, proceed: Callable[[], object] = lambda: None
+    ) -> list[ImageSpan]:
+        """The spans of a built prompt: its images decoded, prepared and
+        encoded by the tower one at a time, so the pixels in memory are one
+        image's, however many there are. `proceed` is called when the turn of
+        an image has come, ahead of its decoding; what it raises ends the work
+        and is passed on as it is. Else it raises as `build` does."""
 
     def describe(self) -> dict: ...
 
@@ -183,6 +217,20 @@ def _compare_templates(frontend, tokenizer) -> None:
         )
 
 
+def _check_contract(frontend: Any) -> None:
+    """RuntimeError for a frontend of a release before `encode`. pip leaves an
+    installed package as it is when only the other one is updated, and each
+    request with an image would then be a 500."""
+    if callable(getattr(frontend, "encode", None)):
+        return
+    package = sys.modules.get(type(frontend).__module__.partition(".")[0])
+    version = getattr(package, "__version__", "of an unknown version")
+    raise RuntimeError(
+        f"{frontend.name} {version} is too old for mlx-beam {__version__}; update "
+        f"both: pip install -U mlx-beam {frontend.name}"
+    )
+
+
 def load_frontend(
     model, model_path, config: dict, tokenizer, *, trust_remote_code: bool = False
 ) -> tuple[Frontend | None, str | None]:
@@ -209,6 +257,7 @@ def load_frontend(
                     tokenizer,
                     trust_remote_code=trust_remote_code,
                 )
+                _check_contract(frontend)
                 # The tower computes in request threads; what the load left
                 # lazy carries this thread's stream.
                 n = materialize(frontend)

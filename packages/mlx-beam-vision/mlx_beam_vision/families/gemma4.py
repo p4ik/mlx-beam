@@ -17,7 +17,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_beam_vision._vendor.mlx_vlm.gemma4.config import VisionConfig
 from mlx_beam_vision._vendor.mlx_vlm.gemma4.vision import VisionModel
-from mlx_beam_vision.families import Encoded, Loaded, list_count, list_select
+from mlx_beam_vision.families import Encoded, Loaded, list_count
 
 NAME = "gemma4"
 PARTS = ("vision_tower", "embed_vision")
@@ -125,5 +125,4 @@ def pixel_inputs(processed: dict):
     return images, positions
 
 
-select = list_select
 count = list_count

@@ -913,9 +913,9 @@ def test_a_switch_reaches_an_image_prompt_under_both_names():
     front = FakeFrontend(tok)
     seen, build = [], front.build
 
-    def spy(turns, images, template_kwargs):
+    def spy(turns, images, template_kwargs, max_image_tokens=None):
         seen.append(template_kwargs)
-        return build(turns, images, template_kwargs)
+        return build(turns, images, template_kwargs, max_image_tokens)
 
     front.build = spy
     url = {"url": "data:image/png;base64,iVBORw0KGgo="}

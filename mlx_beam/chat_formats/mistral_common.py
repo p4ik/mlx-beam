@@ -40,10 +40,16 @@ TOOL_CALL_ID = re.compile(r"^[a-zA-Z0-9]{9}$")
 _BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
 
 
+def image_encoder(renderer):
+    """What mistral-common turns an image into tokens and pixels with;
+    AttributeError when the renderer has none."""
+    return renderer.tokenizer.instruct_tokenizer.image_encoder
+
+
 def image_config(renderer) -> object:
     """The settings mistral-common prepares images with; AttributeError when
     the renderer has none."""
-    return renderer.tokenizer.instruct_tokenizer.image_encoder.image_config
+    return image_encoder(renderer).image_config
 
 
 def install_tool_parser(tokenizer) -> str | None:

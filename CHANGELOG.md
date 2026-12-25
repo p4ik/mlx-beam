@@ -103,6 +103,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Muse: `recipient` and `end_turn` in an assistant message of a request are no longer
   read; the server says itself which part of a turn a message is
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `--prefill-slice` is `auto` by default: a prompt is read in calls sized by the time
+  they take, and a number still sets the most
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- `/health.prefill_valve.last_call` replaces `bytes_per_token`: what the last prefill
+  call was expected to take, and what it took
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 - A stop string that names a marker the answer does not show, such as `</think>`
   or `<tool_call>`, does not end the answer; `/v1/completions` shows markers and
   ends at them ([#167](https://github.com/p4ik/mlx-beam/pull/167))
@@ -231,12 +237,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   bits were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
-- `--prefill-slice` is `auto` by default: a prompt is read in calls sized by the time
-  they take, and a number still sets the most
-  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
-- `/health.prefill_valve.last_call` replaces `bytes_per_token`: what the last prefill
-  call was expected to take, and what it took
-  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
   large: a step sends more work to the GPU at once, and
   `/health.batching.decode_buffer` names its limits
@@ -276,6 +276,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   restore points of recurrent and sliding-window layers and draft heads before a
   prompt waits; `/health.prompt_cache.checkpoints_given_up` counts them
   ([#170](https://github.com/p4ik/mlx-beam/pull/170))
+- Images must be PNG, JPEG, GIF or WebP; any other format is a 400, and so is a
+  JPEG with more than 100 scans
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- `/v1/messages/count_tokens` answers 400 when the images alone do not fit in the
+  context ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- `mlx-beam-vision` needs Pillow 13 or later, and there are limits for the
+  metadata of an image ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- Largest image raised from 32 to 89 megapixels
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 
 ### Fixed
 - A tool result cut inside an emoji made every later request of the conversation a
@@ -383,6 +392,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#161](https://github.com/p4ik/mlx-beam/pull/161))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- A prompt could take more memory than was free where a call was narrower, or its
+  context much longer, than those before, on models such as GLM-4.7-Flash
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- Models with a sliding window, such as Gemma 4, kept all tokens of the last prefill
+  call in memory and in the prompt cache, not the window alone
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- `--prefill-slice` above 2048 read 2048 tokens at once unless
+  `--prefill-step-size` was raised too
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 - Flint and Muse Spark read memory behind the last expert where the numbers in front
   of the experts were broken (NaN), and Muse Spark hid it
   ([#163](https://github.com/p4ik/mlx-beam/pull/163))
@@ -518,15 +536,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A stop that had no time left to save the prompt cache emptied its folder; the
   entries of the last start now stay
   ([#168](https://github.com/p4ik/mlx-beam/pull/168))
-- A prompt could take more memory than was free where a call was narrower, or its
-  context much longer, than those before, on models such as GLM-4.7-Flash
-  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
-- Models with a sliding window, such as Gemma 4, kept all tokens of the last prefill
-  call in memory and in the prompt cache, not the window alone
-  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
-- `--prefill-slice` above 2048 read 2048 tokens at once unless
-  `--prefill-step-size` was raised too
-  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- The images of a request are decoded one at a time, and only when the request
+  fits in the context
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 
 ## [0.1.0a13] - 2026-12-19
 

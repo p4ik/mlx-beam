@@ -178,10 +178,5 @@ def pixel_inputs(processed: dict):
     return pv, sizes
 
 
-def select(inputs, keep: list[int]):
-    pv, sizes = inputs
-    return pv[mx.array(keep)], [sizes[i] for i in keep]
-
-
 def count(inputs) -> int:
     return int(inputs[0].shape[0])

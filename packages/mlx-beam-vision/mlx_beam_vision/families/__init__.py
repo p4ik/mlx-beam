@@ -203,26 +203,8 @@ def grid_inputs(processed: dict) -> tuple[mx.array, mx.array]:
     return mx.array(processed["pixel_values"]), mx.array(processed["image_grid_thw"])
 
 
-def grid_select(inputs: tuple[mx.array, mx.array], keep: list[int]):
-    """The images `keep` (indices) out of grid inputs: their patches and
-    their grids, the rest left out of the tower pass."""
-    pv, grid = inputs
-    sizes = [int(t * h * w) for t, h, w in grid.tolist()]
-    offsets = [sum(sizes[:i]) for i in range(len(sizes))]
-    return (
-        mx.concatenate([pv[offsets[i] : offsets[i] + sizes[i]] for i in keep]),
-        mx.stack([grid[i] for i in keep]),
-    )
-
-
 def grid_count(inputs: tuple[mx.array, mx.array]) -> int:
     return int(inputs[1].shape[0])
-
-
-def list_select(inputs: tuple, keep: list[int]):
-    """The images `keep` out of inputs given per image as lists (a None
-    stays None)."""
-    return tuple(None if part is None else [part[i] for i in keep] for part in inputs)
 
 
 def list_count(inputs: tuple) -> int:

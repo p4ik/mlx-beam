@@ -8,7 +8,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from mlx_beam_vision import families
+# `contract` first: it says when mlx-beam is too old for the others.
+from mlx_beam_vision import contract, families  # noqa: F401
 from mlx_beam_vision.families import FAMILIES, UNSERVED
 from mlx_beam_vision.frontend import (
     NativePrompt,

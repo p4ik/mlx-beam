@@ -3301,7 +3301,7 @@ def test_a_block_the_prompt_opened_is_closed_as_before(monkeypatch):
     head = MUSE.encode(" to=self<|message|>", add_special_tokens=False)
     build = chat.build_prompt
     monkeypatch.setattr(
-        chat, "build_prompt", lambda tok, req, frontend=None: build(tok, req) + head
+        chat, "build_prompt", lambda tok, req, *args: build(tok, req) + head
     )
     gen = _generation(MUSE, "chat", {"max_reasoning_tokens": 0})
     assert gen.reasoning.seeded and gen.reasoning.max_tokens == 0

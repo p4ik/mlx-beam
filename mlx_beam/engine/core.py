@@ -87,6 +87,7 @@ from mlx_beam.engine.thinking import (
     close_tail,
     opens_block,
     outside_budget,
+    refuse_above,
 )
 from mlx_beam.engine.valve import MIN_WIDTH, PEAK, PrefillValve
 
@@ -533,24 +534,35 @@ class Engine:
         stream = ResultStream(request, self._request_cancel)
         stream.completion_cap, stream.reasoning_cap = self.admit(request)
         with self._lock:
-            # The worker drains the inbox when it dies; a stream queued after
-            # that would never be answered.
-            if self._dead or not self.alive:
-                raise EngineDead(self._death_message())
-            waiting = self.waiting
-            would_wait = self._open >= self.batching["decode_concurrency"]
-            if (
-                self.max_queued is not None
-                and would_wait
-                and waiting >= self.max_queued
-            ):
-                self._rejected_queue_full += 1
-                raise QueueFull(
-                    f"{waiting} requests are waiting, the limit is {self.max_queued}"
-                )
+            self._refuse_without_place()
             self._inbox.put(stream)
             self._arrived.notify()
         return stream
+
+    def check(self, request: GenerationRequest) -> None:
+        """Raises what `submit` would refuse the request for by now, for a caller
+        with work to do before it submits."""
+        self._validate(request)
+        self.admit(request)
+        self.check_place()
+
+    def check_place(self) -> None:
+        """The part of `check` that changes while a caller works."""
+        with self._lock:
+            self._refuse_without_place()
+
+    def _refuse_without_place(self) -> None:
+        # The worker drains the inbox when it dies; a stream queued after
+        # that would never be answered.
+        if self._dead or not self.alive:
+            raise EngineDead(self._death_message())
+        waiting = self.waiting
+        would_wait = self._open >= self.batching["decode_concurrency"]
+        if self.max_queued is not None and would_wait and waiting >= self.max_queued:
+            self._rejected_queue_full += 1
+            raise QueueFull(
+                f"{waiting} requests are waiting, the limit is {self.max_queued}"
+            )
 
     @property
     def _open(self) -> int:
@@ -592,10 +604,7 @@ class Engine:
                     f"the server's {cap}; a request may only lower it"
                 )
             cap = request.max_prompt_tokens
-        if cap is not None and prompt > cap:
-            raise ContextTooLong(
-                f"prompt ({prompt} tokens) exceeds max_prompt_tokens ({cap})"
-            )
+        refuse_above(cap, prompt)
         completion_cap, reasoning_cap = budget(
             self.max_context, prompt, request.max_tokens, request.min_response_tokens
         )
