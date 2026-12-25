@@ -16,6 +16,11 @@ def pair(name: str, start: str, end: str) -> Markers:
     return Markers(name=name, start=start, end=end, openers=(start,))
 
 
+def names(tools) -> str:
+    """How the stubs write tools into a prompt that they give as text."""
+    return "".join(t.get("function", t)["name"] for t in tools or ())
+
+
 class StubDetokenizer:
     """mlx-lm's contract: ``last_segment`` is the text since it was last
     read; ``finalize`` flushes what was held back (nothing here)."""
@@ -93,7 +98,11 @@ class StubTokenizer:
             ids += self.encode(m.get("content") or "")
         if add_generation_prompt:
             ids.append(7)
-        return ids if tokenize else self.decode(ids)
+        return ids if tokenize else self.as_text(tools, ids)
+
+    def as_text(self, tools, ids) -> str:
+        """A prompt rendered as text, which has the tools too."""
+        return names(tools) + self.decode(ids)
 
     @property
     def detokenizer(self):
@@ -259,7 +268,7 @@ class MuseStubTokenizer(StubTokenizer):
         if add_generation_prompt:
             # The generation prompt ends with the frame, as the template's does.
             ids += [FS, ASST]
-        return ids if tokenize else self.decode(ids)
+        return ids if tokenize else self.as_text(tools, ids)
 
     def rfind_think_start(self, tokens, start=None, end=None):
         pairs = (i for i in range(len(tokens) - 1) if tokens[i : i + 2] == [TO, SELF])

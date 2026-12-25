@@ -25,6 +25,7 @@ def _request_fields() -> frozenset[str]:
 FORMAT = PromptFormat(
     name="mistral-common",
     has_nine_character_ids=True,
+    renders_ids=True,
     finds_parser_in_vocabulary=True,
     own_arguments=_request_fields,
 )

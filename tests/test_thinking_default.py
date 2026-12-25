@@ -200,7 +200,7 @@ def test_the_effort_of_messages_switches_nothing_off(word):
 def test_tools_that_the_template_writes_with_thinking_off_alone_are_not_lost(
     url, template
 ):
-    tools = "{% if not on %}{% for t in tools or [] %}high {% endfor %}{% endif %}"
+    tools = "{% if not on %}{{ (tools or []) | tojson }} high {% endif %}"
     tok = tokenizer(template + tools)
     offered = {"tools": OFFERED[url]}
     switches = {on: {"chat_template_kwargs": {"enable_thinking": on}} for on in (0, 1)}

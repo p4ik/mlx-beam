@@ -1111,7 +1111,7 @@ def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
     close does not fit."""
 
     def served(head, max_tokens=4):
-        template = "{{ tools and tools | length }}" + HEAD_TEMPLATE
+        template = "{{ tools | tojson }}" + HEAD_TEMPLATE
         hf = FakeHF(HARMONY_SPECIALS, template.replace("HEAD", head))
         tok = tu.TokenizerWrapper(
             hf,

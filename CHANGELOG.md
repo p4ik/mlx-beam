@@ -209,9 +209,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A JSON schema in `output_config.format` or `output_format` on `/v1/messages`,
   which the answer did not follow, is now a 400, as `response_format` is
   ([#137](https://github.com/p4ik/mlx-beam/pull/137))
-- Tools for a model whose chat template takes none are now a 400, and
-  `/health.capabilities.tools` is `false` there
-  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- Tools that the prompt of a request would leave out are now a 400, and
+  `/health.capabilities.tools` is `false` for a model whose chat template takes none
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137),
+  [#162](https://github.com/p4ik/mlx-beam/pull/162))
 - `chat_template`, `truncation`, `bos_token` and every other setting of the
   renderer in `chat_template_kwargs` are now a 400, and in
   `--chat-template-args` they stop the start
