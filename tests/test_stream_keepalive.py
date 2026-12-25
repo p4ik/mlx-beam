@@ -141,8 +141,8 @@ def streamed(server, monkeypatch):  # noqa: F811
                 out.extend((at, payload) for payload in on_the_wire(sent))
                 return self._wfile.write(sent)
 
-        def start(self):
-            start_sse(self)
+        def start(self, headers=None):
+            start_sse(self, headers)
             self.wfile = Stamped(self.wfile)
 
         with monkeypatch.context() as patch:

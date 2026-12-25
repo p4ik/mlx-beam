@@ -382,11 +382,13 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.send_header("Access-Control-Max-Age", "600")
 
-    def _start_sse(self) -> None:
+    def _start_sse(self, extra_headers: dict | None = None) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self._cors()
         self.end_headers()
 
@@ -602,7 +604,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- the three generation endpoints -----------------------------------
 
-    def _run(self, gen_request, responder, stream: bool, sse_events: bool = False):
+    def _run(
+        self,
+        gen_request,
+        responder,
+        stream: bool,
+        sse_events: bool = False,
+        headers: dict | None = None,
+    ):
         """Submit, then either stream chunks as they come or answer once.
 
         A plain request waits for the first event before any header goes
@@ -616,7 +625,7 @@ class Handler(BaseHTTPRequestHandler):
         self._responder = responder
         try:
             if stream:
-                self._start_sse()
+                self._start_sse(headers)
                 self._streaming = True
                 self._last_write = time.monotonic()
                 self._pending = bytearray()
@@ -650,7 +659,8 @@ class Handler(BaseHTTPRequestHandler):
                 if first is None:
                     raise ApiError("the engine produced nothing", status=500)
                 events = self._events(first, result, keepalive=False)
-                self._send_json(200, responder.complete(events, result.prompt_cached))
+                answer = responder.complete(events, result.prompt_cached)
+                self._send_json(200, answer, headers)
         finally:
             # A text-level stop word or an exception may end the response
             # while the engine is still generating.
@@ -891,7 +901,13 @@ class Handler(BaseHTTPRequestHandler):
             gen_request.tokens,
             route_thinking=self.served.reasoning_field != "none",
         )
-        self._run(gen_request, responder, req.stream, sse_events=True)
+        self._run(
+            gen_request,
+            responder,
+            req.stream,
+            sse_events=True,
+            headers=responses.HEADERS,
+        )
 
 
 def make_handler(served: Served):

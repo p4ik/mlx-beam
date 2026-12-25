@@ -444,8 +444,8 @@ def test_stream_batches_ready_chunks_into_one_write(server, monkeypatch):
 
     real_start = srv.Handler._start_sse
 
-    def start(self):
-        real_start(self)
+    def start(self, headers=None):
+        real_start(self, headers)
         self.wfile = Counting(self.wfile)
 
     monkeypatch.setattr(srv.Handler, "_start_sse", start)
@@ -532,8 +532,8 @@ def test_a_failed_stream_write_is_not_retried(server, monkeypatch):
         def flush(self):
             return self._w.flush()
 
-    def start(self):
-        real_start(self)
+    def start(self, headers=None):
+        real_start(self, headers)
         self.wfile = Failing(self.wfile)
 
     monkeypatch.setattr(srv.Handler, "_start_sse", start)

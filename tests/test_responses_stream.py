@@ -11,7 +11,7 @@ from openai.lib.streaming.responses._responses import ResponseStreamState
 from openai.types.responses import Response, ResponseStreamEvent
 
 from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
-from mlx_beam.api import chat, messages, responses
+from mlx_beam.api import chat, messages, responses, sealed
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.fields import RESPONSES, ignored_fields
 from mlx_beam.api.text import ToolCallParser
@@ -118,7 +118,9 @@ def replayed(stream):
                 assert done["arguments"] == item["arguments"]
                 assert done["call_id"] == item["call_id"]
             else:
-                assert done["content"] == item["content"] == parts
+                assert done["content"] == item["content"]
+                assert done["content"] + done.get("summary", []) == parts
+                assert done.get("summary") == item.get("summary")
             items[-1], is_open = done, False
             continue
         assert event["item_id"] == item["id"], kind
@@ -130,19 +132,26 @@ def replayed(stream):
                 assert event["arguments"] == item["arguments"]
             continue
         of_item = {"message": "output_text", "reasoning": "reasoning_text"}
-        if kind == "response.content_part.added":
-            assert event["content_index"] == len(item["content"])
+        held, at, name = item["content"], "content_index", "content_part"
+        if "summary_index" in event:
+            held, at, name = item["summary"], "summary_index", "reasoning_summary_part"
+            of_item = {"reasoning": "summary_text"}
+        if kind == f"response.{name}.added":
+            assert event[at] == len(held)
             assert event["part"]["type"] == of_item[item["type"]]
             assert event["part"]["text"] == ""
-            item["content"].append(event["part"])
+            held.append(event["part"])
             continue
-        assert event["content_index"] < len(item["content"]), kind
-        part = item["content"][event["content_index"]]
-        if kind == "response.content_part.done":
+        assert event[at] < len(held), kind
+        part = held[event[at]]
+        if kind == f"response.{name}.done":
             assert event["part"] == part
             parts.append(part)
             continue
-        assert kind.startswith(f"response.{part['type']}."), kind
+        text = {"summary_text": "reasoning_summary_text"}.get(
+            part["type"], part["type"]
+        )
+        assert kind.startswith(f"response.{text}."), kind
         if kind.endswith(".delta"):
             part["text"] += event["delta"]
         else:
@@ -268,6 +277,98 @@ def test_reasoning_that_ended_at_the_limit_is_complete(family, why):
         made = responses.ResponsesResponder(tok, req, prompt)
         (item,) = made.complete(iter(events), 0)["output"]
         assert (item["type"], item["status"]) == ("reasoning", status)
+
+
+def summary_read(stream):
+    """What the AI SDK reads of the reasoning: it knows these events alone."""
+    return "".join(
+        event["delta"]
+        for event in stream
+        if event["type"] == "response.reasoning_summary_text.delta"
+    )
+
+
+@pytest.mark.parametrize("finish", ENDS)
+@pytest.mark.parametrize("asked", ["auto", "concise", "detailed"])
+def test_a_client_that_asks_for_a_summary_gets_the_reasoning_there(asked, finish):
+    parts, kinds = ANSWERS["everything"]
+    for name in ("summary", "generate_summary"):
+        stream = answered(parts, finish, reasoning={name: asked})
+        items = replayed(stream)
+        assert items == stream[-1]["response"]["output"]
+        assert [item["type"] for item in items] == kinds
+        assert items[0]["summary"] == [{"type": "summary_text", "text": WHY}]
+        assert items[0]["content"] == [] and summary_read(stream) == WHY
+        assert items[0]["encrypted_content"] == sealed.seal(WHY)
+        for event in stream:
+            EVENTS[event["type"]].model_validate(event)
+
+
+@pytest.mark.parametrize("asked", [{}, {"summary": None}, {"effort": "low"}])
+def test_without_the_question_the_reasoning_is_in_the_content(asked):
+    stream = answered(ANSWERS["everything"][0], reasoning=asked)
+    why = replayed(stream)[0]
+    assert why["content"] == [{"type": "reasoning_text", "text": WHY}]
+    assert why["summary"] == [] and summary_read(stream) == ""
+    assert "encrypted_content" not in why
+
+
+INCLUDED = {"include": ["reasoning.encrypted_content"]}
+
+
+@pytest.mark.parametrize(
+    "asked", [INCLUDED, {"reasoning": {"summary": "auto"}}], ids=["include", "summary"]
+)
+@pytest.mark.parametrize("name", ["everything", "reasoning behind a call"])
+def test_the_reasoning_comes_back_from_a_client_that_keeps_the_sealed_one(name, asked):
+    """Without `store`, the AI SDK leaves out a reasoning item with no
+    `encrypted_content`, whatever else is in it."""
+
+    def said(items):
+        question = {"role": "user", "content": "w1"}
+        return responses.items_to_messages([question, *items], None, [])
+
+    items = answered(ANSWERS[name][0], **asked)[-1]["response"]["output"]
+    kept, as_text = [], []
+    for item in items:
+        why = item["type"] == "reasoning"
+        if not why or item.get("encrypted_content"):
+            kept.append({**item, "content": None, "summary": []} if why else item)
+        text = {"type": "reasoning_text", "text": WHY}
+        as_text.append({"type": "reasoning", "content": [text]} if why else item)
+    assert said(kept) == said(items) == said(as_text)
+    assert WHY in json.dumps(said(kept))
+
+
+def test_a_sealed_reasoning_that_was_changed_is_refused():
+    item = {"type": "reasoning", "encrypted_content": "beam-text:x"}
+    with pytest.raises(ApiError, match=r"input\[0\].encrypted_content is not the one"):
+        responses.items_to_messages([item], None, [])
+
+
+@pytest.mark.parametrize(
+    "item, read",
+    [
+        ({"summary": ["a", "b"]}, "a\n\nb"),
+        ({"summary": ["a"], "content": None, "encrypted_content": None}, "a"),
+        # An item that holds the reasoning itself, open or sealed, has beside it
+        # what is no more than a summary.
+        ({"summary": ["a"], "content": ["b"]}, "b"),
+        ({"summary": ["a"], "encrypted_content": "x"}, None),
+        ({"summary": ["a"], "encrypted_content": sealed.seal("b")}, "b"),
+        ({"summary": ["a"], "encrypted_content": ""}, "a"),
+    ],
+    ids=["two parts", "null beside it", "with content", "sealed", "own", "empty"],
+)
+def test_reasoning_comes_back_in_the_summary(item, read):
+    item = {"type": "reasoning", "id": "rs_1", **item}
+    for name in ("summary", "content"):
+        if item.get(name):
+            item[name] = [{"type": name, "text": text} for text in item[name]]
+    answer = {"role": "assistant", "content": "hi"}
+    question = {"role": "user", "content": "w1"}
+    (_, said) = responses.items_to_messages([question, item, answer], None, [])
+    assert said.get("reasoning_content") == read
 
 
 EVENTS = {

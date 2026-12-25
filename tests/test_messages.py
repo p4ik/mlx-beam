@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from mlx_beam.api import messages
+from mlx_beam.api import messages, sealed
 from mlx_beam.api.errors import ApiError
 from mlx_beam.engine.request import TokenEvent
 from tests.stub_tokenizer import (
@@ -354,7 +354,7 @@ def test_a_signature_is_read_only_where_this_server_wrote_it():
         parsed = messages.parse_messages_request(body, "m").chat.messages[1]
         return parsed.get("reasoning_content", "")
 
-    ours = messages._sign("half of \ud83d")
+    ours = sealed.seal("half of \ud83d")
     # Read as anywhere in a conversation.
     assert reasoning({"thinking": "", "signature": ours}) == "half of \ufffd"
     assert reasoning({"thinking": "w5", "signature": ours}) == "w5"

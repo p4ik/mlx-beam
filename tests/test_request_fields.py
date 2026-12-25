@@ -339,6 +339,13 @@ def test_the_old_form_of_a_call_is_refused(server):
     assert post(server, CHAT, body)[0] == 200
 
 
+@pytest.mark.parametrize("url", BODIES)
+def test_an_empty_list_asks_for_no_part_of_a_response(server, url, caplog):
+    with caplog.at_level("WARNING"):
+        assert post(server, url, {**BODIES[url], "include": []})[0] == 200
+    assert named(caplog) == []
+
+
 def test_an_unserved_part_of_a_response_is_refused(server):
     asked = {"include": ["reasoning.encrypted_content", "message.output_text.logprobs"]}
     message = refusal(server, RESPONSES, {**BODIES[RESPONSES], **asked})
@@ -1113,7 +1120,7 @@ def test_a_summary_of_the_reasoning_is_the_reasoning_itself(server, summary, cap
     with caplog.at_level("WARNING"):
         assert post(server, RESPONSES, body)[0] == 200
     [line] = named(caplog)
-    assert '"reasoning.summary" is ignored: the server sends the reasoning' in line
+    assert '"reasoning.summary" is ignored: the summary is the whole reasoning' in line
 
 
 def noted(url: str, field: str, value, *path) -> list[str]:
@@ -1167,7 +1174,6 @@ def test_a_field_of_a_block_that_changes_nothing_is_named(field, value, usual):
         ([], "caller", {"type": "program"}, {"type": "direct"}),
         ([], "encrypted_content", "x", None),
         ([], "phase", "commentary", None),
-        ([], "summary", [{"type": "summary_text", "text": "x"}], []),
     ],
 )
 def test_a_field_of_an_item_that_changes_nothing_is_named(path, field, value, usual):
@@ -1192,7 +1198,15 @@ def test_a_reasoning_item_without_a_text_is_named(server, empty, caplog):
     # With a text it is read, and a sealed one is named by its field.
     read = {"content": [{"type": "reasoning_text", "text": "hi"}]}
     sealed = {"encrypted_content": "x"}
-    for held, names in ((read, []), (sealed, ["input[].encrypted_content"])):
+    summary = {"summary": [{"type": "summary_text", "text": "hi"}]}
+    for held, names in (
+        (read, []),
+        (summary, []),
+        (sealed, ["input[].encrypted_content"]),
+        ({"encrypted_content": SEALED}, []),
+        ({"encrypted_content": SEALED, **summary}, []),
+        ({**read, **summary}, ["input[].summary"]),
+    ):
         body["input"][1] = {**item, **held}
         ignored = fields.ignored_fields(body, fields.RESPONSES)
         assert [name for name, _ in ignored] == names
@@ -1218,8 +1232,8 @@ def test_the_reasoning_of_another_server_is_served_and_named(server, caplog):
     assert said == [
         "messages[].content[].signature",
         "messages[].content[].data",
-        "input[].encrypted_content",
         "input[].summary",
+        "input[].encrypted_content",
     ]
 
 
@@ -1298,6 +1312,19 @@ def test_a_strict_tool_is_served_and_named_once(server, url, caplog):
     assert "a call is checked for the types and the required fields" in said
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("url", [CHAT, RESPONSES])
+def test_responses_say_that_the_usage_has_the_reasoning(server, url, stream):
+    """Codex adds its own estimate of the reasoning in the history elsewise."""
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=60)
+    conn.request("POST", url, body=json.dumps({**BODIES[url], "stream": stream}))
+    answer = conn.getresponse()
+    answer.read()
+    conn.close()
+    said = answer.getheader("x-reasoning-included")
+    assert (answer.status, said) == (200, "true" if url == RESPONSES else None)
+
+
 def test_the_fields_an_agent_sends_to_responses_are_served(server, caplog):
     body = {
         "model": "tiny",
@@ -1316,8 +1343,7 @@ def test_the_fields_an_agent_sends_to_responses_are_served(server, caplog):
         for _ in range(2):
             status, out = post(server, RESPONSES, body)
             assert status == 200, out
-    [said] = named(caplog)
-    assert '"include" is ignored: the reasoning goes out as text' in said
+    assert named(caplog) == []
 
 
 def test_a_reference_to_an_earlier_answer_is_refused_with_what_to_do(server):

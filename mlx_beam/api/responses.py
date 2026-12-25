@@ -15,7 +15,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from mlx_beam.api import turns
 from mlx_beam.api.characters import whole
@@ -46,10 +46,42 @@ from mlx_beam.api.image_note import with_notes
 from mlx_beam.api.reasoning import read_aliases
 from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import SYSTEM_ROLES
+from mlx_beam.api.sealed import is_own, seal, unseal
 from mlx_beam.api.text import TextAssembler, TextDelta
 from mlx_beam.api.tool_names import GROUP, ToolNames, joined, name_of
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
+
+
+class ReasoningPlace(NamedTuple):
+    """Where a reasoning item has its text, and the names there."""
+
+    field: str
+    part: str
+    part_event: str
+    text_event: str
+    index: str
+
+
+IN_CONTENT = ReasoningPlace(
+    "content",
+    "reasoning_text",
+    "response.content_part",
+    "response.reasoning_text",
+    "content_index",
+)
+# Clients that show a summary read these alone, such as the AI SDK.
+IN_SUMMARY = ReasoningPlace(
+    "summary",
+    "summary_text",
+    "response.reasoning_summary_part",
+    "response.reasoning_summary_text",
+    "summary_index",
+)
+SUMMARIES = ("auto", "concise", "detailed")
+# `usage` counts the reasoning in the history. Codex adds an estimate of every sealed
+# one, and compacts too early, where the server does not say so.
+HEADERS = {"x-reasoning-included": "true"}
 
 
 @dataclass
@@ -62,6 +94,8 @@ class ResponsesRequest:
     names: ToolNames = field(default_factory=ToolNames)
     instructions: str | None = None
     tool_choice: str = "auto"
+    reasoning_as: ReasoningPlace = IN_CONTENT
+    seals_reasoning: bool = False
 
     def __post_init__(self) -> None:
         # The answer repeats these, and a strict JSON parser takes no half.
@@ -152,6 +186,28 @@ class _OwnTurn:
     def place(self) -> Place:
         content, calls = tuple(self.content_places), tuple(self.call_places)
         return Place(self.items[0], content, calls)
+
+
+def _reasoning_parts(item: dict, name: str, i: int) -> list[str]:
+    parts = item.get(name) or []
+    if not isinstance(parts, list):
+        raise ApiError(f"input[{i}].{name} must be a list", param="input")
+    return [
+        text_field(part, "text", f"input[{i}].{name}[{j}]")
+        for j, part in enumerate(parts)
+        if isinstance(part, dict)
+    ]
+
+
+def _reasoning_of(item: dict, i: int) -> str:
+    """Its text, or what this server sealed. A summary stands for the reasoning only
+    where another server sealed none beside it."""
+    if text := "".join(_reasoning_parts(item, "content", i)):
+        return text
+    sealed = item.get("encrypted_content")
+    if is_own(sealed):
+        return unseal(sealed, f"input[{i}].encrypted_content", "input")
+    return "" if sealed else "\n\n".join(_reasoning_parts(item, "summary", i))
 
 
 def items_to_messages(
@@ -274,15 +330,7 @@ def items_to_messages(
             # The client hands the earlier think block back; a template that
             # reads reasoning_content gets it on its turn (mirror_reasoning fills
             # the other keys).
-            thought = item.get("content") or []
-            if not isinstance(thought, list):
-                raise ApiError(f"input[{i}].content must be a list", param="input")
-            text = "".join(
-                text_field(part, "text", f"input[{i}].content[{j}]")
-                for j, part in enumerate(thought)
-                if isinstance(part, dict)
-            )
-            if text:
+            if text := _reasoning_of(item, i):
                 if held:
                     end_turn()
                 own_turn().add_reasoning(text, f"input[{i}]")
@@ -398,7 +446,6 @@ def parse_responses_request(
     if not isinstance(include, list):
         raise ApiError("include must be a list", param="include")
     for item in include:
-        # The reasoning goes out as text, which a client sends back as it is.
         if item != "reasoning.encrypted_content":
             raise ApiError(
                 f"include {item!r} is not supported: the response has no such part",
@@ -408,6 +455,9 @@ def parse_responses_request(
     text_format = object_field(object_field(body, "text"), "format", "text").get("type")
     if text_format not in (None, "text"):
         raise missing_extra("text.format", "structured")
+    asked = object_field(body, "reasoning")
+    # `generate_summary` is the older name.
+    wants_summary = (asked.get("summary") or asked.get("generate_summary")) in SUMMARIES
     tool_choice = body.get("tool_choice") or "auto"  # null is the default too
     if tool_choice not in ("auto", "none"):
         raise unsupported("tool_choice other than auto or none", "tool_choice")
@@ -477,6 +527,9 @@ def parse_responses_request(
         stream=chat.stream,
         instructions=body.get("instructions") or None,
         tool_choice=tool_choice,
+        reasoning_as=IN_SUMMARY if wants_summary else IN_CONTENT,
+        # Some clients send a reasoning item back only with a sealed one in it.
+        seals_reasoning=wants_summary or bool(include),
         metadata=object_field(body, "metadata"),
         tools=[_as_answered(tool) for tool in declared],
         names=names,
@@ -620,28 +673,21 @@ class ResponsesResponder:
             cut = False  # its end marker was the last that the model wrote
         status = "incomplete" if cut else "completed"
         if self._current == "reasoning":
-            part = {"type": "reasoning_text", "text": item_text}
+            place = self.req.reasoning_as
+            part = {"type": place.part, "text": item_text}
             item = {
                 "id": item_id,
                 "type": "reasoning",
                 "status": status,
                 "summary": [],
-                "content": [part],
+                "content": [],
+                place.field: [part],
             }
-            yield self._ev(
-                "response.reasoning_text.done",
-                item_id=item_id,
-                output_index=index,
-                content_index=0,
-                text=item_text,
-            )
-            yield self._ev(
-                "response.content_part.done",
-                item_id=item_id,
-                output_index=index,
-                content_index=0,
-                part=part,
-            )
+            if self.req.seals_reasoning:
+                item["encrypted_content"] = seal(item_text)
+            at = {"item_id": item_id, "output_index": index, place.index: 0}
+            yield self._ev(f"{place.text_event}.done", **at, text=item_text)
+            yield self._ev(f"{place.part_event}.done", **at, part=part)
             yield self._ev("response.output_item.done", output_index=index, item=item)
             self._output.append(item)
         elif self._current == "message":
@@ -700,7 +746,7 @@ class ResponsesResponder:
         self._cached = cached
         if self._seq == 0:
             yield from self.opened(cached)
-        total = TextDelta()
+        total, place = TextDelta(), self.req.reasoning_as
         for event in events:
             d = self.assembler.feed(event)
             # Calls go out before the text of the same delta: what parsed came
@@ -727,19 +773,19 @@ class ResponsesResponder:
                         },
                     )
                     yield self._ev(
-                        "response.content_part.added",
+                        f"{place.part_event}.added",
                         item_id=self._item_id,
                         output_index=self._index,
-                        content_index=0,
-                        part={"type": "reasoning_text", "text": ""},
+                        **{place.index: 0},
+                        part={"type": place.part, "text": ""},
                     )
                 total.reasoning += d.reasoning
                 self._item_text += d.reasoning
                 yield self._ev(
-                    "response.reasoning_text.delta",
+                    f"{place.text_event}.delta",
                     item_id=self._item_id,
                     output_index=self._index,
-                    content_index=0,
+                    **{place.index: 0},
                     delta=d.reasoning,
                 )
             for tc in d.tool_calls:
