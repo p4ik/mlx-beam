@@ -49,6 +49,7 @@ from mlx_beam.engine.prefix import (
     Origin,
     PrefixStore,
     Turn,
+    next_start,
     recurrent_layers,
     snapshot_window,
     window_layers,
@@ -428,6 +429,8 @@ class Engine:
         self._applied_caches: list[dict] | None = None
         # Finished rows whose store entry could not be written (health).
         self.store_failures = 0
+        # Checkpoints of running rows that went for a prompt without room (health).
+        self.checkpoints_given_up = 0
         self._kv_exceptions = kv_exceptions(model)
         self._kv_quantizable = len(make_request_cache(model, KVPolicy())) - len(
             self._kv_exceptions
@@ -833,6 +836,7 @@ class Engine:
             "prompt_cache": {
                 **self.prefix_store.describe(),
                 "store_failures": self.store_failures,
+                "checkpoints_given_up": self.checkpoints_given_up,
                 # The store on disk: None without --prompt-cache-dir.
                 "persistent": self._persist_health(),
             },
@@ -1451,17 +1455,38 @@ class Engine:
             origin=origin,
         )
 
+    def _give_up_checkpoint(self) -> bool:
+        """One checkpoint of a row that runs goes: the oldest first, then the ends of
+        system blocks, which serve other conversations too, and last those that a next
+        turn starts from. The answers go on as they are. False: none is left."""
+        points = []
+        for uid, row in self._bookkeeping.items():
+            request = self._live[uid].request
+            start = next_start(list(row[1]), request.resume_at)
+            points += [(p == start, p == request.system_end, p, uid) for p in row[1]]
+        if not points:
+            return False
+        *_, position, uid = min(points)
+        del self._bookkeeping[uid][1][position]
+        self.checkpoints_given_up += 1
+        logger.info(
+            "a row gave up its checkpoint at token %d for a prompt without room; "
+            "its memory is free when no other row shares it",
+            position,
+        )
+        return True
+
     def _relieve_stall(self, gen: BatchGenerator) -> None:
         """The valve let nobody prefill this round: the rows read ahead go, which
-        can be read again, or one store entry goes (memory the prefill may have),
-        or the prompt is held while something decodes (its finish frees memory),
-        and only a round with none of them counts and lets the worker sleep. After
-        STALL_ROUNDS such rounds the prefilling row with the least to read again
-        starts again when the others are done, each before any does twice. A row
-        alone starts again where that takes less: without the copy of its cached
-        prefix, which is larger while a prompt is read when the entry is quantized.
-        Else it is refused with a 400 rather than holding every prompt behind it for
-        ever. A block stall counts only when it says so (`counts`)."""
+        can be read again, or one store entry or checkpoint goes (memory the
+        prefill may have), or the prompt is held while something decodes (its finish
+        frees memory), and only a round with none of them counts and lets the worker
+        sleep. After STALL_ROUNDS such rounds the prefilling row with the least to
+        read again starts again when the others are done, each before any does
+        twice. A row alone starts again where that takes less: without the copy of
+        its cached prefix, which is larger while a prompt is read when the entry is
+        quantized. Else it is refused with a 400 rather than holding every prompt
+        behind it for ever. A block stall counts only when it says so (`counts`)."""
         if self._ahead is not None and self._ahead.ahead_bytes:
             gen.stall_streak = 0
             has_answers = len(gen._generation_batch) > 0
@@ -1473,9 +1498,15 @@ class Engine:
         if self.prefix_store.evict_one():
             gen.stall_streak = 0
             return
+        gave_up = self._give_up_checkpoint()
         if len(gen._generation_batch) > 0:
+            # Also with a checkpoint less: a try behind every step costs time, and
+            # drafts get no price.
             gen.stall_streak = 0
             gen.hold_prefill(STALL_SLEEP_S)
+            return
+        if gave_up:
+            gen.stall_streak = 0
             return
         block = gen.block_stall
         if block is not None and not block.counts:

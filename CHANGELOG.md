@@ -231,6 +231,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   the newest conversations first; before, nothing was written.
   `/health` counts what is left out in `save_skipped_over_cap`
   ([#168](https://github.com/p4ik/mlx-beam/pull/168))
+- When memory is short and the prompt cache is empty, running requests give up the
+  restore points of recurrent and sliding-window layers and draft heads before a
+  prompt waits; `/health.prompt_cache.checkpoints_given_up` counts them
+  ([#170](https://github.com/p4ik/mlx-beam/pull/170))
 
 ### Fixed
 - A tool result cut inside an emoji made every later request of the conversation a
