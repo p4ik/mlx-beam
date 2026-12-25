@@ -144,6 +144,14 @@ class Turn(NamedTuple):
     follows_answer: bool = False
 
 
+def next_start(positions: list[int], resume_at: int | None) -> int | None:
+    """The checkpoint that the next turn starts from: the last one at or before
+    `resume_at`, where it goes back to, else the last."""
+    if resume_at is not None:
+        positions = [p for p in positions if p <= resume_at] or positions
+    return max(positions, default=None)
+
+
 @dataclass
 class Entry:
     cache: list[Any]
@@ -196,10 +204,7 @@ class Entry:
         kept = None
         if recurrent_layers(self.cache) or stuck_layers(self.cache):
             usable = usable_points(self.cache, self.checkpoints)
-            usable = [p for p in usable if p < self.length]
-            if resume_at is not None:
-                usable = [p for p in usable if p <= resume_at] or usable
-            kept = max(usable, default=None)
+            kept = next_start([p for p in usable if p < self.length], resume_at)
         for position in sorted(self.checkpoints):
             if self.nbytes <= room:
                 return

@@ -693,6 +693,87 @@ def test_prompts_that_do_not_fit_together_run_one_after_the_other(at, caplog):
     assert 1 <= caplog.text.count("read again") <= 2
 
 
+class ShortOfRoom(Told):
+    """No room beside `rows` answers as long as one of them has a checkpoint. Notes
+    the checkpoints there are at each call without room."""
+
+    def __init__(self, engine, rows):
+        super().__init__()
+        self.engine, self.rows, self.beside, self.kept = engine, rows, [], []
+
+    def width(self, wanted):
+        rows = len(self.engine._gen._generation_batch)
+        kept = {p for row in self.engine._bookkeeping.values() for p in row[1]}
+        if rows == self.rows and kept:
+            self.kept.append(kept)
+            self.stalled_calls += 1
+            return None
+        self.beside.append(rows)
+        return wanted
+
+
+def answers_and_a_prompt(requests, late):
+    """The answers to `requests`, and the valve: `late` comes when all of them are
+    being written, and has no room as long as they hold a checkpoint."""
+    from mlx_beam.engine import Engine
+
+    with Engine(tiny_hybrid()) as engine:
+        gen, next_, came = engine._gen, engine._gen.next, []
+        engine.prefill_valve = gen.prefill_valve = ShortOfRoom(engine, len(requests))
+        all_are_there = threading.Event()
+
+        def next_and_submit():
+            """In the worker, so that the prompt comes at a known step."""
+            all_are_there.wait(30)
+            if not came and len(gen._generation_batch) == len(requests):
+                came.append(engine.submit(late))
+            return next_()
+
+        gen.next = next_and_submit
+        streams = [engine.submit(request) for request in requests]
+        all_are_there.set()
+        answers = [[event.token for event in stream] for stream in streams]
+        assert len(list(came[0])) == late.max_tokens
+        return answers, engine.prefill_valve, engine.health()["prompt_cache"]
+
+
+def test_a_row_gives_up_its_checkpoint_before_a_prompt_has_to_wait(monkeypatch):
+    """The recurrent state at the end of a prompt is kept for the next turn. Without
+    room, and with nothing in the prompt cache, it goes: the next prompt is read
+    beside the answer, not behind it, and the answer stays the same."""
+    from mlx_beam.engine import Engine, GenerationRequest, core
+
+    # The answer has to be there still when the prompt is tried again.
+    monkeypatch.setattr(core, "STALL_SLEEP_S", 0)
+    first = GenerationRequest(list(range(1, 20)), max_tokens=40)
+    with Engine(tiny_hybrid()) as engine:
+        alone = [event.token for event in engine.submit(first)]
+    late = GenerationRequest(list(range(20, 50)), max_tokens=2)
+    answers, valve, health = answers_and_a_prompt([first], late)
+    assert valve.beside == [0, 1] and valve.stalled_calls == 1
+    assert health["checkpoints_given_up"] == 1 and answers == [alone]
+
+
+def test_the_checkpoint_that_the_next_turn_starts_from_goes_last(monkeypatch):
+    """One goes at a time, the oldest first. The next turn of the first row goes back
+    to token 10, not to the end of its prompt; for the second row nothing is known.
+    The end of its system block, token 3, serves other conversations too."""
+    from mlx_beam.engine import GenerationRequest, core
+
+    monkeypatch.setattr(core, "STALL_SLEEP_S", 0)
+    first, second = list(range(1, 20)), list(range(20, 50))
+    rows = [
+        GenerationRequest(first, max_tokens=60, boundaries=(4, 10), resume_at=10),
+        GenerationRequest(second, max_tokens=60, boundaries=(3, 6, 25), system_end=3),
+    ]
+    late = GenerationRequest(list(range(1, 9)), max_tokens=2)
+    _, valve, health = answers_and_a_prompt(rows, late)
+    kept = [*valve.kept, set()]
+    gone = [before - after for before, after in zip(kept, kept[1:], strict=False)]
+    assert gone == [{4}, {6}, {18}, {25}, {3}, {10}, {29}]
+    assert health["checkpoints_given_up"] == 7
+
+
 def test_a_prompt_that_starts_again_is_the_next_and_the_others_read_alone():
     """Two rows find room for their first call only. The one that read least goes,
     and nobody comes in its place; then it comes before those that wait."""
