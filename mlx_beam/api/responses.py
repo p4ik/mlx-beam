@@ -102,6 +102,9 @@ class ResponsesRequest:
         self.instructions = whole(self.instructions)
         self.metadata, self.tools = whole(self.metadata), whole(self.tools)
 
+    def let_go(self) -> None:
+        self.chat.let_go()
+
 
 def _content_parts(content: Any, where: str):
     """The content of a message or of a tool's output as the chat path takes it:

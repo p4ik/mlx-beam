@@ -607,7 +607,8 @@ def test_a_switch_that_breaks_a_conversation_only_with_thinking_is_tried():
 def test_the_arguments_of_the_server_are_measured_too():
     """Also one that is no switch: only this value drops the reasoning."""
     drops = SWITCHED.replace("preserve_thinking is not false", "kept != 'none'")
-    engine = SimpleNamespace(health=dict, model=None)
+    limits = {"max_context": None, "max_prompt_tokens": None}
+    engine = SimpleNamespace(health=dict, model=None, **limits)
     for args, place in (({}, "as a user"), ({"kept": "none"}, "in the tool result")):
         defaults = RequestDefaults(chat_template_args=args)
         tok = wrapper(drops)

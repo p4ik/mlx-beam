@@ -301,6 +301,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 
 ### Fixed
+- The memory of requests that wait has a limit: their images have the tokens of one
+  prompt together, and their bodies 1 GiB; `/health.room` shows both
+  ([#190](https://github.com/p4ik/mlx-beam/pull/190))
 - A tool result cut inside an emoji made every later request of the conversation a
   400; the model now reads U+FFFD in its place
   ([#158](https://github.com/p4ik/mlx-beam/pull/158))

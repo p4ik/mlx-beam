@@ -8,6 +8,7 @@ import importlib
 import importlib.resources
 import io
 import json
+import queue
 import shutil
 import socket
 import struct
@@ -30,10 +31,11 @@ from PIL import EpsImagePlugin, ExifTags
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFile, ImageOps, PngImagePlugin, WebPImagePlugin
 
-from mlx_beam.api import chat, messages, responses
+from mlx_beam import server as server_module
+from mlx_beam.api import chat, messages, responses, room
 from mlx_beam.api.errors import ApiError
 from mlx_beam.chat_formats.mistral_common import image_encoder
-from mlx_beam.engine import ContextTooLong, Engine
+from mlx_beam.engine import ContextTooLong, Engine, QueueFull
 from mlx_beam.modalities import Image, UnreadableImages
 from mlx_beam.server import BeamServer, Served
 
@@ -2237,3 +2239,228 @@ def test_an_answer_does_not_go_on_behind_an_unreadable_image_of_the_user(
         with pytest.raises(ApiError) as refused:
             api.to_generation_request(StubTokenizer(), req, frontend=front)
         assert why in refused.value.message and refused.value.param == "messages"
+
+
+class _HeldBack:
+    """An engine whose answers do not begin before `may_begin` is set."""
+
+    def __init__(self, engine, monkeypatch):
+        self.may_begin = threading.Event()
+        self.submitted = []
+        submit = engine.submit
+
+        def held(request):
+            self.submitted.append(request)
+            result = submit(request)
+            next_event = result.next_event
+
+            def after(timeout=None):
+                if not self.may_begin.wait(timeout):
+                    raise queue.Empty
+                return next_event(timeout)
+
+            result.next_event = after
+            return result
+
+        monkeypatch.setattr(engine, "submit", held)
+
+
+def _posting(served, body) -> tuple[threading.Thread, list]:
+    answers = []
+    thread = threading.Thread(
+        target=lambda: answers.append(
+            call(served, "POST", "/v1/chat/completions", body)
+        )
+    )
+    thread.start()
+    return thread, answers
+
+
+@pytest.fixture
+def one_at_a_time(served, monkeypatch):
+    """A server with room for the images of one request, whose engine is held back
+    with the first one."""
+    monkeypatch.setattr(room, "CHECK_S", 0.01)
+    monkeypatch.setattr(server_module, "KEEPALIVE_S", 0.05)
+    front, tokens = served.served.frontend, served.served.image_tokens
+    _features(front, monkeypatch)
+    tokens.most = 100
+    engine = _HeldBack(served.served.engine, monkeypatch)
+    first = _posting(served, _body("chat", [saved(picture(900, 900))]))
+    _until(lambda: engine.submitted)
+    yield engine, tokens
+    engine.may_begin.set()
+    first[0].join(10)
+    assert first[1][0][0] == 200 and tokens.taken == 0
+
+
+SECOND = _body("chat", [saved(picture(900, 900, 1))])
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_images_wait_for_room_before_they_are_decoded(served, one_at_a_time):
+    """Until the prompt with the others is read; a text goes ahead."""
+    engine, tokens = one_at_a_time
+    front = served.served.frontend
+    thread, answers = _posting(served, SECOND)
+    _until(lambda: tokens.describe()["waiting"] == 1)
+    text = {"messages": [{"role": "user", "content": "w3"}], "max_tokens": 1}
+    texts = _posting(served, text)
+    _until(lambda: len(engine.submitted) == 2)
+    assert (front.images_encoded, answers) == (1, [])
+    assert 64 <= tokens.taken <= 66
+    engine.may_begin.set()
+    for one in (thread, texts[0]):
+        one.join(10)
+    assert (answers[0][0], texts[1][0][0], front.images_encoded) == (200, 200, 2)
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_images_that_wait_are_refused_when_the_queue_is_full(
+    served, one_at_a_time, monkeypatch
+):
+    _, tokens = one_at_a_time
+    thread, answers = _posting(served, SECOND)
+    _until(lambda: tokens.describe()["waiting"] == 1)
+    with monkeypatch.context() as patch:
+        _full(served.served.engine, patch)
+        thread.join(10)
+    [(status, _, raw)] = answers
+    assert (status, json.loads(raw)["error"]["code"]) == (503, "queue_full")
+    assert (tokens.describe()["waiting"], served.served.frontend.images_encoded) == (
+        0,
+        1,
+    )
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_images_do_not_wait_for_an_engine_that_stopped(
+    served, one_at_a_time, monkeypatch
+):
+    _, tokens = one_at_a_time
+    thread, answers = _posting(served, SECOND)
+    _until(lambda: tokens.describe()["waiting"] == 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(served.served.engine, "_dead", True)
+        thread.join(10)
+    [(status, _, raw)] = answers
+    assert (status, json.loads(raw)["error"]["code"]) == (503, "engine_dead")
+    assert (tokens.describe()["waiting"], served.served.bodies.taken) == (0, 0)
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_images_do_not_wait_for_a_client_that_went_away(served, one_at_a_time):
+    _, tokens = one_at_a_time
+    with socket.create_connection(("127.0.0.1", served.server_port)) as client:
+        client.sendall(_raw(SECOND))
+        _until(lambda: tokens.describe()["waiting"] == 1)
+    _until(lambda: tokens.describe()["waiting"] == 0)
+    assert served.served.frontend.images_encoded == 1
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("surface", list(SURFACES))
+def test_the_files_of_the_images_are_let_go_before_the_answer(
+    served, surface, monkeypatch
+):
+    """Also when a prompt was built twice, for a note in place of one of them."""
+    front, engine = served.served.frontend, served.served.engine
+    _features(front, monkeypatch)
+    files, left = weakref.WeakSet(), []
+    build, submit = front.build, engine.submit
+
+    def built(turns, images, *args):
+        files.update(images)
+        return build(turns, images, *args)
+
+    def submitted(request):
+        left.append((len(files), served.served.bodies.taken))
+        return submit(request)
+
+    monkeypatch.setattr(front, "build", built)
+    monkeypatch.setattr(engine, "submit", submitted)
+    images = [cut(saved(picture(300, 300))), GOOD]
+    body = _with_result(surface, _parts(surface, images))
+    body["max_output_tokens" if surface == "responses" else "max_tokens"] = 1
+    status, _, raw = call(served, "POST", SURFACES[surface][2], body)
+    assert status == 200, raw
+    assert left == [(0, 0)] and served.served.image_tokens.taken == 0
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_a_prompt_with_a_note_for_its_only_image_takes_no_room_for_it(
+    served, monkeypatch
+):
+    front, engine = served.served.frontend, served.served.engine
+    _features(front, monkeypatch)
+    taken, submit = [], engine.submit
+
+    def submitted(request):
+        taken.append(served.served.image_tokens.taken)
+        return submit(request)
+
+    monkeypatch.setattr(engine, "submit", submitted)
+    body = _with_result("chat", _parts("chat", [cut(saved(picture(300, 300)))]))
+    body["max_tokens"] = 1
+    assert call(served, "POST", "/v1/chat/completions", body)[0] == 200
+    assert taken == [0]
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_the_room_for_images_comes_back_when_the_request_ends_early(
+    served, monkeypatch
+):
+    """An image that cannot be decoded, an engine that takes no more requests."""
+    front, engine = served.served.frontend, served.served.engine
+    _features(front, monkeypatch)
+    tokens, held, encode = served.served.image_tokens, [], front.encode
+
+    def encoding(*args):
+        held.append(tokens.taken)
+        return encode(*args)
+
+    def full(request):
+        held.append(tokens.taken)
+        raise QueueFull("no place")
+
+    monkeypatch.setattr(front, "encode", encoding)
+    body = _body("chat", [GOOD, cut(saved(picture(300, 300)))])
+    assert call(served, "POST", "/v1/chat/completions", body)[0] == 400
+    assert held[-1] > 0 == tokens.taken
+    monkeypatch.setattr(engine, "submit", full)
+    assert call(served, "POST", "/v1/chat/completions", _body("chat", [GOOD]))[0] == 503
+    assert held[-1] > 0 == tokens.taken
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_room_for_images_comes_back_when_the_client_goes(
+    served, stream, monkeypatch
+):
+    monkeypatch.setattr(server_module, "KEEPALIVE_S", 0.05)
+    _features(served.served.frontend, monkeypatch)
+    engine = _HeldBack(served.served.engine, monkeypatch)
+    tokens = served.served.image_tokens
+    with socket.create_connection(("127.0.0.1", served.server_port)) as client:
+        client.sendall(_raw({**_body("chat", [GOOD]), "stream": stream}))
+        _until(lambda: engine.submitted)
+        assert tokens.taken > 0
+    _until(lambda: tokens.taken == 0)
+    engine.may_begin.set()
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_a_small_body_counts_when_it_has_an_image(served, monkeypatch):
+    """Its file waits with it for the tower; a text does not."""
+    front, bodies = served.served.frontend, served.served.bodies
+    _features(front, monkeypatch)
+    bodies.most = 1000
+    bodies.take(999)
+    status, _, raw = call(served, "POST", "/v1/chat/completions", SECOND)
+    assert (status, json.loads(raw)["error"]["code"]) == (503, "queue_full")
+    assert front.images_encoded == 0
+    text = {"messages": [{"role": "user", "content": "w3"}], "max_tokens": 1}
+    assert call(served, "POST", "/v1/chat/completions", text)[0] == 200
+    bodies.give_back(999)
+    assert call(served, "POST", "/v1/chat/completions", SECOND)[0] == 200
+    assert bodies.taken == 0

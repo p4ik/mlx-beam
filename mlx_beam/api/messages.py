@@ -64,6 +64,9 @@ class MessagesRequest:
     # thinking.display omitted: the blocks have a signature in place of a text.
     omit_thinking: bool = False
 
+    def let_go(self) -> None:
+        self.chat.let_go()
+
 
 # -- request -----------------------------------------------------------------
 

@@ -31,6 +31,8 @@ from tests.test_families import (
 from tests.test_renderer import tekken, tekken_folder  # noqa: F401 - fixtures
 from tests.test_system_inside import models  # noqa: F401 - a fixture
 
+NO_ENGINE = SimpleNamespace(health=dict, max_context=None, max_prompt_tokens=None)
+
 GEMMA_SPECIALS = (
     *("<|channel>", "<channel|>", "<|turn>", "<turn|>", '<|"|>'),
     *("<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>"),
@@ -921,7 +923,7 @@ def test_a_checkpoint_without_a_chat_template_starts(family):
     hf = Bare(specials, None)
     tok = tokenizer_utils.TokenizerWrapper(hf, eos_token_ids=[hf._vocab[end]])
     tok.has_chat_template = False  # as for a tokenizer of transformers
-    served = Served(SimpleNamespace(health=dict), tok, "m")
+    served = Served(NO_ENGINE, tok, "m")
     assert served.capabilities()["chat"] is False
     assert turns.describe(tok) is None
 
@@ -1025,7 +1027,7 @@ def test_a_checkpoint_with_a_broken_chat_template_starts(family):
     hf = CharHF(specials, "commentary {{ 'analysis }}")
     end = "<|call|>" if family == "gpt-oss" else "<|eot|>"
     tok = tokenizer_utils.TokenizerWrapper(hf, eos_token_ids=[hf._vocab[end]])
-    assert Served(SimpleNamespace(health=dict), tok, "m").capabilities()["chat"]
+    assert Served(NO_ENGINE, tok, "m").capabilities()["chat"]
     body = {"messages": [QUESTION], "tools": TOOLS}
     with pytest.raises(ApiError) as refused:
         chat.build_prompt(tok, chat.parse_chat_request(body, "m"))

@@ -220,6 +220,11 @@ class ChatRequest:
             self.text_parts = {i: whole(parts) for i, parts in self.text_parts.items()}
             self.tools = whole(self.tools)
 
+    def let_go(self) -> None:
+        """What only the prompt needs. The rest is for the answer."""
+        self.messages, self.places, self.images, self.built = [], [], [], None
+        self.text_parts, self.turns = {}, {}
+
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
     """`name`: the field as the surface spells it, when that is not `key`."""
@@ -821,7 +826,8 @@ def _noting_unreadable(work):
                 # Also what the longer prompt changed, such as thinking switched off
                 # for lack of room.
                 vars(req).update(asked)
-                _put_notes(req, e)
+                # Its frames hold the files of the images, and themselves.
+                _put_notes(req, e.with_traceback(None))
 
     return noting
 
