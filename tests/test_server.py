@@ -642,6 +642,16 @@ def test_the_check_of_the_port_asks_for_the_address_the_server_takes(
     probe_port(host, port)
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_a_server_asks_nobody_for_the_name_of_its_address(host, monkeypatch):
+    """The lookup takes half a minute where nothing answers it."""
+    asked = []
+    monkeypatch.setattr(socket, "getfqdn", lambda name="": asked.append(name) or name)
+    with BeamServer(None, host, 0) as httpd:
+        assert asked == []
+        assert httpd.server_port == httpd.socket.getsockname()[1]
+
+
 def test_a_server_on_an_ipv6_address_answers():
     engine = Engine(tiny_llama()).start()
     served = Served(engine, StubTokenizer(), "tiny", access=Access.resolve("::1"))

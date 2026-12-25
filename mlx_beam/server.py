@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from typing import Any
 
 from mlx_beam import __version__
@@ -950,6 +951,12 @@ class BeamServer(ThreadingHTTPServer):
         self.address_family, address = listen_address(host, port)
         super().__init__(address, make_handler(served))
         self.served = served
+
+    def server_bind(self) -> None:
+        # HTTPServer looks up the name of the address here, which nobody reads: 35 s
+        # where nothing answers (2026-12-25, macos-15 runner).
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def serve(served: Served, host: str, port: int) -> None:

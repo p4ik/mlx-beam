@@ -8,8 +8,9 @@ import json
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import ThreadingTCPServer
 from urllib.parse import unquote, urlsplit
 
 from huggingface_hub import constants
@@ -148,9 +149,11 @@ def _handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
 @contextmanager
 def serving(hub: Hub, monkeypatch, cache: Path):
     """The library's Hub is this one, its cache is `cache`."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(hub))
+    # Not ThreadingHTTPServer, which looks up the name of the address.
+    server = ThreadingTCPServer(("127.0.0.1", 0), _handler(hub))
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    endpoint = f"http://127.0.0.1:{server.server_port}"
+    endpoint = f"http://127.0.0.1:{server.server_address[1]}"
     monkeypatch.setattr(constants, "ENDPOINT", endpoint)
     monkeypatch.setattr(
         constants,

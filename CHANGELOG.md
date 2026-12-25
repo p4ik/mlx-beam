@@ -310,6 +310,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - gpt-oss: an answer with reasoning, a note to the user and a tool call was a 400
   when it came back, and the agent could not go on
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `beam serve` could wait half a minute before it listened, on a Mac where nothing
+  answers for the name of its own address
+  ([#186](https://github.com/p4ik/mlx-beam/pull/186))
 - gpt-oss refused its own answer when it came back with `tool_calls: null` or `[]`,
   as `model_dump()` of the OpenAI SDK writes it
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
