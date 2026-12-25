@@ -809,8 +809,20 @@ class Gate:
     def width(self, wanted):
         return None if self.closed else wanted
 
-    def peek(self, wanted):
+    def peek(self, wanted, beside=0):
         return None if self.closed else wanted
+
+    def fits(self, tokens):
+        return not self.closed
+
+    def takes(self, tokens):
+        return tokens
+
+    def make_room(self, sizes):
+        return len(sizes)
+
+    def begin(self, tokens):
+        pass
 
     def observe(self, tokens):
         pass
@@ -878,7 +890,7 @@ def test_a_guarded_call_the_valve_holds_back_is_not_counted():
 class Blockless(PromptProcessingBatch):
     """A prompt batch without image blocks; its rows can park all the same."""
 
-    def block_widths(self, width, rows=None):
+    def block_widths(self, width, coming=()):
         return width, width, {}
 
 

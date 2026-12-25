@@ -249,6 +249,8 @@ class ResultStream:
         # What the engine admitted: generated tokens, reasoning tokens within.
         self.completion_cap = request.max_tokens
         self.reasoning_cap: int | None = None
+        # How often it started again to leave its memory to others.
+        self.restarts = 0
         self._done = False
 
     def put(self, item) -> None:

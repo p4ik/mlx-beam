@@ -224,6 +224,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A vision package that does not load was reported as one that is not installed;
   `/health.vision` and the error for an image give the reason
   ([#131](https://github.com/p4ik/mlx-beam/pull/131))
+- With little memory free, a prompt was refused and the prompt cache emptied
+  although the memory was there, in buffers MLX keeps for later
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- A long prompt beside a stream of short ones could be refused as too large for
+  memory
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- Prompts read at the same time could all be refused as too large for memory,
+  although there was room for each of them alone
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
+- The KV cache of the last answer stayed in memory until the next request, also
+  where the prompt cache did not keep it
+  ([#140](https://github.com/p4ik/mlx-beam/pull/140))
 
 ## [0.1.0a13] - 2026-12-19
 

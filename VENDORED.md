@@ -257,20 +257,49 @@ is stored quantized).
 argument, `prefill_valve`, an object asked before every prefill call for
 the width the call may have (`width(tokens)`: the width, or None for no
 call this round), asked what it would answer for a call the scheduler may
-not make (`peek(tokens)`: the same answer, nothing counted and nothing
-recorded - the call grown over an image block, `block width` below) and
-told the call's width afterwards (`observe(tokens)`: the padded width
-times the rows, which is what the call cost), and asked to hold a
-round's answers to one reading of memory (`round()`: a context the
-scheduler opens before the queries that bring a waiting row back and
-closes with the round; `parking` below). The
+not make (`peek(tokens, beside)`: the same answer with `beside` more bytes
+held, nothing counted and nothing recorded - the call of several rows grown
+over an image block, `block width` below, and the call with the next prompts in
+it), asked whether a call that cannot be cut may run (`fits(tokens)`: one row at
+its image block; it may give MLX's buffers back before it says no), told
+the call's width right before it runs (`begin(tokens)`: the padded width
+times the rows, which is what the call costs) and afterwards
+(`observe(tokens)`), asked what a call would take (`takes(tokens)`) and how
+many caches have room (`make_room(sizes)`, next entry), and asked to hold a
+round's answers to one reading of memory (`round()`: a context the scheduler opens before the queries that
+bring a waiting row back and closes with the round; `parking` below). The
 engine hands in `mlx_beam.engine.valve.PrefillValve`, which estimates the
 call's peak from bytes per token learned on this machine and holds it
-under min(recommended working set, held + free), cutting the width or
+under min(recommended working set, held + pool + free), cutting the width or
 stalling the round instead of letting Metal fail. `stalled_calls` counts
 the rounds held back; `stall_streak` counts them in a row and is reset by
 a prefill call that ran, not by the valve's answer. With the argument
-left out nothing changes. Tests: `tests/test_valve.py`.
+left out no call is held back. Tests: `tests/test_valve.py`.
+
+`caches of rows that join or leave` - `generate.py`, `_own_buffers`,
+`_put_together`, `_part`, `_room_to_join`, `_next_width`: the caches of all rows
+of a prompt batch lie in one buffer a layer. Upstream copies them in the next
+model call, all layers at once: beside a long row that takes gigabytes for a call
+of a few tokens, and until then the memory of a row that left is not free. Where
+the valve has room for that, it stays so, since the copy costs no time beside the
+call. Else the caches are copied before the call, as many layers at a time as have
+room (`make_room(sizes)`), so that their old buffers are free before the next are
+copied. They get room for the next call and no more. Rows that come in wait where
+not one layer has room: the prompt cache can hold the old buffers too, and then an
+entry has to go. Where rows only parted, one layer is copied in any case, since the
+memory of the row that left is free after that alone. Only as many prompts come
+in as fit for the next call. Where the caches grow until there is no room for all,
+the engine takes a row out to start again, and `is_closed` keeps every prompt out
+until the rows that are here are read, those that wait at an image block included.
+A call that copies says nothing about the price of a token, so
+`observe` is not told of it. While rows that came in wait for their copy
+(`rows_waiting`), `remove` hands out no cache of the prompt batch: that would
+make the copy. The buffers of a row that leaves then go only with those rows, so
+the engine has them come in again. The valve is asked for what a layer takes
+with all rows, for that is computed first. The free memory is read again once for all
+layers that are copied one after the other (`round()`). Tests:
+`tests/test_valve.py`,
+`test_rows_that_part_at_a_block_hold_only_their_own_buffers`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
 `_infer_structural_markers`, `_infer_tool_parser`, `load`,
@@ -364,12 +393,14 @@ for the wrapper `tests/test_layout.py`
 `block width` - `generate.py`, `BatchGenerator._prefill_round`: the valve
 decides
 the width of a prefill call first (shortest segment, step, slice, then
-`width()`); only then do the block rules apply, through the prompt
+`width()`, asked for no more than up to the next block's start); only then do
+the block rules apply, through the prompt
 batch's `block_widths`: the call is cut back to the first block start a
 row would reach into, and the cut width grows to the end of every block a
 row then stands in - the fixpoint over all rows, since one row's growth
 can reach into a block of a row visited before it. A grown call runs only
-when the valve has room for it (`peek`, `prefill valve` above); otherwise
+when the valve has room for it (`peek`, for one row `fits`, `prefill valve`
+above); otherwise
 the rows that force the growth - rows standing at a block start whose
 block is longer than the cut width - wait (`parking` below) and the rest
 run at the cut width. The valve after the block rules would narrow the
@@ -391,8 +422,9 @@ different positions. Test: `tests/test_vision_core.py`
 `parking` - `generate.py`, `BatchGenerator`: a fourth place for a row
 beside the backlog, the prompt batch and the generation batch. A row whose
 image block does not fit beside the others under the valve's ceiling
-leaves the prompt batch (`split`) for the lot (`_parked`, with its
-`_currently_processing` entries beside it) and comes back (`extend`) when
+leaves the prompt batch for the lot (`_parked`, a list of batches of one row,
+with their `_currently_processing` entries beside it: in one buffer every row
+would take what the longest takes) and comes back (`extend`) when
 nothing else prefills - the prompt batch is empty, or holds only the row a
 block stall left there. The lot is a queue in arrival order: its head
 comes back as soon as it fits alone, asked with `peek` what the round asks
@@ -412,8 +444,9 @@ its call does not, is held and counted towards the refusal the same way,
 but refused with the valve's message and left out of `block_stalls`): the
 round counts `stalled_calls` and `stall_streak` like a valve stall,
 `block_stalls` as well, and the engine relieves it as it relieves a valve
-stall (store eviction, waiting while something decodes, refusal after the
-stall rounds) - but only rounds in which the stall row heads the queue and
+stall (store eviction, waiting while something decodes, and after the stall
+rounds a row that starts again, or the refusal of one that is alone) - but only
+rounds in which the stall row heads the queue and
 no query saw room count towards the refusal; any other stall row joins the
 back of the queue the next round. Admission pauses while the lot holds
 rows or the last round was a block stall (`scheduler`, rule 5). When all
@@ -421,7 +454,7 @@ rows of a call force the growth, the first in batch order that fits alone
 runs alone and the others park; when none fits, the first stays alone: a
 block stall. A finished prompt is handed over before a row is brought
 back. The lot's rows are known to `_find_uids` (stage 3), `extract_cache`,
-`remove` and `prompt_cache_nbytes`; the batch `split` makes is never
+`remove` and `prompt_cache_nbytes`; a batch in the lot is never
 prefilled itself (`_copy` carries the base class's fields only), rows
 return into the prompt batch through `extend`. Counted for /health:
 `block_stalls`, `parked_rows`, and the rows parked now. Tests:
