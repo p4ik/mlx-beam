@@ -713,6 +713,12 @@ part, upstream the first alone. Tests:
 `test_a_layer_that_fills_no_cache_comes_back_from_disk`,
 `test_kv_bits_go_only_to_layers_that_keep_something`.
 
+`own state` - `models/cache.py`, `ArraysCache.extract`: a row that leaves a batch
+gets a copy of its recurrent state, as the other caches give one of its keys and
+values. Upstream hands out a slice, which holds the arrays of all rows for as long
+as somebody keeps it, the prompt cache for one. Test:
+`test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only`.
+
 `rotating mask` - `models/cache.py`, `BatchRotatingKVCache.make_mask` and
 `_update_concat`: a call of several tokens puts a rotated ring in
 temporal order and keeps at most `max_size - 1` of its entries, trimming

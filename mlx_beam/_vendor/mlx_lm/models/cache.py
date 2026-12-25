@@ -668,7 +668,10 @@ class ArraysCache(_BaseCache):
 
     def extract(self, idx):
         cache = ArraysCache(len(self.cache))
-        cache.cache = [None if c is None else c[idx : idx + 1] for c in self.cache]
+        # A copy, as of the other caches: a slice holds the state of all rows.
+        cache.cache = [
+            None if c is None else mx.contiguous(c[idx : idx + 1]) for c in self.cache
+        ]
         return cache
 
     def prepare(self, lengths=None, **kwargs):
