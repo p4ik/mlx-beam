@@ -11,6 +11,7 @@ import functools
 import glob
 import json
 import os
+import queue
 import random
 import re
 import shutil
@@ -812,13 +813,19 @@ def test_the_next_rows_are_read_while_a_call_runs(checkpoints):
 
 
 @pytest.mark.parametrize("width", [16, 4])
-def test_a_narrow_call_works_with_its_own_rows_alone(checkpoints, monkeypatch, width):
-    """The wave has the rows of the widest call: the others are not dequantized."""
+@pytest.mark.parametrize("repeats", [False, True])
+def test_a_narrow_call_works_with_its_own_rows_alone(
+    checkpoints, monkeypatch, width, repeats
+):
+    """The wave has the rows of the widest call: the others are not dequantized, also
+    where a call has more tokens than the wave has rows."""
     model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
     tokens, seen, real = prompt_of(65, 28), [], ngram.NGramTable.embed
+    if repeats:
+        tokens = [token for token in (5, 9, 3, 7) for _ in range(16)] + [7]
 
     def embed(self, parts, inverse, shape):
-        seen.append((len(parts[0]), int(np.prod(shape))))
+        seen.append((len(parts[0]), len(np.unique(inverse))))
         return real(self, parts, inverse, shape)
 
     monkeypatch.setattr(ngram.NGramTable, "embed", embed)
@@ -828,7 +835,7 @@ def test_a_narrow_call_works_with_its_own_rows_alone(checkpoints, monkeypatch, w
         with stream.prefill([(tokens[:a], tokens[a:b], tokens[b : b + 64])]):
             mx.eval(model(mx.array([tokens[a:b]]), cache=cache))
     stream.close()
-    assert len(seen) == 64 // width and all(rows <= asked for rows, asked in seen)
+    assert len(seen) == 64 // width and all(rows == used for rows, used in seen)
 
 
 def test_the_token_of_the_first_step_is_not_read_ahead(checkpoints):
@@ -1021,11 +1028,10 @@ def little_room(engine, stream) -> list[int]:
     """From now on a narrow call fits beside what MLX holds, and 100 bytes. Returns
     what was held ahead each time the valve looked."""
     valve, price, held = engine.prefill_valve, 1000.0, []
-    mlx = valve._active
 
     def ceiling(anew=False):
         held.append(stream.ahead_bytes)
-        return mlx() + int(SLICE * price) + 100
+        return valve._held() - held[-1] + int(SLICE * price) + 100
 
     valve._ceiling, valve.observe = ceiling, lambda tokens: None
     valve.bytes_per_token, valve._is_guess = price, False
@@ -1065,6 +1071,84 @@ def test_a_read_error_is_not_lost_with_rows_that_make_room(checkpoints, monkeypa
         with pytest.raises(EngineDead, match="this test makes fail"):
             events(engine.submit(request))
     assert len(begun) == 2
+
+
+def hanging_read(monkeypatch, stream) -> tuple[list, threading.Event, threading.Event]:
+    """The second wave from now on, the one behind the first call of a prompt, does not
+    come back: (the waves begun, set once it hangs, set to let it go)."""
+    ahead, begun = stream.embeddings[1]._ahead, []
+    hangs, go = threading.Event(), threading.Event()
+    real, read = ahead._parts, os.preadv
+
+    def parts(wave):
+        begun.append(wave)
+        return real(wave)
+
+    def reading(fd, buffers, offset):
+        if len(begun) == 2 and "read-ahead" in threading.current_thread().name:
+            hangs.set()
+            assert go.wait(60)
+        return read(fd, buffers, offset)
+
+    ahead._parts = parts
+    monkeypatch.setattr(os, "preadv", reading)
+    return begun, hangs, go
+
+
+def test_answers_run_on_while_a_read_ahead_hangs(checkpoints, monkeypatch):
+    """There is no room beside the rows read ahead, and the disk does not answer."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(model, stream) as engine:
+        answer = engine.submit(GenerationRequest(prompt_of(40, 3), max_tokens=1000))
+        assert answer.next_event(30) is not None
+        little_room(engine, stream)
+        _, hangs, go = hanging_read(monkeypatch, stream)
+        prompt = engine.submit(GenerationRequest(prompt_of(500, 26), max_tokens=2))
+        assert hangs.wait(30)
+        while answer.ready:
+            answer.next_event()
+        came = 0
+        with contextlib.suppress(queue.Empty):
+            while came < 100 and answer.next_event(5) is not None:
+                came += 1
+        go.set()
+        # More than run between two calls of the prompt.
+        assert came == 100
+        answer.cancel()
+        assert len(events(prompt)) == 2
+
+
+def test_clients_hear_of_the_end_while_a_read_hangs(checkpoints, monkeypatch):
+    """The worker dies, and the disk does not answer."""
+    model, stream = streamed(checkpoints[ngram.ROW_SHARDS])
+    with small_calls(model, stream) as engine:
+        begun, hangs, go = hanging_read(monkeypatch, stream)
+        next_, got = engine._gen.next, []
+
+        def dying():
+            out = next_()
+            if begun:
+                assert hangs.wait(30)
+                raise RuntimeError("this test ends the worker")
+            return out
+
+        engine._gen.next = dying
+        request = engine.submit(GenerationRequest(prompt_of(500, 26), max_tokens=2))
+        try:
+            while request.next_event(10) is not None:
+                pass
+        except (EngineDead, queue.Empty) as e:
+            got.append(str(e))
+        # What the thread reads with is still that of the table.
+        still_open = stream.reader.open_files
+        go.set()
+        assert len(got) == 1 and "this test ends the worker" in got[0]
+        assert still_open > 0
+        deadline = time.monotonic() + 30
+        while stream.reader.open_files and time.monotonic() < deadline:
+            time.sleep(0.01)
+    assert stream.reader.open_files == 0
+    assert [t for t in threading.enumerate() if "read-ahead" in t.name] == []
 
 
 def test_the_rows_of_a_prompt_stay_when_another_one_leaves(checkpoints):

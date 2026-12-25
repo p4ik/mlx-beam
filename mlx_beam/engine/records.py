@@ -12,7 +12,7 @@ import os
 import struct
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -211,13 +211,26 @@ class RecordReader:
     of it is read, for a file that is not the one the index read (device,
     inode, size, modification time) or has changed since; ReadError too for
     one that changes during a wave. `close` gives the descriptors back; a
-    later read opens them again. Two threads may read; nobody may while it
-    closes."""
+    later read opens them again. Two threads may read."""
 
     def __init__(self, index: TensorIndex):
         self.files = dict(index.files)
         self._fds: dict[Path, int] = {}
         self._opening = threading.Lock()
+        self._users, self._closes = 0, False
+
+    @contextlib.contextmanager
+    def in_use(self) -> Iterator[None]:
+        """In here the descriptors stay, also when somebody else calls `close`: the
+        system would give the number of a closed one to the next file opened."""
+        with self._opening:
+            self._users += 1
+        try:
+            yield
+        finally:
+            with self._opening:
+                self._users -= 1
+                self._close_unused()
 
     @property
     def open_files(self) -> int:
@@ -320,9 +333,16 @@ class RecordReader:
         return reads
 
     def close(self) -> None:
-        fds, self._fds = self._fds, {}
-        for fd in fds.values():
-            os.close(fd)
+        """At once, or when the last who is in `in_use` leaves."""
+        with self._opening:
+            self._closes = True
+            self._close_unused()
+
+    def _close_unused(self) -> None:
+        if self._closes and not self._users:
+            fds, self._fds, self._closes = self._fds, {}, False
+            for fd in fds.values():
+                os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -400,9 +420,10 @@ class Records:
         ReadStopped ends it once `stop` is set."""
         try:
             parts = self._parts(unique, out, places)
-            if stop is not None:
-                self.reader.advise(parts, stop)
-            reads = self.reader.read(parts, stop)
+            with self.reader.in_use():
+                if stop is not None:
+                    self.reader.advise(parts, stop)
+                reads = self.reader.read(parts, stop)
         except ReadError:
             self.count_up(read_errors=1)
             raise

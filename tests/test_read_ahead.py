@@ -491,7 +491,7 @@ def test_rows_given_back_leave_no_read_error_behind(table, ahead, monkeypatch, e
 
     def giving_back():
         try:
-            ahead.give_back()
+            ahead.give_back(30)
         except ReadError as e:
             got.append(str(e))
 
@@ -511,9 +511,72 @@ def test_rows_given_back_are_read_anew(table, ahead, monkeypatch):
     assert waits.wait(30)
     first = ahead._held[0]
     threading.Thread(target=lambda: first.stop.wait(30) and go.set()).start()
-    ahead.give_back()
+    ahead.give_back(30)
     assert ahead.nbytes == 0 and isinstance(first.read.exception(), ReadStopped)
     taken(ahead, table, list(range(0, 60, 2)), [100])
+
+
+@pytest.mark.parametrize("then", ["read on", "given back"])
+def test_rows_are_given_back_while_a_read_hangs(table, ahead, monkeypatch, then):
+    """Nobody waits for the disk, and its rows count until it is back. When it fails,
+    that is the error of the prompt that reads on, or gives its rows back again."""
+    waits, go, _ = held_up(monkeypatch)
+    failing_once(monkeypatch)
+    ahead.want(np.array([0, 5]), np.arange(200, 260, 2))
+    assert waits.wait(30)
+    hangs = ahead._held[0]
+    ahead.give_back(0)
+    assert not hangs.read.done() and ahead.nbytes >= hangs.nbytes
+    if then == "read on":
+        wave, _ = ahead.want(np.array([0, 5]), np.array([7]))
+        go.set()
+        with pytest.raises(ReadError, match="Input/output error"):
+            ahead.take(wave)
+    else:
+        go.set()
+        with pytest.raises(ReadError, match="Input/output error"):
+            ahead.give_back(30)
+        assert ahead.nbytes == 0
+    assert table[0].stats.read_errors == 1
+
+
+def test_a_wave_does_not_begin_while_another_takes_its_place(
+    table, ahead, monkeypatch
+):
+    """The rows of the next call wait behind a slow read when a prompt joins, and
+    their read fails once: no second try hides that."""
+    waits, go, _ = held_up(monkeypatch)
+    slow, failed = os.preadv, []
+
+    def failing(fd, buffers, offset):
+        got = slow(fd, buffers, offset)
+        if first not in ahead._reading and not failed:
+            failed.append(offset)
+            raise OSError(5, "Input/output error")
+        return got
+
+    monkeypatch.setattr(os, "preadv", failing)
+    first, _ = ahead.want(np.array([0, 5]), np.arange(200, 260, 2))
+    assert waits.wait(30)
+    upcoming, real = ahead._held[-1], ahead._sources
+
+    def sources(rows, known):
+        found = real(rows, known)
+        if not go.is_set():
+            # From here on the thread could begin the wave that was passed over.
+            go.set()
+            deadline = time.monotonic() + 0.5
+            while not upcoming.has_begun and time.monotonic() < deadline:
+                time.sleep(0.001)
+            if upcoming.has_begun:
+                upcoming.read.exception(30)
+        return found
+
+    ahead._sources = sources
+    wave, _ = ahead.want(np.append(np.arange(200, 260, 2), 399), np.array([7]))
+    with pytest.raises(ReadError, match="Input/output error"):
+        ahead.take(wave)
+    assert table[0].stats.read_errors == 1
 
 
 def test_a_failed_wave_is_not_held_against_the_same_rows_later(
@@ -598,3 +661,33 @@ def test_close_ends_a_running_wave_and_its_thread(table, ahead, monkeypatch):
     assert len(seen) == 1 and ahead.nbytes == 0
     # A new start of the engine reads on.
     taken(ahead, table, [5, 6], [7])
+
+
+def test_a_read_that_hangs_holds_up_neither_the_end_nor_a_new_start(
+    table, ahead, monkeypatch
+):
+    monkeypatch.setattr(module, "ENDS_WITHIN_S", 0.01, raising=False)
+    waits, go, real = threading.Event(), threading.Event(), os.preadv
+
+    def hanging(fd, buffers, offset):
+        if not waits.is_set():
+            waits.set()
+            assert go.wait(60)
+        return real(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", hanging)
+    ahead.want(np.arange(0, 60, 2), np.arange(100, 160, 2))
+    assert waits.wait(30)
+    (hangs,) = [t for t in threading.enumerate() if "read-ahead" in t.name]
+    closing = threading.Thread(target=ahead.close, daemon=True)
+    closing.start()
+    closing.join(5)
+    has_ended = not closing.is_alive()
+    if has_ended:
+        # The thread that hangs takes nothing of the new one.
+        taken(ahead, table, [5, 6], [7])
+    go.set()
+    assert has_ended
+    hangs.join(30)
+    assert not hangs.is_alive() and len(reading_threads()) == 1
+    taken(ahead, table, [7, 8], [])

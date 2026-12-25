@@ -305,6 +305,8 @@ class Engine:
         # before, held under min(recommended working set, held + pool + free).
         self.prefill_valve = PrefillValve(
             narrowest=min(MIN_WIDTH, prefill_slice, prefill_step_size),
+            # Before the first call of a prompt its rows are not in it: 4 KiB a token,
+            # 2 MiB at the default slice (Qwen4-35B 4bit, 2026-12-25, reckoned).
             outside=lambda: 0 if self._ahead is None else self._ahead.ahead_bytes,
         )
         # Prompts refused because the stall could not end (health).
@@ -1017,6 +1019,10 @@ class Engine:
             self._wind_down(e)
         else:
             self._wind_down(RuntimeError("engine stopped"))
+        finally:
+            # After the clients have their error: a read that hangs holds this up.
+            for part in self.streamed.values():
+                part.close()
 
     def _wind_down(self, error: BaseException) -> None:
         """Every end of the worker: hand back the classes, fail what waits."""
@@ -1405,7 +1411,11 @@ class Engine:
         A block stall counts only when it says so (`counts`)."""
         if self._ahead is not None and self._ahead.ahead_bytes:
             gen.stall_streak = 0
-            self._ahead.give_back()
+            has_answers = len(gen._generation_batch) > 0
+            self._ahead.give_back(0 if has_answers else STALL_SLEEP_S)
+            if has_answers and self._ahead.ahead_bytes:
+                # The read at hand has not ended: answers do not wait for a disk.
+                gen.hold_prefill(STALL_SLEEP_S)
             return
         if self.prefix_store.evict_one():
             gen.stall_streak = 0
@@ -1853,8 +1863,6 @@ class Engine:
                     self._counted = self._count(gen)
                     gen.close()
                 self._gen = None
-                for part in self.streamed.values():
-                    part.close()
                 if lock_fd is not None:
                     # The lock is the worker's: freed after the save, so the
                     # namespace can be taken again in this process.

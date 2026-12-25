@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import Future
+from concurrent.futures import wait as wait_for_all
 
 import numpy as np
 
@@ -17,10 +18,13 @@ from mlx_beam.engine.records import ReadError, ReadStopped, Records
 logger = logging.getLogger(__name__)
 
 # What the reading works with for each row, numbers and lists of them: 58 bytes with a
-# table in four parts, 32 with many (counted with tracemalloc, 2026-12-24).
+# table in four parts, 32 with many (tracemalloc, 2026-12-24, M5 Ultra).
 WORKING_BYTES = 64
 # NumPy copies rows by way of a second array: no more at a time (placeholder).
 COPIED_ROWS = 256
+# So long the end waits for a thread: a read from an SSD is back within milliseconds,
+# and a thread whose read hangs ends by itself when that comes back (placeholder).
+ENDS_WITHIN_S = 1.0
 
 
 class Wave:
@@ -63,11 +67,13 @@ class ReadAhead:
     def __init__(self, records: Records):
         self.records = records
         self._held: tuple[Wave, ...] = ()
+        # Given back while their read was at hand: it may fail yet.
+        self._given: tuple[Wave, ...] = ()
         # What the thread reads, and what it reads next. It waits for a change.
         self._reading: tuple[Wave, ...] = ()
-        self._ends = False
         self._change = threading.Condition()
         self._numbers = itertools.count()
+        # The thread ends when it is no longer this one.
         self._reader: threading.Thread | None = None
 
     @property
@@ -85,28 +91,33 @@ class ReadAhead:
         empty, and let go of everything else. Returns the wave with the rows of
         `now` and their places in it."""
         self.records.count_up(rows_asked=now.size)
-        # The oldest first: what it has is read, where a newer one may still copy. One
-        # whose read failed stays: its error is that of the prompt that needs it.
-        known = sorted(self._known(), key=lambda wave: wave.number)
-        current, places = self._find(now, known)
-        if current is None:
-            current, places = self._start(now, self._sources(now, known))
-        held = [current]
-        if then.size:
-            others = [wave for wave in known if wave is not current]
-            upcoming, _ = self._find(then, [current, *others])
-            if upcoming is None:
-                # Behind the call's own wave: when that fails, nobody needs this one.
-                sources = [current, *self._sources(then, others)]
-                upcoming, _ = self._start(then, sources)
-            if upcoming is not current:
-                held.append(upcoming)
-        self._held = tuple(held)
-        # Whoever a wave copies from is read to its end.
-        needed = list(held)
-        for wave in needed:
-            needed += wave.sources
-        self._stop([w for w in {*known, *self._reading} if w not in needed])
+        # The thread begins no wave meanwhile: one that is passed over here because it
+        # has not begun could fail then, and nobody would hear of it.
+        with self._change:
+            # The oldest first: what it has is read, where a newer one may still copy.
+            # One whose read failed stays: the prompt that needs it gets its error.
+            known = sorted(self._known(), key=lambda wave: wave.number)
+            given, self._given = self._given, ()
+            current, places = self._find(now, known)
+            if current is None:
+                sources = [*self._sources(now, known), *given]
+                current, places = self._start(now, sources)
+            held = [current]
+            if then.size:
+                others = [wave for wave in known if wave is not current]
+                upcoming, _ = self._find(then, [current, *others])
+                if upcoming is None:
+                    # Behind the call's own wave: when that fails, nobody needs this.
+                    sources = [current, *self._sources(then, others)]
+                    upcoming, _ = self._start(then, sources)
+                if upcoming is not current:
+                    held.append(upcoming)
+            self._held = tuple(held)
+            # Whoever a wave copies from is read to its end.
+            needed = list(held)
+            for wave in needed:
+                needed += wave.sources
+            self._stop([w for w in {*known, *self._reading} if w not in needed])
         return current, places
 
     def _known(self) -> set[Wave]:
@@ -140,16 +151,16 @@ class ReadAhead:
         unique, places = np.unique(rows, return_inverse=True)
         row_bytes = sum(self.records.strides)
         wave = Wave(next(self._numbers), unique, row_bytes, sources)
-        if self._reader is None:
-            # A daemon: a read that never comes back does not hold up the exit.
-            reader = threading.Thread(
-                target=self._read, name="beam-read-ahead", daemon=True
-            )
-            reader.start()
-            self._reader = reader
         with self._change:
+            if self._reader is None:
+                # A daemon: a read that never comes back does not hold up the exit.
+                reader = threading.Thread(
+                    target=self._read, name="beam-read-ahead", daemon=True
+                )
+                reader.start()
+                self._reader = reader
             self._reading += (wave,)
-            self._change.notify()
+            self._change.notify_all()
         return wave, places.reshape(-1)
 
     def _stop(self, waves: Iterable[Wave]) -> None:
@@ -165,16 +176,20 @@ class ReadAhead:
             wave.read.set_exception(ReadStopped())
 
     def _read(self) -> None:
+        me = threading.current_thread()
         while True:
             with self._change:
-                self._change.wait_for(lambda: self._reading or self._ends)
-                if not self._reading:
+                self._change.wait_for(lambda: self._next() or self._reader is not me)
+                if self._reader is not me:
                     return
-                wave = self._reading[0]
+                wave = self._next()
                 wave.has_begun = True
             self._fill(wave)
             # Its rows go with the last who holds them, not with the next wave.
             del wave
+
+    def _next(self) -> Wave | None:
+        return next((wave for wave in self._reading if not wave.has_begun), None)
 
     def take(self, wave: Wave) -> list[np.ndarray]:
         """The rows of a wave, one array per source; waits until they are read
@@ -191,15 +206,18 @@ class ReadAhead:
         except BaseException as e:  # noqa: BLE001 - raised to whoever takes the wave
             error = e
         wave.sources = []
-        with self._change:
-            self._reading = tuple(w for w in self._reading if w is not wave)
         if isinstance(error, ReadError):
             # Also when nobody takes the wave any more.
             logger.warning("reading rows ahead failed: %s", error)
-        if error is None:
-            wave.read.set_result(parts)
-        else:
-            wave.read.set_exception(_without_frames(error))
+        with self._change:
+            self._reading = tuple(w for w in self._reading if w is not wave)
+            if error is None and wave.stop.is_set():
+                # Nobody takes the rows, and nobody counts them from here on.
+                error = ReadStopped()
+            if error is None:
+                wave.read.set_result(parts)
+            else:
+                wave.read.set_exception(_without_frames(error))
 
     def _parts(self, wave: Wave) -> list[np.ndarray]:
         """What the waves before it hold is copied, the rest is read."""
@@ -230,24 +248,26 @@ class ReadAhead:
     def let_go(self) -> None:
         """Nobody reads a prompt any more."""
         self._stop({*self._held, *self._reading})
-        self._held = ()
+        self._held = self._given = ()
 
-    def give_back(self) -> None:
-        """Frees the rows of prompts that go on, which read them anew. Waits for the
-        read at hand, and raises what one of theirs raised: none is tried again."""
-        known, reading = self._known(), self._reading
+    def give_back(self, seconds: float) -> None:
+        """Frees the rows of prompts that go on, which read them anew. Waits up to
+        `seconds` for the read at hand, whose rows `nbytes` counts until it ends.
+        Raises what a read of theirs raised, now or when they ask again: none is
+        tried twice."""
+        known = {*self._known(), *self._given}
         self.let_go()
-        errors = {wave: wave.read.exception() for wave in {*known, *reading}}
-        for wave in known:
-            if isinstance(errors[wave], ReadError):
-                raise errors[wave]
+        wait_for_all([wave.read for wave in known], seconds)
+        self._given = tuple(wave for wave in known if not wave.read.done())
+        for wave in known.difference(self._given):
+            if isinstance(error := wave.read.exception(), ReadError):
+                raise error
 
     def close(self) -> None:
-        """Ends the reading; returns when the thread is gone."""
+        """Ends the reading and its thread; one whose read hangs ends later."""
         self.let_go()
-        if self._reader is not None:
-            with self._change:
-                self._ends = True
-                self._change.notify()
-            self._reader.join()
-            self._reader, self._ends = None, False
+        with self._change:
+            reader, self._reader = self._reader, None
+            self._change.notify_all()
+        if reader is not None:
+            reader.join(ENDS_WITHIN_S)

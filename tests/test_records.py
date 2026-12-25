@@ -6,6 +6,7 @@ error, never other bytes."""
 import errno
 import json
 import os
+import threading
 
 import numpy as np
 import pytest
@@ -425,3 +426,32 @@ def test_close_gives_the_descriptors_back_and_a_read_opens_them_again(tmp_path):
     (got,), _ = records.read(np.array([1]))
     assert np.array_equal(got.view("<u4"), codes[1:2]) and reader.open_files == 1
     reader.close()
+
+
+def test_a_descriptor_stays_until_the_read_at_hand_is_back(tmp_path, monkeypatch):
+    """Closed under it, its number would go to the next file that is opened."""
+    a = rows(5, 4, 1)
+    write(tmp_path / "model.safetensors", [("a", a)])
+    records, reader = table(TensorIndex(tmp_path), ["a"])
+    hangs, go, real = threading.Event(), threading.Event(), os.preadv
+    used, got = [], []
+
+    def hanging(fd, buffers, offset):
+        used.append(fd)
+        hangs.set()
+        assert go.wait(30)
+        return real(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", hanging)
+    thread = threading.Thread(target=lambda: got.append(records.read(np.arange(5))))
+    thread.start()
+    assert hangs.wait(30)
+    reader.close()
+    other = os.open(tmp_path, os.O_RDONLY)
+    os.close(other)
+    still_open = reader.open_files
+    go.set()
+    thread.join(30)
+    assert other not in used and still_open == 1
+    ((parts, _),) = got
+    assert np.array_equal(parts[0].view("<u4"), a) and reader.open_files == 0

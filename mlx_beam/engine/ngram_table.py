@@ -139,10 +139,12 @@ class StreamedNGramEmbedding(nn.Module):
         if call.rows.shape[:2] != ids.shape:
             raise RuntimeError(_NOT_ITS_ROWS)
         parts, places = self._ahead.take(call.wave), call.places
-        if len(parts[0]) > places.size:
+        is_mine = np.zeros(len(parts[0]), dtype=bool)
+        is_mine[places] = True
+        if not is_mine.all():
             # The wave has rows of later calls: they are not dequantized.
-            mine, places = np.unique(places, return_inverse=True)
-            parts = [part[mine] for part in parts]
+            places = (np.cumsum(is_mine) - 1)[places]
+            parts = [part[is_mine] for part in parts]
         out = self._table.embed(parts, places.reshape(-1), call.rows.shape)
         call.is_right = mx.array_equal(rows, mx.array(call.rows))
         return mx.depends(out, call.is_right)
@@ -253,10 +255,10 @@ class NGramStream:
         for embedding in self.embeddings.values():
             embedding._ahead.let_go()
 
-    def give_back(self) -> None:
-        """The prompts go on without the rows read ahead; raises a read error."""
+    def give_back(self, seconds: float) -> None:
+        """The prompts go on without the rows read ahead (`ReadAhead.give_back`)."""
         for embedding in self.embeddings.values():
-            embedding._ahead.give_back()
+            embedding._ahead.give_back(seconds)
 
     @contextmanager
     def prefill(self, rows: Sequence[CallRow]) -> Iterator[None]:

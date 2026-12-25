@@ -113,7 +113,7 @@ Every weight is held in memory unless a flag here leaves a part in the checkpoin
 
 | Flag | Value | Default | What it does |
 |---|---|---|---|
-| `--stream-ngram-table` | switch | — | <span class="hint" tabindex="0" data-tip="read the n-gram table of a Qwen4 MoE checkpoint from its files on every forward instead of holding it in memory: only the rows of the tokens at hand are read and dequantized as the resident table does, with the same result bit for bit. A checkpoint without such a table, or with one the reader cannot stream, stops the start; /health.streamed reports the reads">read the n-gram table of a Qwen4 MoE checkpoint from its files on every forward instead of holding it in memory</span> |
+| `--stream-ngram-table` | switch | — | <span class="hint" tabindex="0" data-tip="read the n-gram table of a Qwen4 MoE checkpoint from its files instead of holding it in memory: only the rows of the tokens at hand and of the next part of a prompt are read, and they are dequantized as the resident table does, with the same result bit for bit. A checkpoint without such a table, or with one the reader cannot stream, stops the start; /health.streamed reports the reads">read the n-gram table of a Qwen4 MoE checkpoint from its files instead of holding it in memory</span> |
 
 <!-- /generated -->
 

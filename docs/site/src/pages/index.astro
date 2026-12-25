@@ -91,7 +91,7 @@ const featureGroups = [
       },
       {
         "name": "N-gram table streaming",
-        "text": "With --stream-ngram-table, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; each forward reads and dequantizes only the rows of its tokens. A table it cannot stream stops the start with the reason.",
+        "text": "With --stream-ngram-table, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; only the rows of the tokens at hand and of the next part of a prompt are read. A table it cannot stream stops the start with the reason.",
         "state": "built",
         "built": true
       },
