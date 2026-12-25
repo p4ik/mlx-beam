@@ -56,7 +56,7 @@ from mlx_beam.api.reasoning import (
     settle_effort_switch,
     translate_effort,
 )
-from mlx_beam.api.roles import check_role, for_template
+from mlx_beam.api.roles import SYSTEM_ROLES, check_role, for_template, last_turn
 from mlx_beam.api.text import (
     TextAssembler,
     TextDelta,
@@ -379,6 +379,17 @@ def _normalise_messages(
                 for j, tc in enumerate(m["tool_calls"])
             ]
         out.append(m)
+    called = False
+    for i, m in enumerate(out):
+        if m["role"] not in (*SYSTEM_ROLES, "tool"):
+            called = bool(m.get("tool_calls"))
+        # As at OpenAI, where nothing stands between a call and its results.
+        elif called and m["role"] == "tool" and out[i - 1]["role"] in SYSTEM_ROLES:
+            raise ApiError(
+                f"{places[i - 1].turn}: a system message stands between a tool call and "
+                "its result; send it behind the results",
+                param=field_of(places[i - 1].turn),
+            )
     return out
 
 
@@ -1063,7 +1074,7 @@ def boundaries_and_system_end(
         ends.add(system_end)
     user_idx = [i for i, m in enumerate(messages) if m["role"] == "user"]
     for i in user_idx[-BOUNDARY_TURNS:]:
-        if i == len(messages) - 1:
+        if all(m["role"] in SYSTEM_ROLES for m in messages[i + 1 :]):
             # The last user turn ends where the generation prompt begins.
             # The prompt end itself is no boundary the next round shares:
             # a template renders the finished turn differently from the
@@ -1071,8 +1082,7 @@ def boundaries_and_system_end(
             # from the history), and a recurrent layer resumes only from
             # a checkpoint at or before where the two agree.
             ends.add(
-                req.assistant_start
-                or _common_prefix(render(messages[: i + 1], False), prompt)
+                req.assistant_start or _common_prefix(render(messages, False), prompt)
             )
             continue
         ends.add(_common_prefix(render(messages[: i + 1], True), prompt))
@@ -1174,7 +1184,7 @@ def to_generation_request(
         system_end = None
     else:
         bounds, system_end = boundaries_and_system_end(tokenizer, req, prompt)
-    is_after_user = req.messages[-1]["role"] == "user"
+    is_after_user = last_turn(for_template(tokenizer, req.messages)) == "user"
     return GenerationRequest(
         tokens=prompt,
         max_tokens=req.max_tokens,

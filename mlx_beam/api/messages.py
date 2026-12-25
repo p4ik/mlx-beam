@@ -44,6 +44,7 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import MESSAGES, SIGNED, refuse_unserved
+from mlx_beam.api.roles import says_something
 from mlx_beam.api.text import TextAssembler
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -163,10 +164,18 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
     turn's tool_calls, each tool_result its own tool message. `places` gets
     the place of each."""
     where = f"messages[{i}]"
-    if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
-        raise ApiError(f"{where}.role must be user or assistant", param="messages")
+    if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "system"):
+        raise ApiError(
+            f"{where}.role must be user, assistant or system", param="messages"
+        )
     role = m["role"]
     content = m.get("content")
+    if role == "system":
+        text = _text_blocks(content, f"{where}.content")
+        if not says_something(text):
+            return []
+        places.append(Place(where))
+        return [{"role": role, "content": text}]
     if isinstance(content, str) or content is None:
         places.append(Place(where))
         return [{"role": role, "content": content or ""}]
@@ -264,6 +273,42 @@ def _convert_message(m: Any, i: int, places: list[Place]) -> list[dict]:
     return out
 
 
+def _check_system_places(messages: list) -> None:
+    """Anthropic's rule for a system message with content inside `messages`: it
+    follows a user message, tool results included, and an assistant message or
+    the end follows it. Several in a row are judged together."""
+
+    def is_system(m: Any) -> bool:
+        return isinstance(m, dict) and m.get("role") == "system"
+
+    # The next message behind each one that is not the system's.
+    behind, after = [], None
+    for m in reversed(messages):
+        behind.append(after)
+        after = after if is_system(m) else m
+    before = None
+    for i, (m, after) in enumerate(zip(messages, reversed(behind), strict=True)):
+        if not is_system(m):
+            before = m
+            continue
+        if not m.get("content"):
+            continue
+        if before is None:
+            raise ApiError(
+                f"messages[{i}]: a system message cannot be the first; send it in "
+                "the field system",
+                param="messages",
+            )
+        for neighbour, role, side in (
+            (before, "user", "directly follow a user message"),
+            (after, "assistant", "be followed by an assistant message or nothing"),
+        ):
+            if isinstance(neighbour, dict) and neighbour.get("role") != role:
+                raise ApiError(
+                    f"messages[{i}]: a system message must {side}", param="messages"
+                )
+
+
 def _check_edits(edits: Any) -> None:
     """The 400 for a context edit that takes something out of the conversation.
     Claude Code sends one that keeps all thinking, which is what happens here."""
@@ -341,6 +386,7 @@ def parse_messages_request(
     raw = body.get("messages")
     if not isinstance(raw, list) or not raw:
         raise ApiError("messages must be a non-empty list", param="messages")
+    _check_system_places(raw)
     for i, m in enumerate(raw):
         messages.extend(_convert_message(m, i, places))
     tools = _tools_to_chat(body.get("tools"))

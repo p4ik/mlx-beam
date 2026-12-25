@@ -171,7 +171,7 @@ def test_the_prompt_path_runs_on_ids_alone():
     tok = wrapped()
     mistral_common.install_tool_parser(tok)
     assert tok.has_chat_template and not tok.has_thinking
-    assert roles.describe(tok) == {"developer": "as system"}
+    assert roles.developer_rendering(tok) == "as system"
     defaults = RequestDefaults.resolve(None, flags={})
     body = {
         "model": "m",

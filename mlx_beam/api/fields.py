@@ -357,7 +357,14 @@ MESSAGES: Table = {
     **SAMPLING,
     "model": None,
     "stream": None,
-    "messages": [{"role": None, "content": [_BLOCK]}],
+    "messages": [
+        {
+            "role": None,
+            "content": [_BLOCK],
+            "clear_at": Refused("a message stays in the prompt", ("never",)),
+            "output_config": Refused("the effort holds for the whole request", ({},)),
+        }
+    ],
     "system": [_TEXT],
     "max_tokens": None,
     "stop_sequences": None,

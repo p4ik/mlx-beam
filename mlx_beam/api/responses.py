@@ -40,6 +40,7 @@ from mlx_beam.api.errors import (
 )
 from mlx_beam.api.fields import RESPONSES, refuse_unserved
 from mlx_beam.api.reasoning import read_aliases
+from mlx_beam.api.roles import SYSTEM_ROLES
 from mlx_beam.api.text import TextAssembler, TextDelta
 from mlx_beam.engine.request import GenerationRequest
 from mlx_beam.modalities import Image
@@ -99,6 +100,10 @@ def items_to_messages(
         return messages
     if not isinstance(inp, list):
         raise ApiError("input must be a string or a list of items", param="input")
+    # A system message between a call and its output, which this API does not
+    # forbid, goes behind the outputs: no template writes one between them.
+    held: list[tuple[dict, Place]] = []
+    unanswered: set[str] = set()  # call ids, which can be of any type, as text
     pending_calls: list[dict] = []
     # The items of the pending calls.
     called_by: list[str] = []
@@ -118,12 +123,17 @@ def items_to_messages(
         called_by.clear()
         pending_calls, pending_calls_reasoning = [], ""
 
+    def release() -> None:
+        for message, place in held:
+            messages.append(message)
+            places.append(place)
+        held.clear()
+
     for i, item in enumerate(inp):
         if not isinstance(item, dict):
             raise ApiError(f"input[{i}] must be an object", param="input")
         kind = item.get("type", "message")
         if kind == "message":
-            flush_calls()
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
                 raise ApiError(
@@ -135,17 +145,32 @@ def items_to_messages(
                 "role": role,
                 "content": _content_parts(item.get("content"), f"input[{i}].content"),
             }
+            if role in SYSTEM_ROLES and unanswered:
+                held.append((message, Place(f"input[{i}]")))
+                continue
+            flush_calls()
+            release()
+            unanswered = set()
             if role == "assistant" and pending_reasoning:
                 message["reasoning_content"] = pending_reasoning
                 pending_reasoning = ""
             messages.append(message)
             places.append(Place(f"input[{i}]"))
         elif kind == "function_call":
+            if not pending_calls:
+                # Behind a result a new turn begins: a call that never got its own
+                # holds nothing back any longer.
+                release()
+                unanswered = set()
+            elif held:
+                # What stands in front of the message stays a turn of its own.
+                flush_calls()
             if pending_reasoning:
                 # The block preceded the call: it belongs to that turn.
                 pending_calls_reasoning = pending_reasoning
                 pending_reasoning = ""
             called_by.append(f"input[{i}]")
+            unanswered.add(repr(item.get("call_id")))
             pending_calls.append(
                 {
                     "id": item.get("call_id") or item.get("id") or f"call_{i}",
@@ -177,6 +202,9 @@ def items_to_messages(
                 }
             )
             places.append(Place(f"input[{i}]", parts))
+            unanswered.discard(repr(item.get("call_id")))
+            if not unanswered:
+                release()
         elif kind == "reasoning":
             # The client hands the earlier think block back; a template that
             # reads reasoning_content gets it on the assistant turn that
@@ -203,6 +231,7 @@ def items_to_messages(
         else:
             raise unsupported(f"input item type {kind}", "input")
     flush_calls()
+    release()
     if not messages:
         raise ApiError("input is empty", param="input")
     return messages

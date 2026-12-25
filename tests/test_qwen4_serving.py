@@ -280,7 +280,7 @@ def test_the_effort_capability_is_read_from_the_native_renderer(tok):
         "levels": ["low", "high", "xhigh"],
     }
     assert renderer_reasoning_keys(tok) == ("reasoning_content",)
-    assert roles.describe(tok) == {"developer": "native"}
+    assert roles.developer_rendering(tok) == "native"
 
 
 @pytest.mark.parametrize(
@@ -2381,7 +2381,21 @@ def test_health_reports_the_native_renderer(server):
     assert status == 200 and health["alive"]
     assert health["template"] == {
         "source": "qwen4",
-        "roles": {"developer": "native"},
+        "roles": {
+            "developer": "native",
+            "system_at_start": "one by one",
+            "system_inside": {
+                "after_user": "in place",
+                "after_tool": "in place",
+                "after_assistant": "in place",
+            },
+            "system_measured": {
+                "names": 2,
+                "names_tried": 2,
+                "combinations": 4,
+                "combinations_tried": 4,
+            },
+        },
         "detokenizer": "BytePieceStreamingDetokenizer",
         "vocabulary": "tiktoken.model",
     }
