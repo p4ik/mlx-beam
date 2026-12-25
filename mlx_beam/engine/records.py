@@ -4,6 +4,7 @@ model runs: the rows of a table, or the experts of a stacked expert tensor."""
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import fcntl
 import json
 import math
@@ -12,9 +13,12 @@ import os
 import struct
 import sys
 import threading
-from collections.abc import Iterator, Sequence
+import time
+from bisect import bisect_right
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -42,6 +46,35 @@ ITEMSIZE = {
 # struct radvisory (offset, count).
 _F_RDADVISE = 44
 _RADVISORY = struct.Struct("@qi4x")
+# And of its struct stat with 64-bit inodes: st_mtimespec and st_size, 144 bytes.
+_STAT = struct.Struct("=48x2q32xq40x")
+# Of its struct statfs with 64-bit inodes: f_flags, 2168 bytes; MNT_LOCAL there.
+_STATFS = struct.Struct("=64xI2100x")
+_MNT_LOCAL = 0x1000
+
+
+# Called with Python's lock held, unlike the functions of `os`.
+_LIBC = ctypes.PyDLL(None, use_errno=True)
+_LIBC.pread.argtypes = (
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_longlong,
+)
+_LIBC.pread.restype = ctypes.c_ssize_t
+_LIBC.mincore.argtypes = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p
+_LIBC.madvise.argtypes = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
+_LIBC.fstat.argtypes = ctypes.c_int, ctypes.c_void_p
+_LIBC.statfs.argtypes = ctypes.c_char_p, ctypes.c_void_p
+
+
+# After so long without a read from it a disk may sleep, and it can take longer to
+# wake up than a kernel may wait. Below the shortest time macOS can be set to, one
+# minute (`disksleep` in pmset(1)); placeholder.
+PAUSE_S = 30.0
+# So many pages, picked at random, are asked about to find one that is not in memory,
+# in 0.8 ms (2026-12-24, M5 Ultra). When all are there, hardly a step needs the disk.
+SAMPLED_PAGES = 1000
 
 
 class ReadError(RuntimeError):
@@ -155,6 +188,36 @@ def _stat(fd: int, path: Path) -> os.stat_result:
         raise ReadError(f"{path.name}: cannot read its size and time ({e})") from e
 
 
+class _Stat(NamedTuple):
+    st_size: int
+    st_mtime_ns: int
+
+
+def _stat_in_lock(fd: int, path: Path) -> _Stat | os.stat_result:
+    """`_stat` that keeps Python's lock, where the layout of the answer is known."""
+    if sys.platform != "darwin":
+        return _stat(fd, path)
+    answer = ctypes.create_string_buffer(_STAT.size)
+    if _LIBC.fstat(fd, answer):
+        reason = os.strerror(ctypes.get_errno())
+        raise ReadError(f"{path.name}: cannot read its size and time ({reason})")
+    seconds, ns, size = _STAT.unpack(answer)
+    return _Stat(size, seconds * 1_000_000_000 + ns)
+
+
+def _is_local(path: Path) -> bool:
+    """Whether the volume of the file belongs to this machine; asked on macOS alone,
+    the one system where a kernel waits for a read."""
+    if sys.platform != "darwin":
+        return True
+    answer = ctypes.create_string_buffer(_STATFS.size)
+    if _LIBC.statfs(os.fsencode(path), answer):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(path))
+    (flags,) = _STATFS.unpack(answer)
+    return bool(flags & _MNT_LOCAL)
+
+
 def _tensor(name: str, entry, path: Path, start: int, size: int) -> Tensor:
     try:
         dtype, shape = entry["dtype"], tuple(int(d) for d in entry["shape"])
@@ -196,6 +259,40 @@ def _runs(
     return begin, end, rows[first] * src.stride
 
 
+def _read(path: Path, fd: int, view: memoryview, offset: int) -> None:
+    try:
+        got = os.preadv(fd, [view], offset)
+    except OSError as e:
+        raise _failed(path, offset, e) from e
+    if got != len(view):
+        raise _short(path, offset, got, len(view))
+
+
+def _failed(path: Path, offset: int, error: OSError) -> ReadError:
+    return ReadError(f"{path.name}: read at {offset} failed ({error})")
+
+
+def _short(path: Path, offset: int, got: int, size: int) -> ReadError:
+    return ReadError(f"{path.name}: short read at {offset}, {got} of {size} bytes")
+
+
+def _not_cached(addresses: list[int], sizes: list[int]) -> list[int]:
+    """Which of these ranges, each from where a page begins, are not all in memory."""
+    if not addresses:
+        return []
+    most = -(-max(sizes) // mmap.PAGESIZE)
+    present = np.ones((len(addresses), most), dtype=np.uint8)
+    to = present.ctypes.data + most * np.arange(len(addresses))
+    # In C from one to the next: this is asked for each row of each step.
+    failed = np.array(list(map(_LIBC.mincore, addresses, sizes, to.tolist())))
+    return np.flatnonzero(failed | ~(present & 1).all(axis=1)).tolist()
+
+
+def _now() -> float:
+    """Seconds, with the time that the system slept (clock_gettime(3))."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 def _will_need(fd: int, offset: int, size: int) -> None:
     if sys.platform == "darwin":
         # The count is an int: 1 GiB at a time.
@@ -217,6 +314,13 @@ class RecordReader:
         self.files = dict(index.files)
         self._fds: dict[Path, int] = {}
         self._opening = threading.Lock()
+        # path -> (the mapping, its address), for `ask_each`.
+        self._maps: dict[Path, tuple[mmap.mmap, int]] = {}
+        # When a page last came from the disk for sure.
+        self._disk_at = -math.inf
+        self._random = np.random.default_rng()
+        # The file that a read of `ask_each` waits for.
+        self.waits_for: str | None = None
         self._users, self._closes = 0, False
 
     @contextlib.contextmanager
@@ -257,9 +361,9 @@ class RecordReader:
         self._fds[path] = fd
         return fd
 
-    def _unchanged(self, paths) -> None:
+    def _unchanged(self, paths, stat=_stat) -> None:
         for path in paths:
-            st = _stat(self._fd(path), path)
+            st = stat(self._fd(path), path)
             _, _, size, mtime = self.files[path]
             if st.st_size != size:
                 raise ReadError(f"{path.name} changed its size since the index read it")
@@ -316,21 +420,100 @@ class RecordReader:
             ):
                 if stop is not None and stop.is_set():
                     raise ReadStopped
-                try:
-                    got = os.preadv(fd, [view[a : a + size]], offset)
-                except OSError as e:
-                    raise ReadError(
-                        f"{src.path.name}: read at {offset} failed ({e})"
-                    ) from e
-                if got != size:
-                    raise ReadError(
-                        f"{src.path.name}: short read at {offset}, {got} of {size} "
-                        "bytes"
-                    )
+                _read(src.path, fd, view[a : a + size], offset)
         # Again after the reads: a write during the wave changes the
         # modification time.
         self._unchanged(paths)
         return reads
+
+    def ask_each(
+        self,
+        files: Sequence[Path],
+        which: np.ndarray,
+        offsets: np.ndarray,
+        sizes: np.ndarray,
+        to: np.ndarray,
+    ) -> Callable[[], None]:
+        """Asks the system for a few records that somebody waits for. The call it
+        returns reads them: `sizes[i]` bytes at `offsets[i]` of file `which[i]` go to
+        address `to[i]`. No read gives Python's lock up for a page in memory, and one
+        at a time does for those from the disk: beside threads that compute, each time
+        costs 5 ms for every one of them. A page that leaves memory in the moment
+        between the last look and its read is read from the disk with the lock held."""
+        fds = np.array([self._fd(path) for path in files])[which].tolist()
+        begin = offsets // mmap.PAGESIZE * mmap.PAGESIZE
+        pages = np.array([self._map(path) for path in files])[which] + begin
+        spans = (offsets + sizes - begin).tolist()
+        pages, sizes, offsets = pages.tolist(), sizes.tolist(), offsets.tolist()
+        absent = _not_cached(pages, spans)
+        for i in absent:
+            # Advice that fails is no error: the read reports what is wrong.
+            _LIBC.madvise(pages[i], spans[i], mmap.MADV_WILLNEED)
+
+        def read_one(i: int) -> None:
+            path = files[which[i]]
+            _read(path, fds[i], memoryview(bytearray(sizes[i])), offsets[i])
+
+        def read() -> None:
+            waiting = absent
+            while waiting:
+                # While this one waits for the disk the others come as well.
+                i, *rest = waiting
+                self.waits_for = files[which[i]].name
+                read_one(i)
+                self.waits_for, self._disk_at = None, _now()
+                still = _not_cached([pages[j] for j in rest], [spans[j] for j in rest])
+                waiting = [rest[k] for k in still]
+            got = list(map(_LIBC.pread, fds, to.tolist(), sizes, offsets))
+            if -1 in got:
+                # The system keeps the reason of the last one that failed.
+                code = ctypes.get_errno()
+                i = len(got) - 1 - got[::-1].index(-1)
+                error = OSError(code, os.strerror(code))
+                raise _failed(files[which[i]], offsets[i], error)
+            if got != sizes:
+                i = next(i for i, size in enumerate(sizes) if got[i] != size)
+                raise _short(files[which[i]], offsets[i], got[i], sizes[i])
+            # After the reads alone: nobody uses the records before.
+            self._unchanged(files, _stat_in_lock)
+
+        return read
+
+    def keep_awake(self, files: Sequence[Path]) -> None:
+        """Reads a page that is not in memory when none came from the disk for
+        PAUSE_S: that wakes a disk up, or keeps it awake. It may take seconds."""
+        if _now() - self._disk_at <= PAUSE_S:
+            return
+        if (found := self._absent_page(files)) is not None:
+            path, at = found
+            size = min(mmap.PAGESIZE, self.files[path][2] - at)
+            _read(path, self._fd(path), memoryview(bytearray(size)), at)
+        # Also when none was found: not each step looks for one.
+        self._disk_at = _now()
+
+    def _absent_page(self, files: Sequence[Path]) -> tuple[Path, int] | None:
+        """(file, offset) of a page that is not in memory, from a random sample."""
+        counts = np.array([-(-self.files[path][2] // mmap.PAGESIZE) for path in files])
+        ends = np.cumsum(counts)
+        picked = self._random.integers(0, ends[-1], SAMPLED_PAGES)
+        which = np.searchsorted(ends, picked, side="right")
+        offsets = (picked - (ends - counts)[which]) * mmap.PAGESIZE
+        addresses = np.array([self._map(path) for path in files])[which] + offsets
+        absent = _not_cached(addresses.tolist(), [1] * SAMPLED_PAGES)
+        if not absent:
+            return None
+        return files[which[absent[0]]], int(offsets[absent[0]])
+
+    def _map(self, path: Path) -> int:
+        """Where the file is mapped. Nobody reads there: a file that got shorter
+        would end the process. It is to ask which of its pages are in memory."""
+        fd = self._fd(path)
+        with self._opening:
+            if path not in self._maps:
+                mapped = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                address = np.frombuffer(mapped, dtype=np.uint8).ctypes.data
+                self._maps[path] = mapped, address
+            return self._maps[path][1]
 
     def close(self) -> None:
         """At once, or when the last who is in `in_use` leaves."""
@@ -340,6 +523,9 @@ class RecordReader:
 
     def _close_unused(self) -> None:
         if self._closes and not self._users:
+            maps, self._maps = self._maps, {}
+            for mapped, _ in maps.values():
+                mapped.close()
             fds, self._fds, self._closes = self._fds, {}, False
             for fd in fds.values():
                 os.close(fd)
@@ -376,6 +562,14 @@ class Records:
         self.reader = reader
         self.groups = tuple(groups)
         self.starts = np.cumsum([0] + [g.count for g in groups], dtype=np.int64)
+        self._starts = self.starts.tolist()
+        # (sources, groups): the file of each part of the table and its offset there.
+        sources = [[g.sources[m] for g in groups] for m in range(len(self.strides))]
+        self._files = sorted({s.path for part in sources for s in part})
+        self._which = np.array(
+            [[self._files.index(s.path) for s in p] for p in sources]
+        )
+        self._offsets = np.array([[s.offset for s in part] for part in sources])
         self.stats = ReadStats()
         self._counting = threading.Lock()
 
@@ -433,6 +627,57 @@ class Records:
             reads=reads,
             bytes_read=unique.size * sum(self.strides),
         )
+
+    def far_file(self) -> str | None:
+        """A file that is not on a volume of this machine."""
+        return next((path.name for path in self._files if not _is_local(path)), None)
+
+    def keep_awake(self) -> None:
+        """`RecordReader.keep_awake` for the files of the table."""
+        try:
+            with self.reader.in_use():
+                self.reader.keep_awake(self._files)
+        except ReadError:
+            self.count_up(read_errors=1)
+            raise
+
+    def ask_each(self, rows: np.ndarray, to: np.ndarray) -> Callable[[], None]:
+        """Asks the system for a few `rows` that somebody waits for. The call it returns
+        reads each source's record of `rows[i]` straight to address `to[source, i]`."""
+        try:
+            if rows.min() < 0 or rows.max() >= self.count:
+                raise ReadError(f"a row of {rows} is outside the {self.count} rows")
+            # `searchsorted` gives Python's lock up, however few the rows are.
+            group = np.array([bisect_right(self._starts, r) - 1 for r in rows.tolist()])
+            local = rows - self.starts[group]
+            strides = np.array(self.strides)[:, None]
+            offsets = self._offsets[:, group] + local * strides
+            sizes = np.broadcast_to(strides, offsets.shape)
+            fetch = self.reader.ask_each(
+                self._files,
+                self._which[:, group].reshape(-1),
+                offsets.reshape(-1),
+                sizes.reshape(-1),
+                to.reshape(-1),
+            )
+        except ReadError:
+            self.count_up(read_errors=1)
+            raise
+
+        def read() -> None:
+            try:
+                fetch()
+            except ReadError:
+                self.count_up(read_errors=1)
+                raise
+            self.count_up(
+                rows_asked=rows.size,
+                rows_read=rows.size,
+                reads=offsets.size,
+                bytes_read=rows.size * sum(self.strides),
+            )
+
+        return read
 
     def _parts(
         self, unique: np.ndarray, out: list[np.ndarray], places: np.ndarray

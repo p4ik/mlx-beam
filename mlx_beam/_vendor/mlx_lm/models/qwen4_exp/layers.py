@@ -663,7 +663,14 @@ class NGramEmbedding(nn.Module):
         self._sizes = mx.array(sizes, dtype=mx.int64)
         self._offsets = mx.array(offsets, dtype=mx.int64)
 
-    def __call__(self, ids: mx.array, cache: Any | None = None) -> mx.array:
+    def __call__(
+        self,
+        ids: mx.array,
+        cache: Any | None = None,
+        hidden: mx.array | None = None,
+    ) -> mx.array:
+        # `hidden`: the layer's input, for a table that is read late
+        # (VENDORED.md, late rows).
         n, eos = self.ngram_size, self.eos_token_id
         # Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and
         # the zeros that batching puts in a new row read as EOS (no tokens yet).
@@ -743,7 +750,7 @@ class PLELayer(nn.Module):
         if mask is not None:
             # Padding reads as EOS, like the start of a prompt.
             ids = mx.where(mask, ids, self.ple_embedding.eos_token_id)
-        emb = self.ple_embedding(ids, cache)
+        emb = self.ple_embedding(ids, cache, hidden)
 
         key = self.norm_key(self.key_proj(emb))
         key = key.reshape(*key.shape[:-1], self.hc, self.d)

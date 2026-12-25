@@ -3,20 +3,24 @@ lies comes from the header alone, records come back exactly as stored at
 any byte alignment, and every way the file can fail the index is an
 error, never other bytes."""
 
+import ctypes
 import errno
 import json
+import mmap
 import os
 import threading
 
 import numpy as np
 import pytest
 
+from mlx_beam.engine import records as module
 from mlx_beam.engine.records import (
     ReadError,
     RecordGroup,
     RecordReader,
     Records,
     TensorIndex,
+    _stat_in_lock,
 )
 
 DTYPES = {np.dtype("uint8"): "U8", np.dtype("<u4"): "U32", np.dtype("<u2"): "BF16"}
@@ -283,6 +287,106 @@ def test_a_file_that_cannot_be_statted_is_a_read_error(
         os.fstat(asked[0])
 
 
+def test_the_check_that_keeps_the_lock_sees_the_same(tmp_path):
+    path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 23))])
+    os.utime(path, ns=(1, 1_700_000_000_123_456_789))
+    fd = os.open(path, os.O_RDONLY)
+    seen, want = _stat_in_lock(fd, path), os.fstat(fd)
+    assert (seen.st_size, seen.st_mtime_ns) == (want.st_size, want.st_mtime_ns)
+    os.close(fd)
+    with pytest.raises(ReadError, match="model.safetensors: cannot read its size"):
+        _stat_in_lock(fd, path)
+
+
+def test_a_page_is_read_when_none_came_from_the_disk_for_long(tmp_path, monkeypatch):
+    write(tmp_path / "model.safetensors", [("w", rows(4000, 16, 23))])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    offsets, absent, real = [], [mmap.PAGESIZE], os.preadv
+
+    def counted(fd, buffers, offset):
+        offsets.append((offset, len(buffers[0])))
+        return real(fd, buffers, offset)
+
+    def asked(pause=0.0):
+        offsets.clear()
+        reader._disk_at -= pause
+        records.keep_awake()
+        return list(offsets)
+
+    monkeypatch.setattr(os, "preadv", counted)
+    monkeypatch.setattr(
+        reader,
+        "_absent_page",
+        lambda files: None if absent[0] is None else (files[0], absent[0]),
+    )
+    assert asked() == [(mmap.PAGESIZE, mmap.PAGESIZE)]
+    assert asked(module.PAUSE_S - 1) == [] and asked(2) != []
+    # All is in memory: it is not looked for again with each step.
+    absent[0] = None
+    assert asked(module.PAUSE_S + 1) == []
+    absent[0] = 0
+    assert asked() == []
+    # The last page of a file has less than a page of bytes.
+    size = (tmp_path / "model.safetensors").stat().st_size
+    absent[0] = size // mmap.PAGESIZE * mmap.PAGESIZE
+    assert size % mmap.PAGESIZE
+    assert asked(module.PAUSE_S + 1) == [(absent[0], size - absent[0])]
+    # A step whose row came from the disk counts as well.
+    reader._disk_at -= module.PAUSE_S + 1
+    monkeypatch.setattr(module, "_not_cached", lambda at, _: list(range(len(at))))
+    to = records.new_arrays(1)[0]
+    records.ask_each(np.array([3]), np.array([[to.ctypes.data]]))()
+    assert asked() == []
+    reader.close()
+
+
+def test_a_page_that_is_not_in_memory_is_found_in_a_sample(tmp_path, monkeypatch):
+    """However large the table is and however much of it is in memory, no more pages
+    are asked about than the sample has."""
+    # 48 pages, however large a page is here: with 1,000 picks none of them is missed.
+    in_page = mmap.PAGESIZE // 64
+    a = write(tmp_path / "model-1.safetensors", [("a", rows(12 * in_page - 9, 16, 1))])
+    b = write(tmp_path / "model-2.safetensors", [("b", rows(36 * in_page - 9, 16, 2))])
+    reader = RecordReader(TensorIndex(tmp_path))
+    files = [a, b]
+    starts = [reader._map(path) for path in files]
+    absent, asked = set(), []
+
+    def mincore(address, size, to):
+        start, path = max(
+            place for place in zip(starts, files, strict=True) if place[0] <= address
+        )
+        page = (path, address - start)
+        assert size == 1 and 0 <= page[1] < page[0].stat().st_size
+        asked.append(page)
+        ctypes.memset(to, page not in absent, 1)
+        return 0
+
+    monkeypatch.setattr(module._LIBC, "mincore", mincore)
+    assert reader._absent_page(files) is None
+    assert len(asked) == module.SAMPLED_PAGES
+    # Each page of both files can be the one, the last with its few bytes as well.
+    pages = {(p, at) for p in files for at in range(0, p.stat().st_size, mmap.PAGESIZE)}
+    assert set(asked) == pages
+    for page in pages:
+        absent = {page}
+        asked.clear()
+        assert reader._absent_page(files) == page
+        assert len(asked) == module.SAMPLED_PAGES
+    reader.close()
+
+
+@pytest.mark.parametrize("row", [-1, 4])
+def test_a_row_outside_the_table_is_an_error_for_a_step(tmp_path, row):
+    write(tmp_path / "model.safetensors", [("w", rows(4, 4, 23))])
+    records, reader = table(TensorIndex(tmp_path), ["w"])
+    to = records.new_arrays(2)[0]
+    with pytest.raises(ReadError, match="outside the 4 rows"):
+        records.ask_each(np.array([1, row]), to.ctypes.data + np.array([[0, 16]]))
+    assert records.stats.read_errors == 1
+    reader.close()
+
+
 def test_a_file_written_during_a_wave_is_an_error(tmp_path, monkeypatch):
     path = write(tmp_path / "model.safetensors", [("w", rows(4, 4, 21))])
     records, _ = table(TensorIndex(tmp_path), ["w"])
@@ -455,3 +559,23 @@ def test_a_descriptor_stays_until_the_read_at_hand_is_back(tmp_path, monkeypatch
     assert other not in used and still_open == 1
     ((parts, _),) = got
     assert np.array_equal(parts[0].view("<u4"), a) and reader.open_files == 0
+
+
+def test_a_thread_left_behind_closes_nothing_under_a_new_start(tmp_path, monkeypatch):
+    """It ends while the new start reads a page to keep the disk awake."""
+    path = write(tmp_path / "model.safetensors", [("a", rows(5, 4, 1))])
+    records, reader = table(TensorIndex(tmp_path), ["a"])
+    left_behind, seen = reader.in_use(), []
+    left_behind.__enter__()
+    reader._fd(path)
+    reader.close()
+
+    def reading(fd, buffers, offset):
+        left_behind.__exit__(None, None, None)
+        seen.append(reader.open_files)
+        return len(buffers[0])
+
+    monkeypatch.setattr(reader, "_absent_page", lambda files: (path, 0))
+    monkeypatch.setattr(os, "preadv", reading)
+    records.keep_awake()
+    assert seen == [1] and reader.open_files == 0
