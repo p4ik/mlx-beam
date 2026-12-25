@@ -22,6 +22,7 @@ from mlx_beam.foreign_text import one_line
 FORMAT = "beam"
 # The versions of the layout that are read here, oldest first.
 VERSIONS = (2,)
+GENERATION_CONFIG = "generation_config.json"
 # Characters of a package's own note in the log (placeholder).
 MAX_NOTE = 500
 
@@ -169,37 +170,68 @@ def verify_part_file(model_path: Path, name: str, entry: dict[str, Any]) -> Path
 
 def read_generation_config(model_path: Path) -> dict[str, Any]:
     """generation_config.json, empty for a checkpoint without one. ValueError
-    names the file and the way out when it holds no JSON object, or an end token
-    or `do_sample` without a clear meaning."""
-    file = model_path / "generation_config.json"
-    if not file.exists():
-        if file.is_symlink():
-            raise ValueError(
-                f"{file} is a link to nothing; restore the file, or remove the link to "
-                "start with beam's defaults"
-            )
-        return {}
+    names the file and the way out when it cannot be read, holds no JSON object,
+    or an end token or `do_sample` without a clear meaning."""
+    file = model_path / GENERATION_CONFIG
     try:
-        values = read_object(file)
-        _check_generation_types(values, file)
+        if file.exists():
+            values = _read_generation_values(file)
+        elif file.is_symlink():
+            raise ValueError(f"{file} is a link to nothing")
+        else:
+            return {}
+    except OSError as e:
+        reason = f"{file} cannot be read: {e.strerror or e}"
+        raise generation_config_error(file, reason) from e
     except ValueError as e:
-        # Not to remove it: from the Hub it would come back with the next start.
-        raise ValueError(
-            f"{e}; correct the file, or write {{}} into it to start with beam's "
-            "defaults"
-        ) from None
+        raise generation_config_error(file, str(e)) from None
     return values
 
 
-def _check_generation_types(values: dict[str, Any], file: Path) -> None:
+def generation_config_error(file: Path, reason: str) -> ValueError:
+    """The error for this file with the way out."""
+    # Not to write into a link: in the cache of the Hub other revisions share its
+    # target. Nor to remove the file: the next start would fetch it again.
+    replaced = "link, not its target," if file.is_symlink() else "file"
+    return ValueError(
+        f"{reason}; replace the {replaced} with a corrected file, or with one that "
+        "holds {} to start with beam's defaults"
+    )
+
+
+def check_end_tokens(model_path: Path, vocab_size: int | None) -> None:
+    """ValueError for an end token of generation_config.json that is no id of a
+    model with this vocabulary; None: the size is not known."""
+    ends = _end_tokens(read_generation_config(model_path))
+    beyond = [end for end in ends if vocab_size is not None and end >= vocab_size]
+    if beyond:
+        file = model_path / GENERATION_CONFIG
+        raise generation_config_error(
+            file,
+            f"{file}: eos_token_id {beyond[0]} is no token id of this model, whose "
+            f"vocabulary has {vocab_size}",
+        )
+
+
+def _end_tokens(values: dict[str, Any]) -> list[Any]:
     ends = values.get("eos_token_id")
+    if ends is None:
+        return []
+    return ends if isinstance(ends, list) else [ends]
+
+
+def _read_generation_values(file: Path) -> dict[str, Any]:
+    if not file.is_file():
+        # A folder, or a pipe, which would wait for a writer.
+        raise ValueError(f"{file} is no file")
+    values = read_object(file)
     # `type`, since True is an int as well.
-    if ends is not None and any(
-        type(end) is not int for end in (ends if isinstance(ends, list) else [ends])
-    ):
+    if any(type(end) is not int or end < 0 for end in _end_tokens(values)):
         raise ValueError(
-            f"{file}: eos_token_id is {ends!r}, not a token id or a list of them"
+            f"{file}: eos_token_id is {values['eos_token_id']!r}, not a token id or a "
+            "list of them"
         )
     sampled = values.get("do_sample")
     if sampled is not None and not isinstance(sampled, bool):
         raise ValueError(f"{file}: do_sample is {sampled!r}, not true or false")
+    return values

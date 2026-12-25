@@ -17,7 +17,11 @@ from typing import Any
 from jinja2 import Environment
 from jinja2.exceptions import TemplateError
 
-from mlx_beam.api.defaults import MIN_REPETITION_PENALTY, RequestDefaults
+from mlx_beam.api.defaults import (
+    MIN_REPETITION_PENALTY,
+    RequestDefaults,
+    is_finite_number,
+)
 from mlx_beam.api.errors import (
     ApiError,
     bool_field,
@@ -167,22 +171,13 @@ class ChatRequest:
     places: list[Place] = field(default_factory=list)
 
 
-def _is_finite(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:  # an integer above every float
-        return False
-
-
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
     """`name`: the field as the surface spells it, when that is not `key`."""
     name = name or key
     value = body.get(key, default)
     if value is None:
         return default
-    if not _is_finite(value):
+    if not is_finite_number(value):
         raise ApiError(f"{name} must be a finite number", param=name)
     if kind is int and int(value) != value:
         raise ApiError(f"{name} must be a whole number", param=name)

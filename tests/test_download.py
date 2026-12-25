@@ -22,6 +22,7 @@ from tests.test_speculative import MANIFEST_HEAD
 HEAD, IMAGES = "mtp/weights.safetensors", "optiq/vision.safetensors"
 SHARDS = [f"model-0000{i}-of-00002.safetensors" for i in (1, 2)]
 WEIGHTS = {*SHARDS, HEAD, IMAGES, "audio.safetensors", "consolidated.safetensors"}
+GENERATION = "generation_config.json"
 
 
 class AtTheWeights(BaseException):
@@ -372,18 +373,39 @@ def test_a_shard_that_only_the_index_knows_is_missed_in_the_log(
     assert never in start("--draft-model", "bundled")
 
 
-def test_the_way_out_of_a_broken_generation_config_holds_in_the_cache(hub, start):
-    """What is removed there comes back with the next start, so the message names
-    another way."""
-    name = "generation_config.json"
-    hub.put(name, '{"temperature": 0.15,}')
+def test_the_way_out_of_a_broken_generation_config_spares_other_revisions(hub, start):
+    """In the cache all of them link to one file, and what is removed comes back
+    with the next start: a file of its own takes the place of the link."""
+    fill(hub, SECOND)
+    broken = '{"temperature": 0.15,}'
+    for commit in (FIRST, SECOND):
+        hub.put(GENERATION, broken, commit)
+        hub.head = commit
+        assert "; replace the link, not its target, with a corrected file" in start()
+    second = download.fetch_config("org/model") / GENERATION
+    hub.head = FIRST
     folder = download.fetch_config("org/model")
-    assert "write {} into it" in start()
-    (folder / name).unlink()
-    assert name in start()
-    (folder / name).write_text("{}")
-    assert at_the_weights(start) == folder
-    assert at_the_weights(start) == folder and (folder / name).read_text() == "{}"
+    first = folder / GENERATION
+    assert first.resolve() == second.resolve()
+    first.unlink()
+    assert GENERATION in start()
+    first.unlink()
+    first.write_text("{}")
+    for _ in range(2):
+        assert at_the_weights(start) == folder
+    assert first.read_text() == "{}" and second.read_text() == broken
+
+
+def test_a_file_that_is_lost_in_the_cache_comes_before_the_kernels_are_checked(
+    hub, start
+):
+    content = '{"temperature": 0.7}'
+    hub.put(GENERATION, content)
+    link = at_the_weights(start) / GENERATION
+    link.resolve().unlink()
+    assert link.is_symlink() and not link.exists()
+    at_the_weights(start, "--lookup", "--exact-verify", "kernels")
+    assert link.read_text() == content
 
 
 def test_a_checkpoint_gone_from_the_hub_starts_with_what_is_here(

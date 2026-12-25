@@ -3,6 +3,7 @@ them together, that would fail later, fail every request or change nothing.
 Beside each refusal stands a start that goes on to the weights."""
 
 import json
+import os
 import socket
 
 import mlx.core as mx
@@ -556,6 +557,7 @@ def test_json_of_another_shape_stops_the_start_with_a_reason(start):
 
 
 GENERATION = "generation_config.json"
+WAY_OUT = "; replace the file with a corrected file, or with one that holds {} to"
 
 
 @pytest.mark.parametrize(
@@ -566,7 +568,7 @@ GENERATION = "generation_config.json"
 def test_a_broken_generation_config_is_not_blamed_on_config_json(start, content):
     said = start(files={GENERATION: content})
     assert f"/{GENERATION} " in said and "/config.json" not in said
-    assert "correct the file, or write {} into it" in said
+    assert WAY_OUT in said
     assert start(files={GENERATION: "{}"}) == "weights"
 
 
@@ -576,9 +578,33 @@ def test_a_link_to_nothing_is_not_the_same_as_no_file(start, tmp_path, target):
     link = tmp_path / "model" / GENERATION
     link.symlink_to(target)
     said = start()
-    assert f"/{GENERATION} is a link to nothing; " in said and "remove the link" in said
+    assert f"/{GENERATION} is a link to nothing; replace the link, not its" in said
     link.unlink()
+    assert start(files={GENERATION: "{}"}) == "weights"
+
+
+@pytest.mark.parametrize(
+    "made, reason",
+    [
+        ("folder", "is no file"),
+        pytest.param(
+            "locked",
+            "cannot be read: Permission denied",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads all"),
+        ),
+    ],
+)
+def test_a_generation_config_that_cannot_be_opened_stops_the_start(
+    start, tmp_path, made, reason
+):
     assert start() == "weights"
+    file = tmp_path / "model" / GENERATION
+    if made == "folder":
+        file.mkdir()
+    else:
+        file.write_text("{}")
+        file.chmod(0)
+    assert f"/{GENERATION} {reason}{WAY_OUT}" in start()
 
 
 @pytest.mark.parametrize(
@@ -591,6 +617,8 @@ def test_a_link_to_nothing_is_not_the_same_as_no_file(start, tmp_path, target):
         ("eos_token_id", {"id": 2}),
         ("eos_token_id", True),
         ("eos_token_id", False),
+        ("eos_token_id", -1),
+        ("eos_token_id", [2, -1]),
         ("do_sample", "false"),
         ("do_sample", 0),
     ],
@@ -598,7 +626,33 @@ def test_a_link_to_nothing_is_not_the_same_as_no_file(start, tmp_path, target):
 def test_a_value_without_a_clear_meaning_stops_the_start(start, key, value):
     said = start(files={GENERATION: {key: value}})
     assert f"/{GENERATION}: {key} is {value!r}, not " in said
-    assert "correct the file, or write {} into it" in said
+    assert WAY_OUT in said
+
+
+def test_an_end_token_beyond_the_vocabulary_stops_the_start(start):
+    size = LLAMA["vocab_size"]
+    for ends in (size, [2, size]):
+        said = start(files={GENERATION: {"eos_token_id": ends}})
+        assert f"/{GENERATION}: eos_token_id {size} is no token id of this" in said
+        assert f"has {size}{WAY_OUT}" in said
+    assert start(files={GENERATION: {"eos_token_id": size - 1}}) == "weights"
+
+
+@pytest.mark.parametrize(
+    "key, value, allowed",
+    [
+        ("temperature", 3.0, "0.0 to 2.0"),
+        ("temperature", "warm", "0.0 to 2.0"),
+        ("top_k", 10**400, "-1 to any"),
+    ],
+    ids=["range", "text", "beyond-a-float"],
+)
+def test_a_sampling_value_no_request_may_have_stops_the_start(
+    start, key, value, allowed
+):
+    said = start(files={GENERATION: {key: value}})
+    refusal = f"/{GENERATION}: {key} is {value!r}; a request may use {allowed}"
+    assert refusal + WAY_OUT in said
 
 
 @pytest.mark.parametrize(
@@ -609,6 +663,8 @@ def test_a_value_without_a_clear_meaning_stops_the_start(start, key, value):
         {"eos_token_id": 2, "do_sample": True, "temperature": 0.7},
         {"eos_token_id": [2, 3], "do_sample": False},
         {"eos_token_id": [], "max_length": "a key that nobody reads"},
+        # No JSON, but as the library of the authors writes and reads it.
+        '{"max_time": Infinity, "temperature": 0.7}',
     ],
 )
 def test_a_generation_config_that_can_be_read_starts(start, content):

@@ -2152,7 +2152,7 @@ def test_request_defaults_precedence(tmp_path):
     # A default a request could not ask for is refused at start, not later
     # on every request that leaves the field to the server.
     (tmp_path / "generation_config.json").write_text('{"temperature": 3.0}')
-    with pytest.raises(ValueError, match="temperature from generation_config"):
+    with pytest.raises(ValueError, match="generation_config.json: temperature is 3.0"):
         RequestDefaults.resolve(tmp_path)
     with pytest.raises(ValueError, match="top_p from flag"):
         RequestDefaults.resolve(tmp_path / "missing", flags={"top_p": 1.5})
@@ -2165,7 +2165,7 @@ def test_request_defaults_precedence(tmp_path):
     with pytest.raises(ValueError, match="repetition_penalty from flag"):
         RequestDefaults.resolve(tmp_path / "missing", flags={"repetition_penalty": 0.0})
     (tmp_path / "generation_config.json").write_text('{"repetition_penalty": 0}')
-    with pytest.raises(ValueError, match="repetition_penalty from generation_config"):
+    with pytest.raises(ValueError, match="config.json: repetition_penalty is 0; "):
         RequestDefaults.resolve(tmp_path)
 
 
