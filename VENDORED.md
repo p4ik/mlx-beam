@@ -549,6 +549,29 @@ label, not of the label alone; where the vocabulary merges the two
 pair and no label follows. Tests: `tests/test_families.py`
 (`test_muse_opener_tokens_follow_the_vocabulary`).
 
+`latent attention` - `layers/latent_attention.py` (ours, no upstream file),
+called by the `layers.py` of `bailing_hybrid`, `bailing_moe_v3`,
+`deepseek_v3`, `deepseek_v32`, `glm4_moe_lite`, `glm_moe_dsa`, `kimi_k3`,
+`kimi_linear`, `longcat_flash` and `mistral4` (under `models/`): in latent
+attention (MLA) all heads share one key and value per token. Upstream writes
+the same lines in every one of these files, and for one token it asks MLX for
+one query per head. MLX then reads the shared keys once per head as soon as
+the batch has a second row (`Matmul::eval_gpu` in MLX 0.33.0 joins the heads
+into one product only for a single row). The block computes the same sum with
+the heads as query positions, and for a batch it sums the values in blocks of
+keys. Up to a latent width of 256, where MLX has a kernel with scores in float32,
+and for few keys (`FEW_READS`, `FEW_KEYS`), where MLX is about as fast or faster,
+it calls `scaled_dot_product_attention` as upstream does; several tokens at once
+also go that way. The keys of all rows count, so a row that joins or leaves can
+change which way computes the others, and their last bits with it. So can the
+padding of a row, which moves its keys over the blocks.
+`mistral4` keeps its own form for several tokens and `sparse_attention` stays
+as it is. `deepseek_v2`, `minicpm3` and `youtu_llm` cache keys and values of
+each head, so they share nothing. Tests: `tests/test_latent_attention.py`
+(every package against the computation of the authors' code, its steps against
+one pass, the error in half precision, and that every package with this
+attention calls the block).
+
 `multimodal positions` - `models/mrope.py` (ours, no upstream file);
 `models/qwen3_next/layers.py`, `models/qwen3/layers.py`,
 `models/qwen3_moe/layers.py` (the attention and the decoder layers);

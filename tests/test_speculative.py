@@ -3850,13 +3850,13 @@ def test_kernels_stop_the_start_where_a_block_can_leave_the_switch(monkeypatch):
     from mlx_beam.engine.exact import exact_forward
 
     model = tiny_dsa()
-    real, calls = deepseek_v32.layers.scaled_dot_product_attention, []
+    real, calls = deepseek_v32.layers.latent_attention, []
 
     def counted(*args, **kwargs):
         calls.append(1)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(deepseek_v32.layers, "scaled_dot_product_attention", counted)
+    monkeypatch.setattr(deepseek_v32.layers, "latent_attention", counted)
     cache = model.make_cache()
     mx.eval(model(mx.array([list(range(3, 27))]), cache=cache))
     calls.clear()

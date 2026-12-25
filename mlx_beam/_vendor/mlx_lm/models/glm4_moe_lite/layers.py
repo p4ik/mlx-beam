@@ -7,8 +7,9 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
-from mlx_beam._vendor.mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
+from mlx_beam._vendor.mlx_lm.layers.attention import MultiLinear
 from mlx_beam._vendor.mlx_lm.layers.common import swiglu
+from mlx_beam._vendor.mlx_lm.layers.latent_attention import latent_attention
 from mlx_beam._vendor.mlx_lm.layers.moe import SwitchGLU
 from mlx_beam._vendor.mlx_lm.layers.rope import initialize_rope
 from mlx_beam._vendor.mlx_lm.models.glm4_moe_lite.config import ModelArgs
@@ -141,26 +142,7 @@ class Glm4MoeLiteAttention(nn.Module):
         if cache is not None:
             kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
-
-        if L == 1:
-            q_nope = self.embed_q(q_nope)
-            k = v = kv_latent
-        else:
-            k = self.embed_q(kv_latent, transpose=False)
-            v = self.unembed_out(kv_latent)
-        output = scaled_dot_product_attention(
-            q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
-        )
-        if L == 1:
-            output = self.unembed_out(output)
-
+        output = latent_attention(self, q_nope, q_pe, kv_latent, k_pe, mask)
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(output)
 
