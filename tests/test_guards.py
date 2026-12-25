@@ -610,7 +610,6 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
     # A job skipped as a whole reports one check without the matrix values,
     # and the required checks name each value: the matrix must run.
     jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
-    skip = "needs.changes.outputs.tests != 'false'"
     matrices = {
         name: job["strategy"]["matrix"]
         for name, job in jobs.items()
@@ -624,12 +623,59 @@ def test_a_matrix_job_reports_its_checks_and_skips_only_its_steps():
         condition = " ".join(job["if"].split())
         assert condition == f"!cancelled() && ({ON_PR_OR_MAIN})", name
         assert job["needs"] == "changes", name
-        assert all(step.get("if") == skip for step in job["steps"]), name
-        # The skipped steps need no Mac; a failed `changes` gives the Mac.
-        assert job["runs-on"] == (
-            "${{ needs.changes.outputs.tests == 'false' && 'ubuntu-latest'"
-            " || 'macos-15' }}"
-        ), name
+        steps = job["steps"]
+        assert all(step.get("if") == "env.RUNS == 'true'" for step in steps), name
+
+
+def _told(expression, values):
+    """What the expression of a workflow gives, for the operators ci.yml uses."""
+    code = " ".join(expression.split())
+    assert code.startswith("${{ ") and code.endswith(" }}")
+    code = code[4:-3].replace("&&", "and").replace("||", "or")
+    for name, value in values.items():
+        code = code.replace(name, repr(value))
+    return eval(code, {"format": lambda form, *args: form.format(*args)})
+
+
+@pytest.mark.parametrize("tests", ["true", "false", ""], ids=["code", "docs", "none"])
+@pytest.mark.parametrize("python", ["3.12", "3.14"])
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_a_pull_request_takes_one_mac_and_main_runs_every_python(event, python, tests):
+    # No result of `changes` runs the tests, and skipped steps need no Mac.
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    job = jobs["test-apple-silicon"]
+    values = {
+        "needs.changes.outputs.tests": tests,
+        "github.event_name": event,
+        "matrix.python": python,
+    }
+    runs = tests != "false" and (event == "push" or python == "3.14")
+    assert _told(job["env"]["RUNS"], values) is runs
+    assert _told(job["runs-on"], values) == ("macos-15" if runs else "ubuntu-latest")
+
+
+def test_the_macs_of_main_have_one_queue_and_pull_requests_do_not_wait_in_it():
+    jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text("utf-8"))["jobs"]
+    concurrency = jobs["test-apple-silicon"]["concurrency"]
+    # A run that began ends: with many merges main would never have a result.
+    assert concurrency["cancel-in-progress"] is False
+
+    def group(ref, sha, python):
+        values = {"github.ref": ref, "github.sha": sha, "matrix.python": python}
+        return _told(concurrency["group"], values)
+
+    main = "refs/heads/main"
+    assert group(main, "a", "3.12") == group(main, "b", "3.12")
+    others = [
+        group(ref, sha, python)
+        for ref, sha in [
+            (main, "a"),
+            ("refs/pull/1/merge", "c"),
+            ("refs/pull/2/merge", "d"),
+        ]
+        for python in ("3.12", "3.14")
+    ]
+    assert len(set(others)) == 6
 
 
 def _run_the_changes_step(tmp_path, cwd, event, base="", head=""):
