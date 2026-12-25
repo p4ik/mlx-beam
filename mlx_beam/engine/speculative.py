@@ -745,7 +745,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
 
     def rebuilt_bytes(self):
         # `rollback_window` writes a sliding window again in every cycle. A plain
-        # step does not, and a few of them are only a pause between cycles.
+        # step does not. Cycles go on every PROBE_EVERY steps, so more plain steps
+        # than that in a row mean that none run, as in a park; fewer are a pause.
         if self._plain_run > PROBE_EVERY:
             return 0
         windows = [c for c in self.prompt_cache if isinstance(c, BatchRotatingKVCache)]
