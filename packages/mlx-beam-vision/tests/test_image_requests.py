@@ -25,13 +25,14 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_beam_vision import families, frontend
 from mlx_beam_vision.families import Encoded
-from mlx_beam_vision.frontend import VisionFrontend
+from mlx_beam_vision.frontend import NativePrompt, VisionFrontend
 from PIL import EpsImagePlugin, ExifTags
 from PIL import Image as PILImage
-from PIL import ImageFile, ImageOps, PngImagePlugin, WebPImagePlugin
+from PIL import ImageDraw, ImageFile, ImageOps, PngImagePlugin, WebPImagePlugin
 
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
+from mlx_beam.chat_formats.mistral_common import image_encoder
 from mlx_beam.engine import ContextTooLong, Engine
 from mlx_beam.modalities import Image, UnreadableImages
 from mlx_beam.server import BeamServer, Served
@@ -229,23 +230,26 @@ def plain_profile_chunk(orientation) -> tuple[bytes, bytes]:
     return b"tEXt", keyword + b"\0" + zlib.decompress(packed)
 
 
+def written(*chunks) -> bytes:
+    """The chunks of a PNG, (name, content) each."""
+    return b"".join(
+        struct.pack(">I", len(body))
+        + kind
+        + body
+        + struct.pack(">I", zlib.crc32(kind + body))
+        for kind, body in chunks
+    )
+
+
 def png_with(pil, ahead=(), behind=(), after=(), **options) -> Image:
     """A PNG with chunks right ahead of its pixels, right behind them - of an
     animated one, those of its last frame - and after its end."""
-
-    def written(chunks) -> bytes:
-        return b"".join(
-            struct.pack(">I", len(body))
-            + kind
-            + body
-            + struct.pack(">I", zlib.crc32(kind + body))
-            for kind, body in chunks
-        )
-
     data = saved(pil, **options).data
     pixels = data.index(b"IDAT") - 4
     head, body, end = data[:pixels], data[pixels:-12], data[-12:]
-    return Image(head + written(ahead) + body + written(behind) + end + written(after))
+    return Image(
+        head + written(*ahead) + body + written(*behind) + end + written(*after)
+    )
 
 
 def jpeg_with(pil, orientation, where) -> Image:
@@ -346,55 +350,63 @@ def test_the_prompt_and_the_pixels_are_those_of_the_reference_s_one_call(family)
         assert np.array_equal(mine, theirs)
 
 
-@pytest.fixture
-def tekken(tmp_path) -> VisionFrontend:
-    """The frontend of a tekken checkpoint, which mistral-common renders for."""
+@pytest.fixture(scope="module")
+def tekken(tmp_path_factory):
+    """mistral-common's own backend over the vocabulary it ships, its pictures
+    at most 256 pixels wide or high."""
     from transformers.tokenization_mistral_common import MistralCommonBackend
 
+    folder = tmp_path_factory.mktemp("tekken")
     data = importlib.resources.files("mistral_common") / "data" / "tekken_240911.json"
     with importlib.resources.as_file(data) as source:
-        shutil.copy(source, tmp_path / "tekken.json")
-    backend = MistralCommonBackend.from_pretrained(str(tmp_path))
-    encoder = backend.tokenizer.instruct_tokenizer.image_encoder
-    encoder.image_config.max_image_size = 256
-    tower = CountingTower(encoder.special_ids.img)
+        shutil.copy(source, folder / "tekken.json")
+    backend = MistralCommonBackend.from_pretrained(str(folder))
+    image_encoder(backend).image_config.max_image_size = 256
+    return backend
+
+
+def _tekken_front(backend):
+    tower = CountingTower(image_encoder(backend).special_ids.img)
     return VisionFrontend(None, tower, "mistral3", renderer=backend)
 
 
 def test_mistral_common_s_prompt_and_pixels_are_those_it_gives_the_images(tekken):
     """The same for a tekken checkpoint: the backend with the images
-    themselves, as data URLs, is the reference."""
-    front, backend, tower = tekken, tekken.renderer, tekken.tower
-    encoder = backend.tokenizer.instruct_tokenizer.image_encoder
+    themselves, as data URLs, is the reference; it gets them upright."""
     images = [
         saved(picture(900, 1300), "JPEG"),
         saved(picture(40, 33, 1)),
         saved(picture(300, 200, 3), "JPEG", exif=turned(6)),
         saved(picture(64, 80, 4, "RGBA")),
     ]
-    parts = ask(len(images))[0]["content"]
-    urls = iter(images)
-    shown = [
+    shown = [*images]
+    sideways = PILImage.open(io.BytesIO(images[2].data))
+    shown[2] = saved(sideways.transpose(PILImage.Transpose.ROTATE_270))
+    urls = iter(shown)
+    parts = [
         (
             {"type": "image_url", "image_url": {"url": data_url(next(urls))}}
             if part["type"] == "image"
             else part
         )
-        for part in parts
+        for part in ask(len(images))[0]["content"]
     ]
-    want = backend.apply_chat_template(
-        [{"role": "user", "content": shown}], tokenize=True, return_dict=True
+    want = tekken.apply_chat_template(
+        [{"role": "user", "content": parts}], tokenize=True, return_dict=True
     )
+    front = _tekken_front(tekken)
     built = front.build(ask(len(images)), images, {})
     assert built.tokens == list(want["input_ids"])
     assert built.assistant_start == len(built.tokens)
-    patch = encoder.image_config.image_patch_size
-    tower.counts = [(h // patch) * (w // patch) for h, w in want["image_sizes"]]
+    patch = image_encoder(tekken).image_config.image_patch_size
+    front.tower.counts = [(h // patch) * (w // patch) for h, w in want["image_sizes"]]
     spans = front.encode(built)
     marked = [i for span in spans for i in range(span.start, span.end)]
-    pad = tower.image_token_id
+    pad = front.tower.image_token_id
     assert marked == [i for i, token in enumerate(built.tokens) if token == pad]
-    for (pixels, sizes), theirs in zip(tower.given, want["pixel_values"], strict=True):
+    for (pixels, sizes), theirs in zip(
+        front.tower.given, want["pixel_values"], strict=True
+    ):
         assert sizes == [theirs.shape[1:]]
         assert np.array_equal(np.array(pixels[0]).transpose(2, 0, 1), theirs)
 
@@ -606,7 +618,7 @@ def test_more_images_than_a_prompt_may_have_tokens_are_not_looked_at(
 def test_mistral_common_renders_only_images_that_fit(tekken, monkeypatch):
     """They are laid out before it renders."""
     rendered = []
-    backend = type(tekken.renderer)
+    backend = type(tekken)
     render = backend.apply_chat_template
     monkeypatch.setattr(
         backend,
@@ -616,9 +628,9 @@ def test_mistral_common_renders_only_images_that_fit(tekken, monkeypatch):
     # A row of two patches and its end, or the end of the image, twice.
     images = [saved(PILImage.new("1", (20, 20)))] * 50
     with pytest.raises(ContextTooLong):
-        _request(tekken, images, max_context=299)
+        _request(_tekken_front(tekken), images, max_context=299)
     assert rendered == []
-    built = tekken.build(ask(50), images, {}, 300)
+    built = _tekken_front(tekken).build(ask(50), images, {}, 300)
     assert sum(map(len, built.pieces[1::2])) == 300
 
 
@@ -1018,7 +1030,9 @@ def _without_pixels() -> dict[str, Image]:
 @pytest.mark.parametrize("renders", ["processor", "mistral-common"])
 @pytest.mark.parametrize("kind", list(_without_pixels()))
 def test_an_image_without_pixels_is_the_client_s_400(kind, renders, tekken):
-    front = tekken if renders == "mistral-common" else _front("qwen3_vl")
+    front = _front("qwen3_vl")
+    if renders == "mistral-common":
+        front = _tekken_front(tekken)
     try:
         outcome = len(chat.build_prompt(StubTokenizer(), _asked(kind), front))
     except Exception as e:  # noqa: BLE001 - its type is what is asked
@@ -1221,8 +1235,6 @@ def test_the_size_in_the_header_is_the_decoded_image_s(orientation, where, monke
     reference = ImageOps.exif_transpose(PILImage.open(io.BytesIO(image.data)))
     assert size == (reference.height, reference.width)
     assert frontend.decode_image(image).size == reference.size
-    assert frontend.image_size(image, upright=False) == (40, 60)
-    assert frontend.decode_image(image, upright=False).size == (60, 40)
 
 
 def test_an_image_that_decodes_to_another_size_than_the_prompt_has_is_refused(
@@ -1233,7 +1245,7 @@ def test_an_image_that_decodes_to_another_size_than_the_prompt_has_is_refused(
     front = _front("qwen3_vl")
     _features(front, monkeypatch)
     size = frontend.image_size
-    monkeypatch.setattr(frontend, "image_size", lambda *args: size(*args)[::-1])
+    monkeypatch.setattr(frontend, "image_size", lambda image: size(image)[::-1])
     try:
         outcome = len(_request(front, [saved(picture(300, 100))]).spans)
     except ApiError as e:
@@ -1393,6 +1405,319 @@ def test_no_further_image_is_encoded_for_a_client_that_went_away(
         is_closed.set()
         _until(lambda: "client went away" in caplog.text or front.images_encoded == 4)
     assert given == [1]
+
+
+class Format:
+    """A format the engine encodes itself, as Qwen4's: 2, then a word's id or
+    the three ids of an image, then the generation prompt."""
+
+    has_thinking = False
+    start, pad, end = 61, 62, 63
+
+    def encode_with_images(self, messages, add_generation_prompt=True, **kwargs):
+        ids = [2]
+        for part in messages[0]["content"]:
+            is_image = part["type"] == "image"
+            ids += [self.start, self.pad, self.end] if is_image else [3]
+        return ids + [7] * add_generation_prompt
+
+    def image_order(self, messages, **kwargs):
+        parts = messages[0]["content"]
+        return list(range(sum(part["type"] == "image" for part in parts)))
+
+
+def _native_front():
+    marks = {
+        "vision_start_token_id": Format.start,
+        "image_token_id": Format.pad,
+        "vision_end_token_id": Format.end,
+    }
+    native = NativePrompt(Format(), qwen3_vl().image_processor, marks)
+    tower = CountingTower(Format.pad)
+    return VisionFrontend(None, tower, "qwen3_vl", native=native)
+
+
+FRONTS = [*PROCESSORS, "the engine's own format", "mistral-common"]
+
+
+@pytest.fixture
+def front(request):
+    if request.param == "mistral-common":
+        return _tekken_front(request.getfixturevalue("tekken"))
+    if request.param == "the engine's own format":
+        return _native_front()
+    return _front(request.param)
+
+
+def _reference(front, page) -> tuple[list[int], np.ndarray]:
+    """The prompt and the pixels that the reference gives an RGB picture."""
+    from mistral_common.protocol.instruct.chunk import ImageChunk
+
+    tokens = front.build(ask(1), [saved(page)], {}).tokens
+    if front.renderer is not None:
+        pixels = image_encoder(front.renderer)(ImageChunk(image=page)).image
+        return tokens, pixels.transpose(1, 2, 0)
+    processor = front.processor or front.image_processor
+    whole = processor(images=[page], return_tensors="np")
+    inputs = families.module_for(front.family).pixel_inputs(whole)
+    return tokens, _per_image(front.family, inputs)[0]
+
+
+def _seen(front, image) -> tuple[list[int], np.ndarray]:
+    """The prompt and the pixels that the tower gets for an image."""
+    built = front.build(ask(1), [image], {})
+    front.tower.counts = [built.tokens.count(front.tower.image_token_id)]
+    front.encode(built)
+    return built.tokens, _per_image(front.family, front.tower.given.pop())[0]
+
+
+def _ink() -> PILImage.Image:
+    """A line of text, 255 where it is written: what a page shows in black."""
+    ink = PILImage.new("L", (40, 14))
+    ImageDraw.Draw(ink).text((2, 1), "seen", fill=255)
+    ink = ink.point(lambda v: 255 * (v > 127))
+    assert ink.getextrema() == (0, 255)
+    return ink.resize((160, 56), PILImage.Resampling.NEAREST)
+
+
+def _black(mode, ink) -> PILImage.Image:
+    """The text as nothing but its transparency: the colour is black throughout,
+    under the text and where nothing is."""
+    black = PILImage.new(mode.removesuffix("A"), ink.size)
+    black.putalpha(ink)
+    return black
+
+
+def _two_blacks(ink, second=(0, 0, 0)) -> PILImage.Image:
+    """Colour 0 for the ground, 1 for the text."""
+    pil = ink.point(lambda v: v // 255).convert("L")
+    pil = PILImage.frombytes("P", ink.size, pil.tobytes())
+    pil.putpalette([*(0, 0, 0), *second])
+    return pil
+
+
+def _keyed(ink, mode, ground) -> PILImage.Image:
+    """Black text on an almost black ground, which the file calls transparent."""
+    return PILImage.composite(
+        PILImage.new(mode, ink.size), PILImage.new(mode, ink.size, ground), ink
+    )
+
+
+def _coded(values, depth, key, orientation=1) -> Image:
+    """A PNG in grey (h, w) or RGB (h, w, 3) of any depth with a key color.
+    Pillow writes few of them."""
+    is_rgb = values.ndim == 3
+    bits = values[..., None] >> np.arange(depth)[::-1] & 1
+    rows = np.packbits(bits.reshape(len(values), -1).astype(np.uint8), axis=1)
+    height, width = values.shape[:2]
+    header = struct.pack(">IIBBBBB", width, height, depth, 2 * is_rgb, 0, 0, 0)
+    pixels = zlib.compress(b"".join(b"\0" + row.tobytes() for row in rows))
+    return Image(
+        b"\x89PNG\r\n\x1a\n"
+        + written(
+            (b"IHDR", header),
+            (b"tRNS", struct.pack(f">{len(key)}H", *key)),
+            exif_chunk(orientation),
+            (b"IDAT", pixels),
+            (b"IEND", b""),
+        )
+    )
+
+
+def _coded_text(ink, depth, *key) -> Image:
+    """Text of the value 0 on a ground of the key color."""
+    is_text = np.array(ink)[..., None] > 0
+    values = np.where(is_text, 0, key)
+    return _coded(values if len(key) == 3 else values[..., 0], depth, key)
+
+
+TRANSPARENT = {
+    "png, RGBA": lambda ink: saved(_black("RGBA", ink)),
+    "png, LA": lambda ink: saved(_black("LA", ink)),
+    "png, palette": lambda ink: saved(_two_blacks(ink), transparency=0),
+    "png, RGB with a key": lambda ink: saved(
+        _keyed(ink, "RGB", (0, 1, 0)), transparency=(0, 1, 0)
+    ),
+    "png, grey with a key": lambda ink: saved(_keyed(ink, "L", 1), transparency=1),
+    "png, 2-bit grey with a key": lambda ink: _coded_text(ink, 2, 1),
+    "png, 4-bit grey with a key": lambda ink: _coded_text(ink, 4, 9),
+    "png, 16-bit RGB with a key": lambda ink: _coded_text(ink, 16, *[0x100] * 3),
+    # The text differs from the ground in the lower byte of a value only.
+    "png, 16-bit RGB close to its key": lambda ink: _coded_text(ink, 16, 0, 0, 1),
+    "gif": lambda ink: saved(_two_blacks(ink), "GIF", transparency=0, optimize=False),
+    "webp": lambda ink: saved(_black("RGBA", ink), "WEBP", lossless=True, exact=True),
+}
+
+
+@pytest.mark.parametrize("kind", list(TRANSPARENT))
+@pytest.mark.parametrize("front", FRONTS, indirect=True)
+def test_text_on_a_transparent_ground_is_read_as_on_white(front, kind):
+    """A person sees black text on a white page. What the file has under the
+    transparency is black too: on that ground nothing could be read."""
+    ink = _ink()
+    page = ImageOps.invert(ink).convert("RGB")
+    tokens, pixels = _seen(front, TRANSPARENT[kind](ink))
+    want_tokens, want = _reference(front, page)
+    assert tokens == want_tokens
+    assert np.array_equal(pixels, want)
+
+
+def _mixed_by_mistral_common(pil) -> np.ndarray:
+    from mistral_common.tokens.tokenizers.image import _convert_to_rgb
+
+    return np.array(_convert_to_rgb(pil))
+
+
+def _mixed_by_transformers(pil) -> np.ndarray:
+    from transformers.image_transforms import convert_to_rgb
+
+    if np.array(convert_to_rgb(PILImage.new("RGBA", (1, 1)))).max() == 0:
+        pytest.skip("this version of transformers drops the transparency")
+    return np.array(convert_to_rgb(pil))
+
+
+@pytest.mark.parametrize("mixed", [_mixed_by_mistral_common, _mixed_by_transformers])
+def test_a_half_transparent_image_is_mixed_with_white_as_the_references_do(mixed):
+    """Every grey under every transparency."""
+    grey, alpha = np.meshgrid(np.arange(256), np.arange(256))
+    pil = PILImage.fromarray(np.stack([grey, grey, grey, alpha], -1).astype(np.uint8))
+    ours = np.array(frontend.decode_image(saved(pil)))
+    assert np.array_equal(ours, mixed(pil))
+    exact = (grey * alpha + 255 * (255 - alpha)) / 255
+    assert np.array_equal(ours[..., 0], np.rint(exact))
+
+
+@pytest.mark.parametrize(
+    ("depth", "channels"), [(1, 1), (2, 1), (4, 1), (8, 1), (16, 1), (8, 3), (16, 3)]
+)
+def test_the_key_color_of_a_png_is_white_and_no_other(depth, channels):
+    """The PNG specification: a pixel is transparent when all its values are
+    those of the key, at the depth of the file. The file lies on its side."""
+    most = 2**depth - 1
+    rs = np.random.RandomState(depth)
+    for key in {0, 1, most // 3, most - 1, most}:
+        values = rs.randint(0, most + 1, (12, 16, channels))
+        values[2, :9] = key
+        # Those next to it, and those with one of its two bytes.
+        values[4, :9] = min(key + 1, most)
+        values[6, :9], values[8, :9] = key & 0xFF00, key & 0xFF
+        shown = values >> 8 if depth == 16 else values * (255 // most)
+        shown = np.where((values == key).all(-1, keepdims=True), 255, shown)
+        shown = np.rot90(np.broadcast_to(shown, (12, 16, 3)), -1)
+        pixels = values if channels == 3 else values[..., 0]
+        image = _coded(pixels, depth, [key] * channels, orientation=6)
+        assert np.array_equal(np.array(frontend.decode_image(image)), shown), key
+
+
+STORED = {
+    2: PILImage.Transpose.FLIP_LEFT_RIGHT,
+    3: PILImage.Transpose.ROTATE_180,
+    4: PILImage.Transpose.FLIP_TOP_BOTTOM,
+    5: PILImage.Transpose.TRANSPOSE,
+    6: PILImage.Transpose.ROTATE_90,
+    7: PILImage.Transpose.TRANSVERSE,
+    8: PILImage.Transpose.ROTATE_270,
+}
+
+
+@pytest.mark.parametrize("orientation", list(STORED))
+@pytest.mark.parametrize("front", FRONTS, indirect=True)
+def test_a_photo_arrives_upright(front, orientation):
+    """The file has the picture as the sensor saw it and says in its EXIF how a
+    person holds it."""
+    photo = picture(200, 90, 2)
+    image = saved(photo.transpose(STORED[orientation]), exif=turned(orientation))
+    tokens, pixels = _seen(front, image)
+    want_tokens, want = _reference(front, photo)
+    assert tokens == want_tokens
+    assert np.array_equal(pixels, want)
+
+
+def _exif_with(orientation, entries) -> bytes:
+    """EXIF data with the orientation and more entries of (tag, type, value)."""
+    entries = [(int(ExifTags.Base.Orientation), 3, orientation), *entries]
+    fields = b"".join(
+        struct.pack("<HHI", tag, kind, 1) + (value % 2**32).to_bytes(4, "little")
+        for tag, kind, value in entries
+    )
+    head = b"Exif\0\0II*\0" + struct.pack("<IH", 8, len(entries))
+    return head + fields + bytes(4)
+
+
+# The place in a signed number ahead of the file, which stops Pillow when it writes
+# the data back; and none that can be read.
+BROKEN_EXIF = {
+    "gps": (_exif_with(6, [(int(ExifTags.IFD.GPSInfo), 9, -1)]), 6),
+    "all of it": (b"Exif\0\0no header at all", 1),
+}
+
+
+@pytest.mark.parametrize("kind", list(BROKEN_EXIF))
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP"])
+@pytest.mark.parametrize("front", FRONTS, indirect=True)
+def test_a_photo_with_broken_metadata_is_read(front, fmt, kind):
+    """What it says of the place or the camera is of no use here."""
+    exif, orientation = BROKEN_EXIF[kind]
+    lossless = {} if fmt == "PNG" else {"lossless": True}
+    image = saved(picture(200, 90, 2), fmt, exif=exif, **lossless)
+    photo = PILImage.open(io.BytesIO(image.data)).convert("RGB")
+    photo.info.clear()
+    if orientation == 6:
+        photo = photo.transpose(PILImage.Transpose.ROTATE_270)
+    tokens, pixels = _seen(front, image)
+    want_tokens, want = _reference(front, photo)
+    assert tokens == want_tokens and np.array_equal(pixels, want)
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP"])
+@pytest.mark.parametrize("orientation", [1, 3, 6])
+def test_a_processor_has_nothing_left_to_turn_an_image_by(fmt, orientation):
+    decoded = frontend.decode_image(
+        saved(picture(60, 40), fmt, exif=turned(orientation))
+    )
+    assert ImageOps.exif_transpose(decoded).tobytes() == decoded.tobytes()
+    assert ImageOps.exif_transpose(decoded).size == decoded.size
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_a_lack_of_memory_for_the_picture_is_an_error_and_no_note(
+    served, monkeypatch, caplog
+):
+    """The file is whole and decoded."""
+
+    def full(pil):
+        raise MemoryError()
+
+    _features(served.served.frontend, monkeypatch)
+    monkeypatch.setattr(frontend, "_on_white", full)
+    body = {**_with_result("chat", _parts("chat", [GOOD])), "max_tokens": 1}
+    status, _, raw = call(served, "POST", "/v1/chat/completions", body)
+    assert status == 500 and b"MemoryError" in raw
+    assert "a note in" not in caplog.text
+
+
+@pytest.mark.parametrize("front", FRONTS, indirect=True)
+def test_a_16_bit_grey_scan_keeps_its_greys(front):
+    """Text of a dark grey on light grey paper, which Pillow's own conversion
+    makes white throughout."""
+    ink = np.array(_ink())
+    scan = PILImage.fromarray(np.where(ink, 0x2000, 0xE000).astype(np.uint16))
+    page = PILImage.fromarray(np.where(ink, 0x20, 0xE0).astype(np.uint8))
+    _, pixels = _seen(front, saved(scan))
+    assert np.array_equal(pixels, _reference(front, page.convert("RGB"))[1])
+    # The paper as the file's transparent grey: white.
+    clear = saved(scan, transparency=0xE000)
+    page = PILImage.fromarray(np.where(ink, 0x20, 0xFF).astype(np.uint8))
+    assert np.array_equal(
+        _seen(front, clear)[1], _reference(front, page.convert("RGB"))[1]
+    )
+
+
+@pytest.mark.parametrize("kind", list(TRANSPARENT))
+def test_the_processor_gets_nothing_to_decide_about_transparency(kind):
+    """What transformers does with a transparent image depends on its version."""
+    decoded = frontend.decode_image(TRANSPARENT[kind](_ink()))
+    assert decoded.mode == "RGB" and "transparency" not in decoded.info
 
 
 def _full(engine, monkeypatch):
@@ -1569,7 +1894,8 @@ GOOD = saved(picture(100, 100, 7))
 @pytest.mark.parametrize("renders", ["processor", "mistral-common"])
 def test_all_images_that_cannot_be_read_are_named_at_once(renders, tekken, monkeypatch):
     """Else a prompt with many is laid out again for each."""
-    front = tekken if renders == "mistral-common" else _front("qwen3_vl")
+    is_tekken = renders == "mistral-common"
+    front = _tekken_front(tekken) if is_tekken else _front("qwen3_vl")
     monkeypatch.setattr(type(front), "takes_result_images", True)
     bad = [BY_HEADER[kind][0]() for kind in ("tiff", "bmp", "too many pixels")]
     with pytest.raises(UnreadableImages) as refused:

@@ -1564,6 +1564,31 @@ def test_the_vision_identity_names_what_the_prefill_did_with_an_image(
     assert {k for k in old if old[k] != new[k]} == {"needs"}
 
 
+def test_the_vision_identity_names_what_the_frontend_does_to_an_image(
+    monkeypatch, tmp_path
+):
+    """An editable checkout keeps its version over a change of how an image is
+    turned or laid on white: a prompt stored with the old picture is not read."""
+    import tests
+    from mlx_beam.cli import cache_identity
+
+    monkeypatch.setattr(tests, "__version__", "0.1", raising=False)
+
+    class Frontend:
+        processor = SimpleNamespace(image_processor=SimpleNamespace(to_dict=dict))
+
+        def __init__(self, images):
+            self.images = images
+
+        def describe(self):
+            return {"provider": "stub", "images": self.images}
+
+    (tmp_path / "config.json").write_text("{}")
+    old = cache_identity(tmp_path, Frontend("as stored"), None)["vision"]
+    new = cache_identity(tmp_path, Frontend("upright"), None)["vision"]
+    assert {k for k in old if old[k] != new[k]} == {"images"}
+
+
 def test_the_vision_identity_names_the_processor_settings(monkeypatch, tmp_path):
     """The identity of an image entry carries the libraries that compute
     the features and a digest of the processor's effective settings."""
