@@ -2,15 +2,18 @@
 a refusal quotes a long value cut."""
 
 import contextlib
+import dataclasses
 import http.client
 import json
 import logging
 import math
 import os
+import re
 import resource
 import socket
 import threading
 import tracemalloc
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -20,9 +23,12 @@ from mlx_beam._vendor.mlx_lm.sample_utils import make_repetition_penalty
 from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
 from mlx_beam.api import chat, completions, messages, responses
-from mlx_beam.api.errors import encode_text, unreadable
+from mlx_beam.api.characters import holds_half
+from mlx_beam.api.default_request import check_default_request
+from mlx_beam.api.defaults import RequestDefaults
+from mlx_beam.api.errors import unreadable
 from mlx_beam.api.reasoning import EFFORT_KWARGS
-from mlx_beam.engine import Engine
+from mlx_beam.engine import Engine, EngineDead, InvalidRequest
 from mlx_beam.engine.request import ResultStream, TokenEvent
 from mlx_beam.server import BeamServer, Handler, Served
 from tests.stub_tokenizer import StubTokenizer
@@ -199,6 +205,7 @@ BODIES = {
         ],
     },
 }
+TOOL_URLS = [url for url in BODIES if "tools" in BODIES[url]]
 PARSERS = {
     "/v1/chat/completions": chat.parse_chat_request,
     "/v1/completions": completions.parse_completion_request,
@@ -274,20 +281,102 @@ def server():
     engine.stop()
 
 
-def post(server, url: str, body) -> tuple[int, dict]:
+# The last event of an answer; the other two APIs name none and send [DONE].
+LAST_EVENTS = {
+    "/v1/messages": ("message_stop",),
+    "/v1/responses": ("response.completed", "response.incomplete"),
+}
+# What an error in a stream is called when the client made it.
+CLIENT_ERRORS = ("invalid_request_error", "context_length_exceeded", "unsupported")
+
+
+def strict_json(text: str | bytes):
+    def refuse(constant: str):
+        raise ValueError(f"{constant} is no JSON")
+
+    value = json.loads(text, parse_constant=refuse)
+    if holds_half(value):
+        raise ValueError("half of a character has no UTF-8")
+    return value
+
+
+def sse_events(raw: bytes) -> list[tuple[str, str]]:
+    """The name and the data of each event; ValueError for what is none."""
+    *blocks, rest = raw.decode().split("\n\n")
+    if rest:
+        raise ValueError("the last event is cut")
+    events = []
+    for block in blocks:
+        fields: dict[str, str] = {}
+        for line in block.split("\n"):
+            name, colon, value = line.partition(": ")
+            if not colon or name in fields or name not in ("", "event", "data"):
+                raise ValueError(f"{line!r} is no line of an event")
+            fields[name] = value
+        if "data" in fields:
+            events.append((fields.get("event", ""), fields["data"]))
+        elif "event" in fields:
+            raise ValueError("an event has no data")
+    return events
+
+
+def stream_error(url: str, raw: bytes) -> dict | None:
+    """The error a whole stream ends with, None for an answer; ValueError for a
+    stream without the end its API gives it."""
+    events = sse_events(raw)
+    is_named = url in LAST_EVENTS
+    if not is_named and (not events or events.pop() != ("", "[DONE]")):
+        raise ValueError("the stream does not end with [DONE]")
+    payloads = [strict_json(data) for _, data in events]
+    if not payloads:
+        raise ValueError("the stream has no event")
+    if is_named:
+        kinds = [payload["type"] for payload in payloads]
+        if kinds != [name for name, _ in events]:
+            raise ValueError("an event has another name than its data")
+        failed = [kind == "error" for kind in kinds]
+        is_whole = kinds[-1] in LAST_EVENTS[url]
+    else:
+        failed = ["error" in payload for payload in payloads]
+        choices = [c for payload in payloads for c in payload.get("choices", ())]
+        is_whole = any(choice.get("finish_reason") for choice in choices)
+    if any(failed[:-1]):
+        raise ValueError("the stream goes on behind an error")
+    if failed[-1]:
+        return payloads[-1].get("error", payloads[-1])
+    if not is_whole:
+        raise ValueError("the stream ends before the answer does")
+    return None
+
+
+def read_answer(url: str, status: int, kind: str, raw: bytes) -> tuple[int, dict]:
+    """The status and the body; for a stream the status of the error in it. An
+    answer that is broken is the server's error."""
+    try:
+        if kind != "text/event-stream":
+            return status, strict_json(raw)
+        error = stream_error(url, raw)
+    except ValueError as e:
+        return 500, {"error": {"message": f"the answer is broken: {e}"}}
+    if error is None:
+        return status, {}
+    # The error event of Responses has a code alone.
+    called = error["code"] if error.get("type") == "error" else error["type"]
+    return 400 if called in CLIENT_ERRORS else 500, {"error": error}
+
+
+def send(server, url: str, body) -> tuple[int, str, bytes]:
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
     conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=60)
     conn.request("POST", url, body=raw)
     resp = conn.getresponse()
     answer = resp.read()
     conn.close()
-    if b"NaN" in answer or b"Infinity" in answer:
-        return 500, {"error": {"message": "the answer is no JSON"}}
-    if resp.getheader("Content-Type") == "text/event-stream":
-        if b'"error": {' in answer:
-            return 500, {"error": {"message": answer.decode()}}
-        return resp.status, {}
-    return resp.status, json.loads(answer)
+    return resp.status, resp.getheader("Content-Type"), answer
+
+
+def post(server, url: str, body) -> tuple[int, dict]:
+    return read_answer(url, *send(server, url, body))
 
 
 def refusal(server, url: str, body) -> str:
@@ -315,6 +404,42 @@ def test_no_value_in_any_field_is_the_servers_error(server, url):
     # Read by the parser and not in the body above.
     assert ("presence_context_size",) in fields and ("seed",) in fields
     check_values(server, url, BODIES[url], fields)
+
+
+@pytest.mark.parametrize("url", BODIES)
+def test_a_stream_that_is_cut_is_the_servers_error(server, url):
+    status, kind, whole = send(server, url, {**BODIES[url], "stream": True})
+    assert read_answer(url, status, kind, whole) == (200, {})
+    ends = [found.end() for found in re.finditer(b"\n\n", whole)]
+    assert len(ends) > 2
+    broken = [whole[:end] for end in (0, *ends[:-1], *(end - 1 for end in ends))]
+    broken.append(whole.replace(b'{"', b'"', 1))
+    broken.append(whole.replace(b'{"', b'{"a": NaN, "', 1))
+    for raw in broken:
+        assert read_answer(url, status, kind, raw)[0] == 500, raw[-200:]
+
+
+@pytest.mark.parametrize("url", BODIES)
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (InvalidRequest("too much"), 400),
+        (EngineDead("too much"), 500),
+        (RuntimeError("too much"), 500),
+    ],
+)
+def test_an_error_inside_a_stream_is_its_makers(
+    server, monkeypatch, url, error, status
+):
+    def submit(request):
+        result = ResultStream(request, lambda _: None)
+        result.put(TokenEvent(token=6, logprob=-1.0, finish_reason=None))
+        result.put(error)
+        return result
+
+    monkeypatch.setattr(server.served.engine, "submit", submit)
+    got, out = post(server, url, {**BODIES[url], "stream": True})
+    assert got == status and "too much" in out["error"]["message"]
 
 
 def reading_effort(name: str, words: list[str]):
@@ -452,19 +577,31 @@ def test_a_boolean_is_no_token_id(server, prompt):
     assert status == 400 and out["error"]["param"] == "prompt"
 
 
-def test_without_a_vocabulary_size_only_what_needs_it_is_refused(caplog):
+def without_vocabulary_size():
     model = tiny_llama()
     model.args.vocab_size = None
     # A second table: which of them the tokens index is not said.
     model.positions = nn.Embedding(8, 4)
     mx.eval(model.parameters())
+    return model
+
+
+def test_without_a_vocabulary_size_only_what_needs_it_is_refused(caplog):
     with (
-        Engine(model, max_context=64) as engine,
+        Engine(without_vocabulary_size(), max_context=64) as engine,
         listening(engine, word_tokenizer(MARKS, TEMPLATE)) as httpd,
     ):
         assert any("names no vocabulary size" in line for line in caplog.messages)
         body = {"prompt": "hi hi", "max_tokens": 2, "temperature": 0.7}
-        assert post(httpd, "/v1/completions", {**body, "top_p": 0.9})[0] == 200
+        filters = {"top_k": 5, "min_p": 0.1, "min_tokens_to_keep": 2}
+        for unread in (
+            {"top_p": 0.9},
+            {"min_tokens_to_keep": 2},
+            {**filters, "xtc_probability": 0.5, "temperature": 0},
+        ):
+            status, out = post(httpd, "/v1/completions", {**body, **unread})
+            assert status == 200, out
+        body["min_p"] = 0.1
         for name, value in {
             "prompt": [3, 4],
             "logit_bias": {"5": 1},
@@ -474,7 +611,26 @@ def test_without_a_vocabulary_size_only_what_needs_it_is_refused(caplog):
         }.items():
             message = refusal(httpd, "/v1/completions", {**body, name: value})
             assert message.startswith(name) and message.endswith("is unknown")
+        # It moves the likeliest token as well.
+        greedy = {**body, "temperature": 0, "logit_bias": {"5": 1}}
+        assert "is unknown" in refusal(httpd, "/v1/completions", greedy)
         assert engine.alive
+
+
+def test_the_start_needs_a_vocabulary_size_for_active_filters_alone():
+    engine = Engine(without_vocabulary_size(), max_context=1024)
+    tokenizer = word_tokenizer(MARKS, TEMPLATE)
+
+    def reason(**flags) -> str:
+        defaults = RequestDefaults.resolve(flags=flags)
+        try:
+            check_default_request(tokenizer, defaults, engine, engine)
+        except ValueError as e:
+            return str(e)
+        return ""
+
+    assert reason(top_k=5, temperature=0.0) == ""
+    assert "top_k is not served" in reason(top_k=5, temperature=0.7)
 
 
 def test_the_smallest_repetition_penalty_fits_the_shortest_float(server):
@@ -497,6 +653,13 @@ def test_past_arguments_that_python_cannot_hold_are_refused(server):
         assert "messages[0].tool_calls[0].function.arguments" in message
 
 
+def tool_named(name: str, url: str) -> list[dict]:
+    if url == "/v1/chat/completions":
+        return [{"type": "function", "function": {"name": name}}]
+    return [{"name": name, **({} if url == "/v1/messages" else {"type": "function"})}]
+
+
+@pytest.mark.parametrize("reads_it", [False, True], ids=["raises", "reads another"])
 @pytest.mark.parametrize(
     "url, field, value",
     [
@@ -504,25 +667,196 @@ def test_past_arguments_that_python_cannot_hold_are_refused(server):
         ("/v1/completions", "stop", HALF),
         ("/v1/chat/completions", "stop", [HALF]),
         ("/v1/messages", "stop_sequences", [HALF]),
-        ("/v1/chat/completions", "messages", [{"role": "user", "content": HALF}]),
-        ("/v1/messages", "messages", [{"role": "user", "content": HALF}]),
-        ("/v1/messages", "system", HALF),
-        ("/v1/messages", "tools", [{"name": "f", "description": HALF}]),
-        ("/v1/responses", "input", HALF),
-        ("/v1/responses", "instructions", HALF),
-        (
-            "/v1/responses",
-            "tools",
-            [{"type": "function", "name": "f", "description": HALF}],
-        ),
+        ("/v1/chat/completions", "chat_template_kwargs", {"city": [HALF]}),
+        *((url, "tools", tool_named(HALF, url)) for url in TOOL_URLS),
     ],
 )
-def test_half_a_character_is_refused_by_that_name(server, url, field, value):
-    status, out = post(server, url, {**BODIES[url], field: value})
+def test_half_a_character_is_refused_by_that_name(server, url, field, value, reads_it):
+    # The tokenizer of the server raises; this one has an id for any character.
+    tokenizer = wrapped() if reads_it else server.served.tokenizer
+    turns = {"/v1/completions": "prompt", "/v1/responses": "input"}
+    turn = "hi" if url in turns else [{"role": "user", "content": "hi"}]
+    body = {turns.get(url, "messages"): turn, "max_tokens": 1, field: value}
+    with listening(server.served.engine, tokenizer) as httpd:
+        status, out = post(httpd, url, body)
     assert status == 400
-    assert out["error"]["message"].startswith(f"{field} holds half of a character")
+    named = "a tool name" if field == "tools" else field
+    assert out["error"]["message"].startswith(f"{named} holds half of a character")
     # Anthropic's errors name no field.
     assert out["error"].get("param") == (None if url == "/v1/messages" else field)
+
+
+CUT_SCHEMA = {"type": "object", "properties": {HALF: {"enum": [HALF]}}}
+CUT_CALL = {"name": HALF, "arguments": json.dumps({HALF: [HALF]})}
+CUT = {
+    "/v1/chat/completions": {
+        "messages": [
+            {"role": "system", "content": HALF},
+            {"role": "user", "content": [{"type": "text", "text": HALF}] * 2},
+            {
+                "role": "assistant",
+                "content": HALF,
+                "reasoning_content": HALF,
+                "tool_calls": [{"id": HALF, "type": "function", "function": CUT_CALL}],
+            },
+            {"role": "tool", "tool_call_id": HALF, "content": HALF},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "description": HALF,
+                    "parameters": CUT_SCHEMA,
+                },
+            }
+        ],
+    },
+    "/v1/messages": {
+        "system": HALF,
+        "messages": [
+            {"role": "user", "content": HALF},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": HALF},
+                    {"type": "text", "text": HALF},
+                    {"type": "tool_use", "id": HALF, "name": HALF, "input": {HALF: 1}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": HALF, "content": HALF}
+                ],
+            },
+        ],
+        "tools": [{"name": "f", "description": HALF, "input_schema": CUT_SCHEMA}],
+    },
+    "/v1/responses": {
+        "instructions": HALF,
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": HALF}]},
+            {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": HALF}],
+            },
+            {"type": "function_call", "call_id": HALF, **CUT_CALL},
+            {"type": "function_call_output", "call_id": HALF, "output": HALF},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "name": "f",
+                "description": HALF,
+                "parameters": CUT_SCHEMA,
+            }
+        ],
+    },
+}
+CUT_FIELDS = {
+    "/v1/chat/completions": ("messages", "tools"),
+    "/v1/messages": ("messages", "system", "tools"),
+    "/v1/responses": ("input", "instructions", "tools"),
+}
+
+
+def parsed(url: str, body: dict) -> chat.ChatRequest:
+    req = PARSERS[url](body, "tiny")
+    return getattr(req, "chat", req)
+
+
+@pytest.mark.parametrize("url", CUT)
+def test_half_a_character_in_a_conversation_is_read_as_u_fffd(url):
+    # Written as JSON, also the half in the arguments, which are JSON in a string.
+    sent = json.dumps(CUT[url])
+    got = parsed(url, json.loads(sent))
+    want = parsed(url, json.loads(sent.replace("\\ud83d", "\\ufffd")))
+    for name in [part.name for part in dataclasses.fields(got)]:
+        # A string shows a half as its escape there.
+        assert "ud83d" not in repr(getattr(got, name)), name
+        if name != "replaced":
+            assert getattr(got, name) == getattr(want, name), name
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("choice", ["auto", "none"])
+def test_responses_repeats_no_half_of_a_character(server, stream, choice):
+    url = "/v1/responses"
+    body = {**CUT[url], "metadata": {HALF: HALF}, "tool_choice": choice}
+    sent = json.dumps({**body, "max_output_tokens": 1, "stream": stream}).encode()
+    status, kind, raw = send(server, url, sent)
+    assert read_answer(url, status, kind, raw)[0] == 200, raw
+    events = [strict_json(data) for _, data in sse_events(raw)] if stream else []
+    answers = [e["response"] for e in events if "response" in e] or [json.loads(raw)]
+    assert len(answers) == (3 if stream else 1)
+    read = json.loads(json.dumps(body).replace("\\ud83d", "\\ufffd"))
+    read["tools"] = [{"strict": None, **tool} for tool in read["tools"]]
+    for answer in answers:
+        for name in ("instructions", "metadata", "tools"):
+            assert answer[name] == read[name]
+    assert b"ud83d" not in raw
+
+
+def test_an_error_repeats_no_half_of_a_character(server):
+    """A strict reader of JSON takes none, and the client could not tell why."""
+    body = json.dumps({"input": [{"type": HALF}]}).encode()
+    status, out = read_answer("/v1/responses", *send(server, "/v1/responses", body))
+    assert status == 400 and "hi \ufffd" in out["error"]["message"]
+
+
+def test_a_tool_result_that_is_an_object_is_read_as_text():
+    output = {"city": "Köln " + HALF, HALF: "東京"}
+    body = {"input": [{"type": "function_call_output", "output": output}]}
+    req = responses.parse_responses_request(body, "m").chat
+    assert req.messages[0]["content"] == (
+        '{"city": "Köln hi \ufffd", "hi \ufffd": "東京"}'
+    )
+    assert req.replaced == ("input",)
+
+
+@pytest.mark.parametrize("url", CUT)
+def test_the_log_names_each_field_of_a_cut_character_once(server, url, caplog):
+    with listening(server.served.engine, server.served.tokenizer) as httpd:
+        for _ in range(2):
+            status, out = post(httpd, url, {**CUT[url], "max_tokens": 1})
+            assert status == 200, out
+    said = [line for line in caplog.messages if "holds half of a character" in line]
+    assert [line.split(" holds half")[0] for line in said] == [
+        f"{url}: {field}" for field in CUT_FIELDS[url]
+    ]
+
+
+@pytest.mark.parametrize("reads_it", [False, True], ids=["raises", "reads another"])
+def test_a_cut_character_leaves_the_start_of_the_prompt_the_same(reads_it):
+    # What the prompt cache holds of one turn is the start of the next.
+    tokenizer = wrapped() if reads_it else word_tokenizer(MARKS, TEMPLATE)
+    turns = [
+        {"role": "user", "content": HALF},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "hi hi"},
+    ]
+
+    def prompt(messages: list[dict]) -> list[int]:
+        body = json.loads(json.dumps({"messages": messages}))
+        return chat.build_prompt(tokenizer, chat.parse_chat_request(body, "m"))
+
+    first = prompt(turns[:1])
+    assert len(first) > 1 and prompt(turns[:1]) == first
+    assert prompt(turns)[: len(first)] == first
+
+
+def test_half_a_character_is_replaced_at_any_depth():
+    value = [HALF]
+    for _ in range(990):
+        value = [value]
+    call = {"function": {"name": "f", "arguments": {"a": value}}}
+    past = {"role": "assistant", "tool_calls": [call]}
+    req = chat.parse_chat_request({"messages": [past]}, "m")
+    read = req.messages[0]["tool_calls"][0]["function"]["arguments"]["a"]
+    while isinstance(read, list):
+        read = read[0]
+    assert read == "hi \ufffd"
 
 
 def _past_call(arguments):
@@ -678,46 +1012,32 @@ def test_an_empty_prompt_names_the_field_of_the_turns(server, url):
     assert out["error"]["param"] == field
 
 
-def test_a_refusal_for_another_reason_keeps_its_own():
-    class Refuses(StubTokenizer):
-        def apply_chat_template(self, *args, **kwargs):
-            raise ValueError("two system turns")
-
-    req = chat.parse_chat_request(
-        {"messages": [{"role": "user", "content": HALF}]}, "m"
-    )
-    with pytest.raises(chat.ApiError, match="two system turns"):
-        chat.build_prompt(Refuses(), req)
+def test_half_a_character_in_tools_that_are_not_offered_is_no_reason(server):
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": tool_named(HALF, "/v1/chat/completions"),
+        "tool_choice": "none",
+        "max_tokens": 1,
+    }
+    assert post(server, "/v1/chat/completions", body)[0] == 200
 
 
-@pytest.mark.parametrize(
-    "wrapped_as, error, reason",
-    [
-        (ValueError, chat.ApiError, "half of a character"),
-        (RuntimeError, RuntimeError, "the vision tower failed"),
-    ],
-    ids=["by the processor", "by the tower"],
-)
-def test_half_a_character_beside_an_image(wrapped_as, error, reason):
+def test_half_a_character_beside_an_image_is_replaced():
+    texts = []
+
     class Frontend:
         def build(self, messages, images, template_kwargs):
-            raise wrapped_as("the vision tower failed") from TypeError("no text")
+            texts.append(messages[0]["content"][0]["text"])
+            return SimpleNamespace(
+                tokens=[1], spans=[], assistant_start=0, positions=None, rope_delta=0
+            )
 
     url = {"url": "data:image/png;base64,AA=="}
     parts = [{"type": "text", "text": HALF}, {"type": "image_url", "image_url": url}]
     body = {"messages": [{"role": "user", "content": parts}]}
     req = chat.parse_chat_request(body, "m", vision=True)
-    with pytest.raises(error, match=reason):
-        chat.build_prompt(StubTokenizer(), req, Frontend())
-
-
-def test_an_error_of_the_tokenizer_s_own_stays_one():
-    class Broken(StubTokenizer):
-        def encode(self, text, add_special_tokens=False):
-            raise TypeError("no vocabulary")
-
-    with pytest.raises(TypeError, match="no vocabulary"):
-        encode_text(Broken(), "whole", "stop")
+    chat.build_prompt(StubTokenizer(), req, Frontend())
+    assert texts == ["hi \ufffd"]
 
 
 def test_an_id_with_half_a_character_pairs_a_call_with_its_result(server):
@@ -734,15 +1054,6 @@ def test_an_id_with_half_a_character_pairs_a_call_with_its_result(server):
     with listening(server.served.engine, wrapped()) as httpd:
         status, out = post(httpd, "/v1/messages/count_tokens", body)
     assert status == 200, out
-
-
-def test_a_tokenizer_that_reads_half_a_character_gets_it():
-    class Reads(StubTokenizer):
-        def encode(self, text, add_special_tokens=False):
-            return super().encode(text.replace("\ud83d", " w9"))
-
-    req = completions.parse_completion_request({"prompt": "w1 \ud83d"}, "m")
-    assert completions.build_prompt(Reads(), req) == [1, 9]
 
 
 @pytest.mark.parametrize("token", [-1, 9999, 2**40])
@@ -762,9 +1073,6 @@ def _with_schema(url: str, schema) -> dict:
     return {"input": "hi", "tools": [tool]}
 
 
-TOOL_URLS = [url for url in BODIES if "tools" in BODIES[url]]
-
-
 @pytest.mark.parametrize("url", TOOL_URLS)
 @pytest.mark.parametrize(
     "schema, part",
@@ -772,8 +1080,21 @@ TOOL_URLS = [url for url in BODIES if "tools" in BODIES[url]]
         ({"required": 123}, ".required must be"),
         ({"required": "a"}, ".required must be"),
         ({"required": [{"a": 1}]}, ".required must be"),
-        ({"properties": {"a": {"type": {"b": 1}}}}, ".properties.a.type must be"),
-        ({"properties": {"a": {"type": [["b"]]}}}, ".properties.a.type must be"),
+        ({"required": False}, ".required must be"),
+        ({"required": 0}, ".required must be"),
+        ({"required": ""}, ".required must be"),
+        ({"properties": {"a": {"type": {"b": 1}}}}, ".properties.a: type must be"),
+        ({"properties": {"a": {"type": [["b"]]}}}, ".properties.a: type must be"),
+        ({"properties": {"a": {"type": 5}}}, ".properties.a: type must be"),
+        ({"properties": {"a": {"type": False}}}, ".properties.a: type must be"),
+        (
+            {"properties": {"a": {"type": ["string", True]}}},
+            ".properties.a: type must be",
+        ),
+        (
+            {"properties": {"a": {"anyOf": [{"type": "string"}, {"type": 5}]}}},
+            ".properties.a: type must be",
+        ),
     ],
 )
 def test_a_schema_that_a_call_could_not_be_checked_by_is_refused(url, schema, part):
@@ -791,6 +1112,7 @@ def test_a_schema_that_a_call_could_not_be_checked_by_is_refused(url, schema, pa
         "text",
         [],  # an empty object as PHP writes it
         {"properties": [], "required": None},
+        {"required": {}},  # an empty list as some proxies write it
         {"properties": {"a": {}, "b": True, "c": {"type": ["string", None]}}},
         {"properties": {"a": {"type": "string", "required": True}}},
     ],

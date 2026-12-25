@@ -17,6 +17,7 @@ from typing import Any
 from jinja2.exceptions import TemplateError
 
 from mlx_beam.api import tool_support, turns
+from mlx_beam.api.characters import half_a_character, holds_half, whole
 from mlx_beam.api.defaults import (
     MIN_REPETITION_PENALTY,
     RequestDefaults,
@@ -27,8 +28,6 @@ from mlx_beam.api.errors import (
     bool_field,
     check_schema,
     field_of,
-    half_a_character,
-    holds_half_a_character,
     missing_extra,
     no_vision,
     object_field,
@@ -183,6 +182,34 @@ class ChatRequest:
     turns: dict[int, list[turns.Part]] = field(default_factory=dict)
     # Of each message, for an error of the renderer.
     places: list[Place] = field(default_factory=list)
+    # The fields where U+FFFD stands for half of a character, for the log.
+    replaced: tuple[str, ...] = field(init=False, default=())
+
+    def __post_init__(self) -> None:
+        """Half of a character in a name or a setting is a 400. In the conversation
+        and the tools U+FFFD takes its place, an exception to principle 5: the history
+        comes with every request, so a 400 would leave the session unusable for good.
+        The log names it."""
+        if holds_half(list(declared_names(self.tools))):
+            raise half_a_character("a tool name", "tools")
+        if holds_half(self.template_kwargs):
+            raise half_a_character("chat_template_kwargs")
+        found = {
+            field_of(self.places[i].turn)
+            for i, message in enumerate(self.messages)
+            if holds_half([message, self.turns.get(i)])
+        }
+        if holds_half(self.tools):
+            found.add("tools")
+        if found:
+            self.replaced = tuple(sorted(found))
+            self.messages = whole(self.messages)
+            self.turns = {
+                i: [tuple(part) for part in whole(parts)]
+                for i, parts in self.turns.items()
+            }
+            self.text_parts = {i: whole(parts) for i, parts in self.text_parts.items()}
+            self.tools = whole(self.tools)
 
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
@@ -630,17 +657,6 @@ def _turns_field(req: ChatRequest) -> str:
     return "input" if req.surface == "responses" else "messages"
 
 
-def _field_with_half_a_character(req: ChatRequest) -> str | None:
-    texts = [
-        (field_of(place.turn), message)
-        for place, message in zip(req.places, req.messages, strict=False)
-    ]
-    for name, text in [*texts, ("tools", req.tools)]:
-        if holds_half_a_character(json.dumps(text, ensure_ascii=False)):
-            return name
-    return None
-
-
 def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     """The 400 for a renderer's refusal of the messages. With images only a
     ValueError or Jinja's TemplateError is one; anything else failed inside
@@ -656,12 +672,6 @@ def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
                 f"the image frontend failed ({type(e).__name__}: {e})"
             ) from e
         _log_refusal(e)
-    # The tokenizer's error names neither the text nor the reason; a frontend
-    # wraps it.
-    if isinstance(e.__cause__ or e, (TypeError, UnicodeEncodeError)):
-        name = _field_with_half_a_character(req)
-        if name:
-            return half_a_character(name)
     return ApiError(f"{rejected}: {e}", param=_turns_field(req))
 
 

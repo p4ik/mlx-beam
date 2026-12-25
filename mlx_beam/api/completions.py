@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from mlx_beam.api.characters import encode_text
 from mlx_beam.api.chat import (
     DEFAULTS,
     _number,
@@ -17,12 +18,7 @@ from mlx_beam.api.chat import (
     with_xtc_specials,
 )
 from mlx_beam.api.defaults import RequestDefaults
-from mlx_beam.api.errors import (
-    ApiError,
-    bool_field,
-    encode_text,
-    object_field,
-)
+from mlx_beam.api.errors import ApiError, bool_field, object_field
 from mlx_beam.api.fields import COMPLETIONS, refuse_unserved
 from mlx_beam.api.text import TextAssembler, logprob_entry, stop_sequence_ids
 from mlx_beam.engine.request import GenerationRequest, SamplingParams

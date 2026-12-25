@@ -582,3 +582,17 @@ class IgnoredFields:
             endpoint,
             why,
         )
+
+    def note_replaced(self, endpoint: str, names: tuple[str, ...]) -> None:
+        """Says once per run and field that U+FFFD stands for half of a character."""
+        for name in names:
+            with self._lock:
+                if (name, "replaced") in self._seen:
+                    continue
+                self._seen.add((name, "replaced"))
+            logger.warning(
+                "%s: %s holds half of a character, as a text cut inside an emoji "
+                "does: the model reads U+FFFD in its place",
+                endpoint,
+                name,
+            )

@@ -347,8 +347,9 @@ class Engine:
         self.vocab_size = model_vocab_size(model)
         if self.vocab_size is None:
             logger.warning(
-                "%s names no vocabulary size: a request with token ids, logit_bias, "
-                "top_k, min_tokens_to_keep or XTC is refused",
+                "%s names no vocabulary size: a request with token ids or logit_bias "
+                "is refused, and unless it is greedy also one with top_k, XTC, or "
+                "min_tokens_to_keep beside min_p",
                 type(model).__module__,
             )
         self._dead = False
@@ -670,12 +671,14 @@ class Engine:
         vocab = self.vocab_size
         if vocab is None:
             # The ids of the prompt are the tokenizer's, or the server refused them.
-            unchecked = {
-                "logit_bias": p.logit_bias,
-                "top_k": p.top_k > 0,
-                "min_tokens_to_keep": p.min_tokens_to_keep > 1,
-                "xtc_probability": p.xtc_special_tokens,
-            }
+            unchecked = {"logit_bias": p.logit_bias}
+            # A greedy request runs none of the filters.
+            if not is_greedy(p):
+                unchecked |= {
+                    "top_k": p.top_k > 0,
+                    "min_tokens_to_keep": p.min_p > 0 and p.min_tokens_to_keep > 1,
+                    "xtc_probability": p.xtc_special_tokens,
+                }
             for name, given in unchecked.items():
                 if given:
                     raise InvalidRequest(
