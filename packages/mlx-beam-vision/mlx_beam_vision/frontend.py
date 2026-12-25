@@ -201,17 +201,24 @@ class NativePrompt:
 
     def render(self, messages, images: Sequence[Image], template_kwargs: dict):
         """(ids with every pad expanded, the processor's arrays, where the
-        generation prompt begins, the images in the order of their pads)."""
+        assistant's turn begins, the images in the order of their pads)."""
         import numpy as np
 
         with _client_stage("renderer"):
+            kwargs = dict(template_kwargs)
+            goes_on = bool(kwargs.pop("continue_final_message", False))
             ids = self.encoder.encode_with_images(
-                messages, add_generation_prompt=True, **template_kwargs
+                messages,
+                add_generation_prompt=not goes_on,
+                continue_final_message=goes_on,
+                **kwargs,
             )
             head = self.encoder.encode_with_images(
-                messages, add_generation_prompt=False, **template_kwargs
+                messages[:-1] if goes_on else messages,
+                add_generation_prompt=False,
+                **kwargs,
             )
-            order = self.encoder.image_order(messages, **template_kwargs)
+            order = self.encoder.image_order(messages, **kwargs)
         with _engine_stage("prompt's placeholders"):
             if sorted(order) != list(range(len(images))):
                 raise RuntimeError(
@@ -230,10 +237,10 @@ class NativePrompt:
                 }
         with _engine_stage("prompt's placeholders"):
             if ids[: len(head)] != head:
-                raise RuntimeError("the generation prompt does not follow the turns")
+                raise RuntimeError("the assistant's turn does not follow the others")
             grids = [tuple(int(v) for v in g) for g in processed["image_grid_thw"]]
             expanded = self.expand(ids, grids)
-        # Every image is in the turns, ahead of the generation prompt.
+        # Every image is in the turns, ahead of the assistant's.
         return expanded, processed, len(head) + len(expanded) - len(ids), images
 
     def expand(self, ids: list[int], grids) -> list[int]:
@@ -355,8 +362,10 @@ class VisionFrontend:
             if self.chat_template is not None:
                 kwargs["chat_template"] = self.chat_template
             with _client_stage("template"):
+                # The engine says so when the answer goes on from the last message.
+                begins = not kwargs.get("continue_final_message")
                 text = self.processor.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True, **kwargs
+                    messages, tokenize=False, add_generation_prompt=begins, **kwargs
                 )
             # A template that drops an image part: the processor would take
             # the image anyway and the mismatch surface later, if at all.
@@ -497,6 +506,9 @@ class VisionFrontend:
         tok = getattr(self.processor, "tokenizer", None)
         if tok is None or not isinstance(text, str):
             return _no_start("the processor has no tokenizer, or rendered no text")
+        kwargs = dict(kwargs)
+        if kwargs.pop("continue_final_message", False):
+            messages = messages[:-1]
         try:
             without = self.processor.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=False, **kwargs

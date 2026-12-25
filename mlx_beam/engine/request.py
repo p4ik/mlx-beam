@@ -119,6 +119,8 @@ class GenerationRequest:
     # The prompt asks something after a turn that ended with an answer, not in the
     # middle of a loop of tools, as a subagent with the same history does.
     follows_answer: bool = False
+    # The prompt goes on in a loop of tools: `resume_at` is not behind a question.
+    in_loop: bool = False
 
     def __post_init__(self):
         if not self.tokens:

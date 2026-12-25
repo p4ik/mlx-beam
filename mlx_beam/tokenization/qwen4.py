@@ -142,6 +142,7 @@ class Qwen4Tokenizer:
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         preserve_thinking: bool | None = True,
+        continue_final_message: bool = False,
         **kwargs,
     ):
         """The prompt of one conversation: its ids with `tokenize`, else its
@@ -180,6 +181,7 @@ class Qwen4Tokenizer:
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=preserve_thinking,
+            continue_final_message=continue_final_message,
         )
         if not tokenize:
             return "".join(part.text for part in parts)
@@ -224,6 +226,7 @@ class ServedTokenizer(Qwen4Tokenizer):
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         preserve_thinking: bool | None = True,
+        continue_final_message: bool = False,
         **kwargs,
     ):
         conversation = list(conversation)
@@ -239,6 +242,7 @@ class ServedTokenizer(Qwen4Tokenizer):
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=preserve_thinking,
+            continue_final_message=continue_final_message,
             **output,
         )
 
@@ -250,6 +254,7 @@ class ServedTokenizer(Qwen4Tokenizer):
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         preserve_thinking: bool | None = True,
+        continue_final_message: bool = False,
         **kwargs,
     ) -> list[int]:
         """The ids of `conversation` with one vision-start, image-pad and
@@ -266,6 +271,7 @@ class ServedTokenizer(Qwen4Tokenizer):
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=preserve_thinking,
+            continue_final_message=continue_final_message,
             **output,
         )
 

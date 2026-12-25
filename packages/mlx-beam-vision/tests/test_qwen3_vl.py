@@ -329,6 +329,64 @@ def test_frontend_builds_spans_and_caches_by_digest():
         front.build(messages, [Image(b"nope"), b], {})
 
 
+class LetterProcessor:
+    """A processor whose template and tokenizer are one letter per id: the text
+    can be read back."""
+
+    image_token = "#"
+
+    def __init__(self, grid):
+        self.grid = grid
+        self.tokenizer = self
+
+    def encode(self, text, add_special_tokens=True):
+        return [1000 + ord(c) for c in text]
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        continue_final_message=False,
+    ):
+        assert not (add_generation_prompt and continue_final_message)
+        out = []
+        for m in messages:
+            parts = m["content"] if isinstance(m["content"], list) else [m["content"]]
+            text = "".join(
+                p if isinstance(p, str) else p.get("text", "#") for p in parts
+            )
+            out.append(f"<{m['role']}>{text}</s>")
+        if continue_final_message:
+            out[-1] = out[-1].removesuffix("</s>")
+        return "".join(out) + "<assistant>" * add_generation_prompt
+
+    def __call__(self, text, images=None, return_tensors="np", **kw):
+        t, h, w = self.grid
+        pads = [TOWER_CONFIG["image_token_id"]] * (t * h * w // MERGE**2)
+        before, after = text[0].split("#")
+        return {
+            "input_ids": np.array([[*self.encode(before), *pads, *self.encode(after)]]),
+            "pixel_values": pixels(self.grid),
+            "image_grid_thw": np.array([self.grid]),
+        }
+
+
+def test_an_answer_goes_on_from_its_beginning_through_a_processor():
+    front = VisionFrontend(LetterProcessor((1, 4, 4)), tower(), "qwen3_vl")
+    question = {"role": "user", "content": [{"type": "image"}]}
+    begun = [question, {"role": "assistant", "content": "It is "}]
+
+    def read(built, start=0):
+        return "".join(chr(t - 1000) for t in built.tokens[start:] if t >= 1000)
+
+    built = front.build(begun, [png(1)], {"continue_final_message": True})
+    assert read(built, built.assistant_start) == "<assistant>It is "
+    plain = front.build([question], [png(1)], {})
+    assert built.assistant_start == plain.assistant_start
+    assert read(plain, plain.assistant_start) == "<assistant>"
+
+
 class TemplateProcessor:
     """A processor with the checkpoint's chat template as it is in the file, and
     a token for each character."""

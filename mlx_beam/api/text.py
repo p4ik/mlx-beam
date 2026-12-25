@@ -541,11 +541,13 @@ class TextAssembler:
         tools_enabled: bool = True,
         lead: bool = True,
         raw: bool = False,
+        goes_on: bool = False,
         message_break: str = "",
     ):
+        """`goes_on`: the prompt ends in the answer's text."""
         self._tokenizer = tokenizer
         self._detok = tokenizer.detokenizer
-        if raw:
+        if raw or goes_on:
             self._follow(prompt_tokens)
         # The automaton runs whatever the routing: routing off puts the markers
         # back where they were cut. The raw endpoint returns what the model
@@ -577,9 +579,9 @@ class TextAssembler:
         # Behind the end of a block or a call, up to the next text.
         self._behind_end = False
         self._restart_match()
-        start, seeded = (
-            ("normal", "") if raw else initial_state(tokenizer, prompt_tokens)
-        )
+        start, seeded = "normal", ""
+        if not (raw or goes_on):
+            start, seeded = initial_state(tokenizer, prompt_tokens)
         self._state = self._sm.make_state(start)
         self._event: TokenEvent | None = None
         self._route = route_thinking
@@ -614,8 +616,10 @@ class TextAssembler:
         self._tool_text = ""
         # Whether the answer has begun, with text or a call, and whether an end
         # marker in it can still be a block's: none ended the last one yet.
-        self._answered = False
-        self._end_is_due = not prompt_closes_block(tokenizer, prompt_tokens)
+        self._answered = goes_on
+        self._end_is_due = not (
+            goes_on or prompt_closes_block(tokenizer, prompt_tokens)
+        )
         # A family that calls through the label: whether an unended label is
         # in the content shows at its end. With routing off it is, unless the
         # call goes out as one: its text is held until then.

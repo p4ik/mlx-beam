@@ -145,10 +145,19 @@ def segments(
     enable_thinking=None,
     reasoning_effort=None,
     preserve_thinking=True,
+    continue_final_message=False,
 ) -> list[Segment]:
-    """The whole conversation as segments, in order."""
+    """The whole conversation as segments, in order; with
+    `continue_final_message` up to the text of the last message."""
     effort = effective_effort(enable_thinking, reasoning_effort)
     msgs = normalize_messages(messages, preserve_thinking=preserve_thinking)
+    if continue_final_message and (
+        add_generation_prompt or not msgs or msgs[-1].get("role") != "assistant"
+    ):
+        raise ValueError(
+            "continue_final_message goes on with an assistant message at the end, "
+            "without a generation prompt"
+        )
     tool_specs = _normalize_tools(tools)
     out: list[Segment] = []
     # The effort line is always the first system turn; it carries the tools.
@@ -163,7 +172,7 @@ def segments(
             _content(out, m.get("content"), "user/content")
             _scaffold(out, f"{IM_END}\n", "user/role")
         elif role == "assistant":
-            _assistant(out, m)
+            _assistant(out, m, is_open=continue_final_message and m is msgs[-1])
         else:
             _scaffold(out, f"{IM_START}tool\n", "tool/role")
             _content(out, m.get("content"), "tool/content")
@@ -251,21 +260,25 @@ def _trim_outer(content: list[Segment], strip) -> None:
             break
 
 
-def _assistant(out: list[Segment], m: dict) -> None:
+def _assistant(out: list[Segment], m: dict, is_open: bool = False) -> None:
+    """`is_open`: the model goes on behind the text."""
     _scaffold(out, f"{IM_START}assistant\n", "asst/role")
     content: list[Segment] = []
     _content(content, m.get("content"), "asst/content")
     # White space a model wrote around its answer would encode another way
     # in the next request and move the prefix a cache is keyed on.
     _trim_outer(content, str.lstrip)
-    content.reverse()
-    _trim_outer(content, str.rstrip)
-    content.reverse()
+    if not is_open:
+        content.reverse()
+        _trim_outer(content, str.rstrip)
+        content.reverse()
     # A past turn has exactly one think block, empty or not, no line breaks.
     _scaffold(out, THINK_OPEN, "asst/think")
     _data(out, _reasoning_text(m.get("reasoning_content")).strip(), "asst/think")
     _scaffold(out, THINK_CLOSE, "asst/think")
     out.extend(content)
+    if is_open:
+        return
     for call in m.get("tool_calls") or []:
         out.extend(_tool_call(call))
     _scaffold(out, IM_END, "asst/role")
