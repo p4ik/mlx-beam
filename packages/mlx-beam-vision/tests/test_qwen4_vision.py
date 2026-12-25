@@ -641,12 +641,21 @@ def server(model, front, tok):
     engine.stop()
 
 
-def test_an_output_argument_with_an_image_is_refused_as_without_one(server):
-    # The format gives one list of ids: the text path refuses the same with 400.
-    kwargs = {"truncation": True, "max_length": 5}
-    body = body_with(png(64, 64, 6), max_tokens=3, chat_template_kwargs=kwargs)
-    status, _, raw = call(server, "POST", "/v1/chat/completions", body)
-    assert status == 400 and "does not support: truncation" in raw.decode()
+@pytest.mark.parametrize(
+    "setting", [{"truncation": True}, {"return_dict": True}, {"chat_template": "x"}]
+)
+def test_a_setting_of_the_renderer_is_refused_with_an_image_as_without_one(
+    server, setting
+):
+    with_image = body_with(png(64, 64, 6), max_tokens=3)
+    without = {"messages": user("what is it?"), "max_tokens": 3}
+    said = []
+    for body in (with_image, without):
+        body = {**body, "chat_template_kwargs": setting}
+        status, _, raw = call(server, "POST", "/v1/chat/completions", body)
+        assert status == 400, raw
+        said.append(json.loads(raw)["error"]["message"])
+    assert said[0] == said[1] and f"chat_template_kwargs.{[*setting][0]} is" in said[0]
 
 
 def test_the_server_answers_an_image_and_says_how(server, tok):

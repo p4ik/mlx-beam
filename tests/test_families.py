@@ -1111,7 +1111,8 @@ def test_a_prompt_in_an_answer_head_is_not_refused_at_budget_zero():
     close does not fit."""
 
     def served(head, max_tokens=4):
-        hf = FakeHF(HARMONY_SPECIALS, HEAD_TEMPLATE.replace("HEAD", head))
+        template = "{{ tools and tools | length }}" + HEAD_TEMPLATE
+        hf = FakeHF(HARMONY_SPECIALS, template.replace("HEAD", head))
         tok = tu.TokenizerWrapper(
             hf,
             tool_parser=harmony.parse_tool_call,
@@ -2401,9 +2402,9 @@ def _refused(tokenizer, req):
     return e.value
 
 
-def test_the_messages_refusal_names_thinking_budget_tokens():
-    """Messages bounds reasoning through thinking.budget_tokens and has no
-    effort field: the refusal names that field and no effort word."""
+def test_the_messages_refusal_names_the_fields_of_messages():
+    """Messages bounds reasoning through thinking.budget_tokens and takes the
+    effort word as output_config.effort: the refusal names those two."""
     from mlx_beam.api import messages
 
     req = messages.parse_messages_request(
@@ -2417,7 +2418,7 @@ def test_the_messages_refusal_names_thinking_budget_tokens():
     err = _refused(MUSE, req.chat)
     assert err.param == "thinking"
     assert "budget_tokens" in str(err)
-    assert "effort" not in str(err)
+    assert "ask for less with output_config.effort: low" in str(err)
 
 
 def test_the_responses_refusal_names_reasoning_effort_and_the_bound_read_first():
@@ -2858,10 +2859,10 @@ def test_responses_errors_name_the_responses_fields():
     from mlx_beam.api import responses
     from mlx_beam.api.errors import ApiError
 
+    bogus = {"input": "hi", "reasoning": {"effort": "bogus"}}
     with pytest.raises(ApiError) as e:
-        responses.parse_responses_request(
-            {"input": "hi", "reasoning": {"effort": "bogus"}}, "m"
-        )
+        req = responses.parse_responses_request(bogus, "m")
+        chat.build_prompt(HARMONY, req.chat)
     assert "reasoning.effort" in str(e.value)
     assert "reasoning_effort" not in str(e.value)
     assert e.value.param == "reasoning.effort"
@@ -3276,7 +3277,7 @@ def test_a_server_budget_that_holds_no_block_is_refused_without_a_switch():
             "messages",
             "thinking: {type: enabled}",
             "thinking",
-            [{"thinking": {"type": "enabled"}}],
+            [{"thinking": {"type": "enabled"}}, {"thinking": {"type": "adaptive"}}],
         ),
         (
             "responses",
@@ -3288,6 +3289,7 @@ def test_a_server_budget_that_holds_no_block_is_refused_without_a_switch():
         err = _no_block(MUSE, surface, {}, zero)
         assert "the server's default switches it off" in str(err)
         assert f"switch it on with {switch}" in str(err) and err.param == param
+        # On Messages the word asks for no thinking.
         assert ("effort: low" in str(err)) is (surface != "messages")
         for fields in ways:
             gen = _generation(MUSE, surface, fields, zero)

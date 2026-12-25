@@ -337,14 +337,14 @@ def test_the_word_off_is_the_switch(tok, fields):
                 "enable_thinking": False,
                 "chat_template_kwargs": {"reasoning_effort": "high"},
             },
-            ("enable_thinking: false", "reasoning_effort: high"),
+            ("enable_thinking: false", "chat_template_kwargs.reasoning_effort: high"),
         ),
         (
             {
                 "enable_thinking": True,
                 "chat_template_kwargs": {"reasoning_effort": "off"},
             },
-            ("enable_thinking: true", "reasoning_effort: off"),
+            ("enable_thinking: true", "chat_template_kwargs.reasoning_effort: off"),
         ),
         (
             {"enable_thinking": True, "reasoning_effort": "off"},
@@ -355,15 +355,40 @@ def test_the_word_off_is_the_switch(tok, fields):
                 "chat_template_kwargs": {"enable_thinking": True},
                 "reasoning_effort": "none",
             },
-            ("enable_thinking: true", "reasoning_effort: none"),
+            ("chat_template_kwargs.enable_thinking: true", "reasoning_effort: none"),
+        ),
+        (
+            {
+                "chat_template_kwargs": {"thinking": True},
+                "reasoning": {"effort": "none"},
+            },
+            ("chat_template_kwargs.thinking: true", "reasoning.effort: none"),
         ),
     ],
 )
 def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, named):
     with pytest.raises(ApiError) as refused:
         request(tok, **fields)
-    assert refused.value.status == 400 and refused.value.param == "reasoning_effort"
-    assert all(text in str(refused.value) for text in named)
+    assert refused.value.status == 400
+    assert refused.value.param == named[1].split(":")[0]
+    assert str(refused.value).startswith(" and ".join(named))
+
+
+@pytest.mark.parametrize(
+    "sent, name",
+    [
+        ({"thinking": {"type": "enabled"}}, "thinking"),
+        (
+            {"chat_template_kwargs": {"enable_thinking": True}},
+            "chat_template_kwargs.enable_thinking",
+        ),
+    ],
+)
+def test_on_messages_the_contradiction_names_what_was_sent(tok, sent, name):
+    fields = {**sent, "output_config": {"effort": "none"}}
+    with pytest.raises(ApiError) as refused:
+        on_surface(tok, "messages", RequestDefaults(), **fields)
+    assert str(refused.value).startswith(f"{name}: true and output_config.effort: none")
 
 
 @pytest.mark.parametrize(
@@ -529,6 +554,8 @@ def on_surface(tok, surface, defaults, **fields):
 
 LOW = {"reasoning_effort": "low"}
 OFF = {"reasoning_effort": "off"}
+SWITCHED_OFF = {"enable_thinking": False}
+LOW_EFFORT = {"effort": "low"}
 
 
 @pytest.mark.parametrize(
@@ -542,6 +569,31 @@ OFF = {"reasoning_effort": "off"}
         ("responses", OFF, {"enable_thinking": True}, "high"),
         ("messages", LOW, {"thinking": {"type": "disabled"}}, "off"),
         ("messages", OFF, {"thinking": {"type": "enabled"}}, "high"),
+        # A word among the template arguments asks for thinking; thinking goes first.
+        ("messages", OFF, {"chat_template_kwargs": LOW}, "low"),
+        (
+            "messages",
+            {},
+            {"chat_template_kwargs": LOW, "thinking": {"type": "disabled"}},
+            "off",
+        ),
+        # The effort of this surface says how much, and thinking alone whether.
+        ("messages", {}, {"output_config": LOW_EFFORT}, "low"),
+        ("messages", LOW, {"output_config": {"effort": "high"}}, "high"),
+        ("messages", OFF, {"output_config": LOW_EFFORT}, "off"),
+        ("messages", SWITCHED_OFF, {"output_config": LOW_EFFORT}, "off"),
+        (
+            "messages",
+            OFF,
+            {"output_config": LOW_EFFORT, "thinking": {"type": "adaptive"}},
+            "low",
+        ),
+        (
+            "messages",
+            {},
+            {"output_config": LOW_EFFORT, "thinking": {"type": "disabled"}},
+            "off",
+        ),
         ("chat", LOW, {"enable_thinking": False}, "off"),
         ("chat", OFF, {"enable_thinking": True}, "high"),
     ],
@@ -564,7 +616,7 @@ def test_a_server_default_yields_to_the_request_on_every_surface(
         ("responses", {"reasoning_effort": "bogus"}, {"enable_thinking": True}),
         ("messages", {"reasoning_effort": "bogus"}, {}),
         ("messages", {"reasoning_effort": "bogus"}, {"thinking": {"type": "enabled"}}),
-        ("chat", {"enable_thinking": "false"}, {}),
+        ("chat", {"enable_thinking": "maybe"}, {}),
         ("chat", {"enable_thinking": False, "reasoning_effort": "low"}, {}),
     ],
 )
@@ -593,7 +645,7 @@ def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
             "chat_template_kwargs": {"reasoning_effort": "low"},
         },
     ):
-        with pytest.raises(ApiError, match="unknown reasoning_effort 'banana'"):
+        with pytest.raises(ApiError, match="unknown .*reasoning_effort 'banana'"):
             request(tok, **fields)
 
 
@@ -633,7 +685,7 @@ def test_the_other_surfaces_name_their_own_fields(tok):
 def test_a_template_argument_the_format_does_not_know_is_left_out(tok, caplog):
     plain = request(tok)
     with caplog.at_level("WARNING"):
-        extra = request(tok, chat_template_kwargs={"custom": 1, "max_length": 9})
+        extra = request(tok, chat_template_kwargs={"custom": 1})
     assert extra.tokens == plain.tokens
     assert not caplog.records
     # What the format itself refuses reaches the client in its words.
@@ -2547,12 +2599,12 @@ def test_the_weights_come_from_the_commit_whose_config_was_checked(
         ({"enable_thinking": False, "reasoning_effort": "low"}, "contradict"),
         ({"enable_thinking": True, "reasoning_effort": "off"}, "contradict"),
         ({"reasoning_effort": "bogus"}, "unknown reasoning_effort 'bogus'"),
-        ({"reasoning_effort": 3}, "unknown reasoning_effort 3"),
+        ({"reasoning_effort": 3}, "reasoning_effort must be a word"),
         (
             {"enable_thinking": True, "reasoning_effort": "bogus"},
             "unknown reasoning_effort 'bogus'",
         ),
-        ({"enable_thinking": "false"}, "enable_thinking must be true or false"),
+        ({"enable_thinking": "maybe"}, "enable_thinking must be true or false"),
         ({"enable_thinkng": False}, "reads no 'enable_thinkng'"),
     ],
     ids=[
@@ -2561,7 +2613,7 @@ def test_the_weights_come_from_the_commit_whose_config_was_checked(
         "unknown-word",
         "word-of-another-type",
         "unknown-word-beside-a-switch",
-        "switch-of-another-type",
+        "switch-that-says-neither",
         "unknown-name",
     ],
 )

@@ -11,10 +11,22 @@ import string
 
 from mlx_beam.chat_formats.prompt_format import PromptFormat
 
+
+def _request_fields() -> frozenset[str]:
+    """Every argument goes into a request object of the library, where only the
+    effort is a variable of the prompt."""
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+
+    # `seed` is its other name for `random_seed`.
+    names = {*ChatCompletionRequest.model_fields, "seed"}
+    return frozenset(names - {"reasoning_effort"})
+
+
 FORMAT = PromptFormat(
     name="mistral-common",
     has_nine_character_ids=True,
     finds_parser_in_vocabulary=True,
+    own_arguments=_request_fields,
 )
 
 # What mistral-common's tool-call marker is called in every tekken

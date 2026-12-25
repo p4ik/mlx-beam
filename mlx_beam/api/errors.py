@@ -136,13 +136,16 @@ def text_field(part: dict, key: str, where: str) -> str:
     return value
 
 
-def bool_field(body: dict, key: str, default: bool = False) -> bool:
-    """A JSON boolean; "false" is not False, and 1 is not true."""
+def bool_field(
+    body: dict, key: str, default: bool = False, name: str | None = None
+) -> bool:
+    """A JSON boolean; "false" is not False, and 1 is not true. `name`: what an
+    error calls it, where that is not its key."""
     value = body.get(key)
     if value is None:
         return default
     if not isinstance(value, bool):
-        raise ApiError(f"{key} must be true or false", param=key)
+        raise ApiError(f"{name or key} must be true or false", param=name or key)
     return value
 
 

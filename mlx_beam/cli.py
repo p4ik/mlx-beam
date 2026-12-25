@@ -152,10 +152,11 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         default={},
         metavar="JSON",
         help="handed to every template render, e.g. '{\"enable_thinking\": false}'; "
-        "a request's chat_template_kwargs override it. For the Qwen4 MoE format, "
-        "where the effort word off is the switch, a request's own switch or effort "
-        "word overrides either; a switch and a word that contradict each other, an "
-        "unknown effort word or a switch that is not a boolean stop the start",
+        "a request's own fields and chat_template_kwargs override it. "
+        "enable_thinking and reasoning_effort are read as the request fields of "
+        "those names; a value they do not take and a setting of the renderer, "
+        "such as chat_template or bos_token, stop the start, and for the Qwen4 MoE "
+        "format so do a switch and a word that contradict each other",
     )
     limits = p.add_argument_group(
         "token limits", "every value counts tokens; each one counts a different set"
@@ -192,11 +193,11 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "model began is whole (up to 3 tokens over it for a character, the "
         "opener's length less 2 for an opener) (default: unbounded); 0 "
         "switches reasoning off for requests that do not ask for it - a "
-        "request that switches thinking on (enable_thinking, an effort word, "
-        "thinking.type enabled) is bound by its room alone; a model that "
-        "opens its reasoning as a message of its own and has no switch in its "
-        "template (gpt-oss, Muse) refuses a budget below its smallest block "
-        "(a default below it other than 0 already at start)",
+        "request that switches thinking on (enable_thinking, thinking.type "
+        "enabled, an effort word but output_config.effort) is bound by its room "
+        "alone; a model that opens its reasoning as a message of its own and "
+        "has no switch in its template (gpt-oss, Muse) refuses a budget below "
+        "its smallest block (a default below it other than 0 already at start)",
     )
     limits.add_argument(
         "--min-response-tokens",
@@ -945,20 +946,34 @@ def check_speculative_flags(args) -> None:
         raise StartupError("--max-lookup-tokens must be at most 32")
 
 
-def check_effort_default(native_format: str | None, args) -> None:
-    """`ValueError` before the load for a switch and effort word in
-    `--chat-template-args` that the built-in format refuses: every request
-    that leaves the setting to the server would fail."""
+def check_template_args(native_format: str | None, args) -> None:
+    """`ValueError` before the load for `--chat-template-args` that every
+    request would be refused for: a setting of the renderer, a switch that cannot
+    be read, and, where the built-in format checks the pair, an unknown effort
+    word or one that contradicts the switch."""
     from mlx_beam import chat_formats
-    from mlx_beam.api.reasoning import server_effort_problem
+    from mlx_beam.api.reasoning import server_args_problem
 
-    if native_format is None:
-        return
-    if not chat_formats.by_name(native_format).checks_effort_pair:
-        return
-    problem = server_effort_problem(args.chat_template_args or {})
+    checks_pair = (
+        native_format is not None
+        and chat_formats.by_name(native_format).checks_effort_pair
+    )
+    problem = server_args_problem(args.chat_template_args or {}, checks_pair)
     if problem:
         raise ValueError(f"--chat-template-args: {problem}")
+
+
+def check_own_settings(tokenizer, args) -> None:
+    """`ValueError` for `--chat-template-args` that this tokenizer or its renderer
+    keeps for itself, or an effort word its template does not know;
+    `check_template_args` knows what holds for every model."""
+    from mlx_beam.api.errors import ApiError
+    from mlx_beam.api.reasoning import check_server_args
+
+    try:
+        check_server_args(tokenizer, args.chat_template_args or {})
+    except ApiError as e:
+        raise StartupError(f"--chat-template-args: {e.message}") from None
 
 
 def check_kernels_coverage(config_dir: Path, args) -> None:
@@ -1286,7 +1301,7 @@ def serve(args) -> int:
         # Only config.json: a refused flag stops the start before the download.
         config_folder = fetch_config(args.model)
         renderer.check_flags(config_folder, template)
-        check_effort_default(renderer.native_format(config_folder), args)
+        check_template_args(renderer.native_format(config_folder), args)
         check_kernels_coverage(config_folder, args)
         if args.stream_ngram_table:
             from mlx_beam.engine import ngram_table
@@ -1373,6 +1388,7 @@ def serve(args) -> int:
         image_template = (
             renderer.image_template(folder) if template_source == "model" else None
         )
+        check_own_settings(tokenizer, args)
         check_template_flags(args, tokenizer, image_template)
         defaults = RequestDefaults.resolve(folder, flags=default_flags(args))
         limits = unlimited = None

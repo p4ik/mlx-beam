@@ -6,6 +6,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+### Added
+- `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
+  Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+
 ### Changed
 - `/health.tools` says in `values_on_lines`, and the start log too, whether the
   template puts each value of a tool call on lines of its own
@@ -68,9 +72,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
 - The manifest that `config.json` names has to be a file inside the package
   ([#133](https://github.com/p4ik/mlx-beam/pull/133))
-- In `chat_template_kwargs`, `padding`, `return_tensors` and `tokenizer_kwargs` are
-  now a 400 unless they are off or empty, and so is a number as `reasoning_effort`
-  ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A `repetition_penalty` below 0.01, and `NaN` or `1e999` anywhere in a request,
   are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - A tool schema whose `required` or `type` is malformed, `tools` on
@@ -87,8 +88,37 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
 - Minimum mlx version raised from 0.32.4 to 0.32.5
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
+- A known field that the server cannot serve, such as `store: true`,
+  `verbosity: low` or `echo` with `logprobs`, is now a 400 with the reason on
+  every API
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- A JSON schema in `output_config.format` or `output_format` on `/v1/messages`,
+  which the answer did not follow, is now a 400, as `response_format` is
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- Tools for a model whose chat template takes none are now a 400, and
+  `/health.capabilities.tools` is `false` there
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `chat_template`, `truncation`, `bos_token` and every other setting of the
+  renderer in `chat_template_kwargs` are now a 400, and in
+  `--chat-template-args` they stop the start
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- An unknown effort word or thinking switch in `chat_template_kwargs` is now a
+  400, and in `--chat-template-args` it stops the start for every model
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- A count with a fraction, such as `max_tokens: 1.9`, is now a 400
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- The log names each request field that the server ignores, once per run
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
 ### Fixed
+- `enable_thinking: "false"` and `reasoning_effort: "none"` in
+  `chat_template_kwargs` or `--chat-template-args` left thinking on
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `/v1/messages` and `/v1/responses` ignored `chat_template_kwargs`, and
+  `/v1/messages` ignored `output_config.effort` and `thinking.display: omitted`
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
+- `/v1/messages` read a text of `null` as the word None
+  ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 - A penalty window longer than the context, such as
   `presence_context_size: 4294967296`, counts as the whole text, and `true` among
   the token ids of `prompt` is a 400

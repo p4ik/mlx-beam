@@ -634,7 +634,9 @@ class TokenizerWrapper:
                 tokenizer.encode(tool_call_end, add_special_tokens=False)
             )
 
-    def apply_chat_template(self, *args, tokenize=True, **kwargs):
+    def apply_chat_template(self, *args, tokenize=True, return_dict=False, **kwargs):
+        if return_dict:
+            raise ValueError("return_dict: this wrapper returns ids or text alone")
         if self._thinking_kwarg != "enable_thinking" and "enable_thinking" in kwargs:
             kwargs[self._thinking_kwarg] = kwargs.pop("enable_thinking")
         if self._thinking_kwarg not in kwargs:
@@ -646,8 +648,9 @@ class TokenizerWrapper:
                 out = self._tokenizer.encode(out, add_special_tokens=False)
             return out
 
-        kwargs["return_dict"] = False
-        return self._tokenizer.apply_chat_template(*args, tokenize=tokenize, **kwargs)
+        return self._tokenizer.apply_chat_template(
+            *args, tokenize=tokenize, return_dict=False, **kwargs
+        )
 
     def add_eos_token(self, token: str):
         token_id = None
