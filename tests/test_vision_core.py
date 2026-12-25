@@ -1719,6 +1719,8 @@ def test_a_parked_row_is_not_refused_while_the_text_row_decodes(monkeypatch):
     stands in a block stall for more than STALL_ROUNDS rounds beside the
     decode, while the store gives up an entry - and is not refused, since
     those rounds do not count. Once the text row has ended, it runs."""
+    # A try behind every step, however long the machine takes for one.
+    monkeypatch.setattr("mlx_beam.engine.core.STALL_SLEEP_S", 0)
     model = gemma_with_blocks()
     engine = Engine(
         model, prefill_step_size=128, prefill_slice=128, prompt_concurrency=3

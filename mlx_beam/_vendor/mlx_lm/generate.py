@@ -1838,6 +1838,9 @@ class BatchGenerator:
         # Stalled rounds in a row; a prefill call that ran resets it. The
         # caller reads it to relieve a stall that would never end by itself.
         self.stall_streak = 0
+        # Until then rows decode without a round between their steps
+        # (`hold_prefill`).
+        self._held_until = 0.0
         # Rows whose image block does not fit beside the others wait here,
         # a queue in arrival order, with their _currently_processing
         # entries beside them (VENDORED.md, parking). A batch each: in one
@@ -2054,6 +2057,7 @@ class BatchGenerator:
             # The stall row is gone; a stall that no longer stands would
             # hold the admission for ever.
             self.block_stall = None
+        self._held_until = 0.0
 
         return caches
 
@@ -2140,20 +2144,26 @@ class BatchGenerator:
                 self._counters.generation_tokens += len(step)
                 self._counters.generation_steps += 1
                 self._trim_pool()
+                is_one_done = any(r.finish_reason is not None for r in step)
+                if is_one_done:
+                    self._held_until = 0.0
                 if (
                     len(self._generation_batch) == 0
                     or time.perf_counter() - tic >= budget
                     # A finished row's cache is a lazy slice of the batch
                     # buffers until the caller evaluates it; stepping on
                     # would copy the whole batch KV every step meanwhile.
-                    or any(r.finish_reason is not None for r in step)
+                    or is_one_done
                 ):
                     break
             self._counters.decode_time += time.perf_counter() - tic
             if sharing and generation_responses:
                 # A full batch takes no prompt in: the turn would come to nothing.
+                # A held one is judged when the step began: two steps at the least
+                # follow each other, or the regulator would never get a price.
                 self._prefill_turn = (
                     len(self._generation_batch) < self.completion_batch_size
+                    and tic >= self._held_until
                 )
                 return prompt_responses, generation_responses
         self._prefill_turn = False
@@ -2392,6 +2402,11 @@ class BatchGenerator:
         self.stall_streak += 1
         self._last_prefill_s = 0.0
         return prompt_responses, generation_responses
+
+    def hold_prefill(self, seconds):
+        """The round stalled: rows that decode go on for `seconds` before the next
+        one asks for room, or until a row leaves, whose memory may be that room."""
+        self._held_until = time.perf_counter() + seconds
 
     def _block_stall(self, uid, need, front, by_query, at_block=True):
         self.block_stall = BlockStall(uid, need, front, front and not by_query, at_block)

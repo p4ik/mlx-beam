@@ -1786,7 +1786,9 @@ class Armed(Stalled):
         return super().width(wanted)
 
 
-def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefill():
+def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefill(
+    monkeypatch,
+):
     """Rounds stalled beside a decode, or rounds that free a store entry,
     do not count towards the refusal: the refusal comes only after the
     last decode has ended, its entry has been given up, and STALL_ROUNDS
@@ -1796,6 +1798,8 @@ def test_a_valve_stall_is_refused_only_after_the_last_decode_and_a_failed_prefil
     from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
     from mlx_beam.engine.core import STALL_ROUNDS
 
+    # A try behind every step, however long the machine takes for one.
+    monkeypatch.setattr("mlx_beam.engine.core.STALL_SLEEP_S", 0)
     model = tiny_hybrid()
     with Engine(model, prefill_slice=2, prompt_concurrency=1) as engine:
         list(engine.submit(GenerationRequest([3, 7, 11], max_tokens=2)))
