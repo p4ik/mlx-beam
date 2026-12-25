@@ -12,14 +12,12 @@ token has SIMD groups of its own, so its values do not depend on the tokens besi
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Iterable
 from functools import lru_cache
-from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_beam.mlx_kernels import fused
 from mlx_beam.mlx_kernels.packed_rows import (
     HEADER,
     LANES,
@@ -196,30 +194,9 @@ def gap(experts: nn.Module, shared: nn.Module, scale: nn.Module) -> str | None:
     return None
 
 
-def _has_gpu() -> bool:
-    return mx.default_device() == mx.gpu and mx.metal.is_available()
-
-
 def takes(x: mx.array) -> bool:
     """Whether this call is one for the kernels: on a GPU, and few tokens."""
-    return x.size <= MAX_TOKENS * x.shape[-1] and _has_gpu()
-
-
-def describe(parts: Iterable[nn.Module]) -> dict[str, Any] | None:
-    """For /health: how many blocks of all `parts` run in the kernels, up to how
-    many tokens in a call, and why the others do not. None: they have no such
-    block. A block tells its `experts_gap`."""
-    modules = (m for part in parts for _, m in part.named_modules())
-    blocks = [m for m in modules if hasattr(type(m), "experts_gap")]
-    if not blocks:
-        return None
-    reasons = [b.experts_gap if _has_gpu() else "no Metal GPU" for b in blocks]
-    return {
-        "blocks": len(blocks),
-        "in_kernels": reasons.count(None),
-        "max_tokens": MAX_TOKENS,
-        "in_steps": dict(Counter(r for r in reasons if r is not None)),
-    }
+    return fused.takes(x, MAX_TOKENS)
 
 
 @lru_cache
