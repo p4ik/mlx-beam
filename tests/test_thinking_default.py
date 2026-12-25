@@ -58,10 +58,16 @@ class Frontend:
     def __init__(self, tok):
         self.tok = tok
 
-    def build(self, messages, images, template_kwargs):
+    def build(self, messages, images, template_kwargs, max_image_tokens=None):
         ids = bare(self.tok, messages, **template_kwargs)
         head = bare(self.tok, messages, add_generation_prompt=False, **template_kwargs)
-        return Built(ids, [], assistant_start=len(head))
+        return Built([ids], assistant_start=len(head))
+
+    def positions(self, built):
+        return None, 0
+
+    def encode(self, built, proceed=None):
+        return []
 
 
 def bare(tok, messages, add_generation_prompt=True, **variables) -> list[int]:

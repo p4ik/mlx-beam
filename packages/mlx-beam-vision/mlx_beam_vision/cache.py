@@ -31,6 +31,18 @@ class FeatureCache:
             self.hits += 1
             return hit[0]
 
+    def get_late(self, key: tuple):
+        """`get` for a caller that has missed the key once and then waited: the
+        same miss again is not counted."""
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None:
+                return None
+            self._entries.move_to_end(key)
+            self.misses -= 1
+            self.hits += 1
+            return hit[0]
+
     def put(self, key: tuple, value: Any, arrays: list[mx.array]) -> None:
         size = sum(int(a.nbytes) for a in arrays)
         if size > self.max_bytes:

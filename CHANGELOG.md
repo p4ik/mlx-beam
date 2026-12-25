@@ -264,6 +264,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   restore points of recurrent and sliding-window layers and draft heads before a
   prompt waits; `/health.prompt_cache.checkpoints_given_up` counts them
   ([#170](https://github.com/p4ik/mlx-beam/pull/170))
+- Images must be PNG, JPEG, GIF or WebP; any other format is a 400, and so is a
+  JPEG with more than 100 scans
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- `/v1/messages/count_tokens` answers 400 when the images alone do not fit in the
+  context ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- `mlx-beam-vision` needs Pillow 13 or later, and there are limits for the
+  metadata of an image ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+- Largest image raised from 32 to 89 megapixels
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 
 ### Fixed
 - A tool result cut inside an emoji made every later request of the conversation a
@@ -506,6 +515,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A stop that had no time left to save the prompt cache emptied its folder; the
   entries of the last start now stay
   ([#168](https://github.com/p4ik/mlx-beam/pull/168))
+- The images of a request are decoded one at a time, and only when the request
+  fits in the context
+  ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 
 ## [0.1.0a13] - 2026-12-19
 

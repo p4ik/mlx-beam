@@ -10,7 +10,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -93,9 +93,10 @@ from mlx_beam.engine.thinking import (
     min_block,
     opens_block,
     outside_budget,
+    refuse_above,
 )
 from mlx_beam.engine.utf8 import UTF8Table
-from mlx_beam.modalities import Image
+from mlx_beam.modalities import Built, Image
 from mlx_beam.renderer import prompt_format
 from mlx_beam.tool_schema import declared_names
 
@@ -151,16 +152,12 @@ class ChatRequest:
     # only from here - a `<think>` or a ` to=` inside a user message is
     # text, not an open block.
     assistant_start: int = 0
-    # Images in the order their parts appear in the messages, and the
-    # spans the frontend built for them (set by build_prompt).
+    # Images in the order their parts appear in the messages, and the prompt
+    # the frontend built with them (set by build_prompt).
     images: list[Image] = field(default_factory=list)
     # Of tool results, where a note stands for each (image_note).
     unread_images: int = 0
-    spans: list = field(default_factory=list)
-    # The prompt's multimodal positions and decode delta the frontend
-    # built (GenerationRequest.positions); None and 0 for text.
-    positions: Any = None
-    rope_delta: int = 0
+    built: Built | None = None
     # The last message is the beginning of the answer: the model goes on with it.
     goes_on: bool = False
     # The API the request came in on (chat, messages, responses): a refusal
@@ -327,8 +324,9 @@ def _reject_unsupported(body: dict) -> None:
 def decode_image(part: dict, where: str) -> Image:
     """The bytes of an image part: an OpenAI `image_url` (or a Responses
     `input_image`) whose url is a `data:` URL. Nothing is fetched - a
-    remote URL is refused, the client sends the bytes. A `detail` field
-    is ignored: the model's processor decides the size."""
+    remote URL is refused, the client sends the bytes. The media type is the
+    client's word and not kept: the frontend reads the format from the bytes.
+    A `detail` field is ignored: the model's processor decides the size."""
     url = part.get("image_url")
     if isinstance(url, dict):
         url = url.get("url")
@@ -351,7 +349,7 @@ def decode_image(part: dict, where: str) -> Image:
         ) from None
     if not data:
         raise ApiError(f"{where}: the image is empty", param=field_of(where))
-    return Image(data, head.split(";")[0] or "image/png")
+    return Image(data)
 
 
 def _normalise_messages(
@@ -711,15 +709,18 @@ def _turns_field(req: ChatRequest) -> str:
     return "input" if req.surface == "responses" else "messages"
 
 
+IMAGES_REJECTED = "the image input was refused"
+
+
 def _refusal(e: Exception, req: ChatRequest, rejected: str) -> ApiError:
     """The 400 for a renderer's refusal of the messages. With images only a
     ValueError or Jinja's TemplateError is one; anything else failed inside
     the frontend and is the server's: raised here as RuntimeError - its own,
     or one wrapping the cause, so that no handler ahead of the server's
     catch-all (the socket's OSError) takes it - answered 500 and logged
-    with the traceback."""
+    with the traceback. Images above the context are neither: raised as such."""
     if req.images:
-        if isinstance(e, RuntimeError):
+        if isinstance(e, (RuntimeError, ContextTooLong)):
             raise e
         if not isinstance(e, (ValueError, TemplateError)):
             raise RuntimeError(
@@ -777,10 +778,17 @@ def _template_messages(tokenizer, req: ChatRequest) -> list[dict]:
     return for_template(tokenizer, messages)
 
 
-def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
-    """The prompt's token ids; with images, rendered and expanded by the
-    modality frontend (which also fills `req.spans`) - through the same
-    effort ladder and checks as text."""
+def lowest(*limits: int | None) -> int | None:
+    return min((limit for limit in limits if limit), default=None)
+
+
+def build_prompt(
+    tokenizer, req: ChatRequest, frontend=None, max_image_tokens: int | None = None
+) -> list[int] | Built:
+    """The prompt's token ids; with images, the prompt that the modality
+    frontend built (`req.built`), no image decoded and its tokens not written
+    out - through the same effort ladder and checks as text. `ContextTooLong`
+    when the images alone take more than `max_image_tokens`."""
     if not getattr(tokenizer, "has_chat_template", True):
         raise ApiError("this model has no chat template; use /v1/completions")
     refuse_own_settings(tokenizer, req.template_kwargs, "chat_template_kwargs.")
@@ -829,9 +837,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         req.template_kwargs["thinking"] = req.template_kwargs["enable_thinking"]
     kwargs = dict(req.template_kwargs)
     rejected = (
-        "the image input was refused"
-        if req.images
-        else "the chat template rejected the messages"
+        IMAGES_REJECTED if req.images else "the chat template rejected the messages"
     )
     if req.tools:
         try:
@@ -862,14 +868,13 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             add_generation_prompt = False
             extra["continue_final_message"] = True
         if req.images:
-            built = frontend.build(messages, req.images, {**kwargs, **extra})
+            built = frontend.build(
+                messages, req.images, {**kwargs, **extra}, max_image_tokens
+            )
             if goes_on:
-                built = built.with_text(cut_space(built.tokens))
-            req.spans = list(built.spans)
-            req.assistant_start = built.assistant_start
-            req.positions = built.positions
-            req.rope_delta = built.rope_delta
-            return built.tokens
+                built = built.with_text(cut_space(built.pieces[-1]))
+            req.built, req.assistant_start = built, built.assistant_start
+            return built
         tokens = tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=add_generation_prompt,
@@ -915,10 +920,11 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             ) from None
     if not tokens:
         raise ApiError("the prompt is empty", param=_turns_field(req))
-    tokens = list(tokens)
+    if not req.images:
+        tokens = list(tokens)
     # The rung the ladder settled on, so this render agrees with the last.
-    # With images the frontend said where the frame begins (a second build
-    # would move the spans); the probe is for text prompts.
+    # With images the frontend said where the frame begins; the probe is for
+    # text prompts.
     settled = {k: v for k, v in req.template_kwargs.items() if k == effort_kwarg}
     if req.goes_on and not req.images:
         req.assistant_start = _begun_at(
@@ -932,7 +938,7 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
             tokenizer,
             req.surface,
             by_default=req.thinking_requested is None,
-            prompt=tokens[req.assistant_start :],
+            prompt=_from_assistant_start(tokens, req),
         )
     return tokens
 
@@ -981,6 +987,13 @@ def _begun_at(tokenizer, messages: list[dict], kwargs: dict, tokens: list[int]) 
     except Exception:  # noqa: BLE001 - the template's business
         return 0
     return min(_common_prefix(list(ahead), tokens), len(tokens) - 1)
+
+
+def _from_assistant_start(prompt: list[int] | Built, req: ChatRequest) -> list[int]:
+    """The tokens to search for a marker of the assistant's turn."""
+    if isinstance(prompt, Built):
+        return prompt.text_from(req.assistant_start)
+    return prompt[req.assistant_start :]
 
 
 # Per surface: the effort field, the bound, the switch as a client writes it,
@@ -1301,8 +1314,19 @@ def to_generation_request(
     defaults: RequestDefaults = DEFAULTS,
     max_context: int | None = None,
     frontend=None,
+    *,
+    max_prompt_tokens: int | None = None,
+    admit: Callable[[GenerationRequest], object] = lambda request: None,
+    proceed: Callable[[], object] = lambda: None,
 ) -> GenerationRequest:
-    prompt = build_prompt(tokenizer, req, frontend)
+    """The engine's request. With images, `admit` is asked once with all of it
+    but their features and raises what the engine would refuse it for;
+    `proceed` is asked ahead of each image and raises when the request is not
+    wanted any more. So no image is computed for nothing. `max_context` and
+    `max_prompt_tokens` are the engine's."""
+    prompt_cap = lowest(max_prompt_tokens, req.max_prompt_tokens)
+    max_image_tokens = lowest(max_context, prompt_cap)
+    prompt = build_prompt(tokenizer, req, frontend, max_image_tokens)
     min_response = (
         defaults.min_response_tokens
         if req.min_response_tokens is None
@@ -1316,8 +1340,8 @@ def to_generation_request(
             # request that switched it on is bound by its room alone.
             max_reasoning = None
 
-    def limits_of(prompt: list[int]) -> ReasoningLimits | None:
-        turn, has_tools = prompt[req.assistant_start :], bool(req.tools)
+    def limits_of(prompt: list[int] | Built) -> ReasoningLimits | None:
+        turn, has_tools = _from_assistant_start(prompt, req), bool(req.tools)
         return reasoning_limits(tokenizer, turn, None, has_tools, req.goes_on)
 
     markers = limits_of(prompt)
@@ -1360,7 +1384,7 @@ def to_generation_request(
             if prompt_format(tokenizer).checks_effort_pair:
                 # No room to think stands for the request's off in the pair.
                 req.asked_switch, req.asked_effort = False, None
-            prompt = build_prompt(tokenizer, req, frontend)
+            prompt = build_prompt(tokenizer, req, frontend, max_image_tokens)
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
             )
@@ -1377,21 +1401,17 @@ def to_generation_request(
                 code="context_length_exceeded",
             )
     if req.images:
-        # With images the message prefixes cannot be re-rendered as text
-        # (the placeholders expand in the processor), so the one boundary
-        # is where the generation prompt begins, which the frontend located.
-        a = req.assistant_start
-        bounds = (
-            [a] if 0 < a < len(prompt) and all(s.end <= a for s in req.spans) else []
-        )
-        system_end = None
-    else:
-        bounds, system_end = boundaries_and_system_end(tokenizer, req, prompt)
+        # The engine does it for every prompt, but takes this one written out.
+        refuse_above(prompt_cap, len(prompt))
+    bounds, system_end = (
+        ([], None) if req.images else boundaries_and_system_end(tokenizer, req, prompt)
+    )
     # Without an answer that the client began: it is no turn that ended.
     asked = req.messages[: -1 if req.goes_on else None]
     is_after_user = last_turn(for_template(tokenizer, asked)) == "user"
-    return GenerationRequest(
-        tokens=prompt,
+    request = GenerationRequest(
+        # Written out here, where it is known to fit.
+        tokens=prompt.tokens if isinstance(prompt, Built) else prompt,
         max_tokens=req.max_tokens,
         sampling=with_xtc_specials(tokenizer, req.sampling),
         stop_sequences=eos_sequences(tokenizer),
@@ -1404,14 +1424,53 @@ def to_generation_request(
         follows_answer=follows_answer(asked),
         in_loop=not is_after_user,
         system_end=system_end,
-        spans=tuple(req.spans),
-        positions=req.positions,
-        rope_delta=req.rope_delta,
         top_logprobs=req.top_logprobs if req.logprobs else 0,
         min_response_tokens=min_response,
         max_prompt_tokens=req.max_prompt_tokens,
         reasoning=None if markers is None else replace(markers, max_tokens=limit),
     )
+    if not req.images:
+        return request
+    return _with_images(request, req, frontend, admit, proceed)
+
+
+def _with_images(
+    request: GenerationRequest,
+    req: ChatRequest,
+    frontend,
+    admit: Callable[[GenerationRequest], object],
+    proceed: Callable[[], object],
+) -> GenerationRequest:
+    """`request` with its images encoded."""
+    built = req.built
+    ended: list[Exception] = []
+
+    def go_on() -> None:
+        try:
+            proceed()
+        except Exception as e:
+            ended.append(e)
+            raise
+
+    try:
+        positions, rope_delta = frontend.positions(built)
+    except Exception as e:  # noqa: BLE001 - judged in _refusal
+        raise _refusal(e, req, IMAGES_REJECTED) from None
+    request = replace(request, positions=positions, rope_delta=rope_delta)
+    admit(request)
+    try:
+        spans = tuple(frontend.encode(built, go_on))
+    except Exception as e:  # noqa: BLE001 - judged in _refusal
+        if ended:
+            # Not the frontend's: a client that left is no fault of the server.
+            raise ended[0] from None
+        raise _refusal(e, req, IMAGES_REJECTED) from None
+    # With images the message prefixes cannot be re-rendered as text
+    # (the placeholders expand in the processor), so the one boundary
+    # is where the generation prompt begins, which the frontend located.
+    a = req.assistant_start
+    is_boundary = 0 < a < len(request.tokens) and all(s.end <= a for s in spans)
+    return replace(request, spans=spans, boundaries=[a] if is_boundary else [])
 
 
 @functools.cache

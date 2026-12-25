@@ -31,7 +31,8 @@ dependencies = [
   # MLX. Measured 2026-09-25: +260 MB RSS and +0.5 s per process.
   "torch>=2.5,<3",
   "torchvision",
-  "pillow>=10",
+  # 13.0 has limits for the metadata of an image.
+  "pillow>=13",
   "numpy",
   # transformers renders chat templates on 3.1; TemplateError is read as
   # the template's own verdict.
