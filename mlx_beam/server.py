@@ -106,6 +106,7 @@ class Served:
         chat_template_source: str = "model",
         frontend=None,
         vision_refused: str | None = None,
+        package: dict | None = None,
     ):
         if reasoning_field not in chat.REASONING_FIELDS:
             raise ValueError(f"unknown reasoning field {reasoning_field!r}")
@@ -135,6 +136,9 @@ class Served:
         args = read_server_args(self.defaults.chat_template_args)
         roles.measure_system_places(tokenizer, args)
         turns.describe(tokenizer)
+        # The package layout of the checkpoint and what of it is not in use;
+        # None for a plain checkpoint.
+        self.package = package
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
@@ -245,6 +249,7 @@ class Served:
     def health(self) -> dict:
         h = self.engine.health()
         h["model"] = self.model_name
+        h["package"] = self.package
         h["capabilities"] = self.capabilities()
         h["reasoning"] = self.reasoning_markers()
         h["reasoning"]["effort"] = effort_capability(self.tokenizer).describe()

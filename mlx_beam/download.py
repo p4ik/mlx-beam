@@ -1,6 +1,6 @@
-"""A checkpoint from the Hub in three steps: config.json, every file but the
-weights, then the weights that this start can use. Each step comes from the
-commit of the first. A folder is taken as it is."""
+"""A checkpoint from the Hub in steps: config.json and the package manifest it
+names, every file but the weights, then the weights that this start can use. Each
+step comes from the commit of the first. A folder is taken as it is."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from mlx_beam import modalities
 from mlx_beam._vendor.mlx_lm import utils
 from mlx_beam.engine.proposer import bundled_head_names
 from mlx_beam.foreign_text import one_line
-from mlx_beam.package import read_object
+from mlx_beam.package import manifest_name, read_object
 
 logger = logging.getLogger("beam.download")
 
@@ -109,6 +109,13 @@ def fetch_config(model: str) -> tuple[Path, Exception | None]:
     logger.warning("%s", one_line(said))
     # Not a connection that broke once behind the question: the next step asks again.
     return folder, first
+
+
+def fetch_manifest(model: str, folder: Path, *, error: Exception | None = None) -> Path:
+    """`folder`, from `fetch_config` as `error` is, with the package manifest that its
+    config.json names, if it names one."""
+    name = manifest_name(folder)
+    return folder if name is None else _fetch(model, folder, [], [name], error=error)
 
 
 def fetch_without_weights(
@@ -241,7 +248,11 @@ def _fetch(
     if missing == []:
         return folder
     # Without a listing the library sees what the patterns stand for.
-    wanted = [*patterns, *names] if missing is None else [escape(n) for n in missing]
+    wanted = (
+        [*patterns, *map(escape, names)]
+        if missing is None
+        else [escape(n) for n in missing]
+    )
     if missing is not None and isinstance(error, HfHubHTTPError):
         error = None
     asked = (missing or names or ["config.json"])[0]

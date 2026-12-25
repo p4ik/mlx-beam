@@ -18,10 +18,20 @@ from mlx_beam.engine.kv_batch import (
     MergeableQuantizedKVCache,
 )
 from mlx_beam.engine.layout import text_model
+from mlx_beam.foreign_text import shown
 
 VALID_BITS = (4, 8)
 VALID_GROUP_SIZES = (32, 64, 128)
 PREFILL_MODES = ("exact", "quantized")
+
+
+def read_prefill(mode: object) -> str:
+    """The mode, or ValueError for what is none."""
+    if mode not in PREFILL_MODES:
+        raise ValueError(
+            f"kv prefill must be one of {PREFILL_MODES}, not {shown(mode)}"
+        )
+    return mode
 
 
 @dataclass(frozen=True)
@@ -67,10 +77,7 @@ class KVPolicy:
             raise ValueError(
                 f"kv group size must be one of {VALID_GROUP_SIZES}, got {self.group_size!r}"
             )
-        if self.prefill not in PREFILL_MODES:
-            raise ValueError(
-                f"kv prefill must be one of {PREFILL_MODES}, got {self.prefill!r}"
-            )
+        read_prefill(self.prefill)
 
     def bits_for(self, layer: int) -> int | None:
         return self.layers.get(layer, self.bits)

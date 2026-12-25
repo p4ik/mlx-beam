@@ -141,7 +141,8 @@ that refuses the model
 `decode_config`, asked before each decode step, with the bytes of the batch's
 caches, for the MLX configuration that holds while the step runs
 (`mx.config.scoped_update`) and only there. beam sends larger command buffers
-with it for the families whose recipe says so (`engine/decode_buffer.py`).
+with it for the model families and packages that name them
+(`engine/decode_buffer.py`).
 Tests: `tests/test_decode_buffers.py`.
 
 `scheduler` - `generate.py`, `BatchGenerator._next`, `_prefill_round` and

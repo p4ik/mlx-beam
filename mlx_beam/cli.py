@@ -248,8 +248,11 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     kv.add_argument(
         "--kv-prefill",
-        choices=("exact", "quantized"),
-        help="when a quantized layer becomes quantized: 'exact' (default) keeps "
+        choices=("auto", "exact", "quantized"),
+        default="auto",
+        help="when a quantized layer becomes quantized: 'auto' takes the mode that "
+        "the profile of --kv-config names, else the one the package measured for "
+        "that profile, else 'exact'; 'exact' keeps "
         "the prompt at model precision while it is prefilled and quantizes at "
         "the handover to decoding (mlx-lm's generate_step with "
         "quantized_kv_start at the prompt's end); 'quantized' writes it "
@@ -612,7 +615,7 @@ def kv_policy_from_args(args):
             raise StartupError(f"--kv-config {args.kv_config}: {e}") from None
     if group_size is None:
         group_size = 64
-    if getattr(args, "kv_prefill", None):
+    if getattr(args, "kv_prefill", "auto") != "auto":
         prefill, source = args.kv_prefill, "flag"
     try:
         return KVPolicy(
@@ -668,24 +671,44 @@ def check_idle_flags(args, policy) -> None:
         )
 
 
-def policy_with_package_prefill(policy, args, model_path: Path, log):
-    """The prefill mode a package measured for its own kv_config
-    (`parts.kv_config.prefill.mode` in the manifest) applies when that is the
-    profile in use - the file --kv-config names has the manifest's SHA-256,
-    or, for a manifest without one, is the manifest's file by path - and
-    neither the file nor a flag said otherwise. A profile edited in place
-    is not the measured one; the hash is what tells."""
+def policy_with_package_prefill(policy, args, model_path: Path, log, choices):
+    """The policy with the prefill mode in the order of `Choices.make`: the user's
+    is that of the flag or of the profile --kv-config names."""
     from dataclasses import replace
 
+    from mlx_beam.choice import Choice
+    from mlx_beam.engine.kv import read_prefill
+
+    told = Choice(policy.prefill, policy.prefill_source)
+    user = None if told.source == "default" else told
+    measured = None
+    if user is None and args.kv_config:
+        measured = _measured_prefill(policy, args, model_path, log)
+    prefill = choices.make(
+        "parts.kv_config.prefill",
+        told,
+        user=user,
+        package=measured,
+        read=read_prefill,
+    )
+    if prefill.source == "manifest":
+        log.info("kv prefill %r from the package manifest", prefill.value)
+    return replace(policy, prefill=prefill.value, prefill_source=prefill.source)
+
+
+def _measured_prefill(policy, args, model_path: Path, log) -> Any:
+    """The prefill mode a package measured for its own kv_config
+    (`parts.kv_config.prefill.mode` in the manifest), when that is the profile in
+    use: the file --kv-config names has the manifest's SHA-256, or, for a manifest
+    without one, is the manifest's file by path. A profile edited in place is not
+    the measured one; the hash is what tells."""
     from mlx_beam.package import part, read_manifest, sha256_of
 
-    if policy.prefill_source != "default" or not args.kv_config:
-        return policy
     entry = part(read_manifest(model_path), "kv_config") or {}
     prefill = entry.get("prefill")
     mode = prefill.get("mode") if isinstance(prefill, dict) else None
     if not mode or not entry.get("file"):
-        return policy
+        return None
     ours = Path(args.kv_config)
     if entry.get("sha256"):
         same = sha256_of(ours).lower() == str(entry["sha256"]).lower()
@@ -699,11 +722,8 @@ def policy_with_package_prefill(policy, args, model_path: Path, log):
             ours,
             entry["file"],
         )
-        return policy
-    log.info(
-        "kv prefill %r from the package manifest (measured for %r)", mode, entry["file"]
-    )
-    return replace(policy, prefill=mode, prefill_source="manifest")
+        return None
+    return mode
 
 
 def prepare_prompt_cache_dir(path: str) -> Path:
@@ -1206,14 +1226,6 @@ def idle_on_this_model(args, tokenizer) -> list[str]:
     return idle
 
 
-def _refuse(log, problem: object) -> int:
-    """The reason in the log, which may quote the checkpoint, and the exit code."""
-    from mlx_beam.foreign_text import one_line
-
-    log.error("%s", one_line(problem))
-    return 3
-
-
 def default_flags(args) -> dict:
     """The request defaults the flags set (None: not set)."""
     return {
@@ -1250,7 +1262,7 @@ def probe_port(host: str, port: int) -> None:
 def serve(args) -> int:
     import logging
 
-    from mlx_beam import families, modalities, renderer
+    from mlx_beam import families, modalities, package, renderer
     from mlx_beam._vendor.mlx_lm.utils import (
         load_model,
         load_tokenizer,
@@ -1261,14 +1273,19 @@ def serve(args) -> int:
     from mlx_beam.api.defaults import RequestDefaults
     from mlx_beam.download import (
         fetch_config,
+        fetch_manifest,
         fetch_weights,
         fetch_without_weights,
         missing_shards,
     )
     from mlx_beam.engine import Engine, EngineDead, batch_rows
-    from mlx_beam.engine.decode_buffer import limits_of_the_environment
+    from mlx_beam.engine.decode_buffer import (
+        MLX,
+        limits_of_the_environment,
+        read_limits,
+    )
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
-    from mlx_beam.package import check_end_tokens, describe_version, read_manifest
+    from mlx_beam.foreign_text import one_line
     from mlx_beam.server import Served
     from mlx_beam.server import serve as run_server
 
@@ -1276,6 +1293,13 @@ def serve(args) -> int:
         level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s"
     )
     log = logging.getLogger("beam")
+    manifest = None
+
+    def refuse(problem: object) -> int:
+        """The reason in the log, which may quote the checkpoint, and the exit code."""
+        log.error("%s", one_line(f"{problem}{package.behind_a_refusal(manifest)}"))
+        return 3
+
     # Flags are checked before minutes of loading are spent on a typo: the
     # KV policy, the batch, the template file, the draft flag, the defaults
     # the flags set, the access policy, the origin list, and the port.
@@ -1295,7 +1319,7 @@ def serve(args) -> int:
         if args.prompt_cache_dir:
             prepare_prompt_cache_dir(args.prompt_cache_dir)
     except (StartupError, ValueError, OSError) as e:
-        return _refuse(log, e)
+        return refuse(e)
     if rows != (defaults := batch_rows(None, None)):
         log.info(
             "batching: decode concurrency %d (default %d), prompt concurrency %d "
@@ -1324,6 +1348,18 @@ def serve(args) -> int:
     try:
         # Only config.json: a refused flag stops the start before the download.
         config_folder, hub_error = fetch_config(args.model)
+        # First whether this mlx-beam is new enough: an older one would blame the
+        # model or a flag.
+        manifest = package.read_manifest(
+            fetch_manifest(args.model, config_folder, error=hub_error)
+        )
+        doubts = []
+        if manifest is not None:
+            log.info("package: %s", package.describe_version(manifest))
+            doubts = package.doubts(manifest)
+        for doubt in doubts:
+            log.warning("package: %s", doubt)
+        choices = package.choices(manifest)
         renderer.check_flags(config_folder, template)
         check_template_args(renderer.native_format(config_folder), args)
         if args.stream_ngram_table:
@@ -1335,6 +1371,8 @@ def serve(args) -> int:
         folder = fetch_without_weights(
             args.model, config_folder, runs_code=trust_remote_code, error=hub_error
         )
+        # The size of the vocabulary is known later, with the model.
+        package.check_end_tokens(folder, None)
         check_kernels_coverage(folder, args)
         rendering = renderer.choose(folder, template)
         if rendering.format.is_built_in and trust_remote_code:
@@ -1344,12 +1382,9 @@ def serve(args) -> int:
                 "format is built in and none of its code runs"
             )
             trust_remote_code = False
-        manifest = read_manifest(folder)
-        if manifest is not None:
-            log.info("package: %s", describe_version(manifest))
         check_quantization(folder)
         bare_model = model_without_weights(folder, trust_remote_code)
-        policy = policy_with_package_prefill(policy, args, folder, log)
+        policy = policy_with_package_prefill(policy, args, folder, log, choices)
         if bare_model is not None:
             check_model_flags(args, bare_model, policy)
         if args.draft_model:
@@ -1357,8 +1392,20 @@ def serve(args) -> int:
                 bundled_head_names(folder)
             except (OSError, ValueError) as e:
                 raise StartupError(f"--draft-model {args.draft_model}: {e}") from e
+        family = families.by_model_type(read_config(folder).get("model_type"))
+        decode_buffer = choices.make(
+            "decode_buffer",
+            MLX,
+            package=choices.take("decode_buffer"),
+            family=family and family.decode_buffer,
+            read=read_limits,
+        )
+        packaged = None if manifest is None else package.describe(manifest, choices)
     except (OSError, ValueError, RecursionError) as e:
-        return _refuse(log, e)
+        return refuse(e)
+    if packaged is not None:
+        for missed in packaged["not_used"][len(doubts) :]:
+            log.warning("package: %s", missed)
     if rendering.note:
         log.info("template: %s", rendering.note)
     # Handed to the tokenizer at load: the tool markers, the reasoning
@@ -1383,7 +1430,7 @@ def serve(args) -> int:
                 "the checkpoint builds it with its own code, and that does not run "
                 "without --trust-remote-code; pass the flag if you trust the checkpoint"
             )
-        return _refuse(log, f"tokenizer: {reason}")
+        return refuse(f"tokenizer: {reason}")
     template_source = "flag" if template else "model"
     if rendering.format.is_built_in:
         log.info(
@@ -1430,14 +1477,14 @@ def serve(args) -> int:
             unlimited = Engine(bare_model)
             # Cut to the model's own here, with the warning.
             max_context = limits.max_context
-            check_end_tokens(folder, limits.vocab_size)
+            package.check_end_tokens(folder, limits.vocab_size)
         check_default_request(tokenizer, defaults, limits, unlimited)
     except StartupError as e:
-        return _refuse(log, e)
+        return refuse(e)
     except ValueError as e:
         # A value out of range in the model's generation_config.json, or one
         # that this model refuses on every request.
-        return _refuse(log, f"request defaults: {e}")
+        return refuse(f"request defaults: {e}")
     for idle in idle_on_this_model(args, tokenizer):
         log.info("no effect here: %s", idle)
     if getattr(tokenizer, "has_thinking", False):
@@ -1445,7 +1492,7 @@ def serve(args) -> int:
             # Read once here, not at the first request with a budget.
             utf8_table(tokenizer)
         except ValueError as e:
-            return _refuse(log, f"reasoning budget: {e}")
+            return refuse(f"reasoning budget: {e}")
     try:
         model_path = fetch_weights(
             args.model,
@@ -1455,7 +1502,7 @@ def serve(args) -> int:
             error=hub_error,
         )
     except (OSError, ValueError) as e:
-        return _refuse(log, e)
+        return refuse(e)
     loaded_head = None
     if args.draft_model and bare_model is not None:
         try:
@@ -1463,7 +1510,7 @@ def serve(args) -> int:
             loaded_head = load_bundled_head(bare_model, model_path)
         # RuntimeError: a file that is no safetensors, or not all of it.
         except (OSError, KeyError, RuntimeError, ValueError) as e:
-            return _refuse(log, f"--draft-model {args.draft_model}: {e}")
+            return refuse(f"--draft-model {args.draft_model}: {e}")
     try:
         # Lazy, so the table is replaced before anything of it is read.
         model, _ = load_model(
@@ -1478,7 +1525,7 @@ def serve(args) -> int:
             raise
         absent = f"{', '.join(missing)} is not there; " if missing else ""
         reason = f"{absent}{e if known else repr(e)}"
-        return _refuse(log, f"--model {args.model}: the weights do not load: {reason}")
+        return refuse(f"--model {args.model}: the weights do not load: {reason}")
     streamed = {}
     if args.stream_ngram_table:
         import mlx.core as mx
@@ -1488,7 +1535,7 @@ def serve(args) -> int:
         try:
             streamed["ngram_table"] = ngram_table.stream_tables(model, model_path)
         except (OSError, ValueError, ReadError) as e:
-            return _refuse(log, f"--stream-ngram-table: {e}")
+            return refuse(f"--stream-ngram-table: {e}")
         mx.eval(model.parameters())
         table = streamed["ngram_table"].describe()
         log.info(
@@ -1511,15 +1558,14 @@ def serve(args) -> int:
     try:
         proposer = proposer_from_args(args, model, model_path, log, loaded_head)
     except (OSError, KeyError, RuntimeError, ValueError) as e:
-        return _refuse(log, f"--draft-model {args.draft_model}: {e}")
+        return refuse(f"--draft-model {args.draft_model}: {e}")
     # A separate package may serve this checkpoint's images (entry point
     # group mlx_beam.modalities); without one the core is text only. Loaded
     # before the engine: the store's identity names the frontend.
-    config = json.loads((model_path / "config.json").read_text())
     frontend, vision_refused = modalities.load_frontend(
         model,
         model_path,
-        config,
+        json.loads((model_path / "config.json").read_text()),
         tokenizer,
         trust_remote_code=trust_remote_code,
     )
@@ -1528,8 +1574,7 @@ def serve(args) -> int:
         try:
             identity = cache_identity(model_path, frontend, proposer)
         except (StartupError, OSError) as e:
-            return _refuse(log, f"--prompt-cache-dir {args.prompt_cache_dir}: {e}")
-    family = families.by_model_type(config.get("model_type"))
+            return refuse(f"--prompt-cache-dir {args.prompt_cache_dir}: {e}")
     engine = Engine(
         model,
         model_key=args.model,
@@ -1539,7 +1584,7 @@ def serve(args) -> int:
         prefill_step_size=args.prefill_step_size,
         prefill_slice=args.prefill_slice,
         decode_share=args.decode_share,
-        decode_buffer=family.decode_buffer if family else None,
+        decode_buffer=decode_buffer,
         prompt_cache_size=args.prompt_cache_size,
         prompt_cache_bytes=args.prompt_cache_bytes or None,
         max_context=max_context,
@@ -1560,7 +1605,7 @@ def serve(args) -> int:
     try:
         engine.start()
     except EngineDead as e:
-        return _refuse(log, e)
+        return refuse(e)
     if engine.speculator is not None:
         log.info("speculative: %s", engine.speculator.describe()["proposer"])
     served = Served(
@@ -1574,6 +1619,7 @@ def serve(args) -> int:
         chat_template_source=template_source,
         frontend=frontend,
         vision_refused=vision_refused,
+        package=packaged,
     )
     health = served.health()
     applied = health["kv"]["applied"] or []

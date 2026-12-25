@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.generate import (
     _merge_caches,
 )
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
+from mlx_beam.choice import Choice
 from mlx_beam.engine import EngineDead, GenerationRequest, core
 from mlx_beam.engine import late_rows as late_module
 from mlx_beam.engine import ngram_table as ngram
@@ -634,7 +635,8 @@ def test_a_step_of_many_command_buffers_gets_its_rows(models, monkeypatch):
     asks = [[(prompt_of(20, 5), 12)]]
     want = answers(resident, None, asks)
     monkeypatch.setattr(LateRows, "_fill", slow)
-    one = DecodeBuffer(operations=1, elements=200, kv_bytes=1 << 30)
+    buffer = DecodeBuffer(operations=1, elements=200, kv_bytes=1 << 30)
+    one = Choice(buffer, "model family")
     assert answers(model, stream, asks, decode_buffer=one) == want
 
 
