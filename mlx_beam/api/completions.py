@@ -201,6 +201,11 @@ class CompletionResponder:
             self._offset += len(entry["token"])
         return out
 
+    def keepalive(self, cached: int) -> list[dict]:
+        """A chunk with an empty text; the API has no event for a wait."""
+        choice = {"index": 0, "text": "", "logprobs": None, "finish_reason": None}
+        return [{**self._envelope(), "choices": [choice]}]
+
     def stream(self, events, cached: int) -> Iterator[dict]:
         first = True
         for event in events:

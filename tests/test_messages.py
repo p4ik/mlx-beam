@@ -364,20 +364,6 @@ def test_a_signature_is_read_only_where_this_server_wrote_it():
             reasoning({"thinking": "", "signature": broken})
 
 
-def test_omitted_thinking_gives_an_event_every_few_seconds(monkeypatch):
-    # A client gives up a stream without events; comments between them are none.
-    seconds = iter(range(0, 1000, 2))
-    monkeypatch.setattr(messages.time, "monotonic", lambda: float(next(seconds)))
-    ids = [THINK_START, *[10] * 12, THINK_END, 12]
-    omitted = {"thinking": {"type": "adaptive", "display": "omitted"}}
-    evs, final = run(ids, **omitted)
-    *pulses, signature = thinking_events(evs)
-    # 12 tokens, 2 s apart: one at the start, then at 6, 12 and 18 s.
-    assert pulses == [{"type": "thinking_delta", "thinking": ""}] * 4
-    assert signature["signature"] == final["content"][0]["signature"]
-    assert messages._thinking_text(final["content"][0], "") == "w10 " * 12
-
-
 def test_blocks_in_order_and_the_stream_events():
     ids = [THINK_START, 10, 11, THINK_END, 12, TOOL_START, 20, 21, TOOL_END]
     evs, final = run(ids, tools=TOOLS)

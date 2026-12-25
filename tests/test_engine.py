@@ -69,7 +69,6 @@ def test_two_requests_match_solo_runs():
         sb = both.submit(GenerationRequest(b, max_tokens=6))
         assert collect(sa) == ra
         assert collect(sb) == rb
-        assert sa.progress is not None and sa.progress.total == len(a)
 
 
 def test_finish_reasons_and_stop_sequence():

@@ -1487,6 +1487,14 @@ class ChatResponder:
         out["choices"] = [choice]
         return out
 
+    def keepalive(self, cached: int) -> list[dict]:
+        """A chunk with an empty delta; the API has no event for a wait. The role
+        and the log probabilities stay for the first chunk of the answer."""
+        choice: dict[str, Any] = {"index": 0, "delta": {}, "finish_reason": None}
+        if self.req.logprobs:
+            choice["logprobs"] = None
+        return [{**self._envelope("chat.completion.chunk"), "choices": [choice]}]
+
     def _logprobs(self) -> dict:
         events, self.assembler.pending_events = self.assembler.pending_events, []
         # OpenAI's logprobs.content covers the message content: not the
