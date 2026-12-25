@@ -305,6 +305,7 @@ class Engine:
             self.speculator.mode = (
                 exact_verify if exact_verify in ("kernels", "positions") else "block"
             )
+        self.kernels = self._fused_blocks()
         # The prefill valve: the next call's peak estimated from the calls
         # before, held under min(recommended working set, held + pool + free).
         self.prefill_valve = PrefillValve(
@@ -446,6 +447,14 @@ class Engine:
 
     # -- lifecycle --------------------------------------------------------
 
+    def _fused_blocks(self) -> dict[str, dict | None]:
+        """Which blocks run in fused kernels of ours, by kind: those of the model and
+        of the head that drafts for it."""
+        proposer = None if self.speculator is None else self.speculator.proposer
+        head = getattr(proposer, "head", None)
+        parts = [self.model] if head is None else [self.model, head]
+        return exact.fused_blocks(parts)
+
     def start(self, timeout: float | None = 600.0) -> Engine:
         """Start the worker and wait for its warm-up: a short prompt through
         the prefill and one decode step with the configured KV layout. A
@@ -462,6 +471,11 @@ class Engine:
                 else:
                     n = materialize(self.model, self.speculator.proposer)
                 logger.info("%d arrays evaluated before the worker starts", n)
+                # The proposer may have changed since the engine was made.
+                self.kernels = self._fused_blocks()
+                for kind, found in self.kernels.items():
+                    if found is not None:
+                        logger.info("kernels, %s: %s", kind, found)
                 self._started_at = time.monotonic()
                 self._thread = threading.Thread(
                     target=self._run, name="beam-engine", daemon=True
@@ -825,6 +839,8 @@ class Engine:
                 **self.batching,
                 "decode_buffer": self.decode_buffers.describe(),
             },
+            # Kinds of block with fused kernels; None: the model has no such block.
+            "kernels": self.kernels,
             # What the generator wired at start (None on a device without a
             # recommended working set) and what it found before.
             "wired_limit": {
@@ -1761,6 +1777,7 @@ class Engine:
         """The exact kernels in place of the model's quantized projections,
         for a model they cover; before anything runs on it."""
         gap = exact.kernels_gap(text_model(self.model).args)
+        gap = gap or exact.fused_gap(self.model)
         if gap is not None:
             raise RuntimeError(f"the exact kernels do not cover this model: {gap}")
         exact.claim(self.model)
