@@ -639,8 +639,6 @@ class TokenizerWrapper:
             raise ValueError("return_dict: this wrapper returns ids or text alone")
         if self._thinking_kwarg != "enable_thinking" and "enable_thinking" in kwargs:
             kwargs[self._thinking_kwarg] = kwargs.pop("enable_thinking")
-        if self._thinking_kwarg not in kwargs:
-            kwargs[self._thinking_kwarg] = self.has_thinking
 
         if self._chat_template is not None:
             out = self._chat_template(*args, **kwargs)
@@ -702,6 +700,11 @@ class TokenizerWrapper:
     @property
     def thinking_switch(self):
         return self._thinking_switch
+
+    @property
+    def thinking_kwarg(self):
+        """The name under which the template reads the thinking switch."""
+        return self._thinking_kwarg
 
     @property
     def think_start(self):

@@ -375,20 +375,18 @@ def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, 
 
 
 @pytest.mark.parametrize(
-    "sent, name",
+    "sent, own, name",
     [
-        ({"thinking": {"type": "enabled"}}, "thinking"),
-        (
-            {"chat_template_kwargs": {"enable_thinking": True}},
-            "chat_template_kwargs.enable_thinking",
-        ),
+        ({"thinking": {"type": "enabled"}}, {}, "thinking"),
+        ({}, {"enable_thinking": True}, "chat_template_kwargs.enable_thinking"),
     ],
 )
-def test_on_messages_the_contradiction_names_what_was_sent(tok, sent, name):
-    fields = {**sent, "output_config": {"effort": "none"}}
+def test_on_messages_the_contradiction_names_what_was_sent(tok, sent, own, name):
+    fields = {**sent, "chat_template_kwargs": {**own, "reasoning_effort": "none"}}
     with pytest.raises(ApiError) as refused:
         on_surface(tok, "messages", RequestDefaults(), **fields)
-    assert str(refused.value).startswith(f"{name}: true and output_config.effort: none")
+    word = "chat_template_kwargs.reasoning_effort"
+    assert str(refused.value).startswith(f"{name}: true and {word}: none")
 
 
 @pytest.mark.parametrize(
@@ -605,6 +603,34 @@ def test_a_server_default_yields_to_the_request_on_every_surface(
     generation = on_surface(tok, surface, defaults, **fields)
     assert effort_of(tok, generation) == effort
     assert (generation.tokens[-2:] == [THINK, THINK_END]) == (effort == "off")
+
+
+@pytest.mark.parametrize(
+    "surface, fields",
+    [
+        ("chat", {"max_reasoning_tokens": 5}),
+        ("responses", {"reasoning": {"max_tokens": 5}}),
+        ("messages", {"chat_template_kwargs": {"thinking_budget": 5}}),
+    ],
+)
+def test_a_budget_of_the_request_lifts_what_the_server_switched_off(
+    tok, surface, fields
+):
+    for server in (SWITCHED_OFF, OFF):
+        defaults = RequestDefaults(chat_template_args=server)
+        generation = on_surface(tok, surface, defaults, **fields)
+        assert effort_of(tok, generation) == "high"
+        assert generation.tokens[-1] == THINK
+        assert generation.reasoning.max_tokens == 5
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+def test_a_contradiction_in_the_template_arguments_is_a_400_on_every_surface(
+    tok, surface
+):
+    both = {"enable_thinking": False, **LOW}
+    with pytest.raises(ApiError, match="contradict each other"):
+        on_surface(tok, surface, RequestDefaults(), chat_template_kwargs=both)
 
 
 @pytest.mark.parametrize(
@@ -2406,6 +2432,10 @@ def test_health_reports_the_native_renderer(server):
     assert health["reasoning"]["effort"]["levels"] == ["low", "high", "xhigh"]
     assert health["reasoning"]["family"] == "think"
     assert health["reasoning"]["switch"] == "template"
+    assert health["reasoning"]["default"] == {
+        "value": "on",
+        "source": "chat template",
+    }
     assert health["reasoning"]["close_tokens"] == [THINK_END]
     assert health["tools"]["parser"] == "qwen4"
     assert health["tools"]["values_on_lines"] is True
@@ -2518,6 +2548,40 @@ def serve_arguments(model, *extra):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     return ["serve", "--model", str(model), "--port", str(port), *extra]
+
+
+@pytest.mark.parametrize(
+    "flags, said",
+    [
+        ((), "thinking: on (chat template) unless a request says otherwise"),
+        (
+            ("--max-reasoning-tokens", "0"),
+            "thinking: off (flag) unless a request says otherwise",
+        ),
+    ],
+    ids=["template", "flag"],
+)
+def test_the_start_says_what_a_silent_request_gets(
+    folder, monkeypatch, caplog, flags, said
+):
+    monkeypatch.setattr("mlx_beam.server.serve", lambda *a: None)
+    with caplog.at_level("INFO"):
+        assert cli.main(serve_arguments(folder, *flags)) == 0
+    lines = [r.getMessage() for r in caplog.records]
+    assert [line for line in lines if line.startswith("thinking:")] == [said]
+
+
+def test_the_start_warns_where_every_silent_request_is_refused(
+    folder, monkeypatch, caplog
+):
+    monkeypatch.setattr("mlx_beam.server.serve", lambda *a: None)
+    told = {"value": "refused", "source": "flag"}
+    monkeypatch.setattr("mlx_beam.api.chat.thinking_default", lambda *a: told)
+    with caplog.at_level("INFO"):
+        assert cli.main(serve_arguments(folder)) == 0
+    said = [r for r in caplog.records if r.getMessage().startswith("thinking:")]
+    assert [r.levelname for r in said] == ["WARNING"]
+    assert "a request that does not ask for it is a 400" in said[0].getMessage()
 
 
 def test_a_template_flag_stops_the_start_before_anything_loads(

@@ -166,9 +166,9 @@ def test_parsed_request_carries_level_switch_and_limits():
         {"messages": MSGS, "reasoning": {"effort": "high", "max_tokens": 40}}, "m"
     )
     assert req.reasoning_effort == "high" and req.max_reasoning_tokens == 40
-    # The template's kwarg is set when the prompt is built, against what
-    # the template takes; nothing is decided at parse time.
-    assert req.template_kwargs == {}
+    # The word switches thinking on; the template's effort kwarg is set when
+    # the prompt is built, against what the template takes.
+    assert req.template_kwargs == {"enable_thinking": True}
     req = chat.parse_chat_request(
         {
             "messages": MSGS,
@@ -355,18 +355,18 @@ def test_mirroring_fills_only_the_keys_the_renderer_reads_and_the_client_left():
             {"enable_thinking": False},
         ),
         # The request's effort replaces the server's; it reaches the template
-        # in build_prompt, translated - nothing sits in the kwargs yet.
+        # in build_prompt, translated - only the switch sits in the kwargs yet.
         (
             {"reasoning_effort": "low"},
             {"reasoning_effort": "high"},
-            {},
+            {"enable_thinking": True},
         ),
         # A word lifts a server default that switched thinking off; the
         # request's own enable_thinking stays what it said.
         (
             {"enable_thinking": False},
             {"reasoning_effort": "high"},
-            {},
+            {"enable_thinking": True},
         ),
         (
             {"enable_thinking": False},
@@ -381,7 +381,11 @@ def test_mirroring_fills_only_the_keys_the_renderer_reads_and_the_client_left():
         ),
         ({"lang": "de"}, {}, {"lang": "de"}),
         ({"enable_thinking": False}, {}, {"enable_thinking": False}),
-        ({"reasoning_effort": "low"}, {}, {"reasoning_effort": "low"}),
+        (
+            {"reasoning_effort": "low"},
+            {},
+            {"reasoning_effort": "low", "enable_thinking": True},
+        ),
     ],
 )
 def test_request_aliases_override_the_server_template_args(server, body, expected):

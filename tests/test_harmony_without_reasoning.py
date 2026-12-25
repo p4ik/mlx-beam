@@ -148,8 +148,8 @@ def test_messages_refuses_reasoning_off_and_so_does_its_token_count(tools):
 def test_reasoning_off_by_default_is_refused_and_names_the_switch(
     surface, switch, bound, tools
 ):
-    """The server starts; a bound of the request's own does not lift the
-    default, a level does, also among the template's kwargs."""
+    """The server starts; a bound of the request's own lifts the default, and
+    so does a level, also among the template's kwargs."""
     check_default_request(HARMONY, OFF_BY_DEFAULT)
     err = _off(surface, {}, OFF_BY_DEFAULT, tools)
     assert "the server's default switches it off" in str(err)
@@ -159,7 +159,9 @@ def test_reasoning_off_by_default_is_refused_and_names_the_switch(
     assert f"{bound} of at least {SMALLEST} bounds the reasoning" in str(err)
     limited, _, _ = _follow(surface, {}, f"give {bound} at least 100")
     if surface != "messages":
-        _off(surface, limited, OFF_BY_DEFAULT, tools)
+        fields = _with(surface, limited, tools)
+        gen = _generation(HARMONY, surface, fields, OFF_BY_DEFAULT)
+        assert gen.reasoning.max_tokens == 100
     if surface == "chat":
         level = {"chat_template_kwargs": {"reasoning_effort": "low"}}
         fields = _with(surface, level, tools)

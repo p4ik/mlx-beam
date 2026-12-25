@@ -185,7 +185,6 @@ class NativePrompt:
     at load when the format's image ids are not config.json's."""
 
     def __init__(self, tokenizer, image_processor, config: dict):
-        self.tokenizer = tokenizer
         self.encoder = native_encoder(tokenizer)
         self.image_processor = image_processor
         self.triple = tuple(
@@ -205,17 +204,14 @@ class NativePrompt:
         generation prompt begins, the images in the order of their pads)."""
         import numpy as np
 
-        # The thinking switch the engine's wrapper gives a text prompt.
-        kwargs = {"enable_thinking": getattr(self.tokenizer, "has_thinking", None)}
-        kwargs.update(template_kwargs)
         with _client_stage("renderer"):
             ids = self.encoder.encode_with_images(
-                messages, add_generation_prompt=True, **kwargs
+                messages, add_generation_prompt=True, **template_kwargs
             )
             head = self.encoder.encode_with_images(
-                messages, add_generation_prompt=False, **kwargs
+                messages, add_generation_prompt=False, **template_kwargs
             )
-            order = self.encoder.image_order(messages, **kwargs)
+            order = self.encoder.image_order(messages, **template_kwargs)
         with _engine_stage("prompt's placeholders"):
             if sorted(order) != list(range(len(images))):
                 raise RuntimeError(

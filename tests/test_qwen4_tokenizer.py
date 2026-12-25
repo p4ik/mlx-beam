@@ -271,12 +271,12 @@ def test_the_engine_s_wrapper_takes_the_object(tiny):
 
     assert wrapper.has_chat_template
     assert tiny.eos_token_id in wrapper.eos_token_ids
-    # The wrapper reads the switch from the method's signature and sends it.
-    assert wrapper.apply_chat_template(one, add_generation_prompt=True) == (
-        tiny.apply_chat_template(
-            one, tokenize=True, enable_thinking=wrapper.has_thinking
+    # The wrapper reads the switch from the method's signature and sets none.
+    assert wrapper.thinking_switch == "template"
+    for switch in ({}, {"enable_thinking": False}):
+        assert wrapper.apply_chat_template(one, **switch) == (
+            tiny.apply_chat_template(one, tokenize=True, **switch)
         )
-    )
     assert wrapper.think_start_id == _id(tiny, "<think>")
     assert wrapper.think_end_id == _id(tiny, "</think>")
 

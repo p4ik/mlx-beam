@@ -170,6 +170,28 @@ def test_a_checkpoint_that_refuses_the_smallest_chat_starts(start):
     assert start("--max-context", "300", tokenizer=Refuses()) == "weights"
 
 
+@pytest.mark.parametrize("value", ['"x"', "-1", "1.5", "true"])
+def test_a_thinking_budget_that_is_no_count_stops_the_start(start, value):
+    """Also where no chat of the server's own can show it: without a template,
+    and with one that refuses the smallest chat."""
+
+    class NoTemplate(PlainTokenizer):
+        has_chat_template = False
+
+    class Refuses(PlainTokenizer):
+        def apply_chat_template(self, *args, **kwargs):
+            raise ValueError("this template wants a system message")
+
+    def said(budget: str, tokenizer) -> str:
+        args = f'{{"thinking_budget": {budget}}}'
+        return start("--chat-template-args", args, tokenizer=tokenizer)
+
+    for tokenizer in (PlainTokenizer(), NoTemplate(), Refuses()):
+        reason = "--chat-template-args: thinking_budget must be a whole number"
+        assert reason in said(value, tokenizer)
+        assert said("5", tokenizer) == "weights"
+
+
 def test_a_long_system_prompt_of_the_template_is_not_every_chat(start):
     """Written where the client sends none, so a client that sends its own is
     served under a limit the template's would not fit."""

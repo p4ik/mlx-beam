@@ -1895,7 +1895,7 @@ def test_the_bracket_pair_is_a_think_family_behind_the_same_gate():
     tok = word_tokenizer(BRACKETS, USER + "{% if enable_thinking %} [THINK]{% endif %}")
     assert tok.has_thinking and tok.thinking_switch == "template"
     opener = tok.think_start_tokens[0]
-    assert prompt_for(tok)[-1] == opener
+    assert prompt_for(tok, enable_thinking=True)[-1] == opener
     assert opener not in prompt_for(tok, enable_thinking=False)
 
 
@@ -1908,7 +1908,7 @@ def test_a_template_that_tests_thinking_takes_the_switch_under_that_name():
     )
     assert tok.has_thinking and tok.thinking_switch == "template"
     opener = tok.think_start_tokens[0]
-    on = prompt_for(tok)
+    on = prompt_for(tok, enable_thinking=True)
     assert on[-1] == opener and initial_state(tok, on)[0] == "reasoning"
     off = prompt_for(tok, enable_thinking=False)
     assert opener not in off and initial_state(tok, off) == ("normal", "")

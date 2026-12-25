@@ -154,7 +154,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         help="handed to every template render, e.g. '{\"enable_thinking\": false}'; "
         "a request's own fields and chat_template_kwargs override it. "
         "enable_thinking and reasoning_effort are read as the request fields of "
-        "those names; a value they do not take and a setting of the renderer, "
+        "those names, and thinking_budget as max_reasoning_tokens where the template "
+        "does not read it; without them the model's own template decides whether it "
+        "thinks; a value they do not take and a setting of the renderer, "
         "such as chat_template or bos_token, stop the start, and for the Qwen4 MoE "
         "format so do a switch and a word that contradict each other",
     )
@@ -966,8 +968,9 @@ def check_template_args(native_format: str | None, args) -> None:
 
 def check_own_settings(tokenizer, args) -> None:
     """`ValueError` for `--chat-template-args` that this tokenizer or its renderer
-    keeps for itself, or an effort word its template does not know;
-    `check_template_args` knows what holds for every model."""
+    keeps for itself, an effort word its template does not know, or a
+    `thinking_budget` that is no count; `check_template_args` knows what holds for
+    every model."""
     from mlx_beam.api.errors import ApiError
     from mlx_beam.api.reasoning import check_server_args
 
@@ -1550,10 +1553,23 @@ def serve(args) -> int:
         args.reasoning_field,
         health["wired_limit"],
     )
+    thinking = health["reasoning"].get("default")
+    if thinking and thinking["value"] == "refused":
+        log.warning(
+            "thinking: a flag switches it off, which this model cannot do: a request "
+            "that does not ask for it is a 400"
+        )
+    elif thinking and thinking["value"]:
+        log.info(
+            "thinking: %s (%s) unless a request says otherwise",
+            thinking["value"],
+            thinking["source"],
+        )
     log.info(
         "defaults: %s",
         ", ".join(
-            f"{k}={v['value']} ({v['source']})" for k, v in defaults.describe().items()
+            f"{k}={v['value']} ({v['source']})"
+            for k, v in health["api"]["defaults"].items()
         ),
     )
     try:

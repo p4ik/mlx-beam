@@ -37,15 +37,17 @@ from mlx_beam.api.fields import CHAT, refuse_unserved
 from mlx_beam.api.reasoning import (
     EFFORT_ALIASES,
     EFFORT_KWARGS,
+    LEVEL_FIELD,
     ORDINAL,
-    SWITCH_KWARGS,
     EffortCapability,
     check_effort,
+    default_budget,
     effort_candidates,
     effort_capability,
     is_effort_off,
     is_effort_rejection,
     mirror_reasoning,
+    names_an_effort,
     read_aliases,
     read_effort,
     read_server_args,
@@ -54,6 +56,8 @@ from mlx_beam.api.reasoning import (
     refuse_own_settings,
     renderer_reasoning_keys,
     settle_effort_switch,
+    switch_effect,
+    template_budget,
     translate_effort,
 )
 from mlx_beam.api.roles import SYSTEM_ROLES, check_role, for_template, last_turn
@@ -125,6 +129,9 @@ class ChatRequest:
     reasoning_effort: str | None = None
     # Decoder limits the request set; None means the server's value.
     max_reasoning_tokens: int | None = None
+    # `thinking_budget` of its template arguments: build_prompt makes it the budget
+    # above where the request sent none and the template does not read it.
+    template_budget: Any = None
     min_response_tokens: int | None = None
     max_prompt_tokens: int | None = None
     template_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -145,12 +152,12 @@ class ChatRequest:
     # names that surface's own fields.
     surface: str = "chat"
     # The request's own switch: True when it switched thinking on (the
-    # switch, an effort word, Messages' thinking.enabled), False when it
-    # switched it off, None when it said nothing. A server budget of 0
-    # does not bind a True.
+    # switch, an effort word but that of Messages, a budget above 0, Messages'
+    # thinking.enabled), False when it switched it off, None when it said nothing. A server
+    # budget of 0 does not bind a True.
     thinking_requested: bool | None = None
-    # The request's own switch and effort word as it sent them, before any
-    # server default: a format that checks the pair (Qwen4) settles them.
+    # The request's own switch (True for a budget alone) and effort word, before
+    # any server default: a format that checks the pair (Qwen4) settles them.
     asked_switch: Any = None
     asked_effort: Any = None
     # The switch or word it sent both in chat_template_kwargs and at the top,
@@ -477,8 +484,9 @@ def parse_chat_request(
         if body.get("reasoning_effort") is not None
         else "reasoning.effort"
     )
+    max_reasoning = _number(aliases, "max_reasoning_tokens", None, 0, None, int)
     thinking = ask_thinking(
-        body, aliases, defaults, ("enable_thinking", top_effort), "chat"
+        body, aliases, max_reasoning, defaults, ("enable_thinking", top_effort), "chat"
     )
     stream_opts = object_field(body, "stream_options")
     parts: dict[int, list[str]] = {}
@@ -496,9 +504,7 @@ def parse_chat_request(
         logprobs=bool_field(body, "logprobs"),
         top_logprobs=parse_top_logprobs(body),
         stream_usage=bool(stream_opts.get("include_usage", False)),
-        max_reasoning_tokens=_number(
-            aliases, "max_reasoning_tokens", None, 0, None, int
-        ),
+        max_reasoning_tokens=max_reasoning,
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         images=images or [],
@@ -511,22 +517,31 @@ def parse_chat_request(
 def ask_thinking(
     body: dict,
     fields: dict,
+    budget: int | None,
     defaults: RequestDefaults,
     names: tuple[str, str],
     surface: str,
 ) -> dict[str, Any]:
     """The ChatRequest fields for what a request says about thinking, the same on
     every surface. `fields`: the switch and the effort word of the surface's own
-    fields, as `read_aliases` gives them, `names` what the client called them.
-    `chat_template_kwargs` goes before those, the request before
-    `--chat-template-args`. An effort word asks for thinking, but not the field of
-    /v1/messages, which clients send with every request: there `thinking` says
-    whether, and the word how much."""
+    fields, as `read_aliases` gives them, `names` what the client called them,
+    `budget` its own reasoning budget. `chat_template_kwargs` goes before those,
+    the request before `--chat-template-args`. An effort word switches thinking on
+    or off, but not that of LEVEL_FIELD: there `thinking` says whether. Where nothing
+    switches thinking on or off the template gets no switch: its own default
+    applies."""
     sent = object_field(body, "chat_template_kwargs")
     own = read_template_args(sent, "chat_template_kwargs.")
     template_kwargs = read_server_args(defaults.chat_template_args)
     # A word that chat_template_kwargs replaces is still checked.
     parse_thinking(fields, names[1])
+    is_level = names[1] == LEVEL_FIELD
+    if is_level and is_effort_off(fields.get("reasoning_effort")):
+        raise ApiError(
+            f"{LEVEL_FIELD}: {str(fields['reasoning_effort']).lower()} is no level; "
+            "send thinking: {type: disabled} to switch thinking off",
+            param=LEVEL_FIELD,
+        )
     words = (
         (fields.get("reasoning_effort"), names[1]),
         (own.get("reasoning_effort"), "chat_template_kwargs.reasoning_effort"),
@@ -537,20 +552,15 @@ def ask_thinking(
     called = {name: f"chat_template_kwargs.{name}" for name in own}
     if "thinking" in own and sent.get("enable_thinking") is None:
         called["enable_thinking"] = called["thinking"]
-    # An effort word for off is a switch on every surface.
-    is_depth = (
-        level is not None and surface == "messages" and "reasoning_effort" not in own
-    )
+    is_depth = is_level and level is not None and "reasoning_effort" not in own
     word = None if is_depth else asked.get("reasoning_effort")
+    if is_depth and "enable_thinking" not in asked:
+        thinking = None
+    if thinking is None and (budget or names_an_effort(own)):
+        asked["enable_thinking"] = thinking = True
     if "reasoning_effort" in asked:
         for name in EFFORT_KWARGS:
             template_kwargs.pop(name, None)
-        # A word asks for thinking: it beats a server default that switched
-        # it off (the request is the more specific), not the request's own
-        # switch.
-        if level is not None and not is_depth and thinking is None:
-            for name in SWITCH_KWARGS:
-                template_kwargs.pop(name, None)
     template_kwargs.update(own)
     if thinking is not None:
         template_kwargs["enable_thinking"] = thinking
@@ -565,7 +575,8 @@ def ask_thinking(
     return {
         "template_kwargs": template_kwargs,
         "reasoning_effort": level,
-        "thinking_requested": requested_thinking(thinking, None if is_depth else level),
+        "template_budget": own.get("thinking_budget"),
+        "thinking_requested": thinking,
         "asked_switch": asked.get("enable_thinking"),
         "asked_effort": word,
         "effort_words": tuple((w, field) for w, field in words if w is not None),
@@ -582,26 +593,15 @@ def parse_thinking(
     aliases: dict, field: str = "reasoning_effort"
 ) -> tuple[str | None, bool | None]:
     """(effort word, enable_thinking) from the resolved aliases: an effort
-    of none switches thinking off, a word asks for it (and, in the parsers,
-    lifts a server default that switched it off). A refusal of the word
-    names `field`, the surface's own."""
+    of none switches thinking off, a word switches it on, and a switch beats
+    both. A refusal of the word names `field`, the surface's own."""
     thinking = aliases.get("enable_thinking")
     if "reasoning_effort" not in aliases:
         return None, thinking
     level = read_effort(aliases["reasoning_effort"], field)
-    if level is None:
-        return None, False if thinking is None else thinking
+    if thinking is None:
+        thinking = level is not None
     return level, thinking
-
-
-def requested_thinking(switch, level: str | None) -> bool | None:
-    """ChatRequest.thinking_requested from the switch the template gets and
-    the effort word: a word alone asks for thinking, a switch beats it."""
-    if switch is True or (switch is None and level is not None):
-        return True
-    if switch is False:
-        return False
-    return None
 
 
 def _log_refusal(e: BaseException) -> None:
@@ -673,13 +673,18 @@ def _refuse_taken_names(tokenizer, tools: list[dict]) -> None:
             )
 
 
-def place_effort(req: ChatRequest, cap: EffortCapability) -> None:
+def place_effort(req: ChatRequest, cap: EffortCapability, has_switch: bool) -> None:
     """Puts the effort word - the request's, else the server's - under the kwarg
     this template reads, as it takes the word: unchanged when it does not
     check, the nearest rung it accepts when it does. A template without the
     kwarg gets nothing of a request field; a word among the template arguments
-    stays there, for a renderer that takes it unseen."""
+    stays there, for a renderer that takes it unseen. `has_switch`: the template
+    can leave the reasoning out, so thinking off leaves no effort to place."""
     word = req.template_kwargs.pop("reasoning_effort", None)
+    if has_switch and req.template_kwargs.get("enable_thinking") is False:
+        # A template may read the effort before the switch.
+        req.template_kwargs.pop(cap.kwarg, None)
+        return
     if is_effort_off(word):
         word = None
     if cap.takes_words:
@@ -700,6 +705,10 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
     if not getattr(tokenizer, "has_chat_template", True):
         raise ApiError("this model has no chat template; use /v1/completions")
     refuse_own_settings(tokenizer, req.template_kwargs, "chat_template_kwargs.")
+    given = {"thinking_budget": req.template_budget}
+    budget = template_budget(tokenizer, given, "chat_template_kwargs.")
+    if req.max_reasoning_tokens is None:
+        req.max_reasoning_tokens = budget
     if req.images and frontend is None:
         raise no_vision()
     mirror_reasoning(req.messages, renderer_reasoning_keys(tokenizer))
@@ -731,8 +740,12 @@ def build_prompt(tokenizer, req: ChatRequest, frontend=None) -> list[int]:
         req.reasoning_effort = req.template_kwargs.get("reasoning_effort")
     cap = effort_capability(tokenizer)
     effort_kwarg = cap.kwarg or "reasoning_effort"
-    place_effort(req, cap)
-    if SWITCH_KWARGS <= req.template_kwargs.keys():
+    has_switch = getattr(tokenizer, "thinking_switch", "template") is not None
+    place_effort(req, cap, has_switch)
+    if "enable_thinking" in req.template_kwargs and (
+        "thinking" in req.template_kwargs
+        or getattr(tokenizer, "thinking_kwarg", None) == "thinking"
+    ):
         # A template reads the switch under one of its two names.
         req.template_kwargs["thinking"] = req.template_kwargs["enable_thinking"]
     kwargs = dict(req.template_kwargs)
@@ -851,6 +864,16 @@ _ROOM_FIELDS = {
 }
 
 
+def _ways_on(tokenizer, surface: str) -> str:
+    """What a client changes to get thinking where the server switched it off."""
+    effort, _, switch, _ = _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])
+    ways = f"switch it on with {switch}"
+    # The word of Messages asks for nothing (ask_thinking).
+    if surface != "messages" and effort_capability(tokenizer).takes_words:
+        ways += f" or ask for it with {effort}: low"
+    return ways
+
+
 def effort_field(surface: str) -> str:
     """The field a refused effort word is reported under."""
     return _SURFACE_FIELDS.get(surface, _SURFACE_FIELDS["chat"])[0]
@@ -865,8 +888,7 @@ def no_switch(
     block in disguise; the hint names the surface's own fields, an effort
     level only where the template takes a word. `by_default`: the server's
     default switched thinking off, not the request - the hint names the
-    switch, and the bound as what applies once it is on (the bound alone
-    keeps the default and runs into this refusal again). `prompt`: the
+    switch, and the bound as what applies once it is on. `prompt`: the
     generation prompt; where it leaves the block to the model, the bound is
     named as no_room names it, at the smallest block."""
     if not getattr(tokenizer, "has_thinking", False) or (
@@ -879,19 +901,15 @@ def no_switch(
         # A smaller bound is refused too (no_room).
         bound = _ROOM_FIELDS.get(surface, _ROOM_FIELDS["chat"])[0]
         bound = f"{bound} of at least {min_block(limits)}"
-    takes_words = effort_capability(tokenizer).takes_words
     if by_default:
-        ways = f"switch it on with {switch}"
-        if takes_words and surface != "messages":  # there it asks for nothing
-            ways += f" or ask for it with {effort}: low"
         message = (
             "this model cannot switch its reasoning off, and the server's "
-            f"default switches it off: {ways}; with it, {bound} bounds the "
-            "reasoning"
+            f"default switches it off: {_ways_on(tokenizer, surface)}; with it, "
+            f"{bound} bounds the reasoning"
         )
     else:
         hint = f"bound it with {bound}"
-        if takes_words:
+        if effort_capability(tokenizer).takes_words:
             hint = f"ask for less with {effort}: low or {hint}"
         if surface == "messages":
             # With thinking off, neither of the two has an effect there.
@@ -934,9 +952,7 @@ def no_room(
     the reserve leaves, `prompt` the prompt's length in `max_context` (None:
     no limit); a context no prompt leaves the room in names the server's
     flags."""
-    effort, _, switch, switch_param = _SURFACE_FIELDS.get(
-        req.surface, _SURFACE_FIELDS["chat"]
-    )
+    switch_param = _SURFACE_FIELDS.get(req.surface, _SURFACE_FIELDS["chat"])[3]
     bound, answer, reserve = _ROOM_FIELDS.get(req.surface, _ROOM_FIELDS["chat"])
     needed = min_block(limits)
     causes: list[str] = []
@@ -946,11 +962,7 @@ def no_room(
         if req.max_reasoning_tokens is None and max_reasoning == 0:
             # Thinking off by default, which a request that asks for it lifts.
             causes.append("the server's default switches it off")
-            way = f"switch it on with {switch}"
-            takes_words = effort_capability(tokenizer).takes_words
-            if takes_words and req.surface != "messages":
-                way += f" or ask for it with {effort}: low"
-            ways.append(way)
+            ways.append(_ways_on(tokenizer, req.surface))
             param = switch_param
         else:
             whose = "the server's default budget"
@@ -1000,6 +1012,43 @@ def no_room(
         param=param,
         code=code,
     )
+
+
+def _limits_of_a_prompt(tokenizer, defaults: RequestDefaults) -> ReasoningLimits | None:
+    """The think markers in the generation prompt of one user message; None where
+    the model has none, or refuses that message with the template's own reason."""
+    # Thinking asked for, which a template without a switch ignores: a default
+    # that switches it off is refused per request (no_switch), not here.
+    probe = {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": True}
+    try:
+        req = parse_chat_request(probe, "", defaults)
+        prompt = build_prompt(tokenizer, req)
+    except ApiError:
+        return None
+    return reasoning_limits(tokenizer, prompt[req.assistant_start :], None)
+
+
+def thinking_default(tokenizer, defaults: RequestDefaults) -> dict:
+    """What a request gets that says nothing about thinking, and who decided: "on",
+    "off", or "refused" where a flag switches it off and the model cannot
+    (no_switch, no_room). The value is None where the switch changes no prompt, and
+    for a template that without it does neither of the two."""
+    has_effect, own = switch_effect(tokenizer)
+    switch = read_server_args(defaults.chat_template_args).get("enable_thinking")
+    is_zero = default_budget(tokenizer, defaults) == 0
+    value = None
+    if has_effect:
+        value = "off" if is_zero or switch is False else "on" if switch else None
+    elif getattr(tokenizer, "has_thinking", False):
+        has_switch = getattr(tokenizer, "thinking_switch", "template") is not None
+        if switch is False and not has_switch:
+            value = "refused"
+        elif is_zero:
+            limits = _limits_of_a_prompt(tokenizer, defaults)
+            value = "refused" if keeps_its_block(tokenizer, limits) else "off"
+    if value is None:
+        return {"value": own, "source": "chat template"}
+    return {"value": value, "source": "flag"}
 
 
 def _assistant_start(tokenizer, render, tokens: list[int], extra: dict) -> int:
@@ -1107,7 +1156,7 @@ def to_generation_request(
     )
     max_reasoning = req.max_reasoning_tokens
     if max_reasoning is None:
-        max_reasoning = defaults.max_reasoning_tokens
+        max_reasoning = default_budget(tokenizer, defaults)
         if max_reasoning == 0 and req.thinking_requested is True:
             # A server budget of 0 is thinking switched off by default; a
             # request that switched it on is bound by its room alone.
