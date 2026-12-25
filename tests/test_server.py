@@ -903,7 +903,7 @@ def test_a_responses_stream_that_fails_ends_with_response_failed(server, monkeyp
     assert failed["output"][0]["content"][0]["text"]
     assert error["message"] == failed["error"]["message"]
     assert error["code"] == failed["error"]["code"]
-    assert [e.get("sequence_number") for e in events] == list(range(1, len(events) + 1))
+    assert [e.get("sequence_number") for e in events] == list(range(len(events)))
 
 
 def test_a_responses_stream_refused_before_its_first_token_opens_then_fails(
@@ -924,7 +924,7 @@ def test_a_responses_stream_refused_before_its_first_token_opens_then_fails(
         "response.failed",
         "error",
     ]
-    assert [e["sequence_number"] for e in events] == [1, 2, 3, 4]
+    assert [e["sequence_number"] for e in events] == [0, 1, 2, 3]
     failed = events[2]["response"]
     assert failed["status"] == "failed" and failed["output"] == []
     assert failed["error"]["code"] == "context_length_exceeded"

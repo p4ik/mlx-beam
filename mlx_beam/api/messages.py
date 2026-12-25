@@ -45,6 +45,7 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import MESSAGES, SIGNED, refuse_unserved
+from mlx_beam.api.repair import repairs_of
 from mlx_beam.api.roles import says_something
 from mlx_beam.api.text import TextAssembler
 from mlx_beam.engine.request import GenerationRequest
@@ -547,6 +548,15 @@ class MessagesResponder:
         # False once a keepalive sent counts that the end has to correct.
         self._counts_stand = True
 
+        self._repairs: list[dict] = []
+
+    def _repaired(self) -> dict:
+        return {"repair_actions": self._repairs} if self._repairs else {}
+
+    def failed(self, err: ApiError) -> list[dict]:
+        """The end of a stream that fails: the calls before it are out already."""
+        return [{**anthropic_error(err), **self._repaired()}]
+
     def _usage(self, cached: int) -> dict:
         # Anthropic's input_tokens are the ones not served from a cache;
         # the total is input_tokens plus the two cache counts.
@@ -720,6 +730,7 @@ class MessagesResponder:
                     content.append(
                         {**block, "input": json.loads(tc["function"]["arguments"])}
                     )
+                    self._repairs += repairs_of(tc, "tool_use_id")
                 if step.content:
                     if self._open != "text":
                         yield from close_current()
@@ -744,12 +755,13 @@ class MessagesResponder:
         usage = self._usage(cached)
         if self._counts_stand:
             usage = {"output_tokens": self.assembler.tokens}
+        delta = {"stop_reason": stop[0], "stop_sequence": stop[1]}
         yield {
             "type": "message_delta",
-            "delta": {"stop_reason": stop[0], "stop_sequence": stop[1]},
+            "delta": {**delta, **self._repaired()},
             "usage": usage,
         }
-        self.final = self._message(content, stop, cached)
+        self.final = {**self._message(content, stop, cached), **self._repaired()}
         yield {"type": "message_stop"}
 
 

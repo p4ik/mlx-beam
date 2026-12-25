@@ -20,6 +20,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/health.reasoning.default` says whether a request that names nothing about
   thinking gets it or is refused, and whether a flag or the chat template decided
   ([#144](https://github.com/p4ik/mlx-beam/pull/144))
+- `/v1/messages` and `/v1/responses` say in `repair_actions` of the answer what was
+  repaired in its tool calls, and the log names each repair
+  ([#149](https://github.com/p4ik/mlx-beam/pull/149))
 - `/v1/messages` takes a `context_management` that keeps all thinking, as Claude
   Code sends it ([#137](https://github.com/p4ik/mlx-beam/pull/137))
 
@@ -145,6 +148,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A tool schema whose `required` or `type` is malformed, `tools` on
   `/v1/responses` that is no list, such as `{}`, and JSON nested deeper than 1000
   levels are now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
+- A `function` in a tool on `/v1/responses` that is no object is now a 400
+  ([#149](https://github.com/p4ik/mlx-beam/pull/149))
+- `/v1/responses`: `error.code` of a failed response is now a code of OpenAI's, such
+  as `server_error`, the `error` event keeps the server's own, and `sequence_number`
+  begins with 0 ([#149](https://github.com/p4ik/mlx-beam/pull/149))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
@@ -200,6 +208,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `/v1/responses`: an answer with text and a tool call came back as two turns, and
   its reasoning could be lost or go to another turn
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `/v1/responses` streamed no deltas for the arguments of a tool call, so a client
+  written after OpenAI's guide got empty arguments
+  ([#149](https://github.com/p4ik/mlx-beam/pull/149))
+- `/v1/responses`: the stream helper of OpenAI's SDK for TypeScript ended with an
+  error once the model reasoned ([#149](https://github.com/p4ik/mlx-beam/pull/149))
+- `/v1/responses` left out `cache_write_tokens`, and a client that checks the answer
+  against OpenAI's types refused it
+  ([#149](https://github.com/p4ik/mlx-beam/pull/149))
 - Gemma 4: text in front of a tool call came back behind the call's result
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
 - Mistral Small 3.2 refused every conversation with reasoning in an earlier turn,
@@ -251,6 +267,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A tool parameter with the schema `true` ended a request with a 500 when the
   model called the tool, as did a LongCat call without arguments
   ([#129](https://github.com/p4ik/mlx-beam/pull/129))
+- gpt-oss refused a tool without a `description`, and Muse Glimmer 30B one without a
+  `description` or `parameters` ([#149](https://github.com/p4ik/mlx-beam/pull/149))
 - gpt-oss gave its reasoning as the answer with thinking off or without room for
   it; such a request is now a 400. Send `reasoning_effort: low` or raise
   `max_tokens`. ([#104](https://github.com/p4ik/mlx-beam/pull/104))

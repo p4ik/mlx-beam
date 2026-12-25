@@ -376,6 +376,7 @@ class ToolCallParser:
                 repair.STATS["failed"] += 1
             else:
                 calls.extend(parsed)
+        repair.log_repairs(calls)
         return calls, unparsed
 
     def _marker_positions(self, text: str) -> list[int]:
@@ -1019,6 +1020,11 @@ class TextAssembler:
         entering = current in block and self._prev not in block
         leaving = current == "normal" and self._prev in block
         return entering or leaving
+
+    @property
+    def is_in_reasoning(self) -> bool:
+        """Whether the text so far ends in a block of the model that is still open."""
+        return self._state[0] == "reasoning"
 
     def _locate(self, event: TokenEvent, written: str) -> None:
         """Where the event's own text lies in the stream, `written` being what

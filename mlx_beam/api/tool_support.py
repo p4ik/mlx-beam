@@ -15,6 +15,10 @@ PROBE_TOOL = {
 }
 
 
+# What a tool says that leaves an optional field out.
+_NOTHING = {"description": "", "parameters": {"type": "object", "properties": {}}}
+
+
 def _shows(tokenizer, messages: list[dict], tools: list[dict], kwargs: dict):
     """Whether the prompt is another one with the tools; None where it does not
     render, which the request is refused for with the template's own reason."""
@@ -51,6 +55,56 @@ def takes_tools(tokenizer) -> bool:
     return bool(
         getattr(tokenizer, "has_tool_calling", False) and True in _probed(tokenizer)
     )
+
+
+def _fails_without(tokenizer, messages: list[dict], field: str) -> bool:
+    kept = {k: v for k, v in PROBE_TOOL["function"].items() if k != field}
+    bare = {**PROBE_TOOL, "function": kept}
+    return (
+        _shows(tokenizer, messages, [bare], {}) is None
+        and _shows(tokenizer, messages, [PROBE_TOOL], {}) is not None
+    )
+
+
+def _needed_fields(tokenizer) -> tuple[str, ...]:
+    """The optional fields of a tool that the template fails without, kept on the
+    tokenizer after the first call."""
+    cached = getattr(tokenizer, "_needed_tool_fields", None)
+    if cached is None:
+        cached = tuple(
+            field
+            for field in _NOTHING
+            if any(_fails_without(tokenizer, m, field) for m in _PROBES)
+        )
+        try:
+            tokenizer._needed_tool_fields = cached
+        except AttributeError:
+            pass
+    return cached
+
+
+def _left_out(tool: dict) -> dict:
+    """The optional fields that the tool has no value for, as what that says."""
+    function = tool.get("function")
+    if not isinstance(function, dict):
+        return {}
+    return {k: v for k, v in _NOTHING.items() if function.get(k) is None}
+
+
+def for_template(tokenizer, tools: list[dict]) -> list[dict]:
+    """The tools as this template takes them. A tool needs a name alone: only where
+    the template fails without another field, the field says that there is nothing."""
+    left_out = [_left_out(tool) for tool in tools]
+    if not any(left_out):
+        return tools
+    needed = _needed_fields(tokenizer)
+    out = []
+    for tool, nothing in zip(tools, left_out, strict=True):
+        filled = {k: v for k, v in nothing.items() if k in needed}
+        if filled:
+            tool = {**tool, "function": {**tool["function"], **filled}}
+        out.append(tool)
+    return out
 
 
 def why_no_tools(
