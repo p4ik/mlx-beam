@@ -216,6 +216,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A package that needs a newer mlx-beam stops the start with the version to update
   to; where only a part is missing, the log says so
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
+- Qwen4 MoE writes answers faster: Metal kernels of our own compute the experts and
+  hyper-connections, and `/health.kernels` counts the blocks that can run in them
+  ([#176](https://github.com/p4ik/mlx-beam/pull/176),
+  [#184](https://github.com/p4ik/mlx-beam/pull/184))
 - `--kv-prefill` takes `auto`, its default: what the package measured, else `exact`; a
   measured mode that beam does not know no longer stops the start
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
@@ -247,9 +251,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   large: a step sends more work to the GPU at once, and
   `/health.batching.decode_buffer` names its limits
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
-- Qwen4 MoE writes answers faster: two Metal kernels of our own compute the experts
-  of a layer, and `/health.kernels` counts the blocks that can run in them
-  ([#176](https://github.com/p4ik/mlx-beam/pull/176))
 - `beam serve` does not start when `MLX_MAX_OPS_PER_BUFFER` or
   `MLX_MAX_MB_PER_BUFFER` is set to a text that is no whole number
   ([#139](https://github.com/p4ik/mlx-beam/pull/139))
