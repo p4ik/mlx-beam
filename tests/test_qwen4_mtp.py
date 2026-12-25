@@ -40,6 +40,7 @@ from mlx_beam.engine.speculative import (
     rollback_recurrent,
     width_check,
 )
+from mlx_beam.mlx_kernels import gated_delta_net
 from tests.test_cli import serve_args
 from tests.test_engine import IDENTITY, assert_same_entry, run, wait_loaded
 from tests.test_model_classes import SYSTEM, A, B
@@ -1088,7 +1089,15 @@ def same_kernels(keep: int, dtype) -> bool:
     return mx.default_device() == mx.gpu and (keep > 1 or dtype == mx.bfloat16)
 
 
+@pytest.fixture
+def steps_alone(monkeypatch):
+    """The linear attention as a verify runs it that is too long for its kernel,
+    whose own rollback is in test_gated_delta_net.py."""
+    monkeypatch.setattr(gated_delta_net, "MAX_TOKENS", 0)
+
+
 @pytest.mark.exactness
+@pytest.mark.usefixtures("steps_alone")
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
@@ -1148,6 +1157,7 @@ def ple_run(layer, rows, dtype):
 
 
 @pytest.mark.exactness
+@pytest.mark.usefixtures("steps_alone")
 @pytest.mark.parametrize("dtype", [BF16, mx.float32])
 @pytest.mark.parametrize("keep", [1, 2, 3])
 def test_the_n_gram_layer_rolls_back_all_four_slots_on_metal(dtype, keep):
@@ -1181,6 +1191,7 @@ def stash_rows(stash: dict, rows: list[int]) -> dict:
 
 
 @pytest.mark.exactness
+@pytest.mark.usefixtures("steps_alone")
 @pytest.mark.parametrize("dtype", [BF16, mx.float32])
 def test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal(dtype):
     """Four rows of one verify keep 1, 3, 4 and 2 tokens: every row holds,

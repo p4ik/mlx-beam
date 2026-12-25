@@ -24,7 +24,7 @@ from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_ops
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp import layers
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
-from mlx_beam.mlx_kernels import residual_streams, routed_experts
+from mlx_beam.mlx_kernels import gated_delta_net, residual_streams, routed_experts
 from tests.accuracy import Arrays, Exact, to_float64
 from tests.test_layout import QWEN4_EXP
 
@@ -218,6 +218,8 @@ class Case:
     values: str = "usual"
     # Each sequence begins with padding of a length of its own.
     is_padded: bool = False
+    # The output gate of the linear attention.
+    gate: str = "sigmoid"
     rows: int = 512
 
     @property
@@ -229,6 +231,7 @@ class Case:
         weights = "uneven" if self.is_uneven else weights
         kind = str(self.dtype).rsplit(".", 1)[-1]
         rows = f"{self.batch}x{self.tokens}" + "padded" * self.is_padded
+        rows += "-silu" * (self.gate == "silu")
         return f"{self.width}-{kind}-{weights}-{rows}-{self.values}"
 
     def draw(self, rng: np.random.Generator, *shape: int) -> mx.array:
@@ -300,7 +303,7 @@ def text_args(case: Case) -> TextArgs:
         QWEN4_EXP["text_config"]
         | dict(
             hidden_size=case.width,
-            output_gate_type="sigmoid",
+            output_gate_type=case.gate,
             num_experts=64,
             num_experts_per_tok=8,
             moe_intermediate_size=expert,
@@ -543,18 +546,30 @@ def _exact_linear_attention(module: layers.GatedDeltaNet) -> Callable[..., Exact
     return form
 
 
-def _plain_linear_attention(module: layers.GatedDeltaNet) -> Form:
-    """As the model runs it: on a GPU with the kernel of the recurrence."""
+def linear_attention(
+    most_tokens: int, *, one_by_one: bool = False
+) -> Callable[[nn.Module], Form]:
+    """The net with the kernel for calls of up to so many tokens, all tokens in a call
+    or one after the other, as an answer is written. Longer calls run as the model runs
+    them: on a GPU with the kernel of the recurrence."""
 
-    def form(x, history, state, mask=None):
-        cache = ArraysCache(2)
-        cache[0], cache[1] = history, state
-        out = module(x, mask, cache)
-        if mask is not None:  # nobody reads the output of padding
-            out = mx.where(mask[..., None], out, 0)
-        return {"out": out, "history": cache[0], "state": by_head(cache[1])}
+    def make(module: layers.GatedDeltaNet) -> Form:
+        def form(x, history, state, mask=None):
+            cache = ArraysCache(2)
+            cache[0], cache[1] = history, state
+            step, outs = 1 if one_by_one else x.shape[1], []
+            with patch.object(gated_delta_net, "MAX_TOKENS", most_tokens):
+                for t in range(0, x.shape[1], step):
+                    valid = None if mask is None else mask[:, t : t + step]
+                    outs.append(module(x[:, t : t + step], valid, cache))
+            out = mx.concatenate(outs, axis=1)
+            if mask is not None:  # nobody reads the output of padding
+                out = mx.where(mask[..., None], out, 0)
+            return {"out": out, "history": cache[0], "state": by_head(cache[1])}
 
-    return form
+        return form
+
+    return make
 
 
 # The recurrence of the linear attention alone, which has a kernel
@@ -629,7 +644,13 @@ BLOCKS = {
         _build_linear_attention,
         _linear_attention_inputs,
         _exact_linear_attention,
-        _plain_linear_attention,
+        linear_attention(NO_TOKENS),
+        {
+            "one GPU call": Kernel(
+                linear_attention(ANY_TOKENS), ((gated_delta_net, "_kernel"),)
+            )
+        },
+        gap="net_gap",
     ),
     "recurrence": Block(
         lambda case: nn.Module(),

@@ -1191,6 +1191,18 @@ after the last layer stays apart from the mixer's read, for the draft head.
 and the CPU do. Tests: `tests/test_residual_streams.py`,
 `tests/test_accuracy.py`.
 
+`gated delta net` - `models/qwen4_exp/layers.py`, `GatedDeltaNet`: a call of
+few tokens on a GPU takes one kernel of our own
+(`mlx_beam/mlx_kernels/gated_delta_net.py`) for all that stands between the
+projections of the linear attention, where upstream queues sixteen small
+operations, most of which wait for the one before. The cache keeps upstream's
+two slots and types, so an entry of the prompt cache fits both. A mask and
+per-row lengths go into the kernel; for a speculative verify it leaves
+`replay` in the recurrent stash, which runs the recurrence over the kept
+tokens again. `net_gap` says why a net runs upstream's steps, as a longer call
+and the CPU do. Tests: `tests/test_gated_delta_net.py`,
+`tests/test_accuracy.py`.
+
 Fixed upstream and therefore not carried: the float32 promotion in
 `BatchKVCache.extend` when a fresh prompt joins a batch (mlx-lm #1491).
 Carried until the pin moved to `c4c9c76`, now upstream's code: `apply_top_p`

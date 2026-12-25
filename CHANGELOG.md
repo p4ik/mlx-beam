@@ -122,6 +122,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#143](https://github.com/p4ik/mlx-beam/pull/143))
 - The first chunk of a stream can be empty, while the request waits: it is not the
   first token any longer ([#146](https://github.com/p4ik/mlx-beam/pull/146))
+- Qwen4 MoE writes answers faster: Metal kernels of our own compute the experts,
+  hyper-connections and linear attention, and `/health.kernels` counts the blocks that
+  can run in them
+  ([#176](https://github.com/p4ik/mlx-beam/pull/176),
+  [#184](https://github.com/p4ik/mlx-beam/pull/184),
+  [#189](https://github.com/p4ik/mlx-beam/pull/189))
 - Python API: `ResultStream` has no `progress` any longer
   ([#146](https://github.com/p4ik/mlx-beam/pull/146))
 - Answers are written faster: the server no longer waits for the KV cache after
@@ -216,10 +222,6 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A package that needs a newer mlx-beam stops the start with the version to update
   to; where only a part is missing, the log says so
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))
-- Qwen4 MoE writes answers faster: Metal kernels of our own compute the experts and
-  hyper-connections, and `/health.kernels` counts the blocks that can run in them
-  ([#176](https://github.com/p4ik/mlx-beam/pull/176),
-  [#184](https://github.com/p4ik/mlx-beam/pull/184))
 - `--kv-prefill` takes `auto`, its default: what the package measured, else `exact`; a
   measured mode that beam does not know no longer stops the start
   ([#160](https://github.com/p4ik/mlx-beam/pull/160))

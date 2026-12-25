@@ -50,6 +50,7 @@ CASES = [
     Case(batch=3),
     Case(batch=2, tokens=5),
     Case(batch=3, tokens=5, is_padded=True),
+    Case(tokens=2, gate="silu"),
     Case(values="small"),
     Case(values="large"),
     Case(values="uneven"),
@@ -64,8 +65,10 @@ SPACING = {mx.bfloat16: 2.0**-7, mx.float16: 2.0**-10}
 
 def cases_of(name: str) -> list[Case]:
     """The cases that differ for this block: some read no weights, and only the linear
-    attention takes padding."""
-    cases = [c for c in CASES if name == "linear attention" or not c.is_padded]
+    attention takes padding and has an output gate."""
+    cases = CASES
+    if name != "linear attention":
+        cases = [c for c in CASES if not c.is_padded and c.gate == Case.gate]
     if name in ("experts", "streams"):
         return [*cases, WIDE]
     if name not in ("choice of experts", "recurrence"):
