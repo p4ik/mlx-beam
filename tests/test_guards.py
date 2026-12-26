@@ -335,6 +335,8 @@ GITHUB_VALUES = {
     "github.event.pull_request.base.sha",
     "github.event.pull_request.head.repo.full_name",
     "github.event.pull_request.head.sha",
+    "github.event.pull_request.number",
+    "github.event.pull_request.user.login",
     "github.event_name",
     "github.ref",
     "github.ref_type",
@@ -941,3 +943,117 @@ def test_the_guard_jobs_and_the_site_run_on_every_change():
         assert "needs" not in jobs[job], job
     assert "if" not in jobs["identity"] and "if" not in jobs["content"]
     assert jobs["site"]["if"] == ON_PR_OR_MAIN
+
+
+def _site(size, group="site", ecosystem="npm_and_yarn", directory="/docs/site"):
+    """An updated package as dependabot/fetch-metadata describes it."""
+    kind = size and f"version-update:semver-{size}"
+    place = {"packageEcosystem": ecosystem, "directory": directory}
+    return {"updateType": kind, "dependencyGroup": group, **place}
+
+
+@pytest.mark.parametrize("is_on", [False, True], ids=["new", "is to merge itself"])
+@pytest.mark.parametrize(
+    ("updates", "actor", "is_merged"),
+    [
+        ([_site("patch")], "dependabot[bot]", True),
+        ([_site("minor"), _site("patch")], "dependabot[bot]", True),
+        ([_site("patch", "site-security")], "dependabot[bot]", True),
+        # Somebody else pushed to the branch.
+        ([_site("patch")], "p4ik", False),
+        ([_site("major")], "dependabot[bot]", False),
+        ([_site("patch"), _site("major")], "dependabot[bot]", False),
+        ([_site("")], "dependabot[bot]", False),
+        # Without a group it can have become a major since it says so.
+        ([_site("patch", "")], "dependabot[bot]", False),
+        ([_site("patch", "other")], "dependabot[bot]", False),
+        ([_site("patch", directory="/")], "dependabot[bot]", False),
+        ([_site("patch", ecosystem="github_actions")], "dependabot[bot]", False),
+        ([], "dependabot[bot]", False),
+        # The action failed, for example at a commit that is not signed.
+        (None, "dependabot[bot]", False),
+    ],
+)
+def test_only_small_updates_of_the_site_merge_themselves(
+    updates, actor, is_merged, is_on, tmp_path
+):
+    told, gh = tmp_path / "told", tmp_path / "gh"
+    pull = json.dumps({"autoMergeRequest": {} if is_on else None})
+    # One line for each call, its words apart by a tab; the filter comes last.
+    gh.write_text(
+        f"#!/bin/sh\nprintf '%s\\t' \"$@\" >> '{told}'; echo >> '{told}'\n"
+        f'[ "$2" = view ] || exit 0\nfor filter; do :; done\n'
+        f"echo '{pull}' | jq -r \"$filter\"\n",
+        "utf-8",
+    )
+    gh.chmod(0o755)
+    workflow = yaml.safe_load((WORKFLOWS / "dependabot-merge.yml").read_text("utf-8"))
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ACTOR": actor,
+        "UPDATES": "" if updates is None else json.dumps(updates),
+        "GITHUB_REPOSITORY": "a/b",
+        "NAMES": "astro, $(touch x) `touch x`",
+        "NUMBER": "7",
+        "HEAD": "abc",
+    }
+    script = workflow["jobs"]["merge"]["steps"][-1]["run"]
+    subprocess.run(["bash", "-e", "-c", script], env=env, cwd=tmp_path, check=True)
+    assert not (tmp_path / "x").exists()
+    calls = [line.split("\t")[:-1] for line in told.read_text("utf-8").splitlines()]
+    this = ["7", "--repo", "a/b"]
+    if is_merged:
+        [words] = calls
+        assert words[:7] == ["pr", "merge", *this, "--auto", "--squash"]
+        assert words[words.index("--match-head-commit") + 1] == "abc"
+        assert words[words.index("--subject") + 1].endswith(" site (#7)")
+        assert words[words.index("--body") + 1].startswith(f"Bumps {env['NAMES']} in")
+    else:
+        assert calls[0][:5] == ["pr", "view", *this]
+        assert calls[1:] == (
+            [["pr", "merge", *this, "--disable-auto"]] if is_on else []
+        )
+
+
+def test_the_job_that_merges_runs_no_code_of_a_pull_request():
+    workflow = yaml.safe_load((WORKFLOWS / "dependabot-merge.yml").read_text("utf-8"))
+    assert workflow["permissions"] == {} and workflow["jobs"].keys() == {"merge"}
+    job = workflow["jobs"]["merge"]
+    assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
+    # `on` is a boolean in YAML 1.1. pull_request_target would run with secrets.
+    assert workflow[True].keys() == {"pull_request"}
+    assert workflow[True]["pull_request"]["paths"] == ["docs/site/**"]
+    for author in ("dependabot[bot]", "p4ik"):
+        values = {"github.event.pull_request.user.login": author}
+        is_run = _told("${{ " + job["if"] + " }}", values)
+        assert is_run is (author == "dependabot[bot]")
+    # The action has no settings: one of them turns off its check of the commit.
+    updates, merge = job["steps"]
+    assert updates.keys() == {"id", "uses"}
+    assert (
+        merge.keys() == {"name", "if", "env", "run"} and merge["if"] == "!cancelled()"
+    )
+    assert re.fullmatch(r"dependabot/fetch-metadata@[0-9a-f]{40}", updates["uses"])
+    assert merge["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "ACTOR": "${{ github.actor }}",
+        "UPDATES": "${{ steps.updates.outputs.updated-dependencies-json }}",
+        "NAMES": "${{ steps.updates.outputs.dependency-names }}",
+        "NUMBER": "${{ github.event.pull_request.number }}",
+        "HEAD": "${{ github.event.pull_request.head.sha }}",
+    }
+    assert updates["id"] == "updates"
+    assert workflow["concurrency"]["cancel-in-progress"] is True
+    [number] = _wrapped(workflow["concurrency"]["group"])
+    assert number.strip() == "github.event.pull_request.number"
+
+
+def test_what_merges_itself_has_no_major_and_reaches_the_site():
+    config = yaml.safe_load((WORKFLOWS.parent / "dependabot.yml").read_text("utf-8"))
+    [site] = [u for u in config["updates"] if u["directory"] == "/docs/site"]
+    assert site["groups"].keys() == {"site", "site-security"}
+    for group in site["groups"].values():
+        assert group["update-types"] == ["minor", "patch"]
+    # What a workflow merges starts no other one.
+    pages = yaml.safe_load((WORKFLOWS / "pages.yml").read_text("utf-8"))
+    assert "schedule" in pages[True]

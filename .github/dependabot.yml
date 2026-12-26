@@ -44,8 +44,12 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # No major: dependabot-merge.yml merges these by themselves. A major comes as a
+      # pull request of its own.
       site:
         patterns: ["*"]
+        update-types: [minor, patch]
       site-security:
         applies-to: security-updates
         patterns: ["*"]
+        update-types: [minor, patch]

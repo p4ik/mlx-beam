@@ -1,0 +1,63 @@
+name: Dependabot merge
+
+# A pull request of Dependabot with patch and minor updates of the documentation site
+# merges itself as soon as the checks that main requires are green. Majors, actions
+# and the Python packages are merged by hand. It needs "Allow auto-merge" in the
+# settings of the repository; without it the first run is red.
+# A merge by this token starts no workflow, so pages.yml also runs once a day.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: ["docs/site/**"]
+
+permissions: {}
+
+# The newest state of a pull request decides.
+concurrency:
+  group: dependabot-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    # The only job of a pull request that can write. It checks out no code.
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: updates
+        # By its commit, because of the rights above: v3.1.0.
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98
+      - name: Merge when the required checks are green
+        # Also behind a failure: it leaves UPDATES empty, and auto-merge goes off.
+        if: "!cancelled()"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          UPDATES: ${{ steps.updates.outputs.updated-dependencies-json }}
+          NAMES: ${{ steps.updates.outputs.dependency-names }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The groups take no major (dependabot.yml). The size alone does not tell:
+          # it stays as it was at first when Dependabot updates a pull request.
+          is_small='length > 0 and all(.[];
+            .packageEcosystem == "npm_and_yarn" and .directory == "/docs/site"
+            and (.dependencyGroup == "site" or .dependencyGroup == "site-security")
+            and (.updateType == "version-update:semver-patch"
+              or .updateType == "version-update:semver-minor"))'
+          if [ "$ACTOR" = "dependabot[bot]" ] && jq -e "$is_small" <<< "$UPDATES"; then
+            gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash \
+              --match-head-commit "$HEAD" \
+              --subject "build(deps): small updates of the documentation site (#$NUMBER)" \
+              --body "Bumps $NAMES in /docs/site. Opened by Dependabot and merged when the required checks were green; release notes in the pull request."
+            exit
+          fi
+          echo "::notice::not a small update of the site by Dependabot alone: merge it by hand"
+          is_on=$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$is_on" = true ]; then
+            gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --disable-auto
+          fi
