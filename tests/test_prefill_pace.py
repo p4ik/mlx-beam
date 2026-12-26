@@ -413,13 +413,15 @@ def test_health_names_the_reason_where_the_valve_cuts(prompts, measured, reason)
 
 def test_the_first_call_after_a_start_names_the_valve_that_cuts_it():
     """No call has been timed then either. The valve goes by the guess of a real
-    warm-up, and has room for one of 128 tokens."""
+    warm-up, and has room for 128 tokens by that; those behind it have all room."""
     with Engine(wide_llama()) as engine:
+        reasons, widths = reasons_of(engine), calls_of(engine)
         valve = engine._gen.prefill_valve
         room = valve.takes(140)
-        valve.ceiling = valve._ceiling = lambda anew=False: room
+        valve.ceiling = valve._ceiling = lambda anew=False: (
+            room if not widths else None
+        )
         valve._held = lambda: 0
-        reasons, widths = reasons_of(engine), calls_of(engine)
         collect(engine.submit(GenerationRequest(long_prompt(1000), max_tokens=2)))
     assert widths[0] == 128
     assert reasons[0] == "memory has no room for more, by the guess of the warm-up"
