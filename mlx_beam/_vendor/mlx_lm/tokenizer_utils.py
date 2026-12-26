@@ -15,6 +15,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from mlx_beam import families
+from mlx_beam.client_text import ClientText
 
 
 class StreamingDetokenizer(abc.ABC):
@@ -682,6 +683,11 @@ class TokenizerWrapper:
         if self._thinking_kwarg != "enable_thinking" and "enable_thinking" in kwargs:
             kwargs[self._thinking_kwarg] = kwargs.pop("enable_thinking")
 
+        # (Local) No text of a request becomes a control token.
+        if tokenize and self.client_text.is_needed:
+            prompts = self.client_text.prompts(kwargs.get("tools"))
+            return prompts.encode(prompts.write(*args, kwargs))
+
         if self._chat_template is not None:
             out = self._chat_template(*args, **kwargs)
             if tokenize:
@@ -690,6 +696,25 @@ class TokenizerWrapper:
 
         return self._tokenizer.apply_chat_template(
             *args, tokenize=tokenize, return_dict=False, **kwargs
+        )
+
+    def _written(self, messages, **kwargs) -> str:
+        return self.apply_chat_template(messages, tokenize=False, **kwargs)
+
+    def _template_for(self, tools) -> Optional[str]:
+        template = self._tokenizer.chat_template
+        if self._chat_template is not None or not template:
+            return None
+        if isinstance(template, str):
+            return template
+        return self._tokenizer.get_chat_template(tools=tools)
+
+    @functools.cached_property
+    def client_text(self) -> ClientText:
+        known = (self._think_start, self._think_end, *self._structural_markers)
+        calls = (self._tool_call_start, self._tool_call_end)
+        return ClientText(
+            self._tokenizer, self._written, self._template_for, (*known, *calls)
         )
 
     def add_eos_token(self, token: str):

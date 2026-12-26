@@ -1675,7 +1675,8 @@ def test_the_channel_family_is_inferred_on_the_marker_alone():
 
 def word_tokenizer(marks=(), template=None):
     """The wrapper over a real word-level tokenizer: `marks` are tokens of
-    their own, any other text splits into words and punctuation."""
+    their own, any other text splits into words and punctuation. A mark that is a
+    word is one of the vocabulary."""
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
@@ -1686,7 +1687,7 @@ def word_tokenizer(marks=(), template=None):
     words = ("<unk>", "<eos>", "<", ">", "</", "think", "hi", *marks)
     backend = Tokenizer(WordLevel({w: i for i, w in enumerate(words)}, "<unk>"))
     backend.pre_tokenizer = Whitespace()
-    backend.add_special_tokens(list(marks))
+    backend.add_special_tokens([m for m in marks if not m.isalpha()])
     hf = PreTrainedTokenizerFast(
         tokenizer_object=backend, unk_token="<unk>", eos_token="<eos>"
     )

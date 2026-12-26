@@ -672,6 +672,32 @@ def test_a_placeholder_of_another_medium_beside_an_image_is_the_client_s_400(
         front.build(turn, [saved(picture(100, 100))], {})
 
 
+# Where the placeholder is a control token of the tokenizers here.
+IN_THE_VOCABULARY = [
+    ("qwen3_vl", "video"),
+    ("muse_glimmer", "video"),
+    ("gemma4", "audio"),
+    ("gemma4_unified", "audio"),
+]
+
+
+@pytest.mark.parametrize(("family", "medium"), IN_THE_VOCABULARY)
+def test_a_placeholder_of_another_medium_counts_only_from_the_template(family, medium):
+    front = _front(family)
+    token = getattr(front.processor, f"{medium}_token")
+    token_id = front.processor.tokenizer.get_added_vocab()[token]
+    turn, images = ask(1), [saved(picture(100, 100))]
+    turn[0]["content"][0]["text"] = f"w3 {token} w5"
+    tokens = front.build(turn, images, {}).tokens
+    assert token_id not in tokens and {3, 5} <= set(tokens)
+
+    turn[0]["content"][0]["text"] = "w3 w5"
+    image = f"{front.processor.image_token} {token}"
+    front.chat_template = TEMPLATE.replace("IMAGE", image)
+    with pytest.raises(ValueError, match=f"the placeholder of {medium} input"):
+        front.build(turn, images, {})
+
+
 def test_the_images_of_a_request_are_prepared_one_at_a_time(monkeypatch):
     """The decoded pixels and the tensors made of them are most of what a
     request holds; no call of the processor or the tower has two images'."""
@@ -1135,17 +1161,20 @@ def test_an_image_is_taken_by_its_content_and_only_in_four_formats(
 def test_a_prompt_with_images_leaves_the_tokenizer_s_padding_alone(monkeypatch):
     """Gemma's processor pads by default. A tokenizer whose padding changes
     while another request encodes raises on tokenizers 0.22."""
+    from transformers import PreTrainedTokenizerFast
     from transformers.utils import PaddingStrategy
 
     front = _front("gemma4")
-    tok = type(front.processor.tokenizer)
-    whole, asked = tok.set_truncation_and_padding, set()
+    whole = PreTrainedTokenizerFast.set_truncation_and_padding
+    asked = set()
 
     def set_padding(self, padding_strategy, *args, **kwargs):
         asked.add(padding_strategy)
         return whole(self, padding_strategy, *args, **kwargs)
 
-    monkeypatch.setattr(tok, "set_truncation_and_padding", set_padding)
+    monkeypatch.setattr(
+        PreTrainedTokenizerFast, "set_truncation_and_padding", set_padding
+    )
     front.build(ask(1), [saved(picture(80, 60))], {})
     assert asked == {PaddingStrategy.DO_NOT_PAD}
 

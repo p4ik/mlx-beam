@@ -204,6 +204,8 @@ class ServedTokenizer(Qwen4Tokenizer):
     # What the format reads, for the API: no template text to search.
     effort_kwarg = "reasoning_effort"
     reasoning_keys_read = ("reasoning_content",)
+    # It encodes the data of a message without control tokens.
+    keeps_client_text = True
     # A tool call inside the think block is reasoning: the family's reference
     # parser reads the block first. The text and the budget both follow this.
     calls_end_reasoning = False
