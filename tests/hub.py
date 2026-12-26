@@ -69,6 +69,8 @@ def _handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
         def _answer(self, status: int, body: bytes = b"", **headers: str) -> None:
             self.send_response(status)
             for name, value in headers.items():
+                # The commit comes from the path of the request.
+                value = value.replace("\r", "").replace("\n", "")
                 self.send_header(name.replace("_", "-"), value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
