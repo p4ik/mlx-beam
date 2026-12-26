@@ -57,11 +57,13 @@ from mlx_beam.api.reasoning import (
     read_server_args,
     renderer_reasoning_keys,
 )
+from mlx_beam.api.room import Room
 from mlx_beam.api.tool_support import takes_tools
 from mlx_beam.engine import (
     ContextTooLong,
     Engine,
     EngineDead,
+    GenerationRequest,
     InvalidRequest,
     QueueFull,
     reset_peak_memory,
@@ -71,6 +73,20 @@ from mlx_beam.renderer import prompt_format
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 64 << 20
+# What bodies have together until their prompts are built (placeholder). 256 MiB of them
+# take 521 MiB of memory (2026-12-25, M5 Ultra).
+MAX_BODIES_BYTES = 1 << 30
+# Smaller bodies count only when they have images, so no text is refused for the images
+# of others: a million tokens of text have about as many bytes (placeholder).
+SMALL_BODY_BYTES = 4 << 20
+# Bytes a second that a body comes with at least, beside SOCKET_TIMEOUT_S for all of it
+# (placeholder: a slow line still brings its images, and one that drips does not last).
+MIN_BODY_RATE = 32 << 10
+# The most that is read of a body before it is counted (placeholder).
+BODY_CHUNK_BYTES = 1 << 20
+# The tokens that the images of all requests take between the vision tower and the
+# end of their prompts, where the model names no context (placeholder).
+MAX_IMAGE_TOKENS = 1 << 20
 # Seconds of silence on a stream before a keepalive goes out: while the prompt
 # waits or prefills, and while a tool call is decoded without a chunk. Half of the
 # shortest limit a client has: Claude Code can be set to end a silent stream after
@@ -137,6 +153,10 @@ class Served:
         args = read_server_args(self.defaults.chat_template_args)
         roles.measure_system_places(tokenizer, args)
         turns.describe(tokenizer)
+        self.bodies = Room("bytes of bodies", MAX_BODIES_BYTES)
+        # As many as one prompt can have: a request alone never waits.
+        most = chat.lowest(engine.max_context, engine.max_prompt_tokens)
+        self.image_tokens = Room("tokens of images", most or MAX_IMAGE_TOKENS)
         # The package layout of the checkpoint and what of it is not in use;
         # None for a plain checkpoint.
         self.package = package
@@ -294,6 +314,11 @@ class Served:
             # Which message keys the template reads earlier reasoning from.
             "reasoning_keys_read": list(renderer_reasoning_keys(self.tokenizer)),
         }
+        # What requests take that the engine has not read yet.
+        h["room"] = {
+            "bodies": self.bodies.describe(),
+            "image_tokens": self.image_tokens.describe(),
+        }
         h["version"] = __version__
         return h
 
@@ -417,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("request body too large", status=413)
         if not length and "chunked" in (self.headers.get("Transfer-Encoding") or ""):
             raise ApiError("chunked request bodies are not supported", status=411)
-        raw = self.rfile.read(length) if length else b""
+        raw = self._read_body(length)
         try:
             body = json.loads(raw or b"{}")
         except UnicodeDecodeError as e:
@@ -439,6 +464,47 @@ class Handler(BaseHTTPRequestHandler):
             field = next((name for name, value in fields if unreadable(value)), None)
             raise ApiError(f"{field or 'the request body'} {reason}", param=field)
         return body
+
+    def _read_body(self, length: int) -> bytearray:
+        """The body, counted as it comes in: a length that is only announced takes
+        nothing. Without room it is read to its end and let go, since a client that
+        still sends would not get to see the error."""
+        begun, raw, came = time.monotonic(), bytearray(), 0
+        refused: QueueFull | None = None
+        while came < length:
+            chunk = self.rfile.read1(min(length - came, BODY_CHUNK_BYTES))
+            if not chunk:
+                break
+            came += len(chunk)
+            took = time.monotonic() - begun
+            if took > SOCKET_TIMEOUT_S + came / MIN_BODY_RATE:
+                raise TimeoutError(f"{came} of {length} bytes in {took:.0f} s")
+            if refused:
+                continue
+            raw += chunk
+            if len(raw) > SMALL_BODY_BYTES:
+                try:
+                    self._count_body(len(raw))
+                except QueueFull as e:
+                    refused = e
+                    raw.clear()
+                    self._give_back(self.served.bodies)
+        if refused:
+            raise refused
+        self._length = came
+        return raw
+
+    def _count_body(self, n: int) -> None:
+        """Takes room for `n` bytes of this request in all."""
+        room = self.served.bodies
+        taken = self._taken.get(room, 0)
+        if n > taken:
+            if not room.take(n - taken):
+                raise QueueFull(
+                    "the bodies of requests that wait take all the memory that there "
+                    "is for them"
+                )
+            self._taken[room] = n
 
     # -- admission --------------------------------------------------------
 
@@ -553,10 +619,12 @@ class Handler(BaseHTTPRequestHandler):
         handler = routes.get(path)
         self._streaming = False
         self._responder = None
+        self._taken: dict[Room, int] = {}
         try:
             if handler is None:
                 raise ApiError("not found", status=404, type="not_found_error")
-            handler(self._read_json())
+            self._body = self._read_json()
+            handler(self._body)
         except ApiError as e:
             self._fail(e)
         except (ContextTooLong, InvalidRequest) as e:
@@ -572,8 +640,8 @@ class Handler(BaseHTTPRequestHandler):
             )
         except (BrokenPipeError, ConnectionResetError):
             logger.info("client went away")
-        except TimeoutError:
-            logger.info("client stalled for %.0fs", SOCKET_TIMEOUT_S)
+        except TimeoutError as e:
+            logger.info("client stalled: %s", e)
             self.close_connection = True
         except OSError as e:
             # The socket itself failed (reset while the body was read, a
@@ -585,6 +653,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001 - reported, never swallowed
             logger.exception("request failed")
             self._fail(ApiError(repr(e), status=500, type="server_error"))
+        finally:
+            self._body = {}
+            self._give_back(*self._taken)
 
     def _fail(self, err: ApiError) -> None:
         """An error before the headers is a status; inside a stream it is the
@@ -613,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
         self,
         gen_request,
         responder,
-        stream: bool,
+        req,
         sse_events: bool = False,
         headers: dict | None = None,
     ):
@@ -624,12 +695,18 @@ class Handler(BaseHTTPRequestHandler):
         opens with the 200 at once and reports a rejection as an error event.
         During a silence the responder's keepalive goes out, so proxies and
         clients do not give the stream up."""
+        # The prompt is built. What only it needed would stay until the answer is done.
+        self._body.clear()
+        req.let_go()
+        self._give_back(self.served.bodies)
+        if not gen_request.spans:
+            self._give_back(self.served.image_tokens)
         result = self.served.engine.submit(gen_request)
         self._sse_events = sse_events
         # Known before the headers go out: a failure after them is its stream's end.
         self._responder = responder
         try:
-            if stream:
+            if req.stream:
                 self._start_sse(headers)
                 self._streaming = True
                 self._last_write = time.monotonic()
@@ -671,6 +748,22 @@ class Handler(BaseHTTPRequestHandler):
             # while the engine is still generating.
             result.cancel()
 
+    def _give_back(self, *rooms: Room) -> None:
+        for room in rooms:
+            if n := self._taken.pop(room, 0):
+                room.give_back(n)
+
+    def _admit(self, request: GenerationRequest, req: chat.ChatRequest) -> None:
+        """Ahead of the first image, which waits while others have taken the room."""
+        self.served.engine.check(request)
+        self._body.clear()
+        self._count_body(self._length)
+        room, tokens = self.served.image_tokens, req.built.image_tokens
+        # What an attempt before this one took: an image had to be left out.
+        self._give_back(room)
+        room.wait_for(tokens, self._proceed)
+        self._taken[room] = tokens
+
     def _proceed(self) -> None:
         """Raises when the next image of a request would be for nobody."""
         self.served.engine.check_place()
@@ -696,7 +789,10 @@ class Handler(BaseHTTPRequestHandler):
         self._seen_step = engine.last_step
         while True:
             try:
-                return result.next_event(timeout=KEEPALIVE_S)
+                first = result.next_event(timeout=KEEPALIVE_S)
+                # The prompt is read: from here on the engine counts what it takes.
+                self._give_back(self.served.image_tokens)
+                return first
             except queue.Empty:
                 if self._client_gone():
                     raise ConnectionResetError("client went away") from None
@@ -819,7 +915,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.engine.max_context,
             frontend=self.served.frontend,
             max_prompt_tokens=self.served.engine.max_prompt_tokens,
-            admit=self.served.engine.check,
+            admit=lambda request: self._admit(request, req),
             proceed=self._proceed,
         )
         responder = chat.ChatResponder(
@@ -829,7 +925,7 @@ class Handler(BaseHTTPRequestHandler):
             reasoning_field=self.served.reasoning_field,
             fingerprint=self.served.fingerprint,
         )
-        self._run(gen_request, responder, req.stream)
+        self._run(gen_request, responder, req)
 
     def _completions(self, body: dict) -> None:
         self._check_model(body)
@@ -848,7 +944,7 @@ class Handler(BaseHTTPRequestHandler):
         responder = completions.CompletionResponder(
             tok, req, gen_request.tokens, fingerprint=self.served.fingerprint
         )
-        self._run(gen_request, responder, req.stream)
+        self._run(gen_request, responder, req)
 
     def _messages(self, body: dict) -> None:
         self._check_model(body)
@@ -868,7 +964,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.engine.max_context,
             frontend=self.served.frontend,
             max_prompt_tokens=self.served.engine.max_prompt_tokens,
-            admit=self.served.engine.check,
+            admit=lambda request: self._admit(request, req.chat),
             proceed=self._proceed,
         )
         responder = messages.MessagesResponder(
@@ -877,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
             gen_request.tokens,
             route_thinking=self.served.reasoning_field != "none",
         )
-        self._run(gen_request, responder, req.stream, sse_events=True)
+        self._run(gen_request, responder, req, sse_events=True)
 
     def _count_tokens(self, body: dict) -> None:
         self._check_model(body)
@@ -916,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
             self.served.engine.max_context,
             frontend=self.served.frontend,
             max_prompt_tokens=self.served.engine.max_prompt_tokens,
-            admit=self.served.engine.check,
+            admit=lambda request: self._admit(request, req.chat),
             proceed=self._proceed,
         )
         responder = responses.ResponsesResponder(
@@ -928,7 +1024,7 @@ class Handler(BaseHTTPRequestHandler):
         self._run(
             gen_request,
             responder,
-            req.stream,
+            req,
             sse_events=True,
             headers=responses.HEADERS,
         )

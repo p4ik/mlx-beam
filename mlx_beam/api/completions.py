@@ -39,6 +39,9 @@ class CompletionRequest:
     max_prompt_tokens: int | None = None
     min_response_tokens: int | None = None
 
+    def let_go(self) -> None:
+        self.prompt = ""
+
 
 def parse_completion_request(
     body: dict, default_model: str, defaults: RequestDefaults = DEFAULTS

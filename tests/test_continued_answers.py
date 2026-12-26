@@ -64,6 +64,8 @@ def gone_on(tok, api, req, prompt, more, **kw):
     responder = getattr(
         module, "ChatResponder" if api == "chat" else "MessagesResponder"
     )(tok, req, prompt, **kw)
+    # As the server does once the prompt is built.
+    req.let_go()
     events = events_of(type("Ids", (), {"encode": lambda self, w: w})(), ids)
     out = responder.complete(iter(events), 0)
     if api == "messages":

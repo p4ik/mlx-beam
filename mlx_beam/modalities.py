@@ -91,6 +91,11 @@ class Built:
     def __len__(self) -> int:
         return sum(len(piece) for piece in self.pieces)
 
+    @property
+    def image_tokens(self) -> int:
+        """Those of the images, with their frames."""
+        return sum(len(piece) for piece in self.pieces[1::2])
+
     @cached_property
     def tokens(self) -> list[int]:
         return list(chain.from_iterable(self.pieces))

@@ -756,7 +756,7 @@ def test_a_socket_error_while_reading_the_body_closes_the_connection():
     from mlx_beam.server import Handler
 
     class Broken:
-        def read(self, n):
+        def read1(self, n):
             raise ConnectionAbortedError("aborted under the read")
 
     from types import SimpleNamespace
@@ -836,8 +836,8 @@ def test_no_keepalive_before_the_first_token_without_worker_progress(monkeypatch
     handler._responder, handler._sse_events = Responder(), False
     handler.wfile = io.BytesIO()
     handler._last_write = 0.0
-    handler._client_gone = lambda: False
-    handler.served = type("S", (), {"engine": FakeEngine()})()
+    handler._client_gone, handler._taken = lambda: False, {}
+    handler.served = type("S", (), {"engine": FakeEngine(), "image_tokens": None})()
     assert handler._await_first(Stalled(), keepalive=True) is None
     assert handler.wfile.getvalue() == b""
     stepping = Stalled()
