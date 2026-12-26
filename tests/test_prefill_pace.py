@@ -373,7 +373,10 @@ def test_a_queue_is_read_no_slower_than_with_a_set_slice(monkeypatch):
 
 @pytest.mark.parametrize(
     ("measured", "reason"),
-    [(1, "memory has no room for more"), (0, "no call has been measured yet")],
+    [
+        (1, "memory has no room for more"),
+        (0, "memory has no room for more, by the guess of the warm-up"),
+    ],
 )
 @pytest.mark.parametrize("prompts", [1, 2])
 def test_health_names_the_reason_where_the_valve_cuts(prompts, measured, reason):
@@ -406,6 +409,20 @@ def test_health_names_the_reason_where_the_valve_cuts(prompts, measured, reason)
         "reason": reason,
     }
     assert told[-1]["reason"] == "the prompt has no more up to its next boundary"
+
+
+def test_the_first_call_after_a_start_names_the_valve_that_cuts_it():
+    """No call has been timed then either. The valve goes by the guess of a real
+    warm-up, and has room for one of 128 tokens."""
+    with Engine(wide_llama()) as engine:
+        valve = engine._gen.prefill_valve
+        room = valve.takes(140)
+        valve.ceiling = valve._ceiling = lambda anew=False: room
+        valve._held = lambda: 0
+        reasons, widths = reasons_of(engine), calls_of(engine)
+        collect(engine.submit(GenerationRequest(long_prompt(1000), max_tokens=2)))
+    assert widths[0] == 128
+    assert reasons[0] == "memory has no room for more, by the guess of the warm-up"
 
 
 def test_the_estimate_of_the_valve_holds_for_narrow_and_wide_calls():
