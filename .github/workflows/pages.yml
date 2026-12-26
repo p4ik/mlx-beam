@@ -1,10 +1,13 @@
 name: Pages
 
-# Builds docs/site (Astro) and deploys it to GitHub Pages on every push to main.
+# Builds docs/site (Astro) and deploys it to GitHub Pages on every push to main, and
+# once a day: a merge by dependabot-merge.yml starts no workflow.
 on:
   push:
     branches: [main]
     paths: ["docs/site/**", ".github/workflows/pages.yml"]
+  schedule:
+    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions:
