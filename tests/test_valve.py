@@ -650,6 +650,76 @@ def test_rows_that_are_read_come_in_together_where_their_copy_has_room(room, wai
     gen.close()
 
 
+def test_buffers_that_are_made_anew_do_not_grow_in_the_call(monkeypatch):
+    """A follow-up with 976 tokens in buffers without room, 208 behind a whole step. A
+    call would make them longer, but those of a prompt that comes in are made anew,
+    with room for the call: the valve is asked for a call that needs no more."""
+
+    class Full(Told):
+        def peek(self, wanted, beside=0):
+            return None if self.grows(wanted) else wanted
+
+    generate, model = sys.modules[BatchGenerator.__module__], wide_llama()
+    given, own, valve = [], generate._own_buffers, Full()
+    monkeypatch.setattr(
+        generate, "_own_buffers", lambda c, n: own(c, n) or given.append(n)
+    )
+    for others in ([], [long_prompt(700, 1)]):
+        gen = BatchGenerator(model, prefill_valve=valve, prefill_slice=200)
+        if others:
+            gen.insert(others, max_tokens=[1])
+            for _ in range(2):
+                gen.next()
+        segments, cache, tokens = follow_up(model, long_prompt(1500), 976)
+        given.clear()
+        gen.insert_segments([segments], [1], caches=[cache], all_tokens=[tokens])
+        gen.next()
+        assert len(gen._prompt_batch) == 1 + len(others) and set(given) == {200}
+        gen.close()
+
+
+def test_the_copy_of_caches_is_weighed_with_the_rows_that_read():
+    """Two rows come in, and one of them is all in the prompt cache: the call beside the
+    copy is that of the other row, for whose tokens the buffers have room."""
+    model, seen, valve = wide_llama(), [], Told()
+    valve.takes = lambda tokens: seen.append((tokens, valve.grows(tokens))) or 0
+    hit = follow_up(model, long_prompt(901), 900)
+    new = follow_up(model, long_prompt(1200, 1), 300)
+    gen = BatchGenerator(model, prefill_valve=valve, prefill_slice=256)
+    segments, caches, tokens = (list(part) for part in zip(hit, new, strict=True))
+    gen.insert_segments(segments, [2, 2], caches=caches, all_tokens=tokens)
+    gen.next()
+    gen.close()
+    assert seen and set(seen) == {(256, 0)}
+
+
+def test_the_copy_of_caches_is_weighed_with_the_buffers_as_they_are():
+    """A follow-up comes in where nothing fits: its buffers have room for 64 tokens, and
+    their copy waits. The wider call that fits later makes them longer again."""
+
+    class Later(Told):
+        has_room = False
+
+        def peek(self, wanted, beside=0):
+            return wanted if self.has_room else None
+
+        def make_room(self, sizes):
+            return len(sizes) if self.has_room else 0
+
+    model, seen, valve = wide_llama(), [], Later()
+    valve.takes = lambda tokens: seen.append((tokens, valve.grows(tokens))) or 0
+    segments, cache, tokens = follow_up(model, long_prompt(1500), 900)
+    gen = BatchGenerator(model, prefill_valve=valve, prefill_slice=256)
+    gen.insert_segments([segments], [1], caches=[cache], all_tokens=[tokens])
+    gen.next()
+    assert gen.rows_waiting and not valve.calls
+    valve.has_room = True
+    gen.next()
+    gen.close()
+    (none, _), (wide, grows) = seen
+    assert (none, wide) == (0, 256) and grows > 0
+
+
 def test_the_buffers_of_a_follow_up_are_no_longer_than_the_call_that_fits():
     """Its cache of 64 MiB is copied into buffers with room for the next call. One of
     all 3,000 tokens that are left has no room, and buffers of 160 MiB have none
@@ -704,6 +774,190 @@ def test_little_room_does_not_keep_calls_narrow_after_dear_wide_ones():
         v.context += width
         assert mem.peak - mem.active <= mem.free
     assert min(widths[4:]) >= 400 and max(widths) >= 800
+
+
+def new_buffers(caches, before):
+    """What the buffers of `caches` take new since `before`: all that got longer, and
+    the old one of the largest layer beside its copy."""
+    after = [c.nbytes for c in caches]
+    grew = [old for old, new in zip(before, after, strict=True) if new > old]
+    return sum(after) - sum(before) + max(grew, default=0)
+
+
+@pytest.mark.parametrize("step", [64, 100, 512])
+def test_the_estimate_has_the_old_and_the_new_buffer_of_a_cache_that_grows(step):
+    """A buffer gets 256 tokens longer at a time, so of narrow calls only some take
+    one, and each of the others takes far less. 128 KiB of cache a token. Beside the
+    buffers a call takes 4 MiB here: what MLX holds of the old ones varies."""
+    calls = []
+    valve = PrefillValve(
+        active=lambda: 0,
+        peak=lambda: calls[-1][2],
+        begin_peak=lambda: None,
+        pool=lambda: 0,
+        free=lambda: 64 * GIB,
+        recommended=0,
+    )
+    begin, observe = valve.begin, valve.observe
+
+    def watched(tokens):
+        caches = gen._prompt_batch.prompt_cache
+        calls.append([valve.takes(tokens), [c.nbytes for c in caches], caches])
+        begin(tokens)
+
+    def measured(tokens):
+        estimate, before, caches = calls[-1]
+        new = new_buffers(caches, before)
+        calls[-1] = estimate, new, new + 4 * MIB
+        observe(tokens)
+
+    valve.begin, valve.observe = watched, measured
+    model = wide_llama(head_dim=256)
+    gen = BatchGenerator(model, prefill_valve=valve, prefill_slice=step)
+    gen.insert([long_prompt(2000)], max_tokens=[1])
+    while not gen.next()[1]:
+        pass
+    gen.close()
+    assert len(calls) == -(-1999 // step)
+    grown = [estimate / new for estimate, new, _ in calls[1:] if new]
+    assert grown and min(grown) >= 1
+    ratios = [estimate / took for estimate, _, took in calls[1:]]
+    assert min(ratios) >= 1 and sorted(ratios)[len(ratios) // 2] < 2, ratios
+
+
+def cache_of(kind, tokens, gone=0):
+    """Two rows of a cache with `tokens` tokens, of which the last `gone` go again and
+    leave their room."""
+    from mlx_beam._vendor.mlx_lm.models import cache as caches
+    from mlx_beam.engine.kv_batch import BatchQuantizedKVCache
+
+    made = {
+        "plain": lambda: caches.BatchKVCache([0, 0]),
+        "quantized": lambda: BatchQuantizedKVCache([0, 0]),
+        "in a list": lambda: caches.CacheList(
+            caches.BatchKVCache([0, 0]), caches.ArraysCache(2)
+        ),
+        "window": lambda: caches.BatchRotatingKVCache(4096, [0, 0]),
+    }[kind]()
+    write(made, tokens)
+    if gone:
+        getattr(made, "caches", [made])[0].trim(gone)
+    return made
+
+
+def write(cache, tokens):
+    leaf = getattr(cache, "caches", [cache])[0]
+    leaf.update_and_fetch(*[mx.zeros((2, 4, tokens, 64), mx.bfloat16)] * 2)
+
+
+@pytest.mark.parametrize("kind", ["plain", "quantized", "in a list", "window"])
+def test_the_growth_is_what_the_caches_do(kind):
+    """Behind a whole step, within one and with room left: nothing is computed."""
+    generate = sys.modules[BatchGenerator.__module__]
+    assert hasattr(generate, "_growth")  # reckoning it is the fix
+    seen = set()
+    for had, gone in ((40, 0), (256, 0), (300, 0), (512, 0), (512, 256), (512, 90)):
+        for tokens in (1, 63, 212, 213, 256, 257, 700):
+            caches = [cache_of(kind, had, gone) for _ in range(3)]
+            before = [c.nbytes for c in caches]
+            reckoned = generate._growth(caches, 2)(2 * tokens)
+            for cache in caches:
+                write(cache, tokens)
+            # A window is made anew in each call, which the valve learns.
+            took = 0 if kind == "window" else new_buffers(caches, before)
+            assert reckoned == took, (had, gone, tokens)
+            seen.add(took > 0)
+    assert seen == ({False} if kind == "window" else {False, True})
+
+
+def test_what_a_cache_grew_by_is_no_price_of_a_token():
+    """The buffers took 700 MiB of the 764 of a call. The next one needs none, the
+    one after that needs them again: they have to fit, also for 64 tokens."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context, v.grows = LONG, lambda tokens: 700 * MIB
+    mem.call(v, 64, 764 * MIB)
+    assert v.takes(64) == 764 * MIB
+    v.grows = lambda tokens: 0
+    assert v.takes(64) == 64 * MIB
+    v.grows = lambda tokens: 700 * MIB if tokens > 128 else 0
+    mem.free = 600 * MIB
+    assert v.width(512) == 128
+    v.grows = lambda tokens: 700 * MIB
+    assert v.width(512) is None
+    # A call that gives memory back while it runs seems to take no more than the
+    # buffers. It is no cheaper for that, and the buffers are not counted twice.
+    mem.free = 900 * GIB
+    for took in (702, 650, 700):
+        v.grows = lambda tokens: 700 * MIB
+        mem.call(v, 64, took * MIB)
+        v.grows = lambda tokens: 0
+        assert v.takes(64) == 64 * MIB
+    # Without buffers that grow a call is as cheap as it was, after a few of them.
+    for _ in range(4):
+        mem.call(v, 64, 2 * MIB)
+    assert v.takes(64) == 2 * MIB
+    for _ in range(4):
+        mem.call(v, 64, 64 * MIB)
+    # Nor do many of them make it cheap: each counts as half of its like at the least.
+    v.grows = lambda tokens: 700 * MIB
+    for _ in range(4):
+        mem.call(v, 64, 702 * MIB)
+    v.grows = lambda tokens: 0
+    assert v.takes(64) >= 16 * MIB
+
+
+def test_a_wide_call_counts_as_measured_where_it_takes_no_more_than_a_narrow_one():
+    """Each call takes 64 MiB and its buffers 700. By its share of the call of 64 tokens
+    one of 512 would take 512 MiB, and half of that is no floor for it."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve()
+    v.context, v.grows = LONG, lambda tokens: 700 * MIB
+    for tokens in (64, 512):
+        mem.call(v, tokens, 764 * MIB)
+    assert v.takes(512) == 764 * MIB
+
+
+def test_what_a_cache_grows_by_counts_before_anything_is_measured():
+    """Nothing is known, or only a guess from the warm-up: the buffers are certain."""
+    mem = Memory(active=20 * GIB, free=500 * MIB, recommended=0)
+    v = mem.valve()
+    v.grows = lambda tokens: 700 * MIB if tokens > 128 else 100 * MIB
+    for _ in range(2):
+        mem.free = 500 * MIB
+        assert v.peek(512) == v.width(512) <= 128 and not v.fits(300)
+        mem.free = 90 * MIB
+        assert v.peek(512) is v.width(512) is None and not v.fits(100)
+        mem.free = 14 * GIB
+        v.grows, grows = lambda tokens: 0, v.grows
+        mem.call(v, 4, 100 * MIB)  # the warm-up
+        v.grows = grows
+    assert v.samples == 0
+
+
+def test_prompts_that_come_in_get_buffers_with_room_for_the_next_call():
+    """Their size is asked for beside the call, so it does not grow in it as well."""
+    asked, valve = [], Told()
+    valve.grows, peek = lambda tokens: -1, valve.peek
+
+    def seen(tokens, beside=0):
+        if beside:  # whether they may come in, with what is copied for them
+            asked.append((len(gen._prompt_batch), valve.grows(tokens)))
+        return peek(tokens, beside)
+
+    valve.peek = seen
+    gen = BatchGenerator(
+        wide_llama(), prefill_valve=valve, prefill_slice=256, prefill_batch_size=2
+    )
+    gen.insert([long_prompt(1500)], max_tokens=[1])
+    for _ in range(2):
+        gen.next()
+    assert valve.grows(256) > 0
+    asked.clear()
+    gen.insert([long_prompt(900, 1)], max_tokens=[1])
+    gen.next()
+    gen.close()
+    assert (1, 0) in asked and all(grows == 0 for _, grows in asked)
 
 
 def test_the_valve_hears_how_many_tokens_lie_before_a_call():
@@ -915,6 +1169,7 @@ class Stalled:
     recommended = 0
     bytes_per_token = 1.0
     samples = 0
+    grows = staticmethod(lambda tokens: -1)  # until the scheduler says it
 
     def width(self, wanted):
         self.stalled_calls += 1
@@ -971,12 +1226,13 @@ class Told(Stalled):
         self.taught.append(tokens)
 
 
-def wide_llama():
-    """32 KiB of cache a token in 8 layers, far more than a call works with."""
+def wide_llama(head_dim=64):
+    """32 KiB of cache a token in 8 layers, far more than a call works with, and more
+    with larger heads."""
     from mlx_beam._vendor.mlx_lm.models import llama
 
     args = dict(hidden_size=64, num_hidden_layers=8, intermediate_size=64)
-    heads = dict(num_attention_heads=8, num_key_value_heads=8, head_dim=64)
+    heads = dict(num_attention_heads=8, num_key_value_heads=8, head_dim=head_dim)
     args = llama.ModelArgs(
         model_type="llama", rms_norm_eps=1e-5, vocab_size=64, **args, **heads
     )

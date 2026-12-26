@@ -1091,7 +1091,7 @@ def little_room(engine, stream) -> list[int]:
 
     def ceiling(anew=False):
         held.append(stream.ahead_bytes)
-        return valve._held() - held[-1] + int(SLICE * price) + 100
+        return valve._held() - held[-1] + valve.takes(SLICE) + 100
 
     valve._ceiling, valve.observe = ceiling, lambda tokens: None
     valve.bytes_per_token, valve._is_guess = price, False

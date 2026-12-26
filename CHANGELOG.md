@@ -429,6 +429,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A prompt could take more memory than was free where a call was narrower, or its
   context much longer, than those before, on models such as GLM-4.7-Flash
   ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- A call of a long prompt could take more memory than was free when the buffers of
+  the KV cache grew in it, most of all a narrow one
+  ([#191](https://github.com/p4ik/mlx-beam/pull/191))
 - Models with a sliding window, such as Gemma 4, kept all tokens of the last prefill
   call in memory and in the prompt cache, not the window alone
   ([#179](https://github.com/p4ik/mlx-beam/pull/179))

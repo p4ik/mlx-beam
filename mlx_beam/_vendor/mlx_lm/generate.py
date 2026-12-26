@@ -889,6 +889,38 @@ def _keep_windows(caches):
         mx.clear_cache()
 
 
+def _growth(caches, rows):
+    """What the buffers of `caches` take new in a call of so many tokens over all
+    `rows`, as a function of them. A buffer without room for the call is copied into a
+    longer one and goes when that is done. That of one layer counts here: what more of
+    them take at a time, the valve learns from the calls."""
+    alike = {}
+    for cache in caches:
+        for leaf in getattr(cache, "caches", None) or (cache,):
+            # The others do not grow in steps: each of their calls takes alike.
+            if isinstance(leaf, BatchKVCache) and leaf.keys is not None:
+                arrays = [a for _, a in tree_flatten((leaf.keys, leaf.values))]
+                size = sum(a.nbytes for a in arrays)
+                length = arrays[0].shape[2]
+                buffer = leaf._idx, length, leaf.step
+                total, largest = alike.get(buffer, (0, 0))
+                alike[buffer] = total + size, max(largest, size)
+
+    def grows(tokens):
+        width, longer, old = -(-tokens // rows), 0, 0
+        for (end, length, step), (total, largest) in alike.items():
+            if end + width > length:
+                # As `update_and_fetch` does it: whole steps behind the last token, or
+                # behind the buffer where that token ends a step.
+                kept = end if end % step else length
+                new = kept + -(-width // step) * step
+                longer += total * (new - length) // length
+                old = max(old, largest)
+        return longer + old
+
+    return grows
+
+
 def _extend_cache(cache_a, cache_b):
     if not cache_a:
         return cache_b
@@ -2346,7 +2378,8 @@ class BatchGenerator:
         remaining = [len(seq[0][0]) for seq in self._currently_processing]
         rows = len(remaining)
         context = max(map(len, self._prompt_batch.tokens))
-        widest = self._widest_call(rows, context, guarded)
+        caches = self._prompt_batch.prompt_cache
+        widest = self._widest_call(rows, context, caches, guarded)
         width = min(min(remaining), widest)
         widths = getattr(self._prompt_batch, "block_widths", None)
         # Whether a block stall is on is decided by every round that gets
@@ -2443,7 +2476,7 @@ class BatchGenerator:
         if self.prefill_valve is not None:
             # Rows that wait at an image block are not in the call.
             context = max(map(len, self._prompt_batch.tokens))
-            self._tell_valve(len(prompts), context)
+            self._tell_valve(len(prompts), context, self._prompt_batch.prompt_cache)
             self.prefill_valve.begin(tokens)
 
         # Process the prompts
@@ -2507,10 +2540,11 @@ class BatchGenerator:
         if at_block:
             self.block_stalls += 1
 
-    def _widest_call(self, rows, context, is_beside=False):
-        """The widest a call over `rows` rows may be, the longest behind `context`
-        tokens. `is_beside`: somebody waits for its end, though nobody decodes."""
-        self._tell_valve(rows, context)
+    def _widest_call(self, rows, context, caches, is_beside=False):
+        """The widest a call over `rows` rows may be that writes into `caches`, the
+        longest behind `context` tokens. `is_beside`: somebody waits for its end, though
+        nobody decodes."""
+        self._tell_valve(rows, context, caches)
         width, self._width_reason = self.prefill_slice, "--prefill-slice is the limit"
         if self.prefill_pace is not None:
             # Prompts that wait do not count: all that can come in are in before a
@@ -2523,12 +2557,14 @@ class BatchGenerator:
             self._width_reason = "--prefill-step-size is the limit"
         return width
 
-    def _tell_valve(self, rows, context):
+    def _tell_valve(self, rows, context, caches):
         """What the next question to the valve is about, for a call can take more the
-        longer the cache is: `rows` rows, the longest with `context` tokens."""
+        longer the cache is: `rows` rows, the longest with `context` tokens, and the
+        buffers they have."""
         if self.prefill_valve is not None:
             self.prefill_valve.context = context * rows
             self.prefill_valve.batch_rows = rows
+            self.prefill_valve.grows = _growth(caches, rows)
 
     @property
     def rows_waiting(self):
@@ -2542,12 +2578,13 @@ class BatchGenerator:
         also when a row leaves before it: the buffers of all are computed first."""
         return [(c, c.nbytes) for c in self._prompt_batch.prompt_cache if c.nbytes]
 
-    def _next_call(self, coming=()):
+    def _next_call(self, coming=(), caches=()):
         """The next call, with the prompts `coming` of the queue in: the rows that read,
         and the widest it may be. That is the shortest segment, whole image blocks, and
         no more than the valve lets through, 0 where that is nothing. A row whose last
         token is left decodes that, and counts for no call. The valve knows then which
-        call it is asked about."""
+        call it is asked about. `caches`: what the call writes into as it is; those that
+        are made anew for it have room."""
         rows = [seq[0] for seq in self._currently_processing]
         rows = [*zip(rows, self._prompt_batch.tokens)]
         rows += [(seq[1], seq[4]) for seq in coming]
@@ -2557,7 +2594,7 @@ class BatchGenerator:
             if not _is_read(segments)
         ]
         n, context = len(reads), max((tokens for _, tokens in reads), default=0)
-        widest = self._widest_call(max(n, 1), context, is_beside=n < len(rows))
+        widest = self._widest_call(max(n, 1), context, caches, n < len(rows))
         if not n:
             return 0, 1
         widest = min(widest, *(left for left, _ in reads))
@@ -2628,7 +2665,7 @@ class BatchGenerator:
         valve = self.prefill_valve
         if valve is None or not self._apart:
             return True
-        reads, width = self._next_call()
+        reads, width = self._next_call(caches=self._prompt_batch.prompt_cache)
         call = valve.takes(reads * width)
         sizes = [size for _, size in self._apart]
         # Where no call fits, none takes the copy along.
@@ -2692,8 +2729,11 @@ class BatchGenerator:
 
     def _fits_by_itself(self, i, need):
         """Whether row `i` of the prompt batch could run its image block of `need`
-        tokens alone: by its own tokens, not by those of all rows."""
-        self._tell_valve(1, len(self._prompt_batch.tokens[i]))
+        tokens alone: by its own tokens and buffers, as they are once the others wait.
+        Nothing is computed for that."""
+        alone = self._prompt_batch._copy()
+        alone.filter([i])
+        self._tell_valve(1, len(alone.tokens[0]), alone.prompt_cache)
         return self._room_for(need)
 
     def _fits_alone(self, batch, seq):
@@ -2701,7 +2741,8 @@ class BatchGenerator:
         `seq`) could run alone now, asked as the round would ask: the
         valve's width for the row's own call, and room for its block whole
         when it stands at one."""
-        width = min(len(seq[0][0]), self._widest_call(1, len(batch.tokens[0])))
+        widest = self._widest_call(1, len(batch.tokens[0]), batch.prompt_cache)
+        width = min(len(seq[0][0]), widest)
         asked, _, needs = batch.block_widths(width)
         if self.prefill_valve is not None and self.prefill_valve.peek(asked) is None:
             return False
