@@ -160,6 +160,7 @@ class Served:
         # The package layout of the checkpoint and what of it is not in use;
         # None for a plain checkpoint.
         self.package = package
+        self.control_tokens = self._control_tokens()
         self.started_at = time.time()
         # OpenAI's system_fingerprint: the same value for every answer this
         # set-up gives - model, package version and KV layout hashed.
@@ -176,6 +177,14 @@ class Served:
         if origin is None or "*" in self.allowed_origins:
             return True
         return origin in self.allowed_origins
+
+    def _control_tokens(self) -> dict | None:
+        """Found before the first request, which would wait for it; None without a
+        chat template."""
+        if not getattr(self.tokenizer, "has_chat_template", False):
+            return None
+        client_text = getattr(self.tokenizer, "client_text", None)
+        return None if client_text is None else client_text.described
 
     def capabilities(self) -> dict:
         t = self.tokenizer
@@ -300,6 +309,8 @@ class Served:
             "earlier_reasoning": turns.describe_reasoning(self.tokenizer),
             # Whether it is the checkpoint's own word for word.
             "edits": turns.describe_edits(self.tokenizer),
+            # How the name of a control token in a text of a request stays text.
+            "control_tokens": self.control_tokens,
             "detokenizer": None if detokenizer is None else type(detokenizer).__name__,
         }
         if prompt_format(self.tokenizer).is_built_in:

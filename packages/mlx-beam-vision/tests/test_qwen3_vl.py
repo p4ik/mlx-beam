@@ -20,6 +20,7 @@ from mlx_beam_vision.frontend import Failure, VisionFrontend
 
 from mlx_beam import modalities
 from mlx_beam.api import chat
+from mlx_beam.client_text import ITSELF
 from mlx_beam.engine import Engine
 from mlx_beam.modalities import Image, UnreadableImages
 
@@ -746,6 +747,7 @@ def test_mistral3_family_merges_and_deals_features_over_broken_runs():
         "source": "mistral-common",
         "class": "MistralCommonBackend",
     }
+    assert native.describe()["control_tokens"] == {"way": ITSELF, "why": None}
     # A tower whose image_token_id is not the processor's placeholder: the
     # template placed its tokens, the text holds none - the engine's error.
     t.image_token_id = 61

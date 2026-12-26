@@ -30,6 +30,7 @@ from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.errors import ApiError
 from mlx_beam.chat_formats import qwen4 as chat_format
+from mlx_beam.client_text import ITSELF
 from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest
 from mlx_beam.engine.core import InvalidRequest
 from mlx_beam.modalities import Built, Image
@@ -225,6 +226,7 @@ def test_the_native_path_loads_nothing_of_the_checkpoint_s_code(
         "prompt": "engine",
     }
     assert d["chat_template"] == "engine"
+    assert d["control_tokens"] == {"way": ITSELF, "why": None}
     assert d["vendored"] == {"mlx_vlm": vendored.UPSTREAM_COMMIT}
     assert d["tower"]["loaded_from"] == ["model.safetensors"]
     assert "refused" not in d

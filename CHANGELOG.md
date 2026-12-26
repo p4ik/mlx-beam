@@ -6,6 +6,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+## [0.1.0a14] - 2026-12-26
+
 ### Added
 - A package can name in its manifest how beam works best with its model, such as the
   size of its GPU work; `/health.package` says what beam cannot follow
@@ -63,9 +65,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Devstral and Mistral Small 3.2: an earlier assistant turn with neither text nor a
   tool call, such as reasoning alone, is left out of the prompt; it was a 400
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
-- An assistant message with text at the end of `/v1/messages` is now the beginning
-  of the answer, with no reasoning in front of it; a text that the chat template
-  changes is a 400 ([#171](https://github.com/p4ik/mlx-beam/pull/171))
+- Assistant text at the end of `/v1/messages` is now the beginning of the answer,
+  with no reasoning in front of it; a text that the chat template changes is a 400
+  ([#171](https://github.com/p4ik/mlx-beam/pull/171))
 - `add_generation_prompt: false` on chat completions without
   `continue_final_message` is now a 400
   ([#171](https://github.com/p4ik/mlx-beam/pull/171))
@@ -251,9 +253,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Half of an emoji in `prompt`, a stop string, the name of a tool or
   `chat_template_kwargs` is now a 400 on every model
   ([#158](https://github.com/p4ik/mlx-beam/pull/158))
-- A KV profile is refused where it names a layer that reads the cache of another one,
-  as in Gemma 4 E2B and E4B, with other bits than that cache gets; before, the bits
-  were ignored ([#165](https://github.com/p4ik/mlx-beam/pull/165))
+- A KV profile that gives a layer other bits than the shared cache it reads, as in
+  Gemma 4 E2B and E4B, is refused; before, the bits were ignored
+  ([#165](https://github.com/p4ik/mlx-beam/pull/165))
 - Kimi Linear, Lille, PLaMo 3 and Youtu-LLM: a prompt longer than the model's
   context is now a 400 ([#136](https://github.com/p4ik/mlx-beam/pull/136))
 - Qwen4 MoE and GLM-4.7-Flash write answers faster while their KV cache is not too
@@ -307,6 +309,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#177](https://github.com/p4ik/mlx-beam/pull/177))
 
 ### Fixed
+- Text from a client, such as a tool result, could be read as a control token of the
+  model; it now arrives as text, or the request is refused
+  ([#192](https://github.com/p4ik/mlx-beam/pull/192))
 - The memory of requests that wait has a limit: their images have the tokens of one
   prompt together, and their bodies 1 GiB; `/health.room` shows both
   ([#190](https://github.com/p4ik/mlx-beam/pull/190))
@@ -579,6 +584,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - The images of a request are decoded one at a time, and only when the request
   fits in the context
   ([#177](https://github.com/p4ik/mlx-beam/pull/177))
+
+**Full Changelog**: [v0.1.0a13...v0.1.0a14](https://github.com/p4ik/mlx-beam/compare/v0.1.0a13...v0.1.0a14)
 
 ## [0.1.0a13] - 2026-12-19
 

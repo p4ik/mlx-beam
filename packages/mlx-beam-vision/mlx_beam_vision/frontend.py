@@ -28,6 +28,7 @@ from mlx_beam_vision._vendor import mlx_vlm as vendored
 from mlx_beam_vision.cache import FeatureCache
 
 from mlx_beam.chat_formats.mistral_common import image_encoder
+from mlx_beam.client_text import MARK, ClientText, MarkedTokenizer
 from mlx_beam.engine.request import ImageSpan
 from mlx_beam.engine.thinking import ContextTooLong
 from mlx_beam.foreign_text import one_line
@@ -775,8 +776,22 @@ class VisionFrontend:
         processor_info: dict | None = None,
         renderer=None,
         native: NativePrompt | None = None,
+        known: Iterable[str] = (),
     ):
         self.processor = processor
+        # `known`: names of tokens beside those of the vocabulary's control tokens
+        # that a client's text must not become.
+        self._client_text = None
+        tokenizer = getattr(processor, "tokenizer", None)
+        if processor is None:
+            # It writes and encodes the prompt, and says how it keeps them apart.
+            tokenizer = renderer if native is None else native.encoder
+        if tokenizer is not None:
+            known = {*known, getattr(processor, "image_token", None)}
+            client_text = ClientText(tokenizer, self._written, self._template, known)
+            self._client_text = client_text
+            if client_text.is_needed:
+                processor.tokenizer = MarkedTokenizer(tokenizer, client_text)
         self.tower = tower
         self.family = family
         # Whether an image's tokens are a block in the text model.
@@ -820,6 +835,18 @@ class VisionFrontend:
         if self.image_blocks:
             out.append("block_mask")
         return tuple(out)
+
+    def _template(self, tools=None) -> str | None:
+        """The chat template that renders."""
+        if self.chat_template is not None:
+            return self.chat_template
+        own = getattr(self.processor, "chat_template", None)
+        return own.get("default") if isinstance(own, dict) else own
+
+    def _written(self, messages, **kwargs) -> str:
+        if self.chat_template is not None:
+            kwargs["chat_template"] = self.chat_template
+        return self.processor.apply_chat_template(messages, tokenize=False, **kwargs)
 
     def _text_kwargs(self, text: str) -> dict:
         # The rendered template already carries the BOS the tokenizer would
@@ -866,14 +893,14 @@ class VisionFrontend:
                 messages, images, kwargs, most
             )
         else:
-            if self.chat_template is not None:
-                kwargs["chat_template"] = self.chat_template
+            # The engine says so when the answer goes on from the last message.
+            begins = not kwargs.get("continue_final_message")
+            asked = {**kwargs, "add_generation_prompt": begins}
             with _client_stage("template"):
-                # The engine says so when the answer goes on from the last message.
-                begins = not kwargs.get("continue_final_message")
-                text = self.processor.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=begins, **kwargs
-                )
+                if self._client_text is not None and self._client_text.is_needed:
+                    text = self._client_text.prompts().write(messages, asked)
+                else:
+                    text = self._written(messages, **asked)
             # A template that drops an image part: the processor would take
             # the image anyway and the mismatch surface later, if at all.
             placed = text.count(self.processor.image_token)
@@ -952,11 +979,7 @@ class VisionFrontend:
                     _with_dots(messages), tokenize=True, return_dict=True, **kwargs
                 )
                 return True
-            if self.chat_template is not None:
-                kwargs["chat_template"] = self.chat_template
-            text = self.processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True, **kwargs
-            )
+            text = self._written(messages, add_generation_prompt=True, **kwargs)
         except Exception as e:  # noqa: BLE001 - the format's business
             what = "a text" if content == A_TEXT else "an image"
             said = one_line(f"{type(e).__name__}: {e}")
@@ -1070,19 +1093,18 @@ class VisionFrontend:
         if kwargs.pop("continue_final_message", False):
             messages = messages[:-1]
         try:
-            without = self.processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=False, **kwargs
-            )
+            without = self._written(messages, add_generation_prompt=False, **kwargs)
         except Exception as e:  # noqa: BLE001 - the template's business
             return _no_start(
                 "the template will not render without the generation prompt", e
             )
-        if not isinstance(without, str) or not text.startswith(without):
+        plain = text.replace(MARK, "")
+        if not isinstance(without, str) or not plain.startswith(without):
             return _no_start(
                 "the prompt does not start with what the template renders "
                 "without the generation prompt"
             )
-        suffix = text[len(without) :]
+        suffix = _behind(text, len(without))
         length = sum(map(len, pieces))
         if not suffix:
             return length
@@ -1229,6 +1251,7 @@ class VisionFrontend:
                 if self.chat_template is not None
                 else "engine" if self.native is not None else "processor"
             ),
+            "control_tokens": self._client_text and self._client_text.described,
             # How the text model places image tokens: three axes (Qwen's
             # MRoPE, the frontend hands the positions in) or one per token.
             "positions": "mrope" if "position_ids" in self.needs else "sequential",
@@ -1269,6 +1292,15 @@ def _rows(encoder, h: int, w: int) -> Placeholders:
         runs = [(mark.img, columns), (mark.img_break, 1)] * rows
         runs[-1] = (mark.img_end, 1)
         return Placeholders(runs)
+
+
+def _behind(text: str, length: int) -> str:
+    """The marked text behind its first `length` characters, marks not counted."""
+    for mark in re.finditer(MARK, text):
+        if mark.start() > length:
+            break
+        length = mark.end() + length - mark.start()
+    return text[length:]
 
 
 def _no_start(why: str, exc: BaseException | None = None) -> int:

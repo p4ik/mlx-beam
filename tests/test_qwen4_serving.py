@@ -2429,6 +2429,7 @@ def test_health_reports_the_native_renderer(server):
         },
         "earlier_reasoning": "in the prompt, for the turns the template writes it for",
         "edits": None,
+        "control_tokens": {"way": "the renderer keeps them apart itself", "why": None},
         "detokenizer": "BytePieceStreamingDetokenizer",
         "vocabulary": "tiktoken.model",
     }

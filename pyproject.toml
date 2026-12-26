@@ -149,7 +149,7 @@ layers = [
   "renderer : modalities : chat_formats : tokenization : tool_parsers",
   "engine",
   "_vendor",
-  "mlx_kernels : families : tool_schema : package",
+  "mlx_kernels : families : tool_schema : package : client_text : template_trace",
   "choice : foreign_text",
 ]
 exhaustive = true

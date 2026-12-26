@@ -1143,6 +1143,13 @@ Without the key nothing changes. Tests: `tests/test_qwen4_serving.py`
 (`test_no_code_of_the_checkpoint_runs_at_load`,
 `test_a_start_with_remote_code_allowed_runs_none_of_it`).
 
+`client text` - `tokenizer_utils.py`, `TokenizerWrapper.apply_chat_template`
+(`client_text`, `_written`, `_template_for`): the prompt is rendered as text and
+encoded by `mlx_beam.client_text`. There a control token whose name comes from a
+text of the request is ordinary text, as far as that module says, and every
+other prompt has the ids that the tokenizer gives. Upstream lets the tokenizer
+render and encode in one step. Tests: `tests/test_client_text.py`.
+
 `return_dict` - `tokenizer_utils.py`, `TokenizerWrapper.apply_chat_template`: a
 true `return_dict` is a `ValueError`. Upstream sets it to false, so a caller
 that asked for a dict got ids. Test: `tests/test_request_fields.py`
