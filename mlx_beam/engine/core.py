@@ -10,6 +10,7 @@ import collections
 import logging
 import queue
 import secrets
+import sys
 import threading
 import time
 import traceback
@@ -17,7 +18,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from functools import partial
 from itertools import pairwise
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -43,6 +44,7 @@ from mlx_beam.engine.kv import (
     make_request_cache,
 )
 from mlx_beam.engine.layout import text_model
+from mlx_beam.engine.pace import PrefillPace
 from mlx_beam.engine.prefix import (
     HEAD,
     Hit,
@@ -196,6 +198,10 @@ def reset_peak_memory() -> dict:
 # they are set (mlx-lm's server has 32 and 8; placeholders).
 DECODE_CONCURRENCY = 8
 PROMPT_CONCURRENCY = 2
+# The most tokens of a prefill call where its size is set, unless the slice is
+# larger; sized by its time (`--prefill-slice auto`), it has no such default.
+PREFILL_STEP_SIZE = 2048
+PREFILL_SLICE = 512
 
 
 def batch_rows(decode: int | None, prompt: int | None) -> tuple[int, int]:
@@ -227,8 +233,8 @@ class Engine:
         kv_policy: KVPolicy | None = None,
         decode_concurrency: int | None = None,
         prompt_concurrency: int | None = None,
-        prefill_step_size: int = 2048,
-        prefill_slice: int = 512,
+        prefill_step_size: int | None = None,
+        prefill_slice: int | Literal["auto"] = PREFILL_SLICE,
         decode_share: float = 0.5,
         decode_buffer: Choice = MLX,
         prompt_cache_size: int = 16,
@@ -307,13 +313,19 @@ class Engine:
             self.speculator.mode = (
                 exact_verify if exact_verify in ("kernels", "positions") else "block"
             )
+        is_by_time = prefill_slice == "auto"
+        if prefill_step_size is None and not is_by_time:
+            prefill_step_size = max(PREFILL_STEP_SIZE, prefill_slice)
+        # Proposes the width of a call; None: the slice is the width.
+        self.prefill_pace = PrefillPace(prefill_step_size) if is_by_time else None
         self.kernels = self._fused_blocks()
         # The prefill valve: the next call's peak estimated from the calls
         # before, held under min(recommended working set, held + pool + free).
+        limits = [n for n in (prefill_slice, prefill_step_size) if isinstance(n, int)]
         self.prefill_valve = PrefillValve(
-            narrowest=min(MIN_WIDTH, prefill_slice, prefill_step_size),
+            narrowest=min([MIN_WIDTH, *limits]),
             # Before the first call of a prompt its rows are not in it: 4 KiB a token,
-            # 2 MiB at the default slice (Qwen4-35B 4bit, 2026-12-25, reckoned).
+            # 2 MiB for 512 (Qwen4-35B 4bit, 2026-12-25, reckoned).
             outside=lambda: 0 if self._ahead is None else self._ahead.ahead_bytes,
         )
         # Prompts refused because the stall could not end (health).
@@ -367,8 +379,9 @@ class Engine:
         self._gen_args = dict(
             completion_batch_size=decode_concurrency,
             prefill_batch_size=prompt_concurrency,
-            prefill_step_size=prefill_step_size,
-            prefill_slice=prefill_slice,
+            prefill_step_size=prefill_step_size or sys.maxsize,
+            prefill_slice=PREFILL_SLICE if is_by_time else prefill_slice,
+            prefill_pace=self.prefill_pace,
             decode_share=decode_share,
             # In decode steps only: one buffer of a wide prefill call could run
             # into the driver's timeout.
@@ -843,6 +856,10 @@ class Engine:
                 **self.batching,
                 "decode_buffer": self.decode_buffers.describe(),
             },
+            # What the last prefill call read, and what kept it from reading more.
+            "prefill_call": None if gen is None else gen.last_prefill,
+            # What sizes the calls by their time; None where the slice is set.
+            "prefill_pace": self.prefill_pace and self.prefill_pace.describe(),
             # Kinds of block with fused kernels; None: the model has no such block.
             "kernels": self.kernels,
             # What the generator wired at start (None on a device without a
@@ -1311,9 +1328,10 @@ class Engine:
             checkpoints.setdefault(position, {})[HEAD] = head
 
     def _stride_checkpoint(self, gen: BatchGenerator, uid: int, position: int) -> None:
-        """A checkpoint every ``checkpoint_stride`` tokens of prefill; beyond
-        the cap the one with the smallest gap to its predecessor goes, never
-        the newest."""
+        """A checkpoint at the end of the first call behind every
+        ``checkpoint_stride`` tokens of prefill, one for a call that is wider;
+        beyond the cap the one with the smallest gap to its predecessor goes,
+        never the newest."""
         stride = self.checkpoint_stride
         if stride <= 0:
             return
@@ -1673,8 +1691,9 @@ class Engine:
                     f"classes of this model ({', '.join(classes)}); leave "
                     "--prompt-cache-dir unset"
                 )
-        # Nobody makes room for a call of the warm-up that the valve would hold back.
-        gen.prefill_valve = None
+        # Nobody makes room for a call of the warm-up that the valve would hold back, and
+        # it is cold: its time is no pace.
+        gen.prefill_valve = gen.prefill_pace = None
         self.prefill_valve.begin_warm_up()
         (uid,) = gen.insert([list(self.warmup_tokens)], max_tokens=[1], caches=[cache])
         while True:
@@ -1736,7 +1755,8 @@ class Engine:
                 spec.exact_verify,
                 spec.mode,
             )
-        gen.prefill_valve = self.prefill_valve
+        gen.prefill_valve, gen.prefill_pace = self.prefill_valve, self.prefill_pace
+        gen.last_prefill = None
         self._last_step = time.monotonic()
 
     def _warmup_cycle(self, gen: BatchGenerator, copies: bool) -> None:

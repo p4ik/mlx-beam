@@ -286,14 +286,18 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     batching.add_argument(
         "--prefill-step-size",
         type=_positive_int,
-        default=2048,
-        help="prompt tokens per model call while prefilling",
+        help="the most prompt tokens per model call while prefilling (default: 2048, "
+        "or --prefill-slice where that is more; no limit beside 'auto')",
     )
     batching.add_argument(
         "--prefill-slice",
-        type=_positive_int,
-        default=512,
-        help="prompt tokens a prefill runs before decode gets a turn",
+        type=_auto_or_positive_int,
+        metavar="{auto,TOKENS}",
+        default="auto",
+        help="prompt tokens a prefill runs before decode gets a turn: 'auto' takes as "
+        "many as the model reads in about 1 s (at least 512 for each prompt) or, while "
+        "an answer is written, 0.5 s (at least 256), and at most what memory has room "
+        "for; a number sets the most; /health.prefill_call names what the last call read",
     )
     batching.add_argument(
         "--decode-share",
@@ -496,6 +500,10 @@ def _positive_int(value: str) -> int:
     return x
 
 
+def _auto_or_positive_int(value: str) -> int | str:
+    return value if value == "auto" else _positive_int(value)
+
+
 def _port(value: str) -> int:
     x = _positive_int(value)
     if x > 65535:
@@ -593,6 +601,8 @@ def check_idle_flags(args, policy) -> None:
     """Refuses a flag that was set and can change nothing, since what it belongs
     to is off or another limit comes first. A flag set to its default is not
     told from one left out."""
+    from mlx_beam.engine.core import PREFILL_STEP_SIZE
+
     parser = argparse.ArgumentParser()
     add_serve_arguments(parser)
     drafts = args.draft_model or args.lookup
@@ -616,7 +626,9 @@ def check_idle_flags(args, policy) -> None:
             "--draft-model bundled or --lookup",
         ),
         "prefill_step_size": (
-            args.prefill_step_size <= args.prefill_slice,
+            args.prefill_slice == "auto"
+            or args.prefill_step_size in (None, PREFILL_STEP_SIZE)
+            or args.prefill_step_size <= args.prefill_slice,
             f"a --prefill-slice as large (it is {args.prefill_slice})",
         ),
     }

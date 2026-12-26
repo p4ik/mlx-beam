@@ -15,7 +15,7 @@ import mlx.core as mx
 import pytest
 
 from mlx_beam._vendor.mlx_lm.generate import _cache_arrays
-from mlx_beam._vendor.mlx_lm.models import falcon_h1, gpt_oss, qwen3_next
+from mlx_beam._vendor.mlx_lm.models import falcon_h1, gemma4_text, gpt_oss, qwen3_next
 from mlx_beam._vendor.mlx_lm.models.cache import (
     ArraysCache,
     CacheList,
@@ -46,7 +46,9 @@ from mlx_beam.engine.prefix import (
 from mlx_beam.engine.request import SamplingParams
 from tests.stub_tokenizer import THINK_END, THINK_START, StubTokenizer
 from tests.test_engine import (
+    GEMMA4_SHARED,
     IDENTITY,
+    _tiny,
     assert_same_entry,
     assert_same_state,
     fake_clock,
@@ -785,20 +787,24 @@ def branched(store, kind="recurrent", first="assistant"):
 @pytest.mark.parametrize("first", ["system", "assistant"])
 @pytest.mark.parametrize("kind", ["recurrent", "window"])
 def test_the_count_is_the_memory_that_the_entries_hold(kind, first):
-    """A system entry stays beside its branches, a conversation goes."""
+    """A system entry stays beside its branches, a conversation goes. A scalar that
+    another test leaves behind can go at any time, so the count is not taken to the
+    byte: the smallest array here has 32 KiB."""
 
     def held():
         gc.collect()
-        return mx.get_active_memory() - before
+        mx.synchronize()
+        return pytest.approx(mx.get_active_memory() - before, abs=1024)
 
-    before = 0
-    before = held()
+    gc.collect()
+    mx.synchronize()
+    before = mx.get_active_memory()
     store = branched(PrefixStore(), kind, first)
     assert len(store) == (4 if first == "system" else 3)
     while len(store):
         assert store.describe()["bytes"] == store.nbytes == held()
         assert store.evict_one()
-    assert store.nbytes == held() == 0
+    assert store.nbytes == 0 == held()
 
 
 def with_large_states(kind):
@@ -1794,7 +1800,9 @@ def test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only(is_nested):
     del state, batch
     gc.collect()
     mx.synchronize()
-    assert mx.get_active_memory() - held == row.nbytes == 2 << 20
+    assert row.nbytes == 2 << 20
+    # A scalar that another test leaves behind can go meanwhile.
+    assert abs(mx.get_active_memory() - held - row.nbytes) < 1024
 
 
 def window_of(tokens, size):
@@ -1825,6 +1833,46 @@ def test_the_restore_point_that_stays_is_one_a_turn_can_go_back_to(last):
     assert set(entry.checkpoints) == {5}
     assert store.nbytes == own + point
     assert store.fetch("m", [*range(6), 77]).covered == 5
+
+
+def test_a_window_model_resumes_from_a_small_restore_point():
+    """A changed question behind a long document, read in calls of 512 tokens with a
+    window of 8: the answer is that of a prompt read from its start."""
+    document = [1 + i % 62 for i in range(600)]
+    first, second = (
+        [*document, *question] for question in ([5, 9, 13], [6, 2, 17, 21])
+    )
+    model = _tiny(gemma4_text, **GEMMA4_SHARED)
+    with Engine(model) as engine:
+        want, _ = run(engine, second, 8)
+    with Engine(model) as engine:
+        run(engine, first, 4, boundaries=[len(document)])
+        [(_, entry)] = engine.prefix_store.entries()
+        point = entry.checkpoints[len(document)]
+        assert {snap[0].shape[2] for snap in point.values()} == {8}
+        out, cached = run(engine, second, 8, boundaries=[len(document)])
+    assert cached == len(document) and out == want
+
+
+def test_a_cancelled_prompt_leaves_no_more_of_a_window_than_the_window():
+    from mlx_beam.engine.request import PromptProgress
+
+    model, prompt = _tiny(gemma4_text, **GEMMA4_SHARED), [
+        1 + i % 62 for i in range(20_000)
+    ]
+    with Engine(model, prefill_slice=64) as engine:
+        stream = engine.submit(GenerationRequest(prompt, max_tokens=4))
+        while True:
+            item = stream._queue.get(timeout=30)
+            if isinstance(item, PromptProgress) and item.processed >= 64:
+                break
+        stream.cancel()
+        list(stream)
+        engine.stop()
+        [(key, entry)] = engine.prefix_store.entries()
+        windows = [entry.cache[i] for i in window_layers(entry.cache)]
+    assert 64 <= len(key) < len(prompt) - 1
+    assert windows and {c.keys.shape[2] for c in windows} == {8}
 
 
 def test_a_window_that_can_still_be_trimmed_needs_no_restore_point():

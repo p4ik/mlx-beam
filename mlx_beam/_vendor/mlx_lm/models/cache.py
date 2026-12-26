@@ -1174,6 +1174,21 @@ class BatchRotatingKVCache(_BaseCache):
             return mx.concatenate([v, append], axis=2)
         return v
 
+    def keep_window(self):
+        """Lets go of the tokens that a call of several left beyond the window; whether
+        there were any. The window gets buffers of its own, for a view of them would
+        hold those of the whole call."""
+        beyond = 0 if self.keys is None or self.rotated else self._idx - self.max_size
+        if beyond <= 0:
+            return False
+        self.keys, self.values = (
+            mx.contiguous(a[..., beyond : self._idx, :])
+            for a in (self.keys, self.values)
+        )
+        self.left_padding = self.left_padding - beyond
+        self._idx = self.max_size
+        return True
+
     def _temporal_order(self):
         """
         Rearrange the cache into temporal order.

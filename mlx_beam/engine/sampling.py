@@ -112,7 +112,7 @@ class SeededSampler:
     """mlx-lm's chain with an explicit key per position, so the row's draws
     depend on neither the global state nor who else sits in the batch. Same
     seed, prompt and settings give the same tokens; the logits themselves
-    may still differ by batch. The draw is Gumbel-max over the filtered
+    may still differ by batch and by the size of the prefill calls. The draw is Gumbel-max over the filtered
     logprobs - the noise is independent of the logits, which is what lets a
     speculative verify couple the target's draw to the proposer's."""
 

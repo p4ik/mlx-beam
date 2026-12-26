@@ -436,7 +436,10 @@ def test_bits_no_layer_can_take_stop_the_start_before_the_weights(start):
         (["--max-lookup-tokens", "8"], ["--lookup"]),
         (["--min-lookup-match", "4"], ["--lookup"]),
         (["--exact-verify", "kernels"], ["--lookup"]),
-        (["--prefill-step-size", "4096"], ["--prefill-slice", "4096"]),
+        (
+            ["--prefill-step-size", "4096", "--prefill-slice", "512"],
+            ["--prefill-slice", "4096"],
+        ),
         (["--prompt-cache-save-seconds", "4"], ["--prompt-cache-dir"]),
         (["--prompt-cache-disk-bytes", "4096"], ["--prompt-cache-dir"]),
     ],
@@ -456,7 +459,16 @@ def test_a_flag_that_asks_for_what_is_so_anyway_starts(start):
     assert start("--kv-prefill", "exact") == "weights"
     assert start("--kv-prefill", "auto") == "weights"
     assert start("--max-draft-tokens", "3") == "weights"
+    flags = "--prefill-step-size", "2048", "--prefill-slice", "512"
+    assert start(*flags) == "weights" == start("--prefill-slice", "4096")
     assert "--draft-model" in start("--max-draft-tokens", "5")
+
+
+def test_a_limit_of_a_call_has_an_effect_beside_the_automatic_slice(start):
+    assert start("--prefill-step-size", "4096") == "weights"
+    for size in ("auto", "512", "4096"):
+        flags = "--prefill-step-size", "128", "--prefill-slice", size
+        assert start(*flags) == "weights"
 
 
 @pytest.mark.parametrize(

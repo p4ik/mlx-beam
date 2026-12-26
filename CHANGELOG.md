@@ -107,6 +107,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Muse: `recipient` and `end_turn` in an assistant message of a request are no longer
   read; the server says itself which part of a turn a message is
   ([#148](https://github.com/p4ik/mlx-beam/pull/148))
+- `--prefill-slice` is `auto` by default: a prompt is read in calls sized by the time
+  they take, and a number still sets the most
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- `/health.prefill_valve.last_call` replaces `bytes_per_token`: what the last prefill
+  call was expected to take, and what it took
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 - A stop string that names a marker the answer does not show, such as `</think>`
   or `<tool_call>`, does not end the answer; `/v1/completions` shows markers and
   ends at them ([#167](https://github.com/p4ik/mlx-beam/pull/167))
@@ -420,6 +426,15 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#161](https://github.com/p4ik/mlx-beam/pull/161))
 - gpt-oss: a tool call with the text `<|call|>` in its arguments went out cut
   ([#103](https://github.com/p4ik/mlx-beam/pull/103))
+- A prompt could take more memory than was free where a call was narrower, or its
+  context much longer, than those before, on models such as GLM-4.7-Flash
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- Models with a sliding window, such as Gemma 4, kept all tokens of the last prefill
+  call in memory and in the prompt cache, not the window alone
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
+- `--prefill-slice` above 2048 read 2048 tokens at once unless
+  `--prefill-step-size` was raised too
+  ([#179](https://github.com/p4ik/mlx-beam/pull/179))
 - Flint and Muse Spark read memory behind the last expert where the numbers in front
   of the experts were broken (NaN), and Muse Spark hid it
   ([#163](https://github.com/p4ik/mlx-beam/pull/163))
