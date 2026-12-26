@@ -787,20 +787,24 @@ def branched(store, kind="recurrent", first="assistant"):
 @pytest.mark.parametrize("first", ["system", "assistant"])
 @pytest.mark.parametrize("kind", ["recurrent", "window"])
 def test_the_count_is_the_memory_that_the_entries_hold(kind, first):
-    """A system entry stays beside its branches, a conversation goes."""
+    """A system entry stays beside its branches, a conversation goes. A scalar that
+    another test leaves behind can go at any time, so the count is not taken to the
+    byte: the smallest array here has 32 KiB."""
 
     def held():
         gc.collect()
-        return mx.get_active_memory() - before
+        mx.synchronize()
+        return pytest.approx(mx.get_active_memory() - before, abs=1024)
 
-    before = 0
-    before = held()
+    gc.collect()
+    mx.synchronize()
+    before = mx.get_active_memory()
     store = branched(PrefixStore(), kind, first)
     assert len(store) == (4 if first == "system" else 3)
     while len(store):
         assert store.describe()["bytes"] == store.nbytes == held()
         assert store.evict_one()
-    assert store.nbytes == held() == 0
+    assert store.nbytes == 0 == held()
 
 
 def with_large_states(kind):
@@ -1796,7 +1800,9 @@ def test_a_row_out_of_a_batch_holds_its_own_recurrent_state_only(is_nested):
     del state, batch
     gc.collect()
     mx.synchronize()
-    assert mx.get_active_memory() - held == row.nbytes == 2 << 20
+    assert row.nbytes == 2 << 20
+    # A scalar that another test leaves behind can go meanwhile.
+    assert abs(mx.get_active_memory() - held - row.nbytes) < 1024
 
 
 def window_of(tokens, size):
