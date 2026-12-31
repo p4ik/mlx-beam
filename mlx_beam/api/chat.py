@@ -704,14 +704,9 @@ def _let_thinking_decide(body: dict, aliases: dict) -> str:
     switch, budget = read_thinking(body)
     if switch is None:
         return "enable_thinking"
-    sent = object_field(body, "chat_template_kwargs")
-    own = read_template_args(sent, "chat_template_kwargs.")
-    others = [("enable_thinking", aliases)] + [(n, own) for n in _switches_in(sent)]
-    refuse_named_twice(
-        ((name, said["enable_thinking"]), ("thinking", switch))
-        for name, said in others
-        if "enable_thinking" in said
-    )
+    if "enable_thinking" in aliases:
+        other = ("enable_thinking", aliases["enable_thinking"])
+        refuse_named_twice([(other, ("thinking", switch))])
     # It goes before a word that says the opposite; `ask_thinking` sees to the rest.
     if switch and is_effort_off(aliases.get("reasoning_effort")):
         del aliases["reasoning_effort"]
@@ -738,6 +733,13 @@ def ask_thinking(
     applies."""
     sent = object_field(body, "chat_template_kwargs")
     own = read_template_args(sent, "chat_template_kwargs.")
+    switch = fields.get("enable_thinking")
+    if names[0] == "thinking" and switch is not None:
+        # Most templates take any pair, and one of the two would go unseen.
+        refuse_named_twice(
+            ((name, own["enable_thinking"]), ("thinking", switch))
+            for name in _switches_in(sent)
+        )
     template_kwargs = read_server_args(defaults.chat_template_args)
     # A word that chat_template_kwargs replaces is still checked.
     parse_thinking(fields, names[1])
@@ -748,14 +750,8 @@ def ask_thinking(
             "send thinking: {type: disabled} to switch thinking off",
             param=LEVEL_FIELD,
         )
-    switch = fields.get("enable_thinking")
-    # `thinking` says whether the model thinks, unless the arguments say another thing.
-    # On Messages those always say it where they have a switch.
-    by_thinking = names[0] == "thinking" and (
-        "enable_thinking" not in own
-        or not is_level
-        and own["enable_thinking"] == switch
-    )
+    # A switch among the arguments says the same here.
+    by_thinking = names[0] == "thinking" and switch is not None
     words = (
         (fields.get("reasoning_effort"), names[1]),
         (own.get("reasoning_effort"), "chat_template_kwargs.reasoning_effort"),
