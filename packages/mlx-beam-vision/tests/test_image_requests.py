@@ -1656,6 +1656,57 @@ def test_the_key_color_of_a_png_is_white_and_no_other(depth, channels):
         assert np.array_equal(np.array(frontend.decode_image(image)), shown), key
 
 
+@pytest.mark.parametrize(
+    "text", [b"a\0b", b"\0" * 20, b"IHDR" + b"\5" * 20, b"IHDR" + b"\x10" * 20]
+)
+@pytest.mark.parametrize(
+    ("depth", "channels"), [(1, 1), (4, 1), (8, 1), (16, 1), (8, 3), (16, 3)]
+)
+def test_a_png_whose_header_is_not_first_has_its_key_color(depth, channels, text):
+    """Pillow reads it. What stands in front was taken for the depth: the image
+    failed, or its transparent parts kept their color."""
+    # The key is not 0, which is the same grey in any depth.
+    values = np.arange(1, 13).reshape(1, 4, 3) % 2**depth
+    key = values[0, 0, :channels].tolist()
+    image = _coded(values if channels == 3 else values[..., 0], depth, key)
+    seen = [np.array(frontend.decode_image(i)) for i in (image, _behind(image, text))]
+    assert (seen[0][0, 0] == 255).all() and np.array_equal(*seen)
+
+
+def _behind(image, body, kind=b"tEXt") -> Image:
+    """The PNG with another chunk ahead of its first."""
+    return Image(image.data[:8] + written((kind, body)) + image.data[8:])
+
+
+@pytest.mark.parametrize(("depth", "color"), [(0, 0), (4, 0), (8, 0), (16, 2)])
+def test_a_png_with_two_headers_is_refused(depth, color):
+    """Pillow read the pixels by the second."""
+    image = _coded(np.arange(4)[None] + 1, 8, [1])
+    header = struct.pack(">IIBBBBB", 4, 1, depth, color, 0, 0, 0)
+    with pytest.raises(frontend.Unreadable, match="2 headers"):
+        frontend.decode_image(_behind(image, header, b"IHDR"))
+
+
+def test_a_png_that_ends_in_the_name_of_another_header_is_read():
+    """Pillow has stopped ahead of it, at a chunk without a name."""
+    image = _coded(np.arange(4)[None] + 1, 8, [1])
+    pixels = image.data[: -len(written((b"IEND", b"")))]
+    cut_off = Image(pixels + written((b"\0" * 4, b"")) + b"\0\0\0\rIHDR")
+    seen = [np.array(frontend.decode_image(i)) for i in (image, cut_off)]
+    assert np.array_equal(*seen)
+
+
+def test_the_header_of_a_png_is_looked_for_up_to_its_end():
+    start = b"\x89PNG\r\n\x1a\n" + written((b"tEXt", b"a\0b"))
+    for data in (
+        start,
+        start[:-2],
+        start + written((b"IEND", b""), (b"IHDR", b"0" * 13)),
+    ):
+        with pytest.raises(frontend.Unreadable, match="0 headers"):
+            frontend._png_depth(data)
+
+
 GREYS_AND_ALPHAS = {
     "for each color": (bytes([0, 128, 255]), [255, 128, 2, 3]),
     "for more colors than a palette has": (bytes([0, 128] * 200), [0, 1, 2, 3]),

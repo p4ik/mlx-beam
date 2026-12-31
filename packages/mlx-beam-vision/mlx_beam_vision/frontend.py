@@ -394,6 +394,19 @@ def decode_image(image: Image) -> Picture:
     return picture
 
 
+def _png_depth(data: bytes) -> int:
+    """The bits of a value. Pillow also reads a PNG whose header is not first, and
+    one with several, its pixels by one of them and its key color by another."""
+    at, depths = 8, []
+    while (kind := data[at + 4 : at + 8]) not in (b"", b"IEND"):
+        if kind == b"IHDR":
+            depths += data[at + 16 : at + 17]
+        at += 12 + int.from_bytes(data[at : at + 4], "big")
+    if len(depths) != 1:
+        raise Unreadable(f"not a readable image (a PNG with {len(depths)} headers)")
+    return depths[0]
+
+
 def _png_in_8_bit(pil: ImageFile, data: bytes) -> Picture:
     """A decoded PNG with its transparent color, if it names one, as its pixels
     have it. Pillow gives the pixels 8 bit, except 16-bit grey, and leaves that
@@ -402,7 +415,7 @@ def _png_in_8_bit(pil: ImageFile, data: bytes) -> Picture:
     from PIL import Image as PILImage
     from PIL import ImageChops
 
-    depth, key = data[24], pil.info.get("transparency")
+    depth, key = _png_depth(data), pil.info.get("transparency")
     if pil.mode in ("I", "I;16"):
         # Else the 8-bit picture has it too, and it means another grey there.
         pil.info.pop("transparency", None)
