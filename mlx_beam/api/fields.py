@@ -168,6 +168,7 @@ _LABELS: Table = dict.fromkeys(
 )
 _NO_TERM = "the prompt cache keeps an entry until it needs the room"
 _CALLS = "the model decides how many calls a turn has"
+_EARLIER_REASONING = "the chat template says which reasoning of earlier turns stays"
 _OPENAI: Table = {
     **_LABELS,
     "model": None,
@@ -240,6 +241,12 @@ CHAT: Table = {
     "top_logprobs": None,
     "response_format": None,
     "reasoning": {"effort": None, "max_tokens": None},
+    "thinking": {
+        "type": None,
+        "budget_tokens": None,
+        "clear_thinking": Ignored(_EARLIER_REASONING),
+        "keep": Ignored(_EARLIER_REASONING),
+    },
     "stream_options": {"include_usage": None, "include_obfuscation": _NO_PADDING},
     "audio": Refused(_TEXT_ONLY),
     "modalities": Refused(_TEXT_ONLY, (["text"], [])),
@@ -493,7 +500,6 @@ _CALLED: tuple[tuple[Table, dict[str, str]], ...] = (
         {
             **dict.fromkeys(_LIMIT_NAMES, "max_completion_tokens"),
             "stop_sequences": "stop",
-            "thinking": "enable_thinking",
             "output_config": "reasoning_effort",
             "output_format": "response_format",
         },

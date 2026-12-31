@@ -543,7 +543,6 @@ def parse_responses_request(
             max_reasoning,
             defaults,
             ("enable_thinking", "reasoning.effort"),
-            "responses",
         ),
     )
     return ResponsesRequest(

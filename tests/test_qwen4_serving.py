@@ -21,6 +21,7 @@ from mlx_beam._vendor.mlx_lm import tokenizer_utils, utils
 from mlx_beam.api import chat, completions, messages, responses, roles
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
+from mlx_beam.api.fields import CHAT, ignored_fields
 from mlx_beam.api.reasoning import (
     effort_capability,
     is_effort_rejection,
@@ -381,10 +382,13 @@ def test_a_switch_and_a_word_that_contradict_are_a_400_naming_both(tok, fields, 
         ({}, {"enable_thinking": True}, "chat_template_kwargs.enable_thinking"),
     ],
 )
-def test_on_messages_the_contradiction_names_what_was_sent(tok, sent, own, name):
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+def test_the_contradiction_with_thinking_names_what_was_sent(
+    tok, surface, sent, own, name
+):
     fields = {**sent, "chat_template_kwargs": {**own, "reasoning_effort": "none"}}
     with pytest.raises(ApiError) as refused:
-        on_surface(tok, "messages", RequestDefaults(), **fields)
+        on_surface(tok, surface, RequestDefaults(), **fields)
     word = "chat_template_kwargs.reasoning_effort"
     assert str(refused.value).startswith(f"{name}: true and {word}: none")
 
@@ -594,6 +598,49 @@ LOW_EFFORT = {"effort": "low"}
         ),
         ("chat", LOW, {"enable_thinking": False}, "off"),
         ("chat", OFF, {"enable_thinking": True}, "high"),
+        # Here too thinking says whether, and goes before the effort word.
+        ("chat", LOW, {"thinking": {"type": "disabled"}}, "off"),
+        ("chat", OFF, {"thinking": {"type": "enabled"}}, "high"),
+        ("chat", {}, {**LOW, "thinking": {"type": "disabled"}}, "off"),
+        ("chat", {}, {**LOW, "thinking": {"type": "adaptive"}}, "low"),
+        ("chat", {}, {**OFF, "thinking": {"type": "enabled"}}, "high"),
+        (
+            "chat",
+            {},
+            {"reasoning": LOW_EFFORT, "thinking": {"type": "disabled"}},
+            "off",
+        ),
+        (
+            "chat",
+            {},
+            {"chat_template_kwargs": LOW, "thinking": {"type": "disabled"}},
+            "off",
+        ),
+        ("chat", LOW, {"thinking": {"clear_thinking": False}}, "low"),
+        (
+            "chat",
+            {},
+            {**OFF, "chat_template_kwargs": LOW, "thinking": {"type": "enabled"}},
+            "low",
+        ),
+        (
+            "chat",
+            {},
+            {**LOW, "enable_thinking": False, "thinking": {"type": "disabled"}},
+            "off",
+        ),
+        (
+            "chat",
+            {},
+            {
+                **LOW,
+                "chat_template_kwargs": SWITCHED_OFF,
+                "thinking": {"type": "disabled"},
+            },
+            "off",
+        ),
+        # Responses has a word of its own for it.
+        ("responses", LOW, {"thinking": {"type": "disabled"}}, "low"),
     ],
 )
 def test_a_server_default_yields_to_the_request_on_every_surface(
@@ -611,6 +658,7 @@ def test_a_server_default_yields_to_the_request_on_every_surface(
         ("chat", {"max_reasoning_tokens": 5}),
         ("responses", {"reasoning": {"max_tokens": 5}}),
         ("messages", {"chat_template_kwargs": {"thinking_budget": 5}}),
+        ("chat", {"thinking": {"type": "enabled", "budget_tokens": 5}}),
     ],
 )
 def test_a_budget_of_the_request_lifts_what_the_server_switched_off(
@@ -655,6 +703,89 @@ def test_server_arguments_the_start_refuses_are_the_server_s_error(
         on_surface(tok, surface, defaults, **fields)
     assert (failed.value.status, failed.value.type) == (500, "server_error")
     assert failed.value.message.startswith("--chat-template-args: ")
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize(
+    "fields, param, says",
+    [
+        ({"thinking": {"type": "off"}}, "thinking", "enabled, adaptive or disabled"),
+        ({"thinking": {"type": []}}, "thinking", "enabled, adaptive or disabled"),
+        ({"thinking": {"budget_tokens": 5}}, "thinking", "enabled, adaptive or"),
+        ({"thinking": "enabled"}, "thinking", "must be a JSON object"),
+        (
+            {"thinking": {"type": "enabled", "budget_tokens": -1}},
+            "thinking.budget_tokens",
+            "at least 0",
+        ),
+        (
+            {
+                "thinking": {"type": "disabled"},
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "chat_template_kwargs.enable_thinking",
+            "contradict each other",
+        ),
+    ],
+)
+def test_thinking_that_says_nothing_clear_is_a_400(tok, surface, fields, param, says):
+    with pytest.raises(ApiError, match=says) as refused:
+        on_surface(tok, surface, RequestDefaults(), **fields)
+    assert (refused.value.status, refused.value.param) == (400, param)
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_thinking_and_the_switch_of_chat_agree_or_are_a_400(tok, switch):
+    for kind in ("enabled", "disabled"):
+        fields = {"enable_thinking": switch, "thinking": {"type": kind}}
+        if switch is (kind == "enabled"):
+            generation = on_surface(tok, "chat", RequestDefaults(), **fields)
+            assert effort_of(tok, generation) == ("high" if switch else "off")
+            continue
+        with pytest.raises(ApiError, match="contradict each other") as refused:
+            on_surface(tok, "chat", RequestDefaults(), **fields)
+        assert refused.value.param == "enable_thinking"
+
+
+@pytest.mark.parametrize("name", ["enable_thinking", "thinking"])
+def test_thinking_and_a_switch_for_the_template_are_compared_for_each_model(name):
+    """Before the template is known: most take any pair, and one of the two would go."""
+    body = {"messages": USER, "thinking": {"type": "disabled"}}
+    with pytest.raises(ApiError, match="contradict each other") as refused:
+        chat.parse_chat_request({**body, "chat_template_kwargs": {name: True}}, "m")
+    assert refused.value.param == f"chat_template_kwargs.{name}"
+    req = chat.parse_chat_request({**body, "chat_template_kwargs": {name: False}}, "m")
+    assert req.thinking_requested is False
+
+
+def test_two_switches_and_a_word_among_the_arguments_stay_a_400_on_messages(tok):
+    own = {**SWITCHED_OFF, **LOW}
+    fields = {"thinking": {"type": "disabled"}, "chat_template_kwargs": own}
+    with pytest.raises(ApiError, match="contradict each other"):
+        on_surface(tok, "messages", RequestDefaults(), **fields)
+
+
+def test_a_word_that_thinking_replaces_is_still_checked(tok):
+    for kind in ("enabled", "disabled"):
+        fields = {"reasoning_effort": "banana", "thinking": {"type": kind}}
+        with pytest.raises(ApiError, match="banana") as refused:
+            on_surface(tok, "chat", RequestDefaults(), **fields)
+        assert refused.value.param == "reasoning_effort"
+
+
+def test_the_own_budget_of_chat_goes_before_that_of_thinking(tok):
+    thinking = {"type": "enabled", "budget_tokens": 5}
+    fields = {"max_reasoning_tokens": 7, "thinking": thinking}
+    generation = on_surface(tok, "chat", RequestDefaults(), **fields)
+    assert generation.reasoning.max_tokens == 7
+
+
+def test_what_clients_send_in_thinking_beside_it_is_named_in_the_log():
+    """The template says which reasoning of earlier turns stays."""
+    kept = {"type": "enabled", "clear_thinking": False, "keep": "all"}
+    said = dict(ignored_fields({"messages": USER, "thinking": kept}, CHAT))
+    assert said.keys() == {"thinking.clear_thinking", "thinking.keep"}
+    assert all("chat template" in why for why in said.values())
 
 
 def test_an_unknown_word_is_refused_wherever_it_comes_from(tok):
