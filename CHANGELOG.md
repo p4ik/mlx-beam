@@ -6,6 +6,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+### Changed
+- A PNG with two headers is refused ([#197](https://github.com/p4ik/mlx-beam/pull/197))
+
+### Fixed
+- A grey or 16-bit RGB PNG with a transparent color failed, or kept that color, when
+  its header was not its first block ([#197](https://github.com/p4ik/mlx-beam/pull/197))
+
 ## [0.1.0a14] - 2026-12-26
 
 ### Added
