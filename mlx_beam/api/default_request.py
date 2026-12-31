@@ -16,7 +16,7 @@ WITH_SYSTEM = {"messages": [{"role": "system", "content": "hi"}, USER]}
 # A client may switch thinking on or off, whatever the default says, and a template
 # can write much more for one of them. The reason given is the last one's: the
 # plainest chat.
-SWITCHED = ({"enable_thinking": False}, {}, {"enable_thinking": True})
+SWITCHED = ({"enable_thinking": False}, {"enable_thinking": True}, {})
 CHATS = tuple({**body, **said} for body in (WITH_SYSTEM, CHAT) for said in SWITCHED)
 RAW = {"prompt": "hi"}
 
@@ -64,6 +64,14 @@ def _values(defaults: RequestDefaults, engine: Engine | None) -> str:
             if getattr(engine, name) is not None:
                 named.append(f"{name}={getattr(engine, name)}")
     return ", ".join(named)
+
+
+def check_default_thinking(tokenizer, defaults: RequestDefaults) -> None:
+    """ValueError for a default about thinking that this model cannot follow, where
+    the compatibility mode puts nothing in its place."""
+    problem = chat.unmet_default(tokenizer, defaults)
+    if problem is not None:
+        raise ValueError(problem)
 
 
 def check_default_request(

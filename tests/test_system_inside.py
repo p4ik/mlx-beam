@@ -236,7 +236,9 @@ AFTER = {
 
 def prompt(tok, turns: list[dict], start: bool = False, **fields):
     """The prompt's ids; with `start`, up to the turn the model is to write."""
-    req = chat.parse_chat_request({"messages": turns, **fields}, "m")
+    # Some of the models do not think, and are told to all the same.
+    defaults = RequestDefaults(compatibility_mode="reasoning")
+    req = chat.parse_chat_request({"messages": turns, **fields}, "m", defaults)
     tokens = chat.build_prompt(tok, req)
     return tokens[: req.assistant_start] if start else tokens
 

@@ -26,6 +26,7 @@ from typing import Any
 from mlx_beam import __version__
 from mlx_beam.api import (
     chat,
+    compatibility,
     completions,
     messages,
     metrics,
@@ -149,6 +150,7 @@ class Served:
         # needs the text model does not meet); health carries it.
         self.vision_refused = vision_refused
         self.ignored_fields = IgnoredFields()
+        self.adjustments = compatibility.Adjustments(self.defaults.compatibility_mode)
         # Measured before the first request, which would wait for it.
         args = read_server_args(self.defaults.chat_template_args)
         roles.measure_system_places(tokenizer, args)
@@ -320,6 +322,7 @@ class Served:
             h["template"]["vocabulary"] = self.tokenizer.vocabulary_source
         h["api"] = {
             "reasoning_field": self.reasoning_field,
+            "compatibility": self.adjustments.describe(),
             "defaults": self.request_defaults(),
             "allowed_origins": list(self.allowed_origins),
             "auth": self.access.describe(),
@@ -411,6 +414,7 @@ class Handler(BaseHTTPRequestHandler):
             if origin is None:
                 return
         self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Expose-Headers", compatibility.HEADER)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         # A browser client sends its own header names (the OpenAI SDK adds
         # x-stainless-*); the preflight must allow what it asked for. Only
@@ -708,6 +712,8 @@ class Handler(BaseHTTPRequestHandler):
         opens with the 200 at once and reports a rejection as an error event.
         During a silence the responder's keepalive goes out, so proxies and
         clients do not give the stream up."""
+        adjusted = getattr(getattr(req, "chat", req), "adjusted", {})
+        headers = {**(headers or {}), **compatibility.header(adjusted)}
         # The prompt is built. What only it needed would stay until the answer is done.
         self._body.clear()
         req.let_go()
@@ -715,6 +721,7 @@ class Handler(BaseHTTPRequestHandler):
         if not gen_request.spans:
             self._give_back(self.served.image_tokens)
         result = self.served.engine.submit(gen_request)
+        self._note_adjusted(adjusted)
         self._sse_events = sse_events
         # Known before the headers go out: a failure after them is its stream's end.
         self._responder = responder
@@ -988,6 +995,10 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._run(gen_request, responder, req, sse_events=True)
 
+    def _note_adjusted(self, adjusted: dict[str, str]) -> None:
+        path = self.path.split("?", 1)[0].rstrip("/")
+        self.served.adjustments.note(path, adjusted)
+
     def _count_tokens(self, body: dict) -> None:
         self._check_model(body)
         req = messages.parse_messages_request(
@@ -1002,12 +1013,11 @@ class Handler(BaseHTTPRequestHandler):
             self._count_body(self._length)
         engine = self.served.engine
         most = chat.lowest(engine.max_context, engine.max_prompt_tokens)
-        self._send_json(
-            200,
-            messages.count_tokens(
-                self.served.tokenizer, req, self.served.frontend, most
-            ),
+        counted = messages.count_tokens(
+            self.served.tokenizer, req, self.served.frontend, most
         )
+        self._note_adjusted(req.chat.adjusted)
+        self._send_json(200, counted, compatibility.header(req.chat.adjusted))
 
     def _responses(self, body: dict) -> None:
         self._check_model(body)

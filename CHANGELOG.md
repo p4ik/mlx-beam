@@ -7,11 +7,19 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ## [Unreleased]
 
 ### Added
+- `--compatibility-mode reasoning` takes what comes nearest where a request asks for
+  thinking that the model does not have; the header `x-mlx-beam-adjusted`, the log and
+  `/health` say so ([#203](https://github.com/p4ik/mlx-beam/pull/203))
 - `/v1/chat/completions` reads `thinking`, as `/v1/messages` does: `type` says whether
   the model thinks, and `budget_tokens` is its budget for that
   ([#200](https://github.com/p4ik/mlx-beam/pull/200))
 
 ### Changed
+- An effort level that the model does not have, and thinking on for a model that does
+  not think, are refused; beam took the nearest level, or ignored the field
+  ([#203](https://github.com/p4ik/mlx-beam/pull/203))
+- The start stops where a value of the server asks for such a level, or switches off a
+  model that always thinks ([#203](https://github.com/p4ik/mlx-beam/pull/203))
 - `/v1/messages` refuses a `thinking` that contradicts a switch in
   `chat_template_kwargs` of the same request
   ([#201](https://github.com/p4ik/mlx-beam/pull/201))

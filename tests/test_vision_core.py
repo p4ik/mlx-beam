@@ -24,6 +24,7 @@ from mlx_beam._vendor.mlx_lm.generate import (
 )
 from mlx_beam._vendor.mlx_lm.models.cache import BatchKVCache
 from mlx_beam.api import chat
+from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.engine import ContextTooLong, Engine, GenerationRequest, ImageSpan
 from mlx_beam.engine.core import STALL_ROUNDS
@@ -1052,6 +1053,7 @@ def test_an_image_path_climbs_the_effort_ladder_and_reports_the_processor():
     rung it takes; a failure inside the frontend is the server's error,
     not the client's 400."""
     tok = StubTokenizer()
+    tok.chat_template = None  # The frontend alone knows what it reads.
     body = {
         "messages": [
             {
@@ -1065,13 +1067,17 @@ def test_an_image_path_climbs_the_effort_ladder_and_reports_the_processor():
                 ],
             }
         ],
-        # As a template kwarg: goes through as written, whatever the
-        # template's measured effort capability says.
+        # As a template kwarg: goes through as written.
         "chat_template_kwargs": {"reasoning_effort": "xhigh"},
     }
-    req = chat.parse_chat_request(body, "m", vision=True)
+    strict = chat.parse_chat_request(body, "m", vision=True)
+    with pytest.raises(ApiError, match="the chat template refuses xhigh"):
+        chat.build_prompt(tok, strict, Picky(tok))
+    nearest = RequestDefaults(compatibility_mode="reasoning")
+    req = chat.parse_chat_request(body, "m", nearest, vision=True)
     tokens = chat.build_prompt(tok, req, Picky(tok))
     assert req.template_kwargs["reasoning_effort"] == "high"
+    assert req.adjusted == {"chat_template_kwargs.reasoning_effort": "high"}
     assert req.built.images == req.images and tokens is req.built
     assert PAD in tokens.tokens
     req.template_kwargs["boom"] = RuntimeError("the processor choked")
@@ -2707,9 +2713,13 @@ def test_a_frontend_failure_on_a_later_rung_is_the_server_s_error_too():
     """The ladder's second catch judges like the first: the template
     rejects the word, the next rung renders and the processor fails."""
     tok = StubTokenizer()
+    tok.chat_template = None  # The frontend alone knows what it reads.
     body = image_body(chat_template_kwargs={"reasoning_effort": "xhigh"})
-    req = chat.parse_chat_request(body, "m", vision=True)
-    req.template_kwargs["boom"] = RuntimeError("the processor choked")
+    nearest = RequestDefaults(compatibility_mode="reasoning")
+    req = chat.parse_chat_request(body, "m", nearest, vision=True)
+    # Its own error, though it names the field.
+    choked = "the processor choked on reasoning_effort"
+    req.template_kwargs["boom"] = RuntimeError(choked)
     with pytest.raises(Exception, match="the processor choked") as exc:
         chat.build_prompt(tok, req, Picky(tok))
     assert exc.type is RuntimeError
@@ -2754,7 +2764,7 @@ def test_an_unknown_failure_in_the_frontend_is_the_server_s_whatever_its_type():
     assert exc.type is RuntimeError and exc.value.__cause__ is failure
 
 
-def test_an_exhausted_effort_ladder_with_an_image_leaves_one_log_line(caplog):
+def test_an_effort_that_a_frontend_refuses_leaves_one_log_line(caplog):
     import logging
 
     class Strict(FakeFrontend):
@@ -2764,12 +2774,13 @@ def test_an_exhausted_effort_ladder_with_an_image_leaves_one_log_line(caplog):
             return super().build(messages, images, template_kwargs, max_image_tokens)
 
     tok = StubTokenizer()
+    tok.chat_template = None  # The frontend alone knows what it reads.
     body = image_body(chat_template_kwargs={"reasoning_effort": "xhigh"})
     req = chat.parse_chat_request(body, "m", vision=True)
     caplog.set_level(logging.INFO, logger="mlx_beam.api.chat")
     with pytest.raises(ApiError) as exc:
         chat.build_prompt(tok, req, Strict(tok))
-    assert exc.value.param == "reasoning_effort"
+    assert exc.value.param == "chat_template_kwargs.reasoning_effort"
     assert _refusals(caplog) == [
         "image input refused: ValueError: reasoning_effort must be one of none"
     ]

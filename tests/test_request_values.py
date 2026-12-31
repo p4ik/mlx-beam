@@ -21,7 +21,7 @@ import pytest
 from mlx_beam._vendor.mlx_lm.sample_utils import make_repetition_penalty
 from mlx_beam._vendor.mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
-from mlx_beam.api import chat, completions, messages, responses
+from mlx_beam.api import chat, compatibility, completions, messages, responses
 from mlx_beam.api.characters import holds_half
 from mlx_beam.api.default_request import check_default_request
 from mlx_beam.api.defaults import RequestDefaults
@@ -119,7 +119,7 @@ BODIES = {
         "stop": ["hi hi"],
         "logprobs": True,
         "top_logprobs": 2,
-        "reasoning": {"effort": "low"},
+        "reasoning": {"effort": True},
         "chat_template_kwargs": {"enable_thinking": True},
         "tools": [
             {"type": "function", "function": {"name": "f", "parameters": SCHEMA}}
@@ -185,7 +185,7 @@ BODIES = {
         "instructions": "hi",
         "metadata": {"a": "hi"},
         "text": {"format": {"type": "text"}},
-        "reasoning": {"effort": "low"},
+        "reasoning": {"effort": True},
         "tools": [
             {"type": "function", "name": "f", "parameters": SCHEMA},
             {
@@ -270,8 +270,10 @@ def with_value(body, path: tuple, value):
 
 
 @contextlib.contextmanager
-def listening(engine, tokenizer):
-    httpd = BeamServer(Served(engine, tokenizer, "tiny"), "127.0.0.1", 0)
+def listening(engine, tokenizer, mode="off"):
+    defaults = RequestDefaults(compatibility_mode=mode)
+    served = Served(engine, tokenizer, "tiny", defaults=defaults)
+    httpd = BeamServer(served, "127.0.0.1", 0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
@@ -474,9 +476,13 @@ ARGUMENTS = {
 
 @pytest.mark.parametrize("words", [["low", "high"], []], ids=["two words", "no word"])
 @pytest.mark.parametrize("name", [*EFFORT_KWARGS, "reasoning_mode"])
-def test_no_effort_that_a_template_refuses_is_the_servers_error(server, name, words):
+@pytest.mark.parametrize("mode", compatibility.MODES)
+def test_no_effort_that_a_template_refuses_is_the_servers_error(
+    server, name, words, mode
+):
     paths = [("chat_template_kwargs", name), ("reasoning_effort",)]
-    with listening(server.served.engine, reading_effort(name, words)) as httpd:
+    tokenizer = reading_effort(name, words)
+    with listening(server.served.engine, tokenizer, mode) as httpd:
         check_values(httpd, "/v1/chat/completions", ARGUMENTS, paths)
 
 

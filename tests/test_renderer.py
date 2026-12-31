@@ -175,7 +175,7 @@ def test_the_prompt_path_runs_on_ids_alone():
     mistral_common.install_tool_parser(tok)
     assert tok.has_chat_template and not tok.has_thinking
     assert roles.developer_rendering(tok) == "as system"
-    defaults = RequestDefaults.resolve(None, flags={})
+    defaults = RequestDefaults(compatibility_mode="reasoning")
     body = {
         "model": "m",
         "messages": [
@@ -412,7 +412,10 @@ def test_what_the_tokenizer_keeps_for_itself_stops_the_start(
     (tmp_path / "config.json").write_text(json.dumps(TINY_LLAMA))
     flags = ("--chat-template-args", json.dumps(args))
     if name is None:
-        assert _started(tmp_path, monkeypatch, *flags)
+        # This format has no effort levels.
+        assert _started(tmp_path, monkeypatch, *flags, code=3) is None
+        nearest = ("--compatibility-mode", "reasoning")
+        assert _started(tmp_path, monkeypatch, *flags, *nearest)
         return
     with caplog.at_level("ERROR"):
         assert _started(tmp_path, monkeypatch, *flags, code=3) is None
@@ -462,15 +465,22 @@ def test_a_field_of_a_request_among_the_arguments_of_mistral_common_stops_the_st
 def test_an_effort_among_the_template_arguments_reaches_a_renderer_without_a_text(
     tekken,
 ):
-    """No template says that it reads the word: as a request field it is left
-    out, among the template arguments the renderer judges it."""
+    """No template says that it reads the word, so the renderer judges it."""
     body = {"messages": [{"role": "user", "content": "hi"}]}
     word = {"reasoning_effort": "high"}
-    req = chat.parse_chat_request({**body, **word}, "m")
+    nearest = RequestDefaults(compatibility_mode="reasoning")
+    req = chat.parse_chat_request({**body, **word}, "m", nearest)
     assert chat.build_prompt(tekken, req)
+    assert req.adjusted == {"reasoning_effort": "ignored"}
+    with pytest.raises(ApiError, match="^reasoning_effort: the chat template refuses"):
+        chat.build_prompt(tekken, chat.parse_chat_request({**body, **word}, "m"))
     req = chat.parse_chat_request({**body, "chat_template_kwargs": word}, "m")
-    with pytest.raises(ApiError, match="'high' is not supported for this model"):
+    with pytest.raises(ApiError, match="'high' is not supported for this model") as no:
         chat.build_prompt(tekken, req)
+    assert "--compatibility-mode reasoning" in str(no.value)
+    req = chat.parse_chat_request({**body, "chat_template_kwargs": word}, "m", nearest)
+    assert chat.build_prompt(tekken, req)
+    assert req.adjusted == {"chat_template_kwargs.reasoning_effort": "ignored"}
 
 
 def encode(tok, text):

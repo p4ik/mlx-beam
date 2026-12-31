@@ -297,8 +297,9 @@ def test_the_effort_capability_is_read_from_the_native_renderer(tok):
     ],
 )
 def test_an_effort_word_reaches_the_format_as_a_level_it_takes(tok, word, level):
-    assert effort_of(tok, request(tok, reasoning_effort=word)) == level
-    explicit = request(tok, chat_template_kwargs={"reasoning_effort": word})
+    nearest = RequestDefaults(compatibility_mode="reasoning")
+    assert effort_of(tok, request(tok, nearest, reasoning_effort=word)) == level
+    explicit = request(tok, nearest, chat_template_kwargs={"reasoning_effort": word})
     assert effort_of(tok, explicit) == level
     assert explicit.tokens[-1] == THINK
 
@@ -460,7 +461,8 @@ def test_one_setting_sent_under_two_names_that_disagree_is_a_400(tok, fields, na
     ],
 )
 def test_one_setting_sent_under_two_names_that_agree_runs(tok, fields, effort):
-    assert effort_of(tok, request(tok, **fields)) == effort
+    nearest = RequestDefaults(compatibility_mode="reasoning")
+    assert effort_of(tok, request(tok, nearest, **fields)) == effort
 
 
 @pytest.mark.parametrize(
@@ -2728,19 +2730,6 @@ def test_the_start_says_what_a_silent_request_gets(
         assert cli.main(serve_arguments(folder, *flags)) == 0
     lines = [r.getMessage() for r in caplog.records]
     assert [line for line in lines if line.startswith("thinking:")] == [said]
-
-
-def test_the_start_warns_where_every_silent_request_is_refused(
-    folder, monkeypatch, caplog
-):
-    monkeypatch.setattr("mlx_beam.server.serve", lambda *a: None)
-    told = {"value": "refused", "source": "flag"}
-    monkeypatch.setattr("mlx_beam.api.chat.thinking_default", lambda *a: told)
-    with caplog.at_level("INFO"):
-        assert cli.main(serve_arguments(folder)) == 0
-    said = [r for r in caplog.records if r.getMessage().startswith("thinking:")]
-    assert [r.levelname for r in said] == ["WARNING"]
-    assert "a request that does not ask for it is a 400" in said[0].getMessage()
 
 
 def test_a_template_flag_stops_the_start_before_anything_loads(

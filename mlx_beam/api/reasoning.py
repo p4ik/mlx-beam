@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from types import MappingProxyType
@@ -46,18 +46,6 @@ SWITCH_KWARGS = frozenset({"enable_thinking", "thinking"})
 # Words the probe renders with, the client's vocabulary plus what some
 # templates call the rungs; a template that validates says which it takes.
 PROBE_WORDS = ORDINAL + ("ultra", "moderate")
-
-# When a validating template rejects a level at request time after all
-# (tools in the context, say), the next rung is tried: up first, then down.
-EFFORT_LADDER = {
-    "minimal": ("minimal", "low", "medium"),
-    "low": ("low", "minimal", "medium"),
-    "medium": ("medium", "moderate", "high", "low"),
-    "high": ("high", "xhigh", "medium"),
-    "xhigh": ("xhigh", "max", "high", "medium"),
-    "max": ("max", "ultra", "xhigh", "high"),
-    "ultra": ("ultra", "max", "xhigh", "high"),
-}
 
 
 @dataclass(frozen=True)
@@ -104,6 +92,8 @@ def _template_source(tokenizer) -> str:
         except (OSError, TypeError):
             return ""
     template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, dict):  # One for chats with tools beside the default.
+        template = "\n".join(t for t in template.values() if isinstance(t, str))
     return template if isinstance(template, str) else ""
 
 
@@ -173,6 +163,13 @@ def effort_capability(tokenizer) -> EffortCapability:
         except AttributeError:
             pass
     return cached
+
+
+def reads_unseen(tokenizer) -> bool:
+    """Whether nothing says what the renderer reads, as with mistral-common: it
+    judges an effort word among the template arguments itself."""
+    declared = _declared(tokenizer, "effort_kwarg", str)
+    return declared is None and not _template_source(tokenizer)
 
 
 @cache
@@ -289,8 +286,31 @@ def names_an_effort(args: Mapping) -> bool:
     return any(not is_effort_off(word) for word in given.values())
 
 
+# What else some templates call the levels.
+_CALLED = {"moderate": "medium", **EFFORT_ALIASES}
+
+
 def _rank(word: str) -> int:
-    return ORDINAL.index(EFFORT_ALIASES.get(word, word))
+    return ORDINAL.index(_CALLED.get(word, word))
+
+
+def _has_rank(word: Any) -> bool:
+    return isinstance(word, str) and _CALLED.get(word, word) in ORDINAL
+
+
+def is_same_effort(word: Any, other: Any) -> bool:
+    """Whether two words are one level under two names."""
+    words = [_CALLED.get(w, w) if isinstance(w, str) else w for w in (word, other)]
+    return words[0] == words[1]
+
+
+def lowest_effort(cap: EffortCapability) -> str | None:
+    """The lowest level of the model; None where it has none."""
+    if not cap.takes_words:
+        return None
+    levels = [w for w in cap.levels if _has_rank(w)]
+    # A template that checks no word takes each: gpt-oss has low, medium and high.
+    return min(levels, key=_rank) if levels and cap.validates else "low"
 
 
 def translate_effort(word: str, cap: EffortCapability) -> str | None:
@@ -303,26 +323,34 @@ def translate_effort(word: str, cap: EffortCapability) -> str | None:
         return None  # no kwarg, or one that takes a token count, not a word
     if not cap.validates or word in cap.levels:
         return word
-    accepted = [w for w in cap.levels if w in ORDINAL or w in EFFORT_ALIASES]
-    if not accepted:
-        return word  # it rejected everything we know: leave it to the ladder
+    # Without one it rejected everything we know: leave it to the ladder.
+    return next(iter(by_nearness(word, cap.levels)), word)
+
+
+def by_nearness(word: Any, levels: Iterable[str]) -> list[str]:
+    """Those of the levels that have a place on the ordinal ladder, the ones above
+    `word` first, then the ones below."""
+    known = [w for w in levels if _has_rank(w)]
+    if not _has_rank(word):
+        return known
     rank = _rank(word)
-    up = sorted((w for w in accepted if _rank(w) >= rank), key=_rank)
-    down = sorted((w for w in accepted if _rank(w) < rank), key=_rank, reverse=True)
-    return (up or down)[0]
+    up = sorted((w for w in known if _rank(w) >= rank), key=_rank)
+    down = sorted((w for w in known if _rank(w) < rank), key=_rank, reverse=True)
+    return up + down
 
 
-def is_effort_rejection(error: BaseException) -> bool:
+def is_effort_rejection(error: BaseException, kwarg: str = "reasoning_effort") -> bool:
+    """Whether a renderer refuses the level that it got as `kwarg`. An error of its
+    own is a RuntimeError, whatever the text says."""
+    if isinstance(error, RuntimeError):
+        return False
     text = str(error).lower()
     # Qwen4's error for a switch and a word that contradict each other: no
     # other rung renders the pair, the request fails.
     if "conflict thinking settings" in text:
         return False
-    return "reasoning effort" in text or "reasoning_effort" in text
-
-
-def effort_candidates(level: str) -> tuple[str, ...]:
-    return EFFORT_LADDER.get(level, (level,))
+    names = ("reasoning_effort", kwarg)
+    return any(name in text or name.replace("_", " ") in text for name in names)
 
 
 def effort_contradiction(

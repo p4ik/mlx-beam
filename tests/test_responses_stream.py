@@ -304,7 +304,7 @@ def test_a_client_that_asks_for_a_summary_gets_the_reasoning_there(asked, finish
             EVENTS[event["type"]].model_validate(event)
 
 
-@pytest.mark.parametrize("asked", [{}, {"summary": None}, {"effort": "low"}])
+@pytest.mark.parametrize("asked", [{}, {"summary": None}, {"effort": True}])
 def test_without_the_question_the_reasoning_is_in_the_content(asked):
     stream = answered(ANSWERS["everything"][0], reasoning=asked)
     why = replayed(stream)[0]

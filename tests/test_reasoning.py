@@ -3,6 +3,7 @@
 import pytest
 
 from mlx_beam.api import chat, responses
+from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.reasoning import (
     EffortCapability,
@@ -207,13 +208,19 @@ class LevelTokenizer(StubTokenizer):
         return super().apply_chat_template(messages, **kw)
 
 
+def nearest(word):
+    defaults = RequestDefaults(compatibility_mode="reasoning")
+    body = {"messages": MSGS, "reasoning_effort": word}
+    return chat.parse_chat_request(body, "m", defaults)
+
+
 def test_a_checking_template_gets_the_nearest_rung_it_accepts():
     tok = LevelTokenizer()
     cap = effort_capability(tok)
     assert cap.validates and cap.levels == ("medium", "xhigh")
     developer_rendering(tok)  # the roles probe renders too, once, at load
     tok.seen.clear()
-    req = chat.parse_chat_request({"messages": MSGS, "reasoning_effort": "low"}, "m")
+    req = nearest("low")
     chat.build_prompt(tok, req)
     # No ladder: the probe knew the set, `low` went up to `medium` at once;
     # every render after that (the assistant-start probe) uses that rung.
@@ -222,7 +229,7 @@ def test_a_checking_template_gets_the_nearest_rung_it_accepts():
     tok.seen.clear()
     chat.to_generation_request(tok, req)
     assert set(tok.seen) == {"medium"}
-    req = chat.parse_chat_request({"messages": MSGS, "reasoning_effort": "max"}, "m")
+    req = nearest("max")
     tok.seen.clear()
     chat.build_prompt(tok, req)
     assert set(tok.seen) == {"xhigh"}
@@ -236,12 +243,16 @@ def test_effort_ladder_climbs_only_on_an_effort_rejection():
     developer_rendering(tok)
     tok.accepted = ("xhigh",)
     tok.seen.clear()
-    req = chat.parse_chat_request({"messages": MSGS, "reasoning_effort": "low"}, "m")
+    req = nearest("low")
     chat.build_prompt(tok, req)
     assert tok.seen[0] == "medium" and tok.seen[-1] == "xhigh"
     assert req.template_kwargs["reasoning_effort"] == "xhigh"
     tok = LevelTokenizer()
     tok.accepted = ()
+    # A template that takes no level at all: the answer has none.
+    req = nearest("high")
+    chat.build_prompt(tok, req)
+    assert tok.seen[-1] is None and req.adjusted == {"reasoning_effort": "on"}
     with pytest.raises(ApiError) as exc:
         chat.build_prompt(
             tok,
@@ -249,19 +260,15 @@ def test_effort_ladder_climbs_only_on_an_effort_rejection():
                 {"messages": MSGS, "reasoning_effort": "high"}, "m"
             ),
         )
-    assert exc.value.param == "reasoning_effort" and "high, xhigh, medium" in str(
-        exc.value
-    )
+    assert exc.value.param == "reasoning_effort"
+    assert "the chat template refuses high" in str(exc.value)
 
     class Broken(StubTokenizer):
         def apply_chat_template(self, messages, **kw):
             raise ValueError("unknown role")
 
     with pytest.raises(ApiError) as exc:
-        chat.build_prompt(
-            Broken(),
-            chat.parse_chat_request({"messages": MSGS, "reasoning_effort": "low"}, "m"),
-        )
+        chat.build_prompt(Broken(), nearest("low"))
     assert exc.value.param == "messages"
 
 

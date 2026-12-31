@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from mlx_beam import __version__
+from mlx_beam.api.compatibility import MODES
 
 
 def doctor(as_json: bool = False) -> int:
@@ -86,6 +87,18 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--model-alias",
         type=_text,
         help="model id shown to clients (default: --model)",
+    )
+    p.add_argument(
+        "--compatibility-mode",
+        default="off",
+        choices=tuple(MODES),
+        help="what happens when a request asks for what the model cannot do: 'off' "
+        "refuses it with the reason; 'reasoning' takes what comes nearest for "
+        "thinking: the nearest effort level, on where the model has no levels, its "
+        "lowest level where it always thinks, and an answer without thinking where "
+        "it has none. The "
+        "header x-mlx-beam-adjusted of the answer, the log and "
+        "/health.api.compatibility say what was adjusted",
     )
     p.add_argument(
         "--reasoning-field",
@@ -201,7 +214,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "enabled, an effort word but output_config.effort) is bound by its room "
         "alone; a model that opens its reasoning as a message of its own and "
         "has no switch in its template (gpt-oss, Muse) refuses a budget below "
-        "its smallest block (a default below it other than 0 already at start)",
+        "its smallest block, a default already at start, but for 0 with "
+        "--compatibility-mode reasoning",
     )
     limits.add_argument(
         "--min-response-tokens",
@@ -1306,6 +1320,9 @@ def default_flags(args) -> dict:
         "min_p": args.min_p,
         "chat_template_args": args.chat_template_args or None,
         "max_reasoning_tokens": args.max_reasoning_tokens,
+        "compatibility_mode": (
+            None if args.compatibility_mode == "off" else args.compatibility_mode
+        ),
         "min_response_tokens": args.min_response_tokens or None,
     }
 
@@ -1339,7 +1356,10 @@ def serve(args) -> int:
     )
     from mlx_beam.api.access import Access, check_allowed_origins
     from mlx_beam.api.chat import utf8_table
-    from mlx_beam.api.default_request import check_default_request
+    from mlx_beam.api.default_request import (
+        check_default_request,
+        check_default_thinking,
+    )
     from mlx_beam.api.defaults import RequestDefaults
     from mlx_beam.choice import Choices
     from mlx_beam.download import (
@@ -1562,6 +1582,7 @@ def serve(args) -> int:
             # Cut to the model's own here, with the warning.
             max_context = limits.max_context
             package.check_end_tokens(folder, limits.vocab_size)
+        check_default_thinking(tokenizer, defaults)
         check_default_request(tokenizer, defaults, limits, unlimited)
     except StartupError as e:
         return refuse(e)
@@ -1739,12 +1760,7 @@ def serve(args) -> int:
         health["wired_limit"],
     )
     thinking = health["reasoning"].get("default")
-    if thinking and thinking["value"] == "refused":
-        log.warning(
-            "thinking: a flag switches it off, which this model cannot do: a request "
-            "that does not ask for it is a 400"
-        )
-    elif thinking and thinking["value"]:
+    if thinking and thinking["value"]:
         log.info(
             "thinking: %s (%s) unless a request says otherwise",
             thinking["value"],
