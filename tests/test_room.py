@@ -205,6 +205,28 @@ def test_the_text_of_a_request_is_let_go_once_its_prompt_is_built(
     assert held < length / 2 and taken == 0
 
 
+def test_what_only_the_template_reads_is_let_go_too(server, monkeypatch):
+    engine, length, seen = server.served.engine, 3_000_000, []
+    submit = engine.submit
+
+    def submitted(request):
+        seen.append(tracemalloc.get_traced_memory()[0])
+        return submit(request)
+
+    monkeypatch.setattr(engine, "submit", submitted)
+    given = {"note": "x" * length}
+    body = json.dumps({**body_of(CHAT, 1), "chat_template_kwargs": given}).encode()
+    sent = head_of(CHAT, len(body)) + body
+    with connect(server) as client:
+        tracemalloc.start()
+        try:
+            client.sendall(sent)
+            assert b" 200 " in client.recv(1000)
+        finally:
+            tracemalloc.stop()
+    assert len(seen) == 1 and seen[0] < length / 2
+
+
 def test_health_shows_the_room(server):
     status, _, raw = call(server, "GET", "/health")
     room = json.loads(raw)["room"]

@@ -224,6 +224,7 @@ class ChatRequest:
         """What only the prompt needs. The rest is for the answer."""
         self.messages, self.places, self.images, self.built = [], [], [], None
         self.text_parts, self.turns = {}, {}
+        self.template_kwargs, self.template_budget = {}, None
 
 
 def _number(body, key, default, lo=None, hi=None, kind=float, name=None):
@@ -312,11 +313,21 @@ def parse_stop(body: dict) -> list[str]:
         stop = [stop]
     if not isinstance(stop, list) or any(not isinstance(s, str) for s in stop):
         raise ApiError("stop must be a string or a list of strings", param="stop")
-    return whole_strings(stop, "stop")
+    return stop_strings(stop, "stop")
 
 
-def whole_strings(stop: list[str], field: str) -> list[str]:
-    """The stop strings of `field`; one no answer can hold is refused."""
+# For so many the matcher takes 3.5 MiB (2026-12-31, M5 Ultra).
+MAX_STOP_CHARS = 16 * 1024
+
+
+def stop_strings(stop: list[str], field: str) -> list[str]:
+    """The stop strings of `field`, without empty ones, which end nothing; one no
+    answer can hold is refused, and so are more than the matcher has room for."""
+    stop = [s for s in stop if s]
+    if sum(map(len, stop)) > MAX_STOP_CHARS:
+        raise ApiError(
+            f"{field} may hold {MAX_STOP_CHARS} characters in all", param=field
+        )
     if holds_half(stop):
         raise half_a_character(field)
     return stop

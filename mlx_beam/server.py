@@ -996,6 +996,8 @@ class Handler(BaseHTTPRequestHandler):
             images_refused=self.served.vision_refused,
         )
         self._log_left_out("/v1/messages", body, MESSAGES, req.chat)
+        if req.chat.images:
+            self._count_body(self._length)
         engine = self.served.engine
         most = chat.lowest(engine.max_context, engine.max_prompt_tokens)
         self._send_json(
