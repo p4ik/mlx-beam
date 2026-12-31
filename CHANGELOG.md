@@ -124,6 +124,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A KV profile with bits that a layer cannot take was silently followed in part: now the
   start stops, or the log says so for a sliding window
   ([#223](https://github.com/p4ik/mlx-beam/pull/223))
+- The free memory that a long prompt may use had the inactive pages of other programs in
+  it, so a Mac under pressure could run out of memory
+  ([#225](https://github.com/p4ik/mlx-beam/pull/225))
 
 ## [0.1.0a14] - 2026-12-26
 
