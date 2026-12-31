@@ -6,7 +6,7 @@ name: Release
 #     tests run again on Apple silicon, CHANGELOG.md must carry a section for
 #     the version; then PyPI (Trusted Publishing, no token in the repo) and a
 #     GitHub release of the tag.
-#   - a push to main (every squash-merge): build only, and the rolling `dev`
+#   - a push to main (a squash-merge by hand): build only, and the rolling `dev`
 #     GitHub release is replaced with the wheel and sdist of that commit,
 #     titled with its version and date. Nothing goes to PyPI.
 #   - workflow_dispatch on main or a release-* branch: the .dev build of that

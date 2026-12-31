@@ -39,7 +39,9 @@ in [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## The `dev` release
 
-- The rolling `dev` GitHub release follows `main`: every merge rebuilds it,
-  titled with the built version and the date, its notes the `[Unreleased]`
-  section of the changelog. It is a download, never something an installer
-  picks up by itself.
+- The rolling `dev` GitHub release follows `main`: a merge by hand starts a
+  build, which replaces the release if its commit is still the newest on `main`.
+  An update of the site that merges itself starts none; the next merge by hand
+  takes it in. The title has the built version and the date, the notes are the
+  `[Unreleased]` section of the changelog. It is a download, never something an
+  installer picks up by itself.

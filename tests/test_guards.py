@@ -1023,6 +1023,7 @@ def test_the_job_that_merges_runs_no_code_of_a_pull_request():
     # `on` is a boolean in YAML 1.1. pull_request_target would run with secrets.
     assert workflow[True].keys() == {"pull_request"}
     assert workflow[True]["pull_request"]["paths"] == ["docs/site/**"]
+    assert workflow[True]["pull_request"]["branches"] == ["main"]
     for author in ("dependabot[bot]", "p4ik"):
         values = {"github.event.pull_request.user.login": author}
         is_run = _told("${{ " + job["if"] + " }}", values)
@@ -1057,3 +1058,12 @@ def test_what_merges_itself_has_no_major_and_reaches_the_site():
     # What a workflow merges starts no other one.
     pages = yaml.safe_load((WORKFLOWS / "pages.yml").read_text("utf-8"))
     assert "schedule" in pages[True]
+
+
+def test_the_job_that_builds_the_site_cannot_deploy():
+    # It runs the code of npm packages, and small updates of them merge themselves.
+    pages = yaml.safe_load((WORKFLOWS / "pages.yml").read_text("utf-8"))
+    assert pages["permissions"] == {"contents": "read"}
+    assert "permissions" not in pages["jobs"]["build"]
+    rights = {"pages": "write", "id-token": "write"}
+    assert pages["jobs"]["deploy"]["permissions"] == rights

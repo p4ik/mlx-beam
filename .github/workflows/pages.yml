@@ -12,8 +12,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # A deploy in progress finishes; the newer one waits its turn (a cancelled
 # deploy could leave the site half-updated).
@@ -23,6 +21,7 @@ concurrency:
 
 jobs:
   build:
+    # It runs the code of npm packages, so it cannot deploy.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -33,6 +32,9 @@ jobs:
 
   deploy:
     needs: build
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     environment:
       name: github-pages
