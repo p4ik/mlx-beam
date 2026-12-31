@@ -334,7 +334,8 @@ def _served(surface, fields, defaults, max_context=2000):
 
 
 def test_an_explicit_switch_lifts_a_server_budget_of_zero():
-    d = RequestDefaults.resolve(flags={"max_reasoning_tokens": 0})
+    flags = {"max_reasoning_tokens": 0, "compatibility_mode": "reasoning"}
+    d = RequestDefaults.resolve(flags=flags)
     cases = [
         ("chat", {"enable_thinking": True}),
         ("chat", {"reasoning_effort": "low"}),

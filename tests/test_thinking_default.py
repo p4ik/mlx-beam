@@ -143,7 +143,9 @@ def test_an_effort_word_or_a_budget_switches_thinking_on(url, fields, image):
     tok = tokenizer(OFF)
     # A request goes before the server's arguments.
     for args in ({}, {"enable_thinking": False}, {"thinking": False}):
-        server = RequestDefaults(chat_template_args=args)
+        server = RequestDefaults(
+            chat_template_args=args, compatibility_mode="reasoning"
+        )
         req, gen = served(tok, url, image, server, **fields)
         assert gen.tokens == bare(tok, req.messages, enable_thinking=True)
         assert_thinks(tok, req, gen, True)
@@ -225,7 +227,8 @@ def test_tools_that_the_template_writes_with_thinking_off_alone_are_not_lost(
 )
 @WITH_IMAGE
 def test_a_word_or_a_budget_for_every_request_switches_thinking_on(args, image):
-    tok, server = tokenizer(OFF), RequestDefaults(chat_template_args=args)
+    tok = tokenizer(OFF)
+    server = RequestDefaults(chat_template_args=args, compatibility_mode="reasoning")
     req, gen = served(tok, CHAT, image, server)
     assert gen.tokens == bare(tok, req.messages, enable_thinking=True)
     assert_thinks(tok, req, gen, True)
@@ -270,8 +273,9 @@ def test_the_switch_goes_under_the_name_the_template_reads(image):
     tok = tokenizer(
         "{% set on = thinking is defined and thinking %}" + WRITTEN,
     )
+    nearest = RequestDefaults(compatibility_mode="reasoning")
     for fields, on in (({}, False), ({"reasoning_effort": "low"}, True)):
-        req, gen = served(tok, CHAT, image, **fields)
+        req, gen = served(tok, CHAT, image, nearest, **fields)
         assert_thinks(tok, req, gen, on)
 
 
@@ -501,6 +505,7 @@ def engine():
 def test_health_says_whether_a_silent_request_thinks_and_who_decided(
     engine, flags, by_default
 ):
+    flags = {**flags, "compatibility_mode": "reasoning"}
     server = RequestDefaults.resolve(flags=flags)
 
     def told_of(tok) -> dict:

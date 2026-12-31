@@ -31,7 +31,11 @@ MLX_LM_DEFAULTS = {
 }
 
 # Ours, with no mlx-lm counterpart: no reasoning budget, no reserve.
-BEAM_DEFAULTS = {"max_reasoning_tokens": None, "min_response_tokens": 0}
+BEAM_DEFAULTS = {
+    "max_reasoning_tokens": None,
+    "min_response_tokens": 0,
+    "compatibility_mode": "off",
+}
 
 # Logits can be float16, which ends at 65504: a logit of 600 fits divided by 0.01.
 # At 0.001 log probabilities were NaN (2026-12-24, M5 Ultra, tiny random model).
@@ -90,6 +94,8 @@ class RequestDefaults:
     # unbounded) and the room the answer keeps after the think block.
     max_reasoning_tokens: int | None = None
     min_response_tokens: int = 0
+    # What the server does with a wish that the model cannot fulfil.
+    compatibility_mode: str = "off"
     sources: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):

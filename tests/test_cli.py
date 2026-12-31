@@ -265,7 +265,7 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     tmp_path, monkeypatch, caplog
 ):
     """Before the weights, serve checks the default budget against the
-    tokenizer: on Muse 2 is exit 3 with the reason in the log, 0 and 3 go on."""
+    tokenizer: on Muse 0 and 2 are exit 3 with the reason in the log, 3 goes on."""
     import socket
 
     import mlx_beam._vendor.mlx_lm.utils as utils
@@ -285,8 +285,8 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
 
-    def start(budget):
-        argv = ["serve", "--model", str(tmp_path), "--port", port]
+    def start(budget, *flags):
+        argv = ["serve", "--model", str(tmp_path), "--port", port, *flags]
         try:
             return main([*argv, "--max-reasoning-tokens", budget])
         except Past:
@@ -295,7 +295,11 @@ def test_a_default_budget_without_room_for_a_block_stops_the_start(
     assert start("2") == 3
     assert "the server's default budget of 2 holds none" in caplog.text
     assert "max_reasoning_tokens=2 (flag)" in caplog.text
-    assert start("0") == "past" and start("3") == "past"
+    assert start("3") == "past"
+    # Every request that does not switch thinking on would be refused.
+    assert start("0") == 3
+    assert "--max-reasoning-tokens: this model cannot switch" in caplog.text
+    assert start("0", "--compatibility-mode", "reasoning") == "past"
 
 
 @pytest.mark.parametrize(

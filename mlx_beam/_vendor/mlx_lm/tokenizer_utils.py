@@ -490,18 +490,14 @@ def _infer_thinking_switch(tokenizer, chat_template, kwarg):
                 return "template"
         except (ValueError, TypeError):
             pass
-    text = getattr(tokenizer, "chat_template", None)
-    if isinstance(text, str) and kwarg in text:
-        return "template"
-    return None
+    return "template" if kwarg in _chat_template_text(tokenizer) else None
 
 
 def _template_opens_thinking(tokenizer, chat_template, think_start, think_end):
     """A template that writes the marker itself (the distilled reasoning
     models open `<think>` in the generation prompt) makes the model think
     without any switch."""
-    text = getattr(tokenizer, "chat_template", None)
-    if not (think_start and isinstance(text, str) and think_start in text):
+    if not (think_start and think_start in _chat_template_text(tokenizer)):
         return False
     vocab = tokenizer.get_vocab()
     from_text = think_start == "<think>" and not (

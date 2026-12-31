@@ -43,6 +43,7 @@ class PlainTokenizer(StubTokenizer):
     """A model without reasoning and without a source of its template."""
 
     has_thinking = False
+    thinking_switch = None
 
 
 class AtTheWeights(Exception):
@@ -115,8 +116,7 @@ def test_a_reserve_that_leaves_the_default_limit_no_reasoning_stops_the_start(
     for flags in (
         ["--min-response-tokens", "512", "--max-completion-tokens", "4096"],
         ["--min-response-tokens", "400"],
-        # Lifted by a request that asks for thinking, so somebody is served.
-        ["--max-reasoning-tokens", "0"],
+        ["--max-reasoning-tokens", "0", "--compatibility-mode", "reasoning"],
     ):
         assert start(*flags, tokenizer=tokenizer) == "weights"
 
@@ -153,11 +153,14 @@ def test_a_reserve_beside_an_open_block_without_a_switch_stops_the_start(start):
     ],
     ids=["context", "prompt", "top-k"],
 )
-def test_a_limit_that_refuses_every_request_stops_the_start(start, flags, said, enough):
-    refused = start(*flags, tokenizer=MUSE)
+@pytest.mark.parametrize("tokenizer", [MUSE, PlainTokenizer()], ids=["muse", "plain"])
+def test_a_limit_that_refuses_every_request_stops_the_start(
+    start, flags, said, enough, tokenizer
+):
+    refused = start(*flags, tokenizer=tokenizer)
     assert "every chat request that names no limit of its own" in refused
     assert said in refused
-    assert start(*enough, tokenizer=MUSE) == "weights"
+    assert start(*enough, tokenizer=tokenizer) == "weights"
 
 
 def test_a_checkpoint_that_refuses_the_smallest_chat_starts(start):
@@ -278,7 +281,8 @@ def test_a_template_argument_that_is_never_read_stops_the_start(start):
     """The name as a whole: this template has the text `reason` in another word."""
 
     def args(**kwargs):
-        return start("--chat-template-args", json.dumps(kwargs), tokenizer=MUSE)
+        flags = "--chat-template-args", json.dumps(kwargs)
+        return start(*flags, "--compatibility-mode", "reasoning", tokenizer=MUSE)
 
     assert "reason" in MUSE.chat_template
     for name in ("reason", "enable_thinkng"):
@@ -489,10 +493,11 @@ def test_a_flag_that_only_this_model_makes_idle_is_in_the_log(
     start, caplog, flags, said
 ):
     """A launcher sets such a flag for every model alike, so the start goes on."""
+    nearest = ("--compatibility-mode", "reasoning")
     with caplog.at_level("INFO"):
         assert start(*flags) == "weights"
         assert f"no effect here: {said}" in caplog.text
-        assert start(*flags[:2], tokenizer=MUSE) == "weights"
+        assert start(*flags[:2], *nearest, tokenizer=MUSE) == "weights"
         assert "does not think" not in caplog.text
 
 

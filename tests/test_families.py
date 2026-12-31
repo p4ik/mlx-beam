@@ -2813,8 +2813,8 @@ def test_responses_errors_name_the_responses_fields():
 
 
 def test_the_ladder_refusal_names_the_responses_field():
-    """A template that rejects every effort level: the refusal names the
-    field of the surface the word came in on."""
+    """A template that rejects the effort level: the refusal names the field of the
+    surface the word came in on."""
     from mlx_beam.api import responses
     from tests.test_reasoning import LevelTokenizer
 
@@ -2824,7 +2824,7 @@ def test_the_ladder_refusal_names_the_responses_field():
         {"input": "hi", "reasoning": {"effort": "high"}}, "m"
     )
     err = _refused(tok, req.chat)
-    assert "high, xhigh, medium" in str(err)
+    assert "the chat template refuses high" in str(err)
     assert err.param == "reasoning.effort"
 
 

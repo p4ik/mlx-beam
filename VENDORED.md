@@ -881,7 +881,8 @@ returns the block as text. Test:
 (Granite 4.0 carries `<think>` tokens, its template never writes them, the
 model never thinks). The wrapper now reads the template: `thinking_switch` is
 `"template"` when it takes the kwarg (`enable_thinking` or `thinking`,
-as text or as a renderer's parameter), `None` otherwise;
+as text or as a renderer's parameter), `None` otherwise; of several named
+templates the default one is read;
 `has_thinking` holds when there is a switch, the family carries the
 reasoning in its frame (Harmony, Muse), or the template opens the marker
 itself (distilled reasoning models). Kept from its block, a model without

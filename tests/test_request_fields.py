@@ -887,14 +887,14 @@ def test_a_word_a_template_refuses_in_its_own_words_finds_the_next_level():
     tok = tokenizer(TURNS + check + THINK)
     high = prompt(tok, CHAT, reasoning_effort="high")
     for word in ("medium", "max"):
-        assert prompt(tok, CHAT, reasoning_effort=word) == high
-        assert (
-            prompt(tok, CHAT, chat_template_kwargs={"reasoning_effort": word}) == high
-        )
+        assert prompt(tok, CHAT, NEAREST, reasoning_effort=word) == high
+        among = {"chat_template_kwargs": {"reasoning_effort": word}}
+        assert prompt(tok, CHAT, NEAREST, **among) == high
 
 
+NEAREST = RequestDefaults(compatibility_mode="reasoning")
 PICKY = (
-    "{% if tools and reasoning_effort in ['low', 'medium'] %}"
+    "{% if tools and reasoning_effort in ['low', 'medium', 'moderate'] %}"
     "{{ raise_exception('no such reasoning effort') }}{% endif %}"
 )
 
@@ -904,15 +904,21 @@ def test_a_word_that_a_template_refuses_only_beside_tools_finds_the_next_level()
     tok, offered = tokenizer(TURNS + TOOLS + PICKY + THINK), OFFERED[CHAT]
     assert " low <think>" in prompt(tok, CHAT, reasoning_effort="low")
     asked = {"tools": offered, "reasoning_effort": "low"}
-    req = chat.parse_chat_request({**BODIES[CHAT], **asked}, "m")
+    req = chat.parse_chat_request({**BODIES[CHAT], **asked}, "m", NEAREST)
     ids = chat.build_prompt(tok, req)
-    assert req.template_kwargs["reasoning_effort"] == "minimal"
-    minimal = {"tools": offered, "reasoning_effort": "minimal"}
-    assert tok.decode(ids) == prompt(tok, CHAT, **minimal)
+    # The ones above go before the ones below.
+    assert req.template_kwargs["reasoning_effort"] == "high"
+    assert req.adjusted == {"reasoning_effort": "high"}
+    with pytest.raises(
+        ApiError, match="^reasoning_effort: the chat template refuses low"
+    ):
+        prompt(tok, CHAT, **asked)
+    high = {"tools": offered, "reasoning_effort": "high"}
+    assert tok.decode(ids) == prompt(tok, CHAT, **high)
     # The level that renders has to show the tools too.
-    shown = "{% if reasoning_effort != 'minimal' %}" + TOOLS + "{% endif %}"
+    shown = "{% if reasoning_effort != 'high' %}" + TOOLS + "{% endif %}"
     with pytest.raises(ApiError, match="leaves the tools out"):
-        prompt(tokenizer(TURNS + shown + PICKY + THINK), CHAT, **asked)
+        prompt(tokenizer(TURNS + shown + PICKY + THINK), CHAT, NEAREST, **asked)
 
 
 def test_a_switch_reaches_an_image_prompt_under_both_names():

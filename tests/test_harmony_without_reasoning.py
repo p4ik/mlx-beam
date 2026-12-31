@@ -503,5 +503,6 @@ def test_muse_answers_as_before():
     assert str(e.value) == (
         "this model cannot switch its reasoning off: the chat template has no "
         "switch for it; ask for less with reasoning_effort: low or bound it with "
-        "max_reasoning_tokens of at least 3"
+        "max_reasoning_tokens of at least 3, or start the server with "
+        "--compatibility-mode reasoning, which lets the model think as little as it can"
     )
