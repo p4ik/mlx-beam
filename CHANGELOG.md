@@ -6,6 +6,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ## [Unreleased]
 
+### Added
+- `/v1/chat/completions` reads `thinking`, as `/v1/messages` does: `type` says whether
+  the model thinks, and `budget_tokens` is its budget for that
+  ([#200](https://github.com/p4ik/mlx-beam/pull/200))
+
 ### Changed
 - A PNG with two headers is refused ([#197](https://github.com/p4ik/mlx-beam/pull/197))
 - The stop strings of a request may hold 16,384 characters in all, and `metadata` on

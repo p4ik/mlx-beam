@@ -1081,7 +1081,7 @@ ELSEWHERE = [
     (RESPONSES, "stop", "x", "does not have it"),
     (RESPONSES, "response_format", {"type": "json_object"}, "calls it text.format"),
     (CHAT, "stop_sequences", ["x"], "calls it stop"),
-    (CHAT, "thinking", {"type": "enabled"}, "calls it enable_thinking"),
+    (RESPONSES, "thinking", {"type": "enabled"}, "calls it reasoning.effort"),
 ]
 
 

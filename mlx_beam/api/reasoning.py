@@ -430,7 +430,7 @@ def refuse_named_twice(twice) -> None:
     names that say two things; `twice` holds ((field, value), (field,
     value)) pairs. A word that is unknown is refused on its own."""
     for (field, value), (other, other_value) in twice:
-        if field.endswith("enable_thinking"):
+        if field.endswith("thinking"):
             same = not isinstance(value, bool) or value == other_value
         else:
             try:

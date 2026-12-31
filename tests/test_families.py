@@ -2333,6 +2333,41 @@ def test_the_messages_refusal_names_the_fields_of_messages():
     assert "ask for less with output_config.effort: low" in str(err)
 
 
+def test_the_chat_refusal_of_thinking_begins_with_thinking():
+    """It goes before the effort word and the bound, so neither helps alone."""
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    off = {**body, "thinking": {"type": "disabled"}}
+    err = _refused(MUSE, chat.parse_chat_request(off, "m"))
+    assert err.param == "thinking"
+    assert "send thinking: {type: enabled} and ask for less with reasoning_effort" in (
+        str(err)
+    )
+    err = _refused(
+        MUSE, chat.parse_chat_request({**body, "enable_thinking": False}, "m")
+    )
+    assert err.param == "enable_thinking" and "send thinking" not in str(err)
+    own = {"enable_thinking": False}
+    for more, others in (
+        ({"enable_thinking": False}, "enable_thinking"),
+        ({"chat_template_kwargs": own}, "chat_template_kwargs.enable_thinking"),
+        (
+            {"chat_template_kwargs": {"thinking": False}},
+            "chat_template_kwargs.thinking",
+        ),
+        (
+            {"chat_template_kwargs": {**own, "thinking": False}},
+            "chat_template_kwargs.enable_thinking and chat_template_kwargs.thinking",
+        ),
+        (
+            {"enable_thinking": False, "chat_template_kwargs": own},
+            "chat_template_kwargs.enable_thinking and enable_thinking",
+        ),
+    ):
+        err = _refused(MUSE, chat.parse_chat_request({**off, **more}, "m"))
+        assert err.param == "thinking"
+        assert f"send thinking: {{type: enabled}} without {others} and ask" in str(err)
+
+
 def test_the_responses_refusal_names_reasoning_effort_and_the_bound_read_first():
     """Responses takes the effort word as reasoning.effort, and reads
     max_reasoning_tokens before reasoning.max_tokens: the refusal names the
@@ -2357,6 +2392,12 @@ def test_the_refusal_of_thinking_off_names_a_bound_that_is_served():
     A refusal of the server's default names it the same way."""
     for surface, off, bound, name in (
         ("chat", {"enable_thinking": False}, {}, "max_reasoning_tokens"),
+        (
+            "chat",
+            {"thinking": {"type": "disabled"}},
+            {"thinking": {"type": "enabled"}},
+            "max_reasoning_tokens",
+        ),
         (
             "messages",
             {"thinking": {"type": "disabled"}},

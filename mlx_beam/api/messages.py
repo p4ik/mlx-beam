@@ -31,6 +31,7 @@ from mlx_beam.api.chat import (
     begins_answer,
     build_prompt,
     parse_sampling,
+    read_thinking,
     stop_strings,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
@@ -448,32 +449,15 @@ def parse_messages_request(
             "stop_sequences must be a list of strings", param="stop_sequences"
         )
     stop = stop_strings(stop, "stop_sequences")
-    max_reasoning = None
     asked: dict[str, Any] = {}
     if output.get("effort") is not None:
         asked["reasoning_effort"] = output["effort"]
-    thinking = body.get("thinking")
-    if thinking is not None:
-        kind, budget = thinking.get("type"), thinking.get("budget_tokens")
-        if kind == "disabled":
-            # The word steers the reasoning alone here, and there is none.
-            asked = {"enable_thinking": False}
-        elif kind in ("enabled", "adaptive"):
-            asked["enable_thinking"] = True
-            if budget is not None:
-                max_reasoning = _number(
-                    thinking,
-                    "budget_tokens",
-                    None,
-                    0,
-                    None,
-                    int,
-                    name="thinking.budget_tokens",
-                )
-        elif kind is not None or budget is not None:
-            raise ApiError(
-                "thinking.type must be enabled, adaptive or disabled", param="thinking"
-            )
+    switch, max_reasoning = read_thinking(body)
+    if switch:
+        asked["enable_thinking"] = True
+    elif switch is False:
+        # The word steers the reasoning alone here, and there is none.
+        asked = {"enable_thinking": False}
     images: list[Image] | None = [] if vision else None
     parts: dict[int, list[str]] = {}
     order = turns.take_parts(messages)
@@ -501,7 +485,6 @@ def parse_messages_request(
             max_reasoning,
             defaults,
             ("thinking", "output_config.effort"),
-            "messages",
         ),
     )
     # Anthropic's prefill: the model goes on with the text, and does not think.
@@ -509,7 +492,7 @@ def parse_messages_request(
     return MessagesRequest(
         chat=chat,
         stream=chat.stream,
-        omit_thinking=(thinking or {}).get("display") == "omitted",
+        omit_thinking=object_field(body, "thinking").get("display") == "omitted",
     )
 
 
