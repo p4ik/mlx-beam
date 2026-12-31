@@ -252,12 +252,15 @@ class Engine:
         prompt_cache_disk_bytes: int = 100 * 1024**3,
         cache_identity: dict | None = None,
         streamed: dict[str, Any] | None = None,
+        ngram_table: Choice | None = None,
     ):
         self.model = model
         self.model_key = model_key
         # Parts of the model read from the checkpoint's files as it runs, by
         # name: each reports itself to /health and is closed with the worker.
         self.streamed = dict(streamed or {})
+        # Where the n-gram table of the model lies; None: it has none.
+        self.ngram_table = ngram_table
         # The one that reads for a prefill call before it runs and for a decode step
         # while it does.
         self._ahead = next(
@@ -891,6 +894,7 @@ class Engine:
             "speculative": (
                 self._speculative_health() if self.speculator is not None else None
             ),
+            "ngram_table": self.ngram_table and asdict(self.ngram_table),
             # None: every weight is in memory.
             "streamed": (
                 {name: part.describe() for name, part in self.streamed.items()}

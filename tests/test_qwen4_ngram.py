@@ -34,10 +34,12 @@ from mlx_beam._vendor.mlx_lm.generate import PromptProcessingBatch
 from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import NGramEmbedding
+from mlx_beam.choice import Choices
 from mlx_beam.engine import ContextTooLong, Engine, EngineDead, GenerationRequest
 from mlx_beam.engine import ngram_table as ngram
 from mlx_beam.engine import records
 from mlx_beam.engine.arrays import materialize
+from mlx_beam.engine.records import ReadError
 from mlx_beam.families import Markers
 from tests import test_model_classes_text as classes
 from tests import test_qwen4_images as images
@@ -1331,7 +1333,7 @@ def test_the_flag_streams_the_table_at_start(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", str(folder), "--port", free_port()]
     with caplog.at_level("INFO"), pytest.raises(Past):
-        cli.main([*argv, "--stream-ngram-table"])
+        cli.main([*argv, "--ngram-table", "ssd"])
     table = started["model"].model.layers[1].ple.ple_embedding
     assert type(table) is ngram.StreamedNGramEmbedding
     assert re.search(r"n-gram table on disk: \d+ rows, .* in 8 row shards", caplog.text)
@@ -1370,11 +1372,125 @@ def test_the_start_hands_the_engine_the_streamed_table(tmp_path, monkeypatch):
     argv = ["serve", "--model", str(folder), "--port", free_port()]
     try:
         with pytest.raises(Past):
-            cli.main([*argv, "--stream-ngram-table"])
+            cli.main([*argv, "--ngram-table", "ssd"])
         assert built["streamed"] == {"ngram_table": swapped[0]}
     finally:
         for part in swapped:
             part.close()
+
+
+@pytest.fixture
+def placed(tmp_path, monkeypatch, caplog):
+    """Where a start puts the table, by what the package names and the flags: what
+    the engine is told, whether the model reads it from its files, and what of the
+    package is not used."""
+    folder = served_checkpoint(tmp_path / "ck")
+    (folder / "extras").mkdir()
+    caplog.set_level("INFO")
+    config = json.loads((folder / "config.json").read_text())
+    config["extras"] = {"manifest": "extras/manifest.json"}
+    (folder / "config.json").write_text(json.dumps(config))
+
+    def run(named, *flags):
+        block = {"choices": {"ngram_table": named}}
+        manifest = {"format": "beam", "version": 2, "parts": {}, "mlx_beam": block}
+        (folder / "extras" / "manifest.json").write_text(json.dumps(manifest))
+        served = []
+        monkeypatch.setattr("mlx_beam.server.serve", lambda s, *a: served.append(s))
+        caplog.clear()
+        argv = ["serve", "--model", str(folder), "--port", free_port(), *flags]
+        assert cli.main(argv) == 0, caplog.text
+        health = served[0].health()
+        place, missed = health["ngram_table"], health["package"]["not_used"]
+        assert (health["streamed"] is not None) is (
+            place is not None and place["value"] == "ssd"
+        )
+        if place is None:
+            assert "n-gram table: " not in caplog.text
+            return None, missed
+        value, source = place["value"], place["source"]
+        assert caplog.text.count(f"n-gram table: {value} ({source})") == 1
+        return (value, source), missed
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "named, flags, place",
+    [
+        (None, (), ("ram", "default")),
+        ("ssd", (), ("ssd", "manifest")),
+        ("ram", (), ("ram", "manifest")),
+        ("ssd", ("--ngram-table", "ram"), ("ram", "flag")),
+        ("ram", ("--ngram-table", "ssd"), ("ssd", "flag")),
+    ],
+)
+def test_the_user_goes_before_the_package_and_memory_is_the_rest(
+    placed, named, flags, place
+):
+    assert placed(named, *flags) == (place, [])
+
+
+def test_a_place_that_beam_cannot_follow_leaves_the_table_in_memory(
+    placed, monkeypatch, caplog
+):
+    for named, told in (
+        ("tape", "'tape'"),
+        ("SSD", "'SSD'"),
+        (1, "of type int"),
+        (["ssd"], "of type list"),
+    ):
+        place, missed = placed(named)
+        assert place == ("ram", "default")
+        assert missed == [f"ngram_table: the place is {told}, not ssd or ram"]
+    for error in (ValueError, OSError, ReadError):
+
+        def unreadable(*a, error=error):
+            raise error("layer 1: the row shards differ in length")
+
+        monkeypatch.setattr(ngram, "stream_tables", unreadable)
+        place, missed = placed("ssd")
+        assert place == ("ram", "default")
+        assert missed == ["ngram_table: layer 1: the row shards differ in length"]
+        assert caplog.text.count(missed[0]) == 1
+
+
+def test_weights_that_cannot_be_read_are_no_fault_of_the_table(
+    placed, monkeypatch, caplog
+):
+    """They are read behind the table, which is replaced by then."""
+
+    def cut(*a):
+        raise RuntimeError("[read] Unable to read from file.")
+
+    monkeypatch.setattr(mx, "eval", cut)
+    with pytest.raises(AssertionError, match="the weights do not load: .read. Unable"):
+        placed("ssd")
+    assert "package: ngram_table" not in caplog.text
+
+
+@pytest.mark.parametrize("named", [None, "ssd", "ram"])
+@pytest.mark.parametrize("asked", ["auto", "ram"])
+@pytest.mark.parametrize(
+    "config", [{"model_type": "llama"}, {"model_type": "llama", "architectures": [1]}]
+)
+def test_a_model_of_another_family_has_no_place_for_a_table(
+    tmp_path, config, asked, named
+):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    choices = Choices({"ngram_table": named})
+    args = SimpleNamespace(ngram_table=asked)
+    assert cli.choose_table_place(args, choices, tmp_path) is None
+    assert len(choices.missed) == (named == "ssd" and asked == "auto")
+
+
+def test_a_model_of_the_family_without_a_table_has_none_in_health(
+    placed, monkeypatch, caplog
+):
+    monkeypatch.setattr(ngram, "has_table", lambda model: False)
+    assert placed(None) == (None, [])
+    assert placed(None, "--ngram-table", "ram") == (None, [])
+    assert "no effect here: --ngram-table" in caplog.text
 
 
 def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
@@ -1391,15 +1507,15 @@ def test_a_read_error_at_start_stops_the_start(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(os, "preadv", failing)
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", str(folder), "--port", free_port()]
-    assert cli.main([*argv, "--stream-ngram-table"]) == 3
-    assert re.search(r"--stream-ngram-table: .*read at \d+ failed", caplog.text)
+    assert cli.main([*argv, "--ngram-table", "ssd"]) == 3
+    assert re.search(r"--ngram-table ssd: .*read at \d+ failed", caplog.text)
 
 
 @pytest.mark.parametrize(
     "flags, steps",
     [
         ((), ["render", "load"]),
-        (("--stream-ngram-table",), ["render", "load", "stream"]),
+        (("--ngram-table", "ssd"), ["render", "load", "stream"]),
     ],
     ids=["resident", "streamed"],
 )
@@ -1481,7 +1597,7 @@ def test_the_flag_follows_the_package_the_loader_builds(tmp_path, monkeypatch):
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", str(folder), "--port", free_port()]
     with pytest.raises(Past):
-        cli.main([*argv, "--stream-ngram-table"])
+        cli.main([*argv, "--ngram-table", "ssd"])
     table = started["model"].model.layers[1].ple.ple_embedding
     assert type(table) is ngram.StreamedNGramEmbedding
 
@@ -1513,7 +1629,7 @@ def start_with_the_flag(folder, monkeypatch) -> tuple[int, list, list]:
     monkeypatch.setattr(utils, "load_model", load)
     monkeypatch.setattr(modalities, "load_frontend", past)
     argv = ["serve", "--model", str(folder), "--port", free_port()]
-    return cli.main([*argv, "--stream-ngram-table"]), fetched, asked
+    return cli.main([*argv, "--ngram-table", "ssd"]), fetched, asked
 
 
 def test_the_flag_for_another_family_stops_the_start_before_the_weights(
@@ -1522,7 +1638,7 @@ def test_the_flag_for_another_family_stops_the_start_before_the_weights(
     (tmp_path / "config.json").write_text('{"model_type": "llama"}')
     code, fetched, asked = start_with_the_flag(tmp_path, monkeypatch)
     assert (code, fetched, asked) == (3, [], [])
-    assert "--stream-ngram-table: a llama checkpoint has no n-gram table" in caplog.text
+    assert "--ngram-table ssd: a llama checkpoint has no n-gram table" in caplog.text
 
 
 def test_the_flag_on_a_model_without_the_table_stops_the_start(
@@ -1531,4 +1647,4 @@ def test_the_flag_on_a_model_without_the_table_stops_the_start(
     (tmp_path / "config.json").write_text(json.dumps(MOE))
     code, fetched, asked = start_with_the_flag(tmp_path, monkeypatch)
     assert (code, asked) == (3, [True])
-    assert "--stream-ngram-table: the model has no n-gram table" in caplog.text
+    assert "--ngram-table ssd: the model has no n-gram table" in caplog.text
