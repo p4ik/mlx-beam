@@ -10,6 +10,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--compatibility-mode reasoning` takes what comes nearest where a request asks for
   thinking that the model does not have; the header `x-mlx-beam-adjusted`, the log and
   `/health` say so ([#203](https://github.com/p4ik/mlx-beam/pull/203))
+- `--compatibility-mode all` also ignores a field without which the answer is whole, such
+  as `service_tier`, and gives a model without vision a note for an image
+  ([#205](https://github.com/p4ik/mlx-beam/pull/205))
 - `/v1/chat/completions` reads `thinking`, as `/v1/messages` does: `type` says whether
   the model thinks, and `budget_tokens` is its budget for that
   ([#200](https://github.com/p4ik/mlx-beam/pull/200))

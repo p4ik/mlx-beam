@@ -8,8 +8,8 @@ processor renders the template, the tower encodes the image, and the
 engine's prefill takes the image's features in place of the placeholder
 tokens - beside text-only requests in the same batch, with the prefix cache
 keyed on the image's digest. Without this package the engine answers an image
-of the user with a 400 that names the `vision` extra; in a tool result a note
-takes the image's place.
+of the user with a 400 that names the `vision` extra; in a tool result, and with
+`--compatibility-mode all` there too, a note takes the image's place.
 
 Towers vendored from [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) (MIT,
 see `mlx_beam_vision/_vendor/VENDORED.md`):

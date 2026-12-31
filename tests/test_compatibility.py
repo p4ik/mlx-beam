@@ -1,6 +1,7 @@
 """A wish that the model cannot fulfil: a 400 that says what to do, or what comes
 nearest, named in the header, the log and /health."""
 
+import base64
 import json
 import threading
 import urllib.request
@@ -676,6 +677,238 @@ def test_a_second_render_without_thinking_leaves_no_level_behind():
     assert req.template_kwargs["enable_thinking"] is False and req.adjusted == {}
 
 
+# Fields without which the answer is still right and whole, with a value that counts
+# as one, and one that does not.
+FIELDS = [
+    ("chat", "prediction", {"type": "content", "content": "hi"}, 7),
+    ("chat", "prompt_cache_options.mode", "explicit", "x"),
+    ("chat", "service_tier", "priority", 5),
+    ("chat", "store", True, "yes"),
+    ("chat", "verbosity", "low", "x"),
+    ("messages", "fallbacks", [{"model": "x"}], "x"),
+    ("messages", "service_tier", "priority", {}),
+    ("messages", "speed", "fast", 9),
+    ("messages", "thinking.display", "updates", "omited"),
+    ("responses", "service_tier", "flex", 5),
+    ("responses", "store", True, 1),
+    ("responses", "text.verbosity", "high", 3),
+    ("responses", "truncation", "auto", False),
+]
+
+
+def with_field(name, value) -> dict:
+    *outer, last = name.split(".")
+    fields = {last: value}
+    for key in outer:
+        fields = {key: fields}
+    if name == "thinking.display":
+        fields["thinking"]["type"] = "adaptive"
+    return fields
+
+
+@pytest.mark.parametrize("surface, name, value, wrong", FIELDS)
+def test_all_ignores_a_field_that_the_answer_is_whole_without(
+    surface, name, value, wrong
+):
+    for mode in ("off", "reasoning"):
+        with pytest.raises(ApiError, match="--compatibility-mode all") as refused:
+            built(LevelTokenizer(), surface, mode, with_field(name, value))
+        assert refused.value.status == 400 and str(refused.value).startswith(name)
+    req = built(LevelTokenizer(), surface, "all", with_field(name, value))
+    assert req.adjusted == {name: "ignored"}
+    # A value that means nothing is one with each mode.
+    for mode in compatibility.MODES:
+        with pytest.raises(ApiError) as refused:
+            built(LevelTokenizer(), surface, mode, with_field(name, wrong))
+        assert refused.value.status == 400
+        assert "--compatibility-mode" not in str(refused.value)
+
+
+REFUSED_ANYWAY = [
+    ("chat", {"n": 2}),
+    ("chat", {"moderation": {"model": "x"}}),
+    ("chat", {"response_format": {"type": "json_object"}}),
+    # It hides from a listener how long each part of an answer is.
+    ("chat", {"stream_options": {"include_obfuscation": True}}),
+    ("messages", {"output_config": {"task_budget": {"type": "tokens", "total": 9}}}),
+    ("messages", {"inference_geo": "us"}),
+    ("responses", {"previous_response_id": "x"}),
+    ("responses", {"background": True}),
+    ("responses", {"context_management": [{"type": "compaction"}]}),
+]
+
+
+@pytest.mark.parametrize("surface, fields", REFUSED_ANYWAY, ids=str)
+def test_all_refuses_what_would_leave_the_answer_wrong_or_short(surface, fields):
+    with pytest.raises(ApiError) as refused:
+        built(LevelTokenizer(), surface, "all", fields)
+    assert refused.value.status == 400
+    assert "--compatibility-mode" not in str(refused.value)
+
+
+PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(16)).decode()
+PDF = base64.b64encode(b"%PDF-1.7 and more of it than that").decode()
+WHITE = (  # One pixel.
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4"
+    "DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+)
+WEB = "https://example.com/a.png"
+
+
+def image(surface, data=PNG, url=None) -> dict:
+    """An image as the surface has it; `url` in place of its data."""
+    if surface == "messages":
+        source = {"type": "base64", "media_type": "image/png", "data": data}
+        return {
+            "type": "image",
+            "source": {"type": "url", "url": url} if url else source,
+        }
+    url = url or f"data:image/png;base64,{data}"
+    if surface == "responses":
+        return {"type": "input_image", "image_url": url}
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def turns(surface, *parts, role="user") -> dict:
+    """A request with one message of these parts, a text for each string."""
+    kind = {"user": "input_text", "assistant": "output_text"}[role]
+    kind = kind if surface == "responses" else "text"
+    content = [{"type": kind, "text": p} if isinstance(p, str) else p for p in parts]
+    name = "input" if surface == "responses" else "messages"
+    return {name: [{"role": role, "content": content}]}
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+def test_all_gives_a_model_without_vision_a_note_for_an_image(surface):
+    fields = turns(
+        surface, "one", image(surface), "two", image(surface, url=WEB), "end"
+    )
+    for mode in ("off", "reasoning"):
+        with pytest.raises(ApiError, match="--compatibility-mode all") as refused:
+            built(MUSE, surface, mode, fields)
+        assert refused.value.status == 400
+    defaults = RequestDefaults(compatibility_mode="all")
+    req, generation = generated(MUSE, surface, defaults, fields)
+    assert req.adjusted == {"images": "note"} and req.unread_images == 0
+    prompt = MUSE.decode(generation.tokens)
+    known, unknown = "[There was an image here (PNG", "[There was an image here. "
+    places = [prompt.index(text) for text in ("one", known, "two", unknown, "end")]
+    assert places == sorted(places)
+
+
+@pytest.mark.parametrize(
+    "surface, source",
+    [
+        ("messages", {"type": "file", "file_id": "file_1"}),
+        ("responses", {"file_id": "file_1"}),
+    ],
+)
+def test_a_file_of_another_server_is_an_image_too(surface, source):
+    part = {"type": "input_image", **source}
+    if surface == "messages":
+        part = {"type": "image", "source": source}
+    req = built(MUSE, surface, "all", turns(surface, part))
+    assert req.adjusted == {"images": "note"}
+
+
+NO_IMAGES = [
+    ("chat", {"type": "image_url"}, "names no image"),
+    ("chat", {"type": "image_url", "image_url": {"url": ""}}, "names no image"),
+    ("chat", image("chat", PDF), "holds a PDF"),
+    ("chat", image("chat", "???"), "no base64"),
+    ("chat", image("chat", ""), "no base64"),
+    ("messages", {"type": "image", "source": {"type": "url"}}, "must be a string"),
+    ("messages", {"type": "image", "source": "x"}, "must be an object"),
+    ("messages", image("messages", PDF), "holds a PDF"),
+    ("messages", image("messages", "???"), "no base64"),
+    ("responses", {"type": "input_image"}, "names no image"),
+    ("responses", image("responses", PDF), "holds a PDF"),
+]
+
+
+@pytest.mark.parametrize("mode", compatibility.MODES)
+@pytest.mark.parametrize("surface, part, why", NO_IMAGES)
+def test_what_is_no_image_is_refused_with_each_mode(surface, part, why, mode):
+    with pytest.raises(ApiError, match=why) as refused:
+        built(MUSE, surface, mode, turns(surface, part))
+    assert refused.value.status == 400
+    assert "--compatibility-mode" not in str(refused.value)
+
+
+@pytest.mark.parametrize("mode", compatibility.MODES)
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+def test_a_note_never_stands_in_an_answer_of_the_model(surface, mode):
+    """The model would go on with it as with words of its own."""
+    fields = turns(surface, image(surface), role="assistant")
+    fields["messages"] = [*USER, *fields["messages"]]
+    with pytest.raises(ApiError) as refused:
+        built(MUSE, surface, mode, fields)
+    assert refused.value.status == 400
+    assert "--compatibility-mode" not in str(refused.value)
+
+
+def test_an_image_with_a_long_head_is_one_too():
+    url = f"data:image/png;name={'a' * 300};base64,{PNG}"
+    req = built(MUSE, "chat", "all", turns("chat", image("chat", url=url)))
+    assert req.adjusted == {"images": "note"}
+
+
+def test_a_refused_vision_provider_names_the_mode_too():
+    why = "its tower has another width"
+    for mode in ("off", "all"):
+        defaults = RequestDefaults(compatibility_mode=mode)
+        body = turns("chat", "one", image("chat"))
+        if mode == "all":
+            req = chat.parse_chat_request(body, "m", defaults, images_refused=why)
+            assert req.adjusted == {"images": "note"}
+            continue
+        with pytest.raises(ApiError, match=f"{why}; or start .* all, which gives"):
+            chat.parse_chat_request(body, "m", defaults, images_refused=why)
+
+
+@pytest.mark.parametrize("display", ["updates", "titles"])
+def test_the_reasoning_is_sent_as_it_is_for_a_display_that_is_ignored(display):
+    body = {"messages": USER, "max_tokens": 8}
+    body["thinking"] = {"type": "adaptive", "display": display}
+    defaults = RequestDefaults(compatibility_mode="all")
+    req = messages.parse_messages_request(body, "m", defaults)
+    assert req.omit_thinking is False
+    assert req.chat.adjusted == {"thinking.display": "ignored"}
+
+
+def test_a_model_with_vision_gets_the_image_itself():
+    defaults = RequestDefaults(compatibility_mode="all")
+    pixel = {
+        "chat": chat.parse_chat_request,
+        "responses": responses.parse_responses_request,
+    }
+    for surface, parse in pixel.items():
+        body = turns(surface, "one", image(surface, WHITE))
+        req = parse(body, "m", defaults, vision=True)
+        req = getattr(req, "chat", req)
+        assert len(req.images) == 1 and req.adjusted == {}
+
+
+def test_an_image_in_a_tool_result_is_no_adjustment():
+    call = {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    history = [
+        *USER,
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "a", "content": [image("chat")]},
+    ]
+    for mode in compatibility.MODES:
+        defaults = RequestDefaults(compatibility_mode=mode)
+        req = chat.parse_chat_request({"messages": history}, "m", defaults)
+        assert req.adjusted == {} and req.unread_images == 1
+
+
+def test_all_adjusts_thinking_too():
+    asks, name = LEVELS["chat"]
+    fields = {**asks("low"), "service_tier": "priority"}
+    req = built(LevelTokenizer(), "chat", "all", fields)
+    assert req.adjusted == {"service_tier": "ignored", name: "medium"}
+
+
 @pytest.fixture
 def server():
     engine = Engine(tiny_llama()).start()
@@ -727,6 +960,22 @@ def test_what_was_adjusted_is_in_the_header_the_log_and_health(
     assert path in line and name in line and "medium" in line
     told = server.served.health()["api"]["compatibility"]
     assert told == {"mode": "reasoning", "adjusted": {name: 2}}
+
+
+def test_what_all_ignores_is_in_the_header_the_log_and_health(server, caplog):
+    served = server.served
+    served.defaults = RequestDefaults(compatibility_mode="all")
+    served.adjustments = compatibility.Adjustments("all")
+    parts = [{"type": "text", "text": "w1"}, image("chat")]
+    body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 1}
+    body["service_tier"] = "a\r\nset-cookie: b=1"
+    with caplog.at_level("WARNING"):
+        headers, _ = post(server, "/v1/chat/completions", body)
+    assert headers[compatibility.HEADER] == "service_tier=ignored, images=note"
+    assert "set-cookie" not in headers and "set-cookie" not in caplog.text
+    assert "images=note" in caplog.text and "service_tier=ignored" in caplog.text
+    told = served.health()["api"]["compatibility"]
+    assert told == {"mode": "all", "adjusted": {"service_tier": 1, "images": 1}}
 
 
 def test_one_field_of_two_endpoints_is_one_line_in_the_log(caplog):

@@ -1,4 +1,5 @@
-"""What stands in a tool result for an image that the server cannot give the model.
+"""What stands for an image that the server cannot give the model: in a tool result,
+and with `--compatibility-mode all` in what the user sends too.
 
 A refusal would end the session: the image stays in the history of the agent. The
 note is no silent replacement: the model reads it, and the log says why.
@@ -11,6 +12,7 @@ import binascii
 from collections.abc import Callable
 from typing import Any
 
+from mlx_beam.api.compatibility import IMAGES
 from mlx_beam.api.errors import ApiError, field_of
 
 # What the chat path calls an image: of Chat and of Responses.
@@ -26,23 +28,35 @@ _KINDS = (
 )
 
 
-def with_notes(messages: Any, place_of: Callable[[int, int], str]) -> tuple[Any, int]:
+def with_notes(
+    messages: Any, place_of: Callable[[int, int], str], adjusts: frozenset[str]
+) -> tuple[Any, int, dict[str, str]]:
     """The messages with a note for each image in a tool result, and how many. An
-    image that the user sent stays, for the parser to refuse. `place_of` names a part
-    of a message for an error."""
+    image in another message stays, for the parser to refuse, but where `adjusts` has
+    that case one of the user gets a note too: the last value says so. `place_of`
+    names a part of a message for an error."""
     if not isinstance(messages, list):
-        return messages, 0
-    out, count = [], 0
+        return messages, 0, {}
+    out, count, adjusted = [], 0, {}
     for i, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list) and message.get("role") == "tool":
+        role = message.get("role") if isinstance(message, dict) else None
+        is_result = role == "tool"
+        is_noted = is_result or (role == "user" and IMAGES in adjusts)
+        if isinstance(content, list) and is_noted:
+            if not is_result:
+                for j, part in enumerate(content):
+                    check_image(part, place_of(i, j))
             parts = [_noted(part, place_of(i, j)) for j, part in enumerate(content)]
             noted = sum(new is not old for new, old in zip(parts, content, strict=True))
             if noted:
                 message = {**message, "content": parts}
-                count += noted
+                if is_result:
+                    count += noted
+                else:
+                    adjusted[IMAGES] = "note"
         out.append(message)
-    return out, count
+    return out, count, adjusted
 
 
 def _noted(part: Any, where: str) -> Any:
@@ -52,6 +66,23 @@ def _noted(part: Any, where: str) -> Any:
         return part
     head = start_of_image(part, where, "text")
     return note(head, "This model cannot read images.")
+
+
+def check_image(part: Any, where: str) -> None:
+    """The error for an image part that a user sends and that names no image, or another
+    file: a model with vision could not read it either."""
+    kind = part.get("type") if isinstance(part, dict) else None
+    if kind not in IMAGE_PARTS:
+        return
+    url = part.get("image_url")
+    named = url.get("url") if isinstance(url, dict) else url
+    if not any(isinstance(v, str) and v for v in (named, part.get("file_id"))):
+        raise ApiError(f"{where} names no image", param=field_of(where))
+    head = start_of_image(part, where, "text")
+    # Only where the data begins within what is read.
+    is_read = isinstance(named, str) and "," in named[:NOTED_CHARS]
+    if is_read and named.startswith("data:") and not head:
+        raise ApiError(f"{where} holds no base64 data", param=field_of(where))
 
 
 def note(data: bytes, why: str) -> dict:
