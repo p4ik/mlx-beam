@@ -206,7 +206,9 @@ class Served:
         markers = t.think_markers
         if not markers.start:
             return {"family": None}
-        close = with_tools = list(getattr(t, "think_close_tokens", None) or ())
+        # A vocabulary can have the markers of a model that never thinks.
+        thinks = getattr(t, "has_thinking", False)
+        close = with_tools = list(chat.forced_close(t)) if thinks else []
         if markers.close_before_recipient:
             with_tools = list(chat.reasoning_limits(t, [], None, tools=True).close)
         return {

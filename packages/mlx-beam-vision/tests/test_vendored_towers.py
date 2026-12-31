@@ -114,6 +114,7 @@ def test_only_a_tower_built_of_vendored_files_names_their_commit(tmp_path):
     package's own code, so no mlx-vlm commit stands for it."""
     from types import SimpleNamespace
 
+    from mlx_beam_vision import frontend
     from mlx_beam_vision.families import gemma4_unified
     from mlx_beam_vision.frontend import VisionFrontend
 
@@ -139,6 +140,8 @@ def test_only_a_tower_built_of_vendored_files_names_their_commit(tmp_path):
         front = VisionFrontend(processor, tower, family)
         identity = cache_identity(tmp_path, front, None)["vision"]
         reported[family] = (front.describe()["vendored"], identity["vendored"])
+        # So an entry with an image that was made in another way is not used.
+        assert identity["images"] == front.describe()["images"] == frontend.AS_SEEN
     pin = {"mlx_vlm": vendored.UPSTREAM_COMMIT}
     assert reported == {"qwen3_vl": (pin, pin), "gemma4_unified": ({}, {})}
 

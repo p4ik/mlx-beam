@@ -29,6 +29,7 @@ from mlx_beam.api.text import (
 )
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ContextTooLong, ReasoningLimits, ThinkingBudget
+from mlx_beam.server import Served
 from tests.stub_tokenizer import (
     CHANNEL_OPEN,
     LABEL,
@@ -301,6 +302,22 @@ def test_the_recipient_of_muse_s_forced_close_is_not_in_the_answer():
 def test_a_channel_closes_the_way_a_plain_pair_does():
     tok = tu.TokenizerWrapper(FakeHF(GEMMA_SPECIALS, NO_SWITCH))
     assert tok.think_close_tokens is None
+
+
+@pytest.mark.parametrize("thinks", [True, False])
+def test_health_names_the_close_of_a_plain_pair_too(thinks):
+    """What beam writes: nothing for a model that never thinks."""
+    pair = ("<think>", "</think>", "\n", "\n\n")
+    opens = "{% if add_generation_prompt %}<think>{% endif %}" if thinks else ""
+    tok = tu.TokenizerWrapper(FakeHF(pair, NO_SWITCH + opens))
+    served = SimpleNamespace(tokenizer=tok, defaults=RequestDefaults())
+    shown = Served.reasoning_markers(served)
+    limits = chat.reasoning_limits(tok, [], 4)
+    assert tok.has_thinking is thinks is (limits is not None)
+    close = list(limits.close) if thinks else []
+    assert shown["family"] and shown["close_tokens"] == close
+    assert (tok.think_end_tokens[0] in close) is thinks
+    assert shown["close_tokens_with_tools"] == shown["close_tokens"]
 
 
 class MergingHF(FakeHF):
