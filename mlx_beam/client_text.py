@@ -17,25 +17,19 @@ from __future__ import annotations
 
 import logging
 import re
-import secrets
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import cached_property
 from typing import Any
 
-from mlx_beam.template_trace import Trace, Traced
+from mlx_beam.template_trace import Trace, Traced, changed, secret
 
 logger = logging.getLogger(__name__)
 
 
-def _secret() -> str:
-    # Digits stay as they are in JSON and in upper and lower case.
-    return str(10**24 + secrets.randbelow(9 * 10**24))
-
-
 # No client can know them, so none can write a mark or the stand-in of a token.
-MARK = _secret()
-_TOKEN = _secret()
+MARK = secret()
+_TOKEN = secret()
 _BARS = re.compile(r"<[|｜].*[|｜]>", re.DOTALL)
 _WORDS = re.compile(r"\w+")
 
@@ -66,16 +60,6 @@ def _either(names: Iterable[str]) -> str:
         return f"{run}(?:{'|'.join(ways)}){'?' if '' in node else ''}"
 
     return pattern(tree) or r"(?!)"
-
-
-def _changed(value: Any, change: Callable[[str], str]) -> Any:
-    if isinstance(value, str):
-        return change(value)
-    if isinstance(value, Mapping):
-        return {_changed(k, change): _changed(v, change) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_changed(v, change) for v in value]
-    return value
 
 
 _ASKS = {"role": "user", "content": "Hi"}
@@ -118,7 +102,6 @@ class _Prompts:
         self._token = re.compile(_either(tokens))
         self._name = re.compile(_either(self._names))
         self._trace: Trace | None = None
-        self._differed = False
         self._varies = False
         self.way, self.why = MARKED, None
         if template is not None:
@@ -194,8 +177,8 @@ class _Prompts:
                 traced = ""
             if self._is_the_prompt(traced.replace(MARK, ""), text, messages, given):
                 return traced
-            if not self._differed:
-                self._differed = True
+            if self.why is None:
+                self.why = "the trace of a prompt was another text: it was only checked"
                 logger.warning(
                     "the trace of the chat template is another text than the prompt of a "
                     "request: the server refuses such a request where it finds the name "
@@ -244,24 +227,24 @@ class _Prompts:
             return self._marked(value)
 
         turns = [
-            {k: v if k == "role" else _changed(v, mark) for k, v in m.items()}
+            {k: v if k == "role" else changed(v, mark) for k, v in m.items()}
             for m in messages
         ]
         try:
             marked = self._render(
-                turns, **{k: _changed(v, mark) for k, v in given.items()}
+                turns, **{k: changed(v, mark) for k, v in given.items()}
             )
         except Exception:  # noqa: BLE001 - the mark is in the way of the template
             marked = ""
         plain, count = marked.replace(MARK, ""), len(self._name.findall(marked))
+        # A template can take out a mark and leave the name.
+        has_name = any(map(self._name.search, texts))
         if self._is_the_prompt(plain, text, messages, given):
-            if count == len(self._name.findall(plain)):
+            if count == len(self._name.findall(plain)) and not has_name:
                 return plain
             if self._template is None:
                 return marked
         elif self._writes_anew(messages, given):
-            # Its texts cannot be compared, so no text may have a name at all.
-            has_name = any(map(self._name.search, texts))
             if count == len(self._name.findall(text)) and not has_name:
                 return text
         raise ValueError(
@@ -409,20 +392,55 @@ class ClientText:
             )
         return self._prompts[template]
 
-    @cached_property
+    @property
     def described(self) -> dict[str, str | None]:
-        """How the names of control tokens in a text are kept apart, and why not."""
-        if self.is_needed:
-            found = []
-            for tools in (None, [_TOOL]):  # A checkpoint can have a template for each.
-                try:
-                    found.append(self.prompts(tools))
-                except ValueError as e:  # It has none here, and no such prompt.
-                    logger.warning(
-                        "a prompt %s tools: %s", "with" if tools else "without", e
-                    )
-            worst = next((p for p in found if p.why), found[0] if found else None)
-            return {"way": worst and worst.way, "why": worst and worst.why}
+        """How the names of control tokens in a text are kept apart, and why not. A
+        request can change it."""
+        if not self.is_needed:
+            return self._without_tokens
+        found = self._at_start
+        worst = max(found, key=lambda p: p.way == CHECKED, default=None)
+        whys = dict.fromkeys([*(p.why for p in found), self._in_vocabulary])
+        return {
+            "way": worst and worst.way,
+            "why": "; ".join(filter(None, whys)) or None,
+        }
+
+    @cached_property
+    def _at_start(self) -> list[_Prompts]:
+        found = []
+        for tools in (None, [_TOOL]):  # A checkpoint can have a template for each.
+            try:
+                found.append(self.prompts(tools))
+            except ValueError as e:  # It has none here, and no such prompt.
+                logger.warning(
+                    "a prompt %s tools: %s", "with" if tools else "without", e
+                )
+        return found
+
+    @cached_property
+    def _in_vocabulary(self) -> str | None:
+        """Which names of the server are one piece of ordinary text to the tokenizer,
+        which can then find the token in a text."""
+
+        def is_piece(name: str) -> bool:
+            unknown = getattr(self._tokenizer, "unk_token_id", None)
+            ids = self._tokenizer.encode(name, add_special_tokens=False)
+            token = self._tokenizer.convert_tokens_to_ids(name)
+            # A piece can have the blank in front of a word in it.
+            is_whole = len(ids) == 1 and ids[0] != unknown
+            return is_whole or (token not in (None, unknown) and token in ids)
+
+        others = sorted(n for n in self.known - self._tokens.keys() if len(n) > 1)
+        names = list(filter(is_piece, others))
+        if not names:
+            return None
+        why = f"the vocabulary has {', '.join(names)} as ordinary text"
+        logger.warning("a control token in a text of a request is read as one: %s", why)
+        return why
+
+    @cached_property
+    def _without_tokens(self) -> dict[str, str | None]:
         if self._keeps:
             return {"way": ITSELF, "why": None}
         why = f"the class {type(self._tokenizer).__name__} names no control tokens"

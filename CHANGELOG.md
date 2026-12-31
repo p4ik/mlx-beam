@@ -19,6 +19,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - The stop strings of a request may hold 16,384 characters in all, and `metadata` on
   Responses 16 strings of up to 512, as at OpenAI
   ([#198](https://github.com/p4ik/mlx-beam/pull/198))
+- `/health.template.control_tokens` says when a request was only checked, and names a
+  control token that the vocabulary has as ordinary text
+  ([#202](https://github.com/p4ik/mlx-beam/pull/202))
+- With a chat template that cannot be traced, the name of a control token in a text is
+  refused also where the template leaves that text out
+  ([#202](https://github.com/p4ik/mlx-beam/pull/202))
 
 ### Fixed
 - `/v1/messages` failed with an error of the server for Qwen4 where `thinking` was among
@@ -36,6 +42,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - An image with a row of more than 33,554,424 pixels, too long for Pillow in some
   formats, is refused with the reason, not with an error of the server
   ([#199](https://github.com/p4ik/mlx-beam/pull/199))
+- A control token that a chat template writes through `tojson` could be read as text
+  ([#202](https://github.com/p4ik/mlx-beam/pull/202))
 
 ## [0.1.0a14] - 2026-12-26
 

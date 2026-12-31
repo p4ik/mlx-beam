@@ -8,8 +8,10 @@ without a trace; `client_text` compares the two."""
 from __future__ import annotations
 
 import itertools
+import re
+import secrets
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from operator import itemgetter
 from typing import Any
 
@@ -17,6 +19,35 @@ from jinja2 import nodes, pass_eval_context
 from jinja2.filters import make_attrgetter
 from jinja2.runtime import Macro
 from jinja2.visitor import NodeTransformer
+
+
+def secret() -> str:
+    """A text that no client can know. Its digits stay as they are in JSON and in
+    upper and lower case."""
+    return str(10**24 + secrets.randbelow(9 * 10**24))
+
+
+def changed(value: Any, change: Callable[[str], str], order: Callable = iter) -> Any:
+    """`value` with each text in it changed, the keys of its objects in this order.
+    As deep as JSON can be, so without a call for each level."""
+    whole = [None]
+    todo: list[tuple[Any, Any, Any]] = [(whole, 0, value)]
+    while todo:
+        place, at, value = todo.pop()
+        if isinstance(value, str):
+            place[at] = change(value)
+        elif isinstance(value, Mapping):
+            place[at] = made = {}
+            for key in order(value):
+                name = change(key) if isinstance(key, str) else key
+                made[name] = None
+                todo.append((made, name, value[key]))
+        elif isinstance(value, (list, tuple)):
+            place[at] = items = [None] * len(value)
+            todo += zip(itertools.repeat(items), itertools.count(), value)
+        else:
+            place[at] = value
+    return whole[0]
 
 
 class Traced(str):
@@ -177,7 +208,43 @@ def _replace(s, old, new, count=None):
     )
 
 
-_FILTERS = {"join": _join, "replace": _replace}
+# Behind `tojson` many templates have `safe`, which makes another text of it.
+_FILTERS = {"join": _join, "replace": _replace, "safe": Traced.of}
+_HELD = secret()
+
+
+def _json_of(to_json: Callable[..., str]) -> Callable[..., Traced]:
+    """The filter `tojson` of transformers, by which a text of the template stays its
+    own."""
+
+    def filtered(
+        value, ensure_ascii=False, indent=None, separators=None, sort_keys=False
+    ):
+        given = {"ensure_ascii": ensure_ascii, "separators": separators}
+
+        def quoted(text: str) -> str:
+            return _as_text(to_json(str(text), **given))[1:-1]
+
+        held: list[Traced] = []
+
+        def hold(text: str) -> str:
+            pieces, at = [], 0
+            for a, b in getattr(text, "own", ()):
+                pieces += [quoted(text[at:a]), Traced.written(quoted(text[a:b]))]
+                at = b
+            if not pieces:
+                return text
+            held.append(joined([*pieces, quoted(text[at:])]))
+            return f"{_HELD}{len(held) - 1:08d}"
+
+        # What stands in for a key has another place among them.
+        value = changed(value, hold, sorted if sort_keys else iter)
+        out = _as_text(to_json(value, indent=indent, **given))
+        parts: list[Any] = re.split(rf"{_HELD}(\d{{8}})", out)
+        parts[1::2] = [held[int(n)] for n in parts[1::2]]
+        return joined(parts)
+
+    return filtered
 
 
 class _Texts(NodeTransformer):
@@ -216,7 +283,8 @@ class Trace:
 
         plain = _compile_jinja_template(source).environment
         env = plain.overlay(autoescape=True, optimized=False)
-        env.filters = {**env.filters, **_FILTERS}
+        to_json = _json_of(env.filters["tojson"])
+        env.filters = {**env.filters, **_FILTERS, "tojson": to_json}
         env.concat = joined
 
         def call(context, called, *args, **kwargs):
