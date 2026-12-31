@@ -84,6 +84,10 @@ ORDINARY_SIZE = (256, 256)
 # opens images with, warns of a decompression bomb. One of this size takes up to
 # 3.1 GiB on its way to the tower (2026-12-24, M5 Ultra).
 MAX_IMAGE_PIXELS = 89_478_485
+# Pillow counts the bits of a row in 31 bit, with room for 7 more pixels, and a pixel
+# of a PNG has up to 64: a PNG of 33,554,424 decodes, one of 33,554,425 does not
+# (2026-12-31, M5 Ultra, Pillow 13.0.0).
+MAX_IMAGE_WIDTH = (2**31 - 1) // 64 - 7
 
 
 # The most scans a JPEG may have, each a pass over the whole picture: 100 take 2.7 s
@@ -169,6 +173,11 @@ def _check_size(w: int, h: int) -> None:
         raise Unreadable(
             f"{w} x {h} pixels is above the {MAX_IMAGE_PIXELS} this server "
             "decodes; scale the image down"
+        )
+    if w > MAX_IMAGE_WIDTH:
+        raise Unreadable(
+            f"a row of {w} pixels is above the {MAX_IMAGE_WIDTH} this server decodes; "
+            "scale the image down"
         )
 
 

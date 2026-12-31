@@ -719,6 +719,16 @@ def test_every_recipe_that_leaves_the_head_to_the_model_can_do_so():
             assert not {m["reasoning_label"], m["answer_label"]} & set(behind)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_message_without_a_channel_or_recipient_is_the_answer(
+    family, stream, engine, monkeypatch
+):
+    reply = Reply(monkeypatch, engine, family, [[MESSAGE, *THOUGHTS]])
+    text, reasoning, calls = reply.said(stream)
+    assert text.startswith("".join(THOUGHTS)) and not reasoning and not calls
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_health_names_both_closes(family):
     kind = FAMILIES[family]

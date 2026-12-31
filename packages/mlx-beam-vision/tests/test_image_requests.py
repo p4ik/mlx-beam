@@ -1707,6 +1707,22 @@ def test_the_header_of_a_png_is_looked_for_up_to_its_end():
             frontend._png_depth(data)
 
 
+def test_an_image_with_a_row_too_long_for_pillow_is_refused_by_its_header():
+    """Its decoder says that there is no memory, which is no fault of the image."""
+
+    def wide(width):
+        header = struct.pack(">IIBBBBB", width, 1, 16, 6, 0, 0, 0)
+        chunks = written((b"IHDR", header), (b"IDAT", b""), (b"IEND", b""))
+        return Image(b"\x89PNG\r\n\x1a\n" + chunks)
+
+    # The decoder begins with the longest row, and misses the pixels.
+    with pytest.raises(frontend.Unreadable, match="truncated"):
+        frontend.decode_image(wide(33_554_424))
+    for read in (frontend.image_size, frontend.decode_image):
+        with pytest.raises(frontend.Unreadable, match="a row of 33554425 pixels"):
+            read(wide(33_554_425))
+
+
 GREYS_AND_ALPHAS = {
     "for each color": (bytes([0, 128, 255]), [255, 128, 2, 3]),
     "for more colors than a palette has": (bytes([0, 128] * 200), [0, 1, 2, 3]),

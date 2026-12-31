@@ -12,6 +12,13 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 ### Fixed
 - A grey or 16-bit RGB PNG with a transparent color failed, or kept that color, when
   its header was not its first block ([#197](https://github.com/p4ik/mlx-beam/pull/197))
+- An answer of gpt-oss that names no channel no longer begins with `<|message|>`
+  ([#199](https://github.com/p4ik/mlx-beam/pull/199))
+- `/health.reasoning.close_tokens` was empty for a model whose block beam closes in the
+  usual way ([#199](https://github.com/p4ik/mlx-beam/pull/199))
+- An image with a row of more than 33,554,424 pixels, too long for Pillow in some
+  formats, is refused with the reason, not with an error of the server
+  ([#199](https://github.com/p4ik/mlx-beam/pull/199))
 
 ## [0.1.0a14] - 2026-12-26
 

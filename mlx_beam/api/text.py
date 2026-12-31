@@ -246,6 +246,8 @@ def make_state_machine(tokenizer, tools: bool = True) -> TextStateMachine:
             # The next message ends one that the model left open.
             transitions["label"].append((frame, "frame"))
             transitions["reasoning"].append((frame, "frame"))
+            # A message that names neither its channel nor a recipient.
+            transitions["frame"].append((label_end, "normal"))
         if (
             markers.start != markers.recipient_opener
             and tokenizer.think_end not in structural

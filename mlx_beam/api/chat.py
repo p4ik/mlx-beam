@@ -1590,6 +1590,22 @@ def utf8_table(tokenizer) -> UTF8Table | None:
     return table if table.reserve else None
 
 
+def forced_close(tokenizer) -> tuple[int, ...]:
+    """What ends a reasoning block whose budget is spent."""
+    if own := getattr(tokenizer, "think_close_tokens", None):
+        return tuple(own)
+    end = tuple(getattr(tokenizer, "think_end_tokens", None) or ())
+    if not end:
+        return ()
+    # Closed the way the models were trained to close: a line break, the
+    # marker, a blank line.
+    newline, blank = (
+        tuple(tokenizer.encode(text, add_special_tokens=False))
+        for text in ("\n", "\n\n")
+    )
+    return newline + end + blank
+
+
 def reasoning_limits(
     tokenizer,
     prompt: list[int],
@@ -1607,14 +1623,7 @@ def reasoning_limits(
     end = tuple(getattr(tokenizer, "think_end_tokens", None) or ())
     if not start or not end:
         return None
-    close = getattr(tokenizer, "think_close_tokens", None)
-    if not close:
-        newline = tuple(tokenizer.encode("\n", add_special_tokens=False))
-        # Closed the way the models were trained to close: a line break, the
-        # marker, a blank line.
-        close = (
-            newline + end + tuple(tokenizer.encode("\n\n", add_special_tokens=False))
-        )
+    close = forced_close(tokenizer)
     label = tuple(getattr(tokenizer, "reasoning_label_tokens", None) or ())
     label_end = tuple(getattr(tokenizer, "think_label_end_tokens", None) or ())
     labels: tuple[tuple[int, ...], ...] = ()

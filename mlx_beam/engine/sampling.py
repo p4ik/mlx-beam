@@ -103,18 +103,19 @@ _MASK = (1 << 64) - 1
 def position_key(seed: int, position: int) -> mx.array:
     """The key for a row's draw at `position` (its n-th generated token).
     Keyed by position, not by call: a verify cycle that samples several
-    positions at once and a plain step that samples one use the same key
-    for the same position, so a seeded transcript is the same either way."""
+    positions at once and a plain step that samples one draw with the same
+    noise at the same position."""
     return mx.random.key((seed * _PHI + position) & _MASK)
 
 
 class SeededSampler:
     """mlx-lm's chain with an explicit key per position, so the row's draws
-    depend on neither the global state nor who else sits in the batch. Same
-    seed, prompt and settings give the same tokens; the logits themselves
-    may still differ by batch and by the size of the prefill calls. The draw is Gumbel-max over the filtered
-    logprobs - the noise is independent of the logits, which is what lets a
-    speculative verify couple the target's draw to the proposer's."""
+    depend on neither the global state nor who else sits in the batch. The
+    same seed gives the same noise at each position; a token can still differ
+    where the logits round in another way, by batch, by the size of the prefill
+    calls and between a verify and single steps. The draw is Gumbel-max over the
+    filtered logprobs - the noise is independent of the logits, which is what
+    lets a speculative verify couple the target's draw to the proposer's."""
 
     def __init__(self, p: SamplingParams, seed: int | None = None):
         self.seed = p.seed if seed is None else seed

@@ -712,17 +712,18 @@ def test_each_test_runs_in_one_part_of_the_linux_job(tmp_path):
     parts = job["strategy"]["matrix"]["part"]
     conftest = Path(__file__).with_name("conftest.py").read_text("utf-8")
     (tmp_path / "conftest.py").write_text(conftest, "utf-8")
-    # The set has another order in each process.
+    # The set has another order in each process, and one has a test more.
     (tmp_path / "test_many.py").write_text(
-        "import pytest\n"
-        "@pytest.mark.parametrize('letter', set('abcdefghijk'))\n"
+        "import os, pytest\n"
+        "more = '0' * (os.environ['PYTHONHASHSEED'] == '2')\n"
+        "@pytest.mark.parametrize('letter', set('abcdefghijk' + more))\n"
         "def test_a_letter(letter): pass\n",
         "utf-8",
     )
 
-    def collected(part):
+    def collected(part, told=None):
         values = {"matrix.part": str(part), "strategy.job-total": str(len(parts))}
-        told = _filled(step["env"]["TESTS_PART"], values)
+        told = told or _filled(step["env"]["TESTS_PART"], values)
         ended = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "."],
             cwd=tmp_path,
@@ -734,11 +735,13 @@ def test_each_test_runs_in_one_part_of_the_linux_job(tmp_path):
         return names, ended.returncode
 
     ran = [collected(part) for part in parts]
-    assert [(len(names), code) for names, code in ran] == [(4, 0), (4, 0), (3, 0)]
-    assert len({name for names, _ in ran for name in names}) == 11
+    assert all(names and code == 0 for names, code in ran)
+    letters = [name[-2] for names, _ in ran for name in names if name[-2] != "0"]
+    assert sorted(letters) == list("abcdefghijk")
     # A part that is none ends in an error, not in a run without tests.
-    _, code = collected(len(parts) + 1)
-    assert code == pytest.ExitCode.USAGE_ERROR
+    for told in (None, "2", "a/3", "0/3"):
+        _, code = collected(len(parts) + 1, told)
+        assert code == pytest.ExitCode.USAGE_ERROR, told
 
 
 def test_the_macs_of_main_have_one_queue_and_pull_requests_do_not_wait_in_it():

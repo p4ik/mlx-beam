@@ -2,6 +2,8 @@
 only once."""
 
 import os
+import re
+import zlib
 
 import pytest
 
@@ -18,13 +20,16 @@ os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 
 def pytest_collection_modifyitems(config, items):
-    """TESTS_PART=2/3 runs the second of three parts, every third test. The names
-    decide, not the order: each part collects in a process of its own."""
+    """TESTS_PART=2/3 runs the second of three parts. The name of a test alone says
+    which one it is in: each part collects in a process of its own, and a test that
+    only one of them finds moves no other."""
     if not (part := os.environ.get("TESTS_PART")):
         return
-    number, parts = map(int, part.split("/"))
+    told = re.fullmatch(r"(\d+)/(\d+)", part)
+    number, parts = map(int, told.groups()) if told else (0, 0)
     if not 1 <= number <= parts:
         raise pytest.UsageError(f"TESTS_PART={part}: there is no such part")
-    chosen = set(sorted(item.nodeid for item in items)[number - 1 :: parts])
-    config.hook.pytest_deselected(items=[i for i in items if i.nodeid not in chosen])
-    items[:] = [item for item in items if item.nodeid in chosen]
+    chosen = [zlib.crc32(i.nodeid.encode()) % parts == number - 1 for i in items]
+    others = [i for i, is_mine in zip(items, chosen, strict=True) if not is_mine]
+    config.hook.pytest_deselected(items=others)
+    items[:] = [i for i, is_mine in zip(items, chosen, strict=True) if is_mine]
