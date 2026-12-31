@@ -434,6 +434,27 @@ def _as_answered(tool: Any) -> Any:
     return {"parameters": None, "strict": None, **tool}
 
 
+# As OpenAI has it.
+MAX_METADATA, MAX_METADATA_NAME, MAX_METADATA_TEXT = 16, 64, 512
+
+
+def _metadata(body: dict) -> dict[str, str]:
+    """What the answer repeats, so it has a size."""
+    found = object_field(body, "metadata")
+    if len(found) > MAX_METADATA or any(
+        len(name) > MAX_METADATA_NAME
+        or not isinstance(text, str)
+        or len(text) > MAX_METADATA_TEXT
+        for name, text in found.items()
+    ):
+        raise ApiError(
+            f"metadata takes strings alone, {MAX_METADATA} at most, of up to "
+            f"{MAX_METADATA_TEXT} characters, with names of up to {MAX_METADATA_NAME}",
+            param="metadata",
+        )
+    return found
+
+
 def parse_responses_request(
     body: dict,
     default_model: str,
@@ -533,7 +554,7 @@ def parse_responses_request(
         reasoning_as=IN_SUMMARY if wants_summary else IN_CONTENT,
         # Some clients send a reasoning item back only with a sealed one in it.
         seals_reasoning=wants_summary or bool(include),
-        metadata=object_field(body, "metadata"),
+        metadata=_metadata(body),
         tools=[_as_answered(tool) for tool in declared],
         names=names,
     )

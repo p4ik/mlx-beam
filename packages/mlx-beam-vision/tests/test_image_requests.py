@@ -2506,10 +2506,13 @@ def test_the_room_for_images_comes_back_when_the_request_ends_early(
     monkeypatch.setattr(front, "encode", encoding)
     body = _body("chat", [GOOD, cut(saved(picture(300, 300)))])
     assert call(served, "POST", "/v1/chat/completions", body)[0] == 400
-    assert held[-1] > 0 == tokens.taken
+    # The answer goes out first.
+    _until(lambda: tokens.taken == 0)
+    assert held.pop() > 0
     monkeypatch.setattr(engine, "submit", full)
     assert call(served, "POST", "/v1/chat/completions", _body("chat", [GOOD]))[0] == 503
-    assert held[-1] > 0 == tokens.taken
+    _until(lambda: tokens.taken == 0)
+    assert held.pop() > 0
 
 
 @pytest.mark.parametrize("served", [{}], indirect=True)
@@ -2544,3 +2547,17 @@ def test_a_small_body_counts_when_it_has_an_image(served, monkeypatch):
     bodies.give_back(999)
     assert call(served, "POST", "/v1/chat/completions", SECOND)[0] == 200
     assert bodies.taken == 0
+
+
+@pytest.mark.parametrize("served", [{}], indirect=True)
+def test_a_small_body_with_an_image_counts_while_its_tokens_are_counted(served):
+    bodies, path = served.served.bodies, "/v1/messages/count_tokens"
+    bodies.most = 1000
+    bodies.take(999)
+    status, _, raw = call(served, "POST", path, _body("messages", [GOOD]))
+    assert status == 503 and json.loads(raw)["error"]["type"] == "overloaded_error"
+    text = {"messages": [{"role": "user", "content": "w3"}]}
+    assert call(served, "POST", path, text)[0] == 200
+    bodies.give_back(999)
+    assert call(served, "POST", path, _body("messages", [GOOD]))[0] == 200
+    _until(lambda: bodies.taken == 0)

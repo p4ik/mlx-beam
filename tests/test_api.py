@@ -2989,6 +2989,59 @@ def test_wrongly_shaped_nested_fields_are_400s_not_500s(body, param):
     assert exc.value.status == 400 and exc.value.param == param
 
 
+@pytest.mark.parametrize("surface", ["chat", "completions", "messages"])
+def test_the_stop_strings_of_a_request_have_a_size(surface):
+    field = "stop_sequences" if surface == "messages" else "stop"
+
+    def parse(stop):
+        turns = [{"role": "user", "content": "w1"}]
+        body = {"messages": turns, "max_tokens": 1, field: stop}
+        if surface == "completions":
+            return completions.parse_completion_request(
+                {"prompt": "w1", field: stop}, "m"
+            )
+        if surface == "messages":
+            return messages.parse_messages_request(body, "m").chat
+        return chat.parse_chat_request(body, "m")
+
+    most = 16 * 1024
+    for fits in (["x" * most], ["x"] * most):
+        assert parse([*fits, ""]).stop == fits
+    for too_much in (["x" * (most + 1)], ["x"] * (most + 1)):
+        with pytest.raises(ApiError, match=str(most)) as exc:
+            parse(too_much)
+        assert exc.value.status == 400 and exc.value.param == field
+
+
+def test_a_request_lets_go_of_all_that_only_its_prompt_needs():
+    mine = "a text of the client"
+    given = {"note": mine, "thinking_budget": mine}
+    body = {"messages": [{"role": "user", "content": mine}]}
+    req = chat.parse_chat_request({**body, "chat_template_kwargs": given}, "m")
+    assert mine in repr(vars(req))
+    req.let_go()
+    assert mine not in repr(vars(req))
+
+
+def test_the_metadata_of_a_response_has_a_size():
+    def parse(metadata):
+        body = {"input": "w1", "metadata": metadata}
+        return responses.parse_responses_request(body, "m").metadata
+
+    full = {f"{i:064}": "x" * 512 for i in range(16)}
+    assert parse(full) == full and parse(None) == {}
+    for bad in (
+        {**full, "one more": ""},
+        {"x" * 65: ""},
+        {"name": "x" * 513},
+        {"name": 5},
+        {"name": {"in": "it"}},
+    ):
+        with pytest.raises(ApiError, match="takes strings alone, 16 at most") as exc:
+            parse(bad)
+        assert exc.value.status == 400 and exc.value.param == "metadata"
+
+
 def test_responses_and_completions_reject_wrong_shapes_and_suffix():
     for body, param in (
         ({"input": "w1", "metadata": "x"}, "metadata"),

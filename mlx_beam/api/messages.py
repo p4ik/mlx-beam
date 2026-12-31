@@ -31,11 +31,9 @@ from mlx_beam.api.chat import (
     begins_answer,
     build_prompt,
     parse_sampling,
+    stop_strings,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
-from mlx_beam.api.chat import (
-    whole_strings,
-)
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
@@ -449,7 +447,7 @@ def parse_messages_request(
         raise ApiError(
             "stop_sequences must be a list of strings", param="stop_sequences"
         )
-    stop = whole_strings(stop, "stop_sequences")
+    stop = stop_strings(stop, "stop_sequences")
     max_reasoning = None
     asked: dict[str, Any] = {}
     if output.get("effort") is not None:

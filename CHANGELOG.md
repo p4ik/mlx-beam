@@ -8,8 +8,14 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 
 ### Changed
 - A PNG with two headers is refused ([#197](https://github.com/p4ik/mlx-beam/pull/197))
+- The stop strings of a request may hold 16,384 characters in all, and `metadata` on
+  Responses 16 strings of up to 512, as at OpenAI
+  ([#198](https://github.com/p4ik/mlx-beam/pull/198))
 
 ### Fixed
+- What a request sends for the chat template stayed in memory until its answer was
+  done, and small bodies with images on `count_tokens` did not count in `/health.room`
+  ([#198](https://github.com/p4ik/mlx-beam/pull/198))
 - A grey or 16-bit RGB PNG with a transparent color failed, or kept that color, when
   its header was not its first block ([#197](https://github.com/p4ik/mlx-beam/pull/197))
 
