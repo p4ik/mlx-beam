@@ -1053,7 +1053,7 @@ def test_an_image_path_climbs_the_effort_ladder_and_reports_the_processor():
     rung it takes; a failure inside the frontend is the server's error,
     not the client's 400."""
     tok = StubTokenizer()
-    tok.chat_template = None  # The frontend alone knows what it reads.
+    tok.chat_template = "{{ reasoning_effort }}"  # It checks no word.
     body = {
         "messages": [
             {
@@ -1087,6 +1087,22 @@ def test_an_image_path_climbs_the_effort_ladder_and_reports_the_processor():
     with pytest.raises(ApiError) as exc:
         chat.build_prompt(tok, req, None)
     assert exc.value.code == "extra_not_installed"
+
+
+def test_a_renderer_without_a_text_is_told_to_stop_thinking_with_an_image_too():
+    from tests.test_compatibility import renderer
+
+    tok, seen = renderer(("none", "high"), "high"), []
+
+    class Noting(FakeFrontend):
+        def build(self, messages, images, template_kwargs, max_image_tokens=None):
+            seen.append(template_kwargs.get("reasoning_effort"))
+            return super().build(messages, images, template_kwargs, max_image_tokens)
+
+    for fields in ({"enable_thinking": False}, {}):
+        req = chat.parse_chat_request(image_body(**fields), "m", vision=True)
+        chat.build_prompt(tok, req, Noting(tok))
+    assert seen == ["none", None]
 
 
 def test_a_provider_stating_its_needs_is_refused_before_its_tower_loads():
@@ -2713,7 +2729,7 @@ def test_a_frontend_failure_on_a_later_rung_is_the_server_s_error_too():
     """The ladder's second catch judges like the first: the template
     rejects the word, the next rung renders and the processor fails."""
     tok = StubTokenizer()
-    tok.chat_template = None  # The frontend alone knows what it reads.
+    tok.chat_template = "{{ reasoning_effort }}"  # It checks no word.
     body = image_body(chat_template_kwargs={"reasoning_effort": "xhigh"})
     nearest = RequestDefaults(compatibility_mode="reasoning")
     req = chat.parse_chat_request(body, "m", nearest, vision=True)
@@ -2774,7 +2790,7 @@ def test_an_effort_that_a_frontend_refuses_leaves_one_log_line(caplog):
             return super().build(messages, images, template_kwargs, max_image_tokens)
 
     tok = StubTokenizer()
-    tok.chat_template = None  # The frontend alone knows what it reads.
+    tok.chat_template = "{{ reasoning_effort }}"  # It checks no word.
     body = image_body(chat_template_kwargs={"reasoning_effort": "xhigh"})
     req = chat.parse_chat_request(body, "m", vision=True)
     caplog.set_level(logging.INFO, logger="mlx_beam.api.chat")

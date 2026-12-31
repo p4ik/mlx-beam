@@ -1357,10 +1357,10 @@ def log_streamed_table(table: dict, log) -> None:
 def idle_on_this_model(args, tokenizer) -> list[str]:
     """What was set and changes nothing because of the model. No reason to stop:
     a launcher sets such flags for every model alike."""
-    from mlx_beam.api.reasoning import THINKING_ARGS
+    from mlx_beam.api.reasoning import THINKING_ARGS, can_think
 
     idle = []
-    if not getattr(tokenizer, "has_thinking", False):
+    if not can_think(tokenizer):
         if args.max_reasoning_tokens is not None:
             idle.append("--max-reasoning-tokens: this model does not think")
         idle += [
@@ -1602,8 +1602,14 @@ def serve(args) -> int:
             tokenizer.tool_parser_type,
         )
     if rendering.format.finds_parser_in_vocabulary:
-        from mlx_beam.chat_formats.mistral_common import install_tool_parser
+        from mlx_beam.api.reasoning import effort_capability
+        from mlx_beam.chat_formats.mistral_common import (
+            install_tool_parser,
+            use_think_marks,
+        )
 
+        if effort_capability(tokenizer).source == "renderer":
+            use_think_marks(tokenizer)
         template_source = rendering.name
         parser = install_tool_parser(tokenizer)
         log.info(

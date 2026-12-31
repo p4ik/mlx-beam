@@ -29,6 +29,7 @@ from mlx_beam._vendor.mlx_lm.tool_parsers import mistral
 from mlx_beam.api import chat, messages, responses, roles, tool_support
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
+from mlx_beam.api.reasoning import effort_capability
 from mlx_beam.api.text import TextAssembler, logprob_entry
 from mlx_beam.chat_formats import mistral_common
 from mlx_beam.engine import Engine
@@ -257,6 +258,98 @@ def tekken(tekken_folder):
     return tok
 
 
+def tekken_of(folder, version, settings=None):
+    """The real backend of a version, over the vocabulary that mistral-common ships;
+    `settings`: which of the model it writes into the prompt."""
+    from mistral_common.tokens.tokenizers.base import SpecialTokens
+    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+
+    data = importlib.resources.files("mistral_common") / "data" / "tekken_240911.json"
+    file = json.loads(data.read_text())
+    file["config"]["version"] = version
+    old = [token["token_str"] for token in Tekkenizer.DEPRECATED_SPECIAL_TOKENS]
+    names = dict.fromkeys([*old, *(token.value for token in SpecialTokens)])
+    file["special_tokens"] = [
+        {"rank": rank, "token_str": name, "is_control": True}
+        for rank, name in enumerate(names)
+    ]
+    if settings is not None:
+        file["model_settings_builder"] = settings
+    (folder / "tekken.json").write_text(json.dumps(file))
+    (folder / "config.json").write_text(json.dumps(TINY_LLAMA))
+    tok = tokenizer_utils.load(folder, {"mistral_format": True})
+    if effort_capability(tok).source == "renderer":
+        mistral_common.use_think_marks(tok)
+    return tok
+
+
+def with_effort(default, *values) -> dict:
+    effort = {"values": values, "accepts_none": True, "default": default}
+    return {"reasoning_effort": effort}
+
+
+@pytest.mark.parametrize(
+    "version, settings, levels, takes_off",
+    [
+        ("v7", None, None, None),
+        ("v13", None, None, None),
+        # The library passes over a word that these settings do not have.
+        ("v15", {}, None, None),
+        ("v15", with_effort("high", "none", "high"), ["high"], True),
+        ("v15", with_effort("none", "none", "high"), ["high"], True),
+        ("v15", with_effort("high", "low", "high"), ["low", "high"], False),
+    ],
+)
+def test_the_levels_of_mistral_common_are_those_of_its_settings(
+    tmp_path, version, settings, levels, takes_off
+):
+    tok = tekken_of(tmp_path, version, settings)
+    told = effort_capability(tok).describe()
+    if levels is None:
+        assert told == {"source": "none"} and not tok.has_thinking
+    else:
+        default = settings["reasoning_effort"]["default"]
+        assert (told["levels"], told["takes_off"], told["default"]) == (
+            levels,
+            takes_off,
+            default,
+        )
+        assert tok.has_thinking
+    # Off is no wish that an unread level beside it could spoil.
+    own = {"enable_thinking": False, "reasoning_effort": "high"}
+    asked = {"messages": [{"role": "user", "content": "hi"}]}
+    if takes_off is not False:
+        req = chat.parse_chat_request({**asked, "chat_template_kwargs": own}, "m")
+        assert chat.build_prompt(tok, req)
+
+
+@pytest.mark.parametrize("default", ["none", "high"])
+def test_a_model_of_mistral_common_thinks_as_long_as_it_may(tmp_path, default):
+    tok = tekken_of(tmp_path, "v15", with_effort(default, "none", "high"))
+    backend = tok._tokenizer
+
+    def asked(**fields):
+        body = {"messages": [{"role": "user", "content": "hi"}], **fields}
+        generation = chat.to_generation_request(tok, chat.parse_chat_request(body, "m"))
+        return backend.decode(generation.tokens), generation.reasoning
+
+    for fields in ({"enable_thinking": False}, {"max_reasoning_tokens": 0}):
+        assert '"reasoning_effort": "none"' in asked(**fields)[0]
+    assert f'"reasoning_effort": "{default}"' in asked()[0]
+    for fields in ({}, {"enable_thinking": True}, {"reasoning_effort": "high"}):
+        prompt, limits = asked(**fields, max_reasoning_tokens=50)
+        assert '"reasoning_effort": "high"' in prompt and limits.max_tokens == 50
+    # What it writes between the marks is its reasoning.
+    start, end = (tok.convert_tokens_to_ids(m) for m in ("[THINK]", "[/THINK]"))
+    why, answer = (tok.encode(t, add_special_tokens=False) for t in ("why", "so"))
+    asm = TextAssembler(tok, prompt_tokens=[1], tools=None)
+    deltas = [asm.feed(TokenEvent(t, -0.1)) for t in (start, *why, end, *answer)]
+    deltas.append(asm.feed(TokenEvent(tok.eos_token_id, -0.1, "stop")))
+    assert "".join(d.reasoning or "" for d in deltas) == "why"
+    assert "".join(d.content for d in deltas) == "so"
+    assert limits.close == (end,)
+
+
 def test_the_tools_are_seen_in_a_prompt_that_is_ids(tekken, monkeypatch):
     from transformers import tokenization_mistral_common as backend
 
@@ -471,16 +564,16 @@ def test_an_effort_among_the_template_arguments_reaches_a_renderer_without_a_tex
     nearest = RequestDefaults(compatibility_mode="reasoning")
     req = chat.parse_chat_request({**body, **word}, "m", nearest)
     assert chat.build_prompt(tekken, req)
-    assert req.adjusted == {"reasoning_effort": "ignored"}
-    with pytest.raises(ApiError, match="^reasoning_effort: the chat template refuses"):
+    assert req.adjusted == {"reasoning_effort": "off"}
+    with pytest.raises(ApiError, match="this model does not think"):
         chat.build_prompt(tekken, chat.parse_chat_request({**body, **word}, "m"))
     req = chat.parse_chat_request({**body, "chat_template_kwargs": word}, "m")
-    with pytest.raises(ApiError, match="'high' is not supported for this model") as no:
+    with pytest.raises(ApiError, match="this model does not think") as no:
         chat.build_prompt(tekken, req)
     assert "--compatibility-mode reasoning" in str(no.value)
     req = chat.parse_chat_request({**body, "chat_template_kwargs": word}, "m", nearest)
     assert chat.build_prompt(tekken, req)
-    assert req.adjusted == {"chat_template_kwargs.reasoning_effort": "ignored"}
+    assert req.adjusted == {"chat_template_kwargs.reasoning_effort": "off"}
 
 
 def encode(tok, text):

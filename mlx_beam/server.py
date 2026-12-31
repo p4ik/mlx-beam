@@ -53,6 +53,7 @@ from mlx_beam.api.fields import (
     Table,
 )
 from mlx_beam.api.reasoning import (
+    can_think,
     default_budget,
     effort_capability,
     read_server_args,
@@ -291,6 +292,9 @@ class Served:
         h["capabilities"] = self.capabilities()
         h["reasoning"] = self.reasoning_markers()
         h["reasoning"]["effort"] = effort_capability(self.tokenizer).describe()
+        if can_think(self.tokenizer):
+            told = chat.thinking_default(self.tokenizer, self.defaults)
+            h["reasoning"].setdefault("default", told)
         h["tools"] = self.tool_markers()
         # What serves images, with its evidence, or why nothing does; None: the
         # caller did not say.
