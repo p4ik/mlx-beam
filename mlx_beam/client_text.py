@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import cached_property
 from typing import Any
 
-from mlx_beam.template_trace import Trace, Traced, changed, secret
+from mlx_beam.template_trace import Trace, Traced, Untraced, changed, secret
 
 logger = logging.getLogger(__name__)
 
@@ -173,16 +173,20 @@ class _Prompts:
         if self._trace is not None:
             try:
                 traced = self._traced(messages, given)
-            except Exception:  # noqa: BLE001 - a method that is not traced
-                traced = ""
-            if self._is_the_prompt(traced.replace(MARK, ""), text, messages, given):
-                return traced
+                if self._is_the_prompt(traced.replace(MARK, ""), text, messages, given):
+                    return traced
+                why = "is another text"
+            except Untraced as e:
+                why = f"ends early ({e})"
+            except Exception as e:  # noqa: BLE001 - its words can have a text in them
+                why = f"ends early ({type(e).__name__})"
             if self.why is None:
-                self.why = "the trace of a prompt was another text: it was only checked"
+                self.why = f"the trace of a prompt {why}: it was only checked"
                 logger.warning(
-                    "the trace of the chat template is another text than the prompt of a "
-                    "request: the server refuses such a request where it finds the name "
-                    "of a control token in a text, and can miss one"
+                    "the trace of the chat template %s for the prompt of a request: the "
+                    "server refuses such a request where it finds the name of a control "
+                    "token in a text, and can miss one",
+                    why,
                 )
         return self._checked_without_trace(text, messages, given)
 

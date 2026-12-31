@@ -44,6 +44,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#199](https://github.com/p4ik/mlx-beam/pull/199))
 - A control token that a chat template writes through `tojson` could be read as text
   ([#202](https://github.com/p4ik/mlx-beam/pull/202))
+- A control token that a chat template takes apart into characters could be read as text
+  ([#204](https://github.com/p4ik/mlx-beam/pull/204))
 
 ## [0.1.0a14] - 2026-12-26
 
