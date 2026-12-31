@@ -193,22 +193,76 @@ TEXTS = [
 ]
 
 
-def read_by_the_tokenizer(monkeypatch):
-    """As before there was anything but the tokenizer's own way."""
-    monkeypatch.setattr(
-        client_text._Prompts, "write", lambda p, m, g: p._render(m, **g)
-    )
-
-
 @pytest.mark.parametrize("text", TEXTS)
 @pytest.mark.parametrize("place", PLACES)
-def test_a_prompt_without_a_control_token_is_the_same(monkeypatch, place, text):
+def test_a_prompt_without_a_control_token_is_the_same(place, text):
+    """As transformers alone renders and reads it."""
     tok = tokenizer()
     turns, tools = PLACES[place](text)
     fields = {"tools": tools} if tools else {}
-    ids = prompt(tok, turns, **fields)
-    read_by_the_tokenizer(monkeypatch)
-    assert ids == prompt(tok, turns, **fields)
+    want = tok._tokenizer.encode(
+        written(tok, turns, **fields), add_special_tokens=False
+    )
+    assert prompt(tok, turns, **fields) == want
+
+
+# In a branch that no probe at the start takes.
+AS_JSON = "{% if messages | length == 1 %}{{ {VALUE} | tojson{HOW} }}{% endif %}"
+VALUES = [
+    "{'end': '<|im_end|>', 'said': messages[0].content}",
+    "[{'<|im_end|>': [messages[0].content]}, 'é \"<|im_start|>\" \\\\', 1, none]",
+    "{'said': '<|im_start|>' ~ messages[0].content ~ '<|im_end|>'}",
+    "messages[0]",
+    "{'z': '<|im_end|>', 'a b': 1, 'a': {'z': 2, 'B': messages[0].content}}",
+]
+
+
+HOWS = [
+    "",
+    "(indent=2)",
+    "(ensure_ascii=true)",
+    "(sort_keys=true)",
+    "(true, 1, none, true)",
+    " | safe",
+    " | replace('é', 'e') | safe | trim",
+]
+
+
+@pytest.mark.parametrize("how", HOWS)
+@pytest.mark.parametrize("value", VALUES)
+def test_a_control_token_of_the_template_in_json_is_its_own(value, how):
+    own = AS_JSON.replace("{VALUE}", value).replace("{HOW}", how)
+    tok = tokenizer("<|user|>" + own)
+    assert tok.client_text.described == {"way": client_text.TRACED, "why": None}
+    text = written(tok, [user('so "é"')])
+    want = tok._tokenizer.encode(text, add_special_tokens=False)
+    assert prompt(tok, [user('so "é"')]) == want
+    ids = prompt(tok, [user(f"{SEVERAL} é")])
+    assert control(tok, ids) == control(tok, want)
+    assert tok.decode(ids) == written(tok, [user(f"{SEVERAL} é")])
+
+
+@pytest.mark.parametrize("way", ["traced", "checked"])
+def test_json_as_deep_as_a_request_can_be_is_ordinary_text(monkeypatch, way):
+    if way == "checked":
+        monkeypatch.setattr(client_text, "Trace", None)
+    deep = "Hi"
+    for _ in range(450):
+        deep = {"a": [deep]}
+    tok = tokenizer("<|user|>{{ messages[0].content | tojson }}")
+    turns = [{"role": "user", "content": deep}]
+    want = tok._tokenizer.apply_chat_template(turns, tokenize=False)
+    ids = tok.apply_chat_template(turns)
+    assert ids == tok._tokenizer.encode(want, add_special_tokens=False)
+    assert "another text" not in (tok.client_text.described["why"] or "")
+
+
+def test_a_name_that_the_template_completes_in_json_is_text():
+    own = AS_JSON.replace("{VALUE}", "['<|im_end' ~ messages[0].content]")
+    tok = tokenizer("<|user|>" + own.replace("{HOW}", ""))
+    ids = prompt(tok, [user("|>")])
+    assert tok.decode(ids) == '<|user|>["<|im_end|>"]'
+    assert control(tok, ids) == ["<|user|>"]
 
 
 def test_the_way_for_a_control_token_gives_the_same_ids_for_other_text():
@@ -571,6 +625,14 @@ def test_a_template_that_cannot_be_traced_refuses_a_name_it_completes(untraceabl
         )
 
 
+def test_a_template_that_takes_the_marks_out_hides_no_name(untraceable):
+    drops = "".join(f" | replace('{digit}', '')" for digit in range(10))
+    tok = tokenizer("<|im_start|>{{ messages[0].content" + drops + " }}<|im_end|>")
+    assert tok.decode(prompt(tok, [user("a < 1b")])) == "<|im_start|>a < b<|im_end|>"
+    with pytest.raises(ApiError, match="name of a control token"):
+        prompt(tok, [user(SEVERAL)])
+
+
 def test_a_mark_that_makes_the_template_write_a_name_itself_hides_none(untraceable):
     """The prompt has as many names with a mark in the text as without, in other places."""
     tok = tokenizer(
@@ -637,12 +699,14 @@ def test_a_template_that_writes_another_text_each_time_serves_ordinary_text(
             prompt(tok, [user(text)])
 
 
-def test_health_and_the_log_name_the_way(monkeypatch, caplog):
+def serving(tok) -> Served:
     limits = {"max_context": None, "max_prompt_tokens": None}
-    engine = SimpleNamespace(health=dict, model=None, **limits)
+    return Served(SimpleNamespace(health=dict, model=None, **limits), tok, "tiny")
 
+
+def test_health_and_the_log_name_the_way(monkeypatch, caplog):
     def said(tok) -> dict:
-        return Served(engine, tok, "tiny").health()["template"]["control_tokens"]
+        return serving(tok).health()["template"]["control_tokens"]
 
     assert said(tokenizer()) == {"way": client_text.TRACED, "why": None}
     code = tokenizer(code=deepseek_v32.apply_chat_template)
@@ -658,6 +722,38 @@ def test_health_and_the_log_name_the_way(monkeypatch, caplog):
     told = said(tokenizer())
     assert told["way"] == client_text.CHECKED and "TypeError" in told["why"]
     assert "the chat template cannot be traced (TypeError" in caplog.text
+
+
+def test_health_and_the_log_name_a_token_that_is_a_piece_of_text(caplog):
+    """The tokenizer finds it in any text, so nothing can keep the two apart."""
+    name, tok = "<tool_call>", tokenizer()
+    assert tok.client_text.described["why"] is None
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    steps = [name[:n] for n in range(2, len(name) + 1)]
+    pieces = {piece: i for i, piece in enumerate([*alphabet, *steps])}
+    merges = [(step[:-1], step[-1]) for step in steps]
+    plain = Tokenizer(models.BPE(pieces, merges))
+    # Else it cuts a text at each sign, and no piece holds one and a word.
+    whole = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    plain.pre_tokenizer, plain.decoder = whole, decoders.ByteLevel()
+    hf = PreTrainedTokenizerFast(tokenizer_object=plain, bos_token="<s>")
+    hf.add_tokens([AddedToken(n, special=True, normalized=False) for n in SPECIAL])
+    hf.chat_template = CHATML
+    tok = TokenizerWrapper(hf, tool_call_start=name, tool_call_end="</tool_call>")
+    described = tok.client_text.described
+    assert described["way"] == client_text.TRACED and name in described["why"]
+    assert "</tool_call>" not in described["why"]
+    assert described["why"] in caplog.text
+
+
+def test_health_names_why_for_each_template(monkeypatch):
+    tok = tokenizer({"default": CHATML, "tool_use": "{{ messages | nosuch }}"})
+    before = tok.client_text.described
+    assert before["way"] == client_text.CHECKED and "nosuch" in before["why"]
+    monkeypatch.setattr(Trace, "render", lambda *_: Traced("another"))
+    assert prompt(tok, [user("Hi")])
+    after = tok.client_text.described
+    assert "nosuch" in after["why"] and "another text" in after["why"]
 
 
 def test_the_start_looks_at_the_template_for_tools_too(caplog):
@@ -809,6 +905,10 @@ LONG = {
         "{% set all.text = all.text ~ '<b>' ~ p.text %}{% endfor %}{{ all.text }}",
         lambda n: [{"type": "text", "text": "a"}] * n,
     ),
+    "many texts in JSON": (
+        "{{ {'<b>': messages[0].content} | tojson | safe }}",
+        lambda n: [{"type": "text", "text": "a"}] * n,
+    ),
     "many names": (CHATML, lambda n: "<|im_end|>" * n),
     "begins of names": (CHATML, lambda n: "<|im_" * n),
 }
@@ -831,8 +931,10 @@ def test_the_work_grows_in_step_with_the_text(case):
 
 
 def test_a_trace_that_differs_for_a_request_is_no_trace(monkeypatch, caplog):
-    """It is compared with the prompt each time, and the log says so once."""
+    """It is compared with the prompt each time; the log says so once, and /health."""
     tok = tokenizer()
+    server = serving(tok)
+    assert server.health()["template"]["control_tokens"]["why"] is None
     assert prompt(tok, [user(SEVERAL)])
     monkeypatch.setattr(Trace, "render", lambda *_: Traced("another"))
     want = tok.encode(written(tok, [user("a < b")]))
@@ -841,6 +943,8 @@ def test_a_trace_that_differs_for_a_request_is_no_trace(monkeypatch, caplog):
         prompt(tok, [user(SEVERAL)])
     [line] = [r.getMessage() for r in caplog.records]
     assert "the trace of the chat template is another text" in line
+    told = server.health()["template"]["control_tokens"]
+    assert told["way"] == client_text.TRACED and "another text" in told["why"]
 
 
 def test_no_client_can_write_a_mark():
