@@ -598,6 +598,11 @@ LOW_EFFORT = {"effort": "low"}
         ),
         ("chat", LOW, {"enable_thinking": False}, "off"),
         ("chat", OFF, {"enable_thinking": True}, "high"),
+        # A word for off among the arguments, and a default under the other name.
+        *(
+            (surface, {"thinking": True}, {"chat_template_kwargs": OFF}, "off")
+            for surface in ("chat", "messages", "responses")
+        ),
         # Here too thinking says whether, and goes before the effort word.
         ("chat", LOW, {"thinking": {"type": "disabled"}}, "off"),
         ("chat", OFF, {"thinking": {"type": "enabled"}}, "high"),
@@ -747,22 +752,37 @@ def test_thinking_and_the_switch_of_chat_agree_or_are_a_400(tok, switch):
         assert refused.value.param == "enable_thinking"
 
 
+@pytest.mark.parametrize("surface", ["chat", "messages"])
 @pytest.mark.parametrize("name", ["enable_thinking", "thinking"])
-def test_thinking_and_a_switch_for_the_template_are_compared_for_each_model(name):
+def test_thinking_and_a_switch_for_the_template_are_compared_for_each_model(
+    surface, name
+):
     """Before the template is known: most take any pair, and one of the two would go."""
-    body = {"messages": USER, "thinking": {"type": "disabled"}}
+
+    def parse(switch, **defaults):
+        body = {"messages": USER, "max_tokens": 8, "thinking": {"type": "disabled"}}
+        body |= {} if switch is None else {"chat_template_kwargs": {name: switch}}
+        given = RequestDefaults(chat_template_args=defaults)
+        if surface == "chat":
+            return chat.parse_chat_request(body, "m", given)
+        return messages.parse_messages_request(body, "m", given).chat
+
     with pytest.raises(ApiError, match="contradict each other") as refused:
-        chat.parse_chat_request({**body, "chat_template_kwargs": {name: True}}, "m")
+        parse(True)
     assert refused.value.param == f"chat_template_kwargs.{name}"
-    req = chat.parse_chat_request({**body, "chat_template_kwargs": {name: False}}, "m")
-    assert req.thinking_requested is False
+    assert parse(False).thinking_requested is False
+    # What the server was started with is no contradiction: the request goes first.
+    assert parse(None, enable_thinking=True).thinking_requested is False
 
 
-def test_two_switches_and_a_word_among_the_arguments_stay_a_400_on_messages(tok):
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+def test_thinking_goes_before_a_word_among_the_arguments_that_switch_it_off_too(
+    tok, surface
+):
     own = {**SWITCHED_OFF, **LOW}
     fields = {"thinking": {"type": "disabled"}, "chat_template_kwargs": own}
-    with pytest.raises(ApiError, match="contradict each other"):
-        on_surface(tok, "messages", RequestDefaults(), **fields)
+    generation = on_surface(tok, surface, RequestDefaults(), **fields)
+    assert effort_of(tok, generation) == "off"
 
 
 def test_a_word_that_thinking_replaces_is_still_checked(tok):

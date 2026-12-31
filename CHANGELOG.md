@@ -12,12 +12,18 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#200](https://github.com/p4ik/mlx-beam/pull/200))
 
 ### Changed
+- `/v1/messages` refuses a `thinking` that contradicts a switch in
+  `chat_template_kwargs` of the same request
+  ([#201](https://github.com/p4ik/mlx-beam/pull/201))
 - A PNG with two headers is refused ([#197](https://github.com/p4ik/mlx-beam/pull/197))
 - The stop strings of a request may hold 16,384 characters in all, and `metadata` on
   Responses 16 strings of up to 512, as at OpenAI
   ([#198](https://github.com/p4ik/mlx-beam/pull/198))
 
 ### Fixed
+- `/v1/messages` failed with an error of the server for Qwen4 where `thinking` was among
+  the `--chat-template-args` and a request switched it off with an effort word
+  ([#201](https://github.com/p4ik/mlx-beam/pull/201))
 - What a request sends for the chat template stayed in memory until its answer was
   done, and small bodies with images on `count_tokens` did not count in `/health.room`
   ([#198](https://github.com/p4ik/mlx-beam/pull/198))
