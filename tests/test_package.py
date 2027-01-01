@@ -431,7 +431,7 @@ def test_the_version_of_mlx_beam_comes_before_the_model_and_the_flags(tmp_path, 
         version=KNOWN,
         mlx_beam={"runs_from": "0.3.0"},
     )
-    for flags in ([], ["--exact-verify", "kernels", "--lookup"]):
+    for flags in ([], ["--exact-verify", "on", "--lookup"]):
         loads, said = start(folder, *flags)
         assert not loads and "runs from mlx-beam 0.3.0 on" in said
         assert "of_tomorrow" not in said

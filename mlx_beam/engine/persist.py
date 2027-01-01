@@ -36,7 +36,13 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
 )
 from mlx_beam.engine.kv import KVPolicy
 from mlx_beam.engine.kv_batch import MergeableQuantizedKVCache
-from mlx_beam.engine.prefix import HEAD, Entry, PrefixStore, Turn
+from mlx_beam.engine.prefix import (
+    HEAD,
+    Entry,
+    PrefixStore,
+    Turn,
+    before_the_fast_verify,
+)
 from mlx_beam.engine.private_dir import NotPrivate, make_private_dir, why_open
 
 # Raised when a reader of the format before would misread a file (2: a
@@ -301,6 +307,7 @@ def entry_to_tensors(
         "length": str(entry.length),
         "cache_type": entry.cache_type,
         "checkpoints": json.dumps(checkpoints),
+        "fast_from": json.dumps(entry.fast_from),
     }
     if entry.turn is not None:
         metadata["turn"] = json.dumps([entry.turn.answer, entry.turn.question])
@@ -343,12 +350,17 @@ def entry_from_tensors(
     if "turn" in metadata:
         answer, question = json.loads(metadata["turn"])
         turn = Turn(int(answer), None if question is None else int(question))
+    # A file that does not say it can hold such states from its start on.
+    fast_from = json.loads(metadata.get("fast_from", "0"))
+    if fast_from is not None and (type(fast_from) is not int or fast_from < 0):
+        raise ValueError("fast_from is no position")
     entry = Entry(
         cache,
         int(metadata["length"]),
         checkpoints,
         metadata["cache_type"],
         turn=turn,
+        fast_from=fast_from,
     )
     return key, entry
 
@@ -857,11 +869,13 @@ def load_store(
     *,
     vision: Any = None,
     classes: list | None = None,
+    exact: bool = False,
 ) -> LoadReport:
     """The namespace folder into the store: what the manifest names and the
     caps would keep, each file read whole and checked; a miss is counted,
     logged and removed, never raised. Files the manifest does not name are
-    leftovers of a save that never published them."""
+    leftovers of a save that never published them. `exact`: an entry is taken
+    up to its first state of the fast verify of drafts."""
     r = LoadReport()
     started = monotonic()
     ns_dir = namespace_dir(dir, ns)
@@ -924,6 +938,26 @@ def load_store(
             log.warning("prompt cache: entry is a miss (corrupt): %s", e)
             _unlink(path)
             continue
+        if exact:
+            length = entry.length
+            part = before_the_fast_verify(key, entry)
+            if part is None or (part[1] is not entry and store.has(model_key, part[0])):
+                r.incompatible += 1
+                log.info(
+                    "prompt cache: an entry of %d tokens is a miss: its states are of "
+                    "the fast verify, which --exact-verify on does not take",
+                    length,
+                )
+                continue
+            key, entry = part
+            if entry.length < length:
+                log.info(
+                    "prompt cache: %d of %d tokens of an entry taken; the states "
+                    "behind are of the fast verify, which --exact-verify on does "
+                    "not take",
+                    entry.length,
+                    length,
+                )
         if rec.get("head") and (
             head_digest is None or rec.get("head_digest") != head_digest
         ):
@@ -937,6 +971,7 @@ def load_store(
                 entry.cache_type,
                 file=entry.file,
                 turn=entry.turn,
+                fast_from=entry.fast_from,
             )
         except Exception:  # noqa: BLE001 - one entry, not the start
             r.failures += 1

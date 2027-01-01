@@ -2,7 +2,7 @@
 the form, the head read from a checkpoint in the family's layout, the
 fuse, the streams the trunk hands out, the prefill, the verify by position
 and the block verify with the head, the lookup and both, no block under
-`kernels`, the rollback of the trunk's caches, the start under each
+`on`, the rollback of the trunk's caches, the start under each
 verify, and the head's history across cycles and the prefix store."""
 
 import copy
@@ -22,7 +22,7 @@ from mlx_beam._vendor.mlx_lm.layers.moe import QuantizedSwitchLinear
 from mlx_beam._vendor.mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.layers import GatedDeltaNet
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest, core
+from mlx_beam.engine import Engine, GenerationRequest, core, exact
 from mlx_beam.engine.prefix import HEAD
 from mlx_beam.engine.priming import image_capabilities
 from mlx_beam.engine.proposer import (
@@ -535,7 +535,7 @@ PLANS = {
     "ragged": lambda call: [0, 3, 1, 2, 0, 1][call % 6],
 }
 # The `--exact-verify` value of each mode.
-MODES = {"positions": "positions", "block": "off"}
+MODES = {"positions": "positions", "block": "off", "kernels": "on"}
 # Two rows of one length, so they prefill together and meet at the first step.
 ROW_A, ROW_B = SYSTEM[:12] + A, SYSTEM[12:24] + B
 
@@ -598,7 +598,7 @@ def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode):
 def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
     """Two rows that step together are held to the plain tokens of the same
     two rows; block mode verifies them in one forward and rolls each back to
-    its own count, `positions` decodes the batch plainly."""
+    its own count, the exact modes decode the batch plainly."""
     model = trunk_model()
     requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
     ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
@@ -612,7 +612,7 @@ def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
         spec = engine.speculator.describe()
     assert (oa, ob) == (ta, tb) and not oracle.diverged
     cycles = cycles_at(spec, 2) - before
-    assert cycles == 0 if mode == "positions" else cycles > 0
+    assert cycles > 0 if mode == "block" else cycles == 0
     for prompt, out in ((ROW_A, oa), (ROW_B, ob)):
         assert_caches_hold_exactly(model, engine, prompt, out)
 
@@ -643,7 +643,7 @@ def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
         assert_head_history(engine, proposer, model, prompt + o)
 
 
-# -- `off` serves the block verify; `kernels` runs no block -------------------
+# -- the block verify and the exact one ---------------------------------------
 
 
 def broken_period(context, logits):
@@ -1013,32 +1013,23 @@ def test_off_reports_the_width_check_the_warm_up_measured():
 
 
 @pytest.mark.parametrize("kind", ["head", "lookup", "chain"])
-def test_kernels_stop_the_start_before_the_warm_up(kind, monkeypatch):
-    """A library caller that asks this family for the exact kernels: the
-    start stops before the warm-up and names the sparse attention they do
-    not reach; no verify cycle runs, none falls back to the block verify."""
+def test_health_says_that_the_exact_verify_covers_one_row(kind):
     model = trunk_model()
-    ran = []
-    monkeypatch.setattr(Engine, "_warmup_cycle", lambda self, *a, **k: ran.append(1))
-    engine = Engine(model, proposer=lookup_and(model, kind), exact_verify="kernels")
-    engine.warmup_tokens = [0] * 4
-    try:
-        with pytest.raises(EngineDead) as stopped:
-            engine.start()
-    finally:
-        engine.stop()
-    assert "sparse_attention" in str(stopped.value)
-    assert "positions" not in str(stopped.value)
-    assert ran == [] and engine.speculator.cycles == 0
-    assert engine.speculator.mode == "kernels"
+    with Engine(model, proposer=lookup_and(model, kind), exact_verify="on") as engine:
+        spec = engine.health()["speculative"]
+    assert spec["exact_verify"] == "on" and spec["mode"] == "kernels"
+    assert spec["cycles"] >= 1 and set(spec["by_width"]) == {1}
+    assert spec["exact"]["path"] == "kernels"
+    assert "one row at a time" in spec["exact"]["reason"]
 
 
 @pytest.mark.parametrize("mode", ["block", "kernels"])
-def test_a_batch_driven_directly_runs_a_block_only_outside_kernels(mode):
-    """A generation batch bound to a speculator outside the engine: the
-    block verify runs and holds its drafts; under `kernels` the batch meets
-    the start's coverage check when it is built."""
+def test_a_batch_driven_directly_runs_a_block(mode):
+    """A generation batch bound to a speculator outside the engine: the verify
+    runs and holds its drafts."""
     model = trunk_model()
+    if mode == "kernels":
+        exact.install(model)
     oracle = OracleProposer(lambda call: 3)
     oracle.start(plain_transcript(model, PROMPT, 8))
     spec = Speculator(oracle, oracle.depth, lambda uid, n: True)
@@ -1051,11 +1042,6 @@ def test_a_batch_driven_directly_runs_a_block_only_outside_kernels(mode):
             generation_batch=SpeculativeGenerationBatch.bound(spec),
         )
 
-    if mode == "kernels":
-        with pytest.raises(RuntimeError, match="sparse_attention") as stopped:
-            build()
-        assert "positions" not in str(stopped.value) and spec.cycles == 0
-        return
     gen = build()
     gen.insert([PROMPT], max_tokens=[8])
     for _ in range(16):
@@ -1698,29 +1684,25 @@ PROPOSING = {
 }
 
 
-@pytest.mark.parametrize("verify", ["auto", "kernels", "off"])
+@pytest.mark.parametrize("verify", ["auto", "on", "off"])
 @pytest.mark.parametrize("proposing", list(PROPOSING))
 def test_each_verify_starts_with_the_head_the_lookup_and_both(
-    checkpoint, proposing, verify, monkeypatch, caplog
+    checkpoint, proposing, verify, monkeypatch
 ):
     """`auto` and `off` speculate with each proposer through the block
-    verify; `kernels` ends the start with exit code 3, the reason the sparse
-    attention the kernels do not reach."""
+    verify, `on` through the exact one."""
     folder, _, _ = checkpoint
     loaded, _ = utils.load_model(folder)
     flags = [*PROPOSING[proposing], "--exact-verify", verify]
     engine = serve_until_started(monkeypatch, folder, loaded, *flags)
-    if verify == "kernels":
-        assert engine == 3
-        assert "sparse_attention" in caplog.text and "positions" not in caplog.text
-        return
     assert isinstance(engine, Engine), engine
     try:
         h = engine.health()["speculative"]
     finally:
         engine.stop()
     assert h["active"] and h["cycles"] >= 1
-    assert h.get("exact_verify") == verify and h["mode"] == "block"
+    assert h.get("exact_verify") == verify
+    assert h["mode"] == ("kernels" if verify == "on" else "block")
     kind = {"head": "mtp", "lookup": "lookup", "both": "chain"}[proposing]
     assert h["proposer"]["kind"] == kind
 

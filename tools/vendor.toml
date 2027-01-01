@@ -68,6 +68,7 @@ modified = [
   "models/minicpm3/config.py",
   "models/mistral4/layers.py",
   "models/muse_glimmer/model.py",
+  "models/muse_spark/layers.py",
   "models/nemotron_h/model.py",
   "models/nemotron_nas/model.py",
   "models/phi3small/model.py",

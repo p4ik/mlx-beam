@@ -8,30 +8,28 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-from mlx_beam._vendor.mlx_lm.generate import BatchGenerator
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp import layers
-from mlx_beam.engine import Engine, EngineDead, GenerationRequest, exact
+from mlx_beam.engine import Engine, GenerationRequest, exact
 from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
 from mlx_beam.engine.proposer import BundledHeadProposer
-from mlx_beam.engine.speculative import SpeculativeGenerationBatch
-from mlx_beam.mlx_kernels import fused, routed_experts
+from mlx_beam.mlx_kernels import routed_experts
 from tests.accuracy import less_accurate
 from tests.building_blocks import BLOCKS, Case
 from tests.test_engine import tiny_llama
 from tests.test_model_classes import collect
 from tests.test_qwen4_moe import MOE, PROMPT, packed, packing, tiny
-from tests.test_qwen4_mtp import head_packing, new_head
+from tests.test_qwen4_mtp import new_head
 
 ON_GPU = mx.default_device() == mx.gpu and mx.metal.is_available()
 METAL = pytest.mark.skipif(not ON_GPU, reason="Metal kernels only")
 WIDTH = Case().width
 
 
-def dense_block() -> layers.SparseMoeBlock:
-    return BLOCKS["experts"].build(Case(bits=None))
+def dense_block(width: int = WIDTH) -> layers.SparseMoeBlock:
+    return BLOCKS["experts"].build(Case(bits=None, width=width))
 
 
-def packed_block() -> layers.SparseMoeBlock:
+def packed_block(width: int = WIDTH) -> layers.SparseMoeBlock:
     """Packed as the converted checkpoints are: the experts at 4 bit, the shared
     one at 8 bit in larger groups, its scale at 8 bit, the router not at all."""
 
@@ -40,14 +38,14 @@ def packed_block() -> layers.SparseMoeBlock:
             return False
         return packing(f".{path}" if "." in path else path, module)
 
-    block = dense_block()
+    block = dense_block(width)
     nn.quantize(block, class_predicate=of_checkpoint)
     mx.eval(block.parameters())
     return block
 
 
-def tokens(*shape: int) -> mx.array:
-    x = np.random.default_rng(0).standard_normal((*shape, WIDTH))
+def tokens(*shape: int, width: int = WIDTH) -> mx.array:
+    x = np.random.default_rng(0).standard_normal((*shape, width))
     return mx.array(x.astype(np.float32)).astype(mx.bfloat16)
 
 
@@ -290,34 +288,33 @@ def test_health_counts_the_head_that_the_engine_starts_with():
             assert engine.health()["kernels"]["routed_experts"]["blocks"] == blocks
 
 
-def test_the_exact_verify_is_refused_where_blocks_run_in_the_kernels(monkeypatch):
-    """A verify longer than the kernels take would round in another way than its
-    tokens one by one."""
-    config = MOE | {"text_config": MOE["text_config"] | {"sparse_attention": False}}
-    model = packed(tiny(config), class_predicate=packing)
-    monkeypatch.setattr(fused, "_has_gpu", lambda: True)
-    engine = Engine(model, proposer=LookupProposer(), exact_verify="kernels")
-    reason = "routed_experts of 16 tokens and fewer"
-    with pytest.raises(EngineDead, match=reason):
-        engine.start()
-    # A batch that no engine binds asks the same.
-    exact.install(model)
-    batch = SpeculativeGenerationBatch.bound(engine.speculator)
-    with pytest.raises(RuntimeError, match=reason):
-        BatchGenerator(model, stop_tokens=[], generation_batch=batch)
+@METAL
+@pytest.mark.exactness
+@pytest.mark.parametrize("count", [2, 4, 8, 12, 17, 33])
+def test_an_exact_block_gives_the_bytes_of_its_tokens_one_by_one(count, calls):
+    """The router is not packed, and a block longer than the kernels take runs in them
+    too: each alone would round in another way. In float32, where every rounding
+    shows, and wide enough that MLX adds up a row in more than one way."""
+    width = 1024
+    block, x = packed_block(width), tokens(1, count, width=width).astype(mx.float32)
+    singles = mx.concatenate([block(t) for t in mx.split(x, count, axis=1)], axis=1)
+    mx.eval(singles)
+    exact.install(block)
+    with exact.exact_forward():
+        whole = block(x)
+    assert mx.array_equal(whole, singles)
+    assert calls == [(1, 1, width)] * count + [x.shape]
 
 
-def test_the_kernels_of_a_draft_head_are_no_reason_against_the_exact_verify(
-    monkeypatch,
-):
-    """No verify runs through the head."""
-    monkeypatch.setattr(fused, "_has_gpu", lambda: True)
-    model = tiny(MOE)
-    head = packed(new_head(model), class_predicate=head_packing)
-    drafts = BundledHeadProposer(model, head, 3, {})
-    engine = Engine(model, proposer=drafts, exact_verify="kernels")
-    assert engine.health()["kernels"]["routed_experts"]["in_kernels"] == 1
-    assert "routed_experts" not in (exact.fused_gap(model) or "")
+@METAL
+def test_a_batch_wider_than_the_kernels_take_runs_in_steps_in_an_exact_block(calls):
+    """As its steps of one token do."""
+    block, rows = packed_block(), routed_experts.MAX_TOKENS + 1
+    exact.install(block)
+    with exact.exact_forward():
+        mx.eval(block(tokens(rows, 2)))
+    mx.eval(block(tokens(rows, 1)))
+    assert calls == []
 
 
 @METAL

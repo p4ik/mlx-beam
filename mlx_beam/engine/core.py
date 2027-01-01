@@ -51,6 +51,7 @@ from mlx_beam.engine.prefix import (
     Origin,
     PrefixStore,
     Turn,
+    earliest,
     next_start,
     recurrent_layers,
     snapshot_window,
@@ -303,18 +304,18 @@ class Engine:
                 self._spec_coupling.get,
                 self._ends_run,
             )
-            if exact_verify not in ("auto", "off", "kernels", "positions"):
+            if exact_verify not in ("auto", "on", "off", "positions"):
                 raise ValueError(
-                    "exact_verify must be auto, off, kernels or positions, "
+                    "exact_verify must be auto, on, off or positions, "
                     f"got {exact_verify!r}"
                 )
             # "auto" and "off": the block verify, whose width check /health
-            # reports; "kernels": the block through the exact projections;
-            # "positions": the reference mode, one forward per token (plain
-            # decoding's cost, exact by construction).
+            # reports; "on": the block through the exact kernels; "positions":
+            # the reference mode, one forward per token (plain decoding's cost,
+            # exact by construction).
             self.speculator.exact_verify = exact_verify
-            self.speculator.mode = (
-                exact_verify if exact_verify in ("kernels", "positions") else "block"
+            self.speculator.mode = {"on": "kernels", "positions": "positions"}.get(
+                exact_verify, "block"
             )
         is_by_time = prefill_slice == "auto"
         if prefill_step_size is None and not is_by_time:
@@ -987,6 +988,7 @@ class Engine:
                 classes=persist.class_tree(
                     for_store(make_request_cache(self.model, self.kv_policy))
                 ),
+                exact=self.speculator is not None and self.speculator.mode != "block",
             )
         except Exception:  # noqa: BLE001 - counted; the engine serves cold
             p["failures"] += 1
@@ -1258,7 +1260,9 @@ class Engine:
         # Copies of the store's own checkpoint dicts: a sidecar written into
         # a row's checkpoints must never land in the entry it came from.
         checkpoints = {p: dict(c) for p, c in carried.items()}
-        origin = None if hit is None else Origin(hit.key, hit.shared, hit.question)
+        origin = None
+        if hit is not None:
+            origin = Origin(hit.key, hit.shared, hit.question, hit.fast_from)
         self._bookkeeping[uid] = (covered, checkpoints, origin)
         self._stride[uid] = []
         stream.prompt_cached = covered
@@ -1392,6 +1396,7 @@ class Engine:
             self._budgets.pop(u, None)
             self._observed.pop(u, None)
             got = partial.get(u)
+            fast_from = self._fast_from(u, origin)
             if got is not None:
                 self._head_checkpoint(u, checkpoints, len(got[1]))
             self._forget_row(u)
@@ -1407,7 +1412,12 @@ class Engine:
                     # The answer ended at a stop string, as far as anyone
                     # knows here: as for a finished row (_store_finished).
                     self.prefix_store.insert_prefix(
-                        self.model_key, key, cache, checkpoints, request.system_end
+                        self.model_key,
+                        key,
+                        cache,
+                        checkpoints,
+                        request.system_end,
+                        fast_from=fast_from,
                     )
                 self.prefix_store.insert(
                     self.model_key,
@@ -1418,6 +1428,7 @@ class Engine:
                     resume_at=request.resume_at,
                     turn=self._turn(request, origin),
                     origin=origin,
+                    fast_from=fast_from,
                 )
             except Exception:  # noqa: BLE001 - a lost partial is no failure
                 traceback.print_exc()
@@ -1484,6 +1495,12 @@ class Engine:
                 question = origin.question
         return Turn(answer, question, request.follows_answer)
 
+    def _fast_from(self, uid: int, origin: Origin | None) -> int | None:
+        """`Entry.fast_from` of a row: its own first fast verify, or that of the
+        entry it started from."""
+        own = None if self.speculator is None else self.speculator.fast_from.get(uid)
+        return earliest(own, None if origin is None else origin.fast_from)
+
     def _store_finished(
         self, s: ResultStream, r, checkpoints: dict, origin: Origin | None
     ) -> None:
@@ -1492,6 +1509,7 @@ class Engine:
         stored = for_store(r.prompt_cache)
         tokens = self._store_key(s.request, list(r.all_tokens))
         self._head_checkpoint(r.uid, checkpoints, len(tokens))
+        fast_from = self._fast_from(r.uid, origin)
         if s.request.system_end:
             # The system block as its own entry, so that the expensive prefix
             # outlives the conversations behind it (`PrefixStore._drop_one` says
@@ -1502,6 +1520,7 @@ class Engine:
                 stored,
                 checkpoints,
                 s.request.system_end,
+                fast_from=fast_from,
             )
         self.prefix_store.insert(
             self.model_key,
@@ -1512,6 +1531,7 @@ class Engine:
             resume_at=s.request.resume_at,
             turn=self._turn(s.request, origin),
             origin=origin,
+            fast_from=fast_from,
         )
 
     def _give_up_checkpoint(self) -> bool:
@@ -1683,6 +1703,7 @@ class Engine:
         self._positions.pop(uid, None)
         if self.speculator is not None:
             self.speculator.proposer.drop(uid)
+            self.speculator.fast_from.pop(uid, None)
 
     def _warmup(self, gen: BatchGenerator) -> None:
         cache = make_request_cache(self.model, self.kv_policy)
@@ -1802,10 +1823,9 @@ class Engine:
             )
 
     def _install_kernels(self) -> None:
-        """The exact kernels in place of the model's quantized projections,
-        for a model they cover; before anything runs on it."""
-        gap = exact.kernels_gap(text_model(self.model).args)
-        gap = gap or exact.fused_gap(self.model)
+        """The exact kernels in place of the model's projections, for a model
+        they cover; before anything runs on it."""
+        gap = exact.coverage_gap(self.model)
         if gap is not None:
             raise RuntimeError(f"the exact kernels do not cover this model: {gap}")
         exact.claim(self.model)

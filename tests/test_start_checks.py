@@ -442,7 +442,7 @@ def test_bits_no_layer_can_take_stop_the_start_before_the_weights(start):
         (["--kv-group-size", "32"], ["--kv-bits", "8"]),
         (["--max-lookup-tokens", "8"], ["--lookup"]),
         (["--min-lookup-match", "4"], ["--lookup"]),
-        (["--exact-verify", "kernels"], ["--lookup"]),
+        (["--exact-verify", "on"], ["--lookup"]),
         (
             ["--prefill-step-size", "4096", "--prefill-slice", "512"],
             ["--prefill-slice", "4096"],

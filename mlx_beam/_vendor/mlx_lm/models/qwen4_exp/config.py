@@ -57,6 +57,9 @@ class TextArgs(BaseModelArgs):
     sparse_prefill_min_context: int = 32768
     # Sparse prefill attention in one Metal kernel.
     sparse_prefill_fused: bool = True
+    # In an exact forward each query picks its keys and attends as a step does
+    # (VENDORED.md, exact verify).
+    sparse_by_token = True
     rope_theta: float = field(init=False)
     partial_rotary_factor: float = field(init=False)
 

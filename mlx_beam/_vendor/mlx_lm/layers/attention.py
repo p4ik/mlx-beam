@@ -10,6 +10,7 @@ from mlx.utils import tree_map
 
 from mlx_beam._vendor.mlx_lm.kernels.sparse_attention import indexed_attention, supports
 from mlx_beam.mlx_kernels import fused_quant_sdpa
+from mlx_beam.mlx_kernels.fused import AS_SINGLE_TOKENS
 
 __all__ = [
     "MultiLinear",
@@ -81,12 +82,6 @@ def _packed_layout(queries, keys):
     return packed.shape[-1] * 32 // head_dim, head_dim // scales.shape[-1]
 
 
-# Set by mlx_beam.engine.exact for the duration of an exact forward: a
-# block of L queries is attended one query at a time, so the quantized KV
-# path sums like plain decoding does (VENDORED.md, exact verify).
-EXACT_PER_QUERY = False
-
-
 def scaled_dot_product_attention(
     queries,
     keys,
@@ -97,17 +92,19 @@ def scaled_dot_product_attention(
     sinks: Optional[mx.array] = None,
 ) -> mx.array:
     L = queries.shape[2]
-    if EXACT_PER_QUERY and L > 1 and mask is not None:
+    # In an exact forward each query of a block is attended alone, over the keys that a
+    # decode step has: their number decides how MLX sums (VENDORED.md, exact verify).
+    if AS_SINGLE_TOKENS.get() and L > 1 and mask is not None:
         S = (keys[0] if isinstance(keys, (tuple, list)) else keys).shape[2]
         rows = []
         for i in range(L):
-            if isinstance(mask, mx.array):
-                row = mask[..., i : i + 1, :]
-            else:  # "causal": query i of the block sees the keys up to its own
-                row = (mx.arange(S) <= S - L + i)[None, None, None, :]
+            upto = S - L + 1 + i
+            k, v = tree_map(lambda t: t[:, :, :upto], (keys, values))
+            # "causal" hides no key from the last query, and a step has no mask.
+            row = mask[..., i : i + 1, :upto] if isinstance(mask, mx.array) else None
             rows.append(
                 scaled_dot_product_attention(
-                    queries[:, :, i : i + 1], keys, values, cache, scale, row, sinks
+                    queries[:, :, i : i + 1], k, v, cache, scale, row, sinks
                 )
             )
         return mx.concatenate(rows, axis=2)

@@ -126,6 +126,9 @@ class MoEGate(nn.Module):
         self.weight = mx.zeros((num_experts, dim), dtype=mx.float32)
         self.e_score_correction_bias = mx.zeros((num_experts,), dtype=mx.float32)
 
+    def __call__(self, x: mx.array) -> mx.array:
+        return x.astype(mx.float32) @ self.weight.T
+
 
 class PreciseSwiGLU(nn.Module):
     def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
@@ -187,7 +190,7 @@ class MoE(nn.Module):
             and isinstance(self.post_expert_proj, nn.Linear)
         )
 
-        logits = x.astype(mx.float32) @ self.gate.weight.T
+        logits = self.gate(x)
         inds, weights = expert_routing(
             logits,
             self.gate.e_score_correction_bias,

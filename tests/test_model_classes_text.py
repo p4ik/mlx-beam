@@ -320,7 +320,7 @@ def test_a_recurrent_layer_with_no_stash_refuses_the_block_verify_at_start(
 
 
 @pytest.mark.parametrize("batch", BATCHES)
-@pytest.mark.parametrize("mode", ["off", "kernels"])
+@pytest.mark.parametrize("mode", ["off", "on"])
 @pytest.mark.parametrize("name", NO_STASH)
 def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(
     name, mode, batch
@@ -336,7 +336,7 @@ def test_a_lookup_whose_warm_up_copies_all_hold_is_refused_on_these_layers(
     assert "positions" not in str(refused.value)
 
 
-@pytest.mark.parametrize("verify", ["auto", "off", "kernels"])
+@pytest.mark.parametrize("verify", ["auto", "off", "on"])
 @pytest.mark.parametrize("name", NO_STASH)
 def test_the_server_refuses_a_lookup_on_these_layers_under_each_verify(
     tmp_path, name, verify, monkeypatch, caplog

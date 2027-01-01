@@ -744,7 +744,7 @@ def test_a_file_that_is_lost_in_the_cache_comes_before_the_kernels_are_checked(
     link = at_the_weights(start) / GENERATION
     link.resolve().unlink()
     assert link.is_symlink() and not link.exists()
-    at_the_weights(start, "--lookup", "--exact-verify", "kernels")
+    at_the_weights(start, "--lookup", "--exact-verify", "on")
     assert link.read_text() == content
 
 
