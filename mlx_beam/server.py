@@ -321,6 +321,10 @@ class Served:
             "control_tokens": self._control_tokens(),
             "detokenizer": None if detokenizer is None else type(detokenizer).__name__,
         }
+        maker_prompt = getattr(self.tokenizer, "maker_prompt", None)
+        if maker_prompt is not None:
+            # What a chat without a system prompt gets; None when it gets none.
+            h["template"]["default_system_prompt"] = maker_prompt.source
         if prompt_format(self.tokenizer).is_built_in:
             # The file the vocabulary was read from: tiktoken.model or tokenizer.json.
             h["template"]["vocabulary"] = self.tokenizer.vocabulary_source

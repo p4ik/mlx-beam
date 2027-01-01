@@ -76,8 +76,9 @@ def install_tool_parser(tokenizer) -> str | None:
 
 
 def use_think_marks(tokenizer) -> None:
-    """For a renderer that takes an effort level: the model thinks then, between the
-    pair of marks that the vocabulary has. The pair alone proves nothing."""
+    """For a renderer that takes an effort level, or whose default system prompt asks
+    for thinking: the model thinks then, between the pair of marks that the vocabulary
+    has. The pair alone proves nothing."""
     if tokenizer.think_start is not None:
         tokenizer._has_thinking = True
         # As the library writes it: no line break stands beside a mark.

@@ -65,6 +65,12 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#208](https://github.com/p4ik/mlx-beam/pull/208))
 - The reasoning of a model that mistral-common renders stood in the answer, between its
   marks, and no budget bounded it ([#208](https://github.com/p4ik/mlx-beam/pull/208))
+- A Mistral checkpoint with a `tekken.json` did not get the maker's system prompt in a
+  chat without one, as the chat template or `SYSTEM_PROMPT.txt` gives it
+  ([#209](https://github.com/p4ik/mlx-beam/pull/209))
+- A Mistral model that its default system prompt makes think, such as Ministral 3
+  Reasoning, counted as a model without thinking
+  ([#209](https://github.com/p4ik/mlx-beam/pull/209))
 
 ## [0.1.0a14] - 2026-12-26
 

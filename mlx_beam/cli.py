@@ -1608,7 +1608,11 @@ def serve(args) -> int:
             use_think_marks,
         )
 
-        if effort_capability(tokenizer).source == "renderer":
+        if getattr(tokenizer, "thinks_by_prompt", False):
+            # Without that system prompt the model does not think.
+            tokenizer._thinking_switch = "template"
+            use_think_marks(tokenizer)
+        elif effort_capability(tokenizer).source == "renderer":
             use_think_marks(tokenizer)
         template_source = rendering.name
         parser = install_tool_parser(tokenizer)
@@ -1616,6 +1620,13 @@ def serve(args) -> int:
             "template: mistral-common renders the prompt; tool calls %s",
             f"parsed by {parser}" if parser else "not in the vocabulary",
         )
+        maker_prompt = getattr(tokenizer, "maker_prompt", None)
+        if maker_prompt is not None and maker_prompt.source:
+            log.info(
+                "template: a chat without a system prompt gets the one of the %s%s",
+                maker_prompt.source,
+                ", and the model thinks by it" if tokenizer.thinks_by_prompt else "",
+            )
     on_lines = getattr(tokenizer, "tool_values_on_lines", None)
     if on_lines is not None:
         log.info(
