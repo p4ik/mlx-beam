@@ -277,6 +277,19 @@ def _loads_repaired(text: str) -> Any:
         return None
 
 
+def log_unread(error: Exception, text: str) -> None:
+    """A call that cannot be read. No word of it: the text holds the values of its
+    arguments, and so can the message of an error that is not JSON's own."""
+    why = type(error).__name__
+    if isinstance(error, json.JSONDecodeError):
+        why = f"{error.msg} at character {error.pos}"
+    logger.warning(
+        "a tool call of %d characters cannot be read (%s); it stays text",
+        len(text),
+        why,
+    )
+
+
 def log_misfit(name: Any, problems: list[str], fate: str) -> None:
     """A call that does not fit the tools of the request: names, but no value of it.
     The model writes them, so their length is bounded."""

@@ -151,6 +151,8 @@ class ChatRequest:
     stream: bool = False
     stop: list[str] = field(default_factory=list)
     tools: list[dict] | None = None
+    # The client takes one tool call a turn.
+    one_call: bool = False
     logprobs: bool = False
     top_logprobs: int = 0
     stream_usage: bool = False
@@ -660,7 +662,7 @@ def parse_chat_request(
                 check_schema(function.get(key), f"{where}.{key}")
         if body.get("tool_choice") == "none":
             tools = None
-    bool_field(body, "parallel_tool_calls")
+    one_call = not bool_field(body, "parallel_tool_calls", True)
     aliases = read_aliases(body)
     top_effort = (
         "reasoning_effort"
@@ -693,6 +695,7 @@ def parse_chat_request(
         stream=bool_field(body, "stream"),
         stop=parse_stop(body),
         tools=tools,
+        one_call=one_call,
         logprobs=bool_field(body, "logprobs"),
         top_logprobs=parse_top_logprobs(body),
         stream_usage=bool(stream_opts.get("include_usage", False)),
@@ -2231,6 +2234,7 @@ class ChatResponder:
             tools_enabled=bool(req.tools),
             # The message has one string for all the text.
             message_break="\n",
+            one_call=req.one_call,
         )
 
     def _envelope(self, kind: str) -> dict:

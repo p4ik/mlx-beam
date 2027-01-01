@@ -496,7 +496,7 @@ def parse_responses_request(
     # Checked also where the model may not call, as on the other endpoints.
     offered = _tools_to_chat(declared, names)
     tools = offered if tool_choice != "none" else None
-    bool_field(body, "parallel_tool_calls")
+    one_call = not bool_field(body, "parallel_tool_calls", True)
     max_tokens = _number(
         body, "max_output_tokens", defaults.max_completion_tokens, 1, None, int
     )
@@ -533,6 +533,7 @@ def parse_responses_request(
         # so the responder reads no `TextDelta.steps`.
         stop=[],
         tools=tools,
+        one_call=one_call,
         max_reasoning_tokens=max_reasoning,
         min_response_tokens=_number(body, "min_response_tokens", None, 0, None, int),
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
@@ -610,6 +611,7 @@ class ResponsesResponder:
             streaming=False,
             route_thinking=route_thinking,
             tools_enabled=bool(req.chat.tools),
+            one_call=req.chat.one_call,
         )
         # The stream's state lives on the responder, not in stream(): a
         # failure once the 200 is on the wire ends the stream with the
@@ -651,7 +653,7 @@ class ResponsesResponder:
             "incomplete_details": incomplete,
             "instructions": self.req.instructions,
             "metadata": self.req.metadata,
-            "parallel_tool_calls": True,
+            "parallel_tool_calls": not self.req.chat.one_call,
             "previous_response_id": None,
             "store": False,
             "temperature": self.req.chat.sampling.temperature,
