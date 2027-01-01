@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import mmap
 import queue
 import re
 import select
@@ -81,6 +82,10 @@ MAX_BODIES_BYTES = 1 << 30
 # Smaller bodies count only when they have images, so no text is refused for the images
 # of others: a million tokens of text have about as many bytes (placeholder).
 SMALL_BODY_BYTES = 4 << 20
+# So much of a body lies in the heap, which takes blocks of this size again for the next
+# one (2 MiB, and not 4: 2027-01-01, M5 Ultra, macOS 27.2). A body with more goes on in
+# pages of its own.
+HEAP_BODY_BYTES = 2 << 20
 # Bytes a second that a body comes with at least, beside SOCKET_TIMEOUT_S for all of it
 # (placeholder: a slow line still brings its images, and one that drips does not last).
 MIN_BODY_RATE = 32 << 10
@@ -350,6 +355,23 @@ class Served:
         return h
 
 
+def _in_pages(begun: bytearray, length: int) -> mmap.mmap:
+    """Pages for a body of `length` bytes that has `begun`. The system has them back
+    once they are closed, or nobody holds them."""
+    try:
+        pages = mmap.mmap(-1, length, flags=mmap.MAP_PRIVATE)
+    except OSError as e:
+        raise MemoryError(f"no memory for a body of {length} bytes: {e}") from e
+    pages.write(begun)
+    return pages
+
+
+def _text_of(pages: mmap.mmap, length: int) -> str:
+    """The text of the JSON in the first `length` bytes of `pages`, which are closed."""
+    with pages, memoryview(pages)[:length] as body:
+        return str(body, json.detect_encoding(bytes(body[:4])), "surrogatepass")
+
+
 class Handler(BaseHTTPRequestHandler):
     served: Served  # set by make_handler
     server_version = f"mlx-beam/{__version__}"
@@ -472,7 +494,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("chunked request bodies are not supported", status=411)
         raw = self._read_body(length)
         try:
-            body = json.loads(raw or b"{}")
+            if isinstance(raw, bytearray):
+                body = json.loads(raw or b"{}")
+            else:
+                # As `json.loads` reads bytes, without a copy of them in the heap.
+                body = json.JSONDecoder().decode(_text_of(raw, self._length))
         except UnicodeDecodeError as e:
             raise ApiError(f"request body is not UTF-8: {e.reason}") from None
         except json.JSONDecodeError as e:
@@ -493,12 +519,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(f"{field or 'the request body'} {reason}", param=field)
         return body
 
-    def _read_body(self, length: int) -> bytearray:
+    def _read_body(self, length: int) -> bytearray | mmap.mmap:
         """The body, counted as it comes in: a length that is only announced takes
         nothing. Without room it is read to its end and let go, since a client that
         still sends would not get to see the error."""
         begun, raw, came = time.monotonic(), bytearray(), 0
-        refused: QueueFull | None = None
+        refused: QueueFull | MemoryError | None = None
         while came < length:
             chunk = self.rfile.read1(min(length - came, BODY_CHUNK_BYTES))
             if not chunk:
@@ -509,14 +535,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise TimeoutError(f"{came} of {length} bytes in {took:.0f} s")
             if refused:
                 continue
-            raw += chunk
-            if len(raw) > SMALL_BODY_BYTES:
-                try:
-                    self._count_body(len(raw))
-                except QueueFull as e:
-                    refused = e
-                    raw.clear()
-                    self._give_back(self.served.bodies)
+            if isinstance(raw, bytearray):
+                raw += chunk
+            else:
+                raw.write(chunk)
+            try:
+                if came > SMALL_BODY_BYTES:
+                    self._count_body(came)
+                if came > HEAP_BODY_BYTES and isinstance(raw, bytearray):
+                    raw = _in_pages(raw, length)
+            except (QueueFull, MemoryError) as e:
+                refused, raw = e, bytearray()
+                self._give_back(self.served.bodies)
         if refused:
             raise refused
         self._length = came
