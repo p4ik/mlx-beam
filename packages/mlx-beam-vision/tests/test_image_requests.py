@@ -34,6 +34,7 @@ from PIL import ImageDraw, ImageFile, ImageOps, PngImagePlugin, WebPImagePlugin
 from mlx_beam import server as server_module
 from mlx_beam.api import chat, messages, responses, room
 from mlx_beam.api.errors import ApiError
+from mlx_beam.chat_formats import mistral_system
 from mlx_beam.chat_formats.mistral_common import image_encoder
 from mlx_beam.engine import ContextTooLong, Engine, QueueFull
 from mlx_beam.modalities import Image, UnreadableImages
@@ -352,6 +353,13 @@ def test_the_prompt_and_the_pixels_are_those_of_the_reference_s_one_call(family)
         assert np.array_equal(mine, theirs)
 
 
+def _write_tekken(folder) -> None:
+    """The vocabulary that mistral-common ships."""
+    data = importlib.resources.files("mistral_common") / "data" / "tekken_240911.json"
+    with importlib.resources.as_file(data) as source:
+        shutil.copy(source, folder / "tekken.json")
+
+
 @pytest.fixture(scope="module")
 def tekken(tmp_path_factory):
     """mistral-common's own backend over the vocabulary it ships, its pictures
@@ -359,9 +367,7 @@ def tekken(tmp_path_factory):
     from transformers.tokenization_mistral_common import MistralCommonBackend
 
     folder = tmp_path_factory.mktemp("tekken")
-    data = importlib.resources.files("mistral_common") / "data" / "tekken_240911.json"
-    with importlib.resources.as_file(data) as source:
-        shutil.copy(source, folder / "tekken.json")
+    _write_tekken(folder)
     backend = MistralCommonBackend.from_pretrained(str(folder))
     image_encoder(backend).image_config.max_image_size = 256
     return backend
@@ -411,6 +417,20 @@ def test_mistral_common_s_prompt_and_pixels_are_those_it_gives_the_images(tekken
     ):
         assert sizes == [theirs.shape[1:]]
         assert np.array_equal(np.array(pixels[0]).transpose(2, 0, 1), theirs)
+
+
+def test_an_image_request_gets_the_maker_s_system_prompt(tekken, tmp_path):
+    """The renderer writes it, so a prompt with images has it too."""
+    _write_tekken(tmp_path)
+    (tmp_path / "SYSTEM_PROMPT.txt").write_text("Be kind.")
+    backend = mistral_system.load_backend(tmp_path, template=None)
+    image_encoder(backend).image_config.max_image_size = 256
+    images = [saved(picture(64, 80))]
+    own = [{"role": "system", "content": "Be kind."}, *ask(1)]
+    built = _tekken_front(backend).build(ask(1), images, {})
+    assert built.tokens == _tekken_front(tekken).build(own, images, {}).tokens
+    assert built.tokens != _tekken_front(tekken).build(ask(1), images, {}).tokens
+    assert built.assistant_start == len(built.tokens)
 
 
 def _exif_segments(n) -> Image:

@@ -1131,6 +1131,15 @@ its merge. Tests: `tests/test_qwen4_moe.py` (upstream's layout test with
 the table scale, one test for each other part of the diff, and
 `test_a_checkpoint_packed_per_module_loads_by_its_tensors`).
 
+`backend loader` - `tokenizer_utils.py`, `load`: a key `backend_loader` in the
+tokenizer arguments names a callable `(model_path, **arguments)` that returns
+the tokenizer in place of `AutoTokenizer.from_pretrained`; the detokenizer and
+the wrapper are chosen for it as for any other. Upstream has no way to hand in a
+class of the caller. `mlx_beam.renderer.choose` names
+`mlx_beam/chat_formats/mistral_system.py` there, whose backend writes the default
+system prompt that mistral-common leaves out. Without the key nothing changes.
+Tests: `tests/test_mistral_system_prompt.py`.
+
 `native loader` - `tokenizer_utils.py`, `load`: a key `native_loader` in the
 tokenizer arguments names a callable `(model_path, eos_token_ids=...)` that
 returns the finished `TokenizerWrapper`. The key is taken out before

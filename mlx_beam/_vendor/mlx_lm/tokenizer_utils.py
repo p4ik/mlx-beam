@@ -1100,9 +1100,11 @@ def load(
     chat_template = None
     response_format = None
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, **(tokenizer_config_extra or {})
+    # (Local) The caller may bring its own class (VENDORED.md, backend loader).
+    load_backend = tokenizer_config_extra.pop(
+        "backend_loader", AutoTokenizer.from_pretrained
     )
+    tokenizer = load_backend(model_path, **tokenizer_config_extra)
 
     if type(tokenizer).__name__ == "MistralCommonBackend":
         # The backend's text comes from tekken's byte pieces; a tokenizer.json

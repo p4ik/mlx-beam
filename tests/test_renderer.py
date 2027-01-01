@@ -134,16 +134,16 @@ def wrapped(tools_trained=True):
 
 def test_choose_takes_mistral_common_for_a_tekken_checkpoint(tmp_path):
     """Without tekken.json the template path; with it mistral-common -
-    also when a conversion added a template beside it (the note says the
-    template is left aside). A template on the command line keeps the
+    also when a conversion added a template beside it (the note says what the
+    template is for then). A template on the command line keeps the
     tokenizer on the template path whatever the checkpoint ships."""
     assert renderer.choose(tmp_path).name == "jinja"
     (tmp_path / "tekken.json").write_text("{}")
     chosen = renderer.choose(tmp_path)
     assert chosen.name == "mistral-common"
-    assert chosen.tokenizer_kwargs == {"mistral_format": True} and chosen.note is None
+    assert chosen.tokenizer_kwargs.keys() == {"backend_loader"} and chosen.note is None
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": "x"}))
-    assert "left aside" in renderer.choose(tmp_path).note
+    assert "only its default system prompt" in renderer.choose(tmp_path).note
     assert renderer.choose(tmp_path, "{{ flag }}").tokenizer_kwargs == {
         "mistral_format": False
     }
@@ -258,9 +258,9 @@ def tekken(tekken_folder):
     return tok
 
 
-def tekken_of(folder, version, settings=None):
-    """The real backend of a version, over the vocabulary that mistral-common ships;
-    `settings`: which of the model it writes into the prompt."""
+def write_tekken(folder, version, settings=None):
+    """A checkpoint with the format of a version, over the vocabulary that
+    mistral-common ships; `settings`: which of the model it writes into the prompt."""
     from mistral_common.tokens.tokenizers.base import SpecialTokens
     from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 
@@ -277,6 +277,11 @@ def tekken_of(folder, version, settings=None):
         file["model_settings_builder"] = settings
     (folder / "tekken.json").write_text(json.dumps(file))
     (folder / "config.json").write_text(json.dumps(TINY_LLAMA))
+
+
+def tekken_of(folder, version, settings=None):
+    """The real backend of a version (`write_tekken`)."""
+    write_tekken(folder, version, settings)
     tok = tokenizer_utils.load(folder, {"mistral_format": True})
     if effort_capability(tok).source == "renderer":
         mistral_common.use_think_marks(tok)

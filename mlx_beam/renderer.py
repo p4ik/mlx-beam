@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from mlx_beam import chat_formats, families
 from mlx_beam.chat_formats import PromptFormat
+from mlx_beam.chat_formats.mistral_system import BACKEND_KEY, load_backend
+from mlx_beam.package import read_object
 from mlx_beam.tokenization.qwen4 import LOADER_KEY, Qwen4Tokenizer, load_wrapper
 
 JINJA = "jinja"
@@ -23,8 +26,8 @@ QWEN4 = "qwen4"
 @dataclass
 class Renderer:
     name: str
-    # Handed to the tokenizer at load (transformers' `mistral_format`, the
-    # loader of a format of the engine's own).
+    # Handed to the tokenizer at load (transformers' `mistral_format`, a
+    # loader of the engine's own).
     tokenizer_kwargs: dict = field(default_factory=dict)
     note: str | None = None
 
@@ -37,21 +40,30 @@ def ships_tekken(model_path: Path) -> bool:
     return (model_path / "tekken.json").is_file()
 
 
-def ships_template(model_path: Path) -> bool:
-    """A Jinja template the tokenizer would pick up: the file, or the
-    field in tokenizer_config.json."""
-    if (model_path / "chat_template.jinja").is_file():
-        return True
+def shipped_template(model_path: Path) -> str | None:
+    """The Jinja template the tokenizer would pick up: the file, or the
+    field in tokenizer_config.json. ValueError for a file that holds none as it
+    should."""
+    file = model_path / "chat_template.jinja"
+    if file.is_file():
+        return file.read_text("utf-8")
     for name in ("chat_template.json", "tokenizer_config.json"):
         file = model_path / name
         if not file.is_file():
             continue
-        try:
-            if json.loads(file.read_text()).get("chat_template"):
-                return True
-        except (OSError, RecursionError, ValueError):
+        template = read_object(file).get("chat_template")
+        if template is None:
             continue
-    return False
+        if isinstance(template, list) and all(isinstance(t, dict) for t in template):
+            template = {t.get("name"): t.get("template") for t in template}
+        if isinstance(template, dict):  # Several, by name.
+            template = template.get("default", "")
+        if not isinstance(template, str):
+            raise ValueError(
+                f"{file}: chat_template is no template and no list of them"
+            )
+        return template
+    return None
 
 
 def native_format(model_path: Path) -> str | None:
@@ -96,12 +108,14 @@ def choose(model_path: Path, template_flag: str | None = None) -> Renderer:
     if template_flag is not None or not ships_tekken(model_path):
         return Renderer(JINJA, {"mistral_format": False})
     note = None
-    if ships_template(model_path):
+    template = shipped_template(model_path)
+    if template is not None:
         note = (
-            "tekken.json and a chat template both present: rendering "
-            "through mistral-common, the template is left aside"
+            "tekken.json and a chat template both present: rendering through "
+            "mistral-common, the template gives only its default system prompt"
         )
-    return Renderer(MISTRAL_COMMON, {"mistral_format": True}, note)
+    loader = partial(load_backend, template=template)
+    return Renderer(MISTRAL_COMMON, {BACKEND_KEY: loader}, note)
 
 
 def prompt_format(tokenizer) -> PromptFormat:
