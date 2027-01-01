@@ -1,10 +1,14 @@
 """The memory that requests share until the engine has read their prompts."""
 
+import codecs
+import errno
 import json
+import mmap
 import socket
 import threading
 import time
 import tracemalloc
+import weakref
 
 import pytest
 
@@ -145,6 +149,120 @@ def test_a_body_counts_as_it_comes_in(server, monkeypatch):
         client.sendall(b" " * 200)
         until(lambda: bodies.taken == 500)
     until(lambda: bodies.taken == 0)
+
+
+@pytest.fixture
+def pages(monkeypatch) -> list[weakref.ref]:
+    """What was mapped since. One that nobody holds is None."""
+    mapped = []
+
+    class Pages(mmap.mmap):
+        def __init__(self, *_, flags):
+            assert flags == mmap.MAP_PRIVATE
+            mapped.append(weakref.ref(self))
+
+    monkeypatch.setattr(mmap, "mmap", Pages)
+    return mapped
+
+
+def answer_of(client: socket.socket) -> tuple[int, dict]:
+    with client.makefile("rb") as f:
+        raw = f.read()
+    return int(raw.split(b" ", 2)[1]), json.loads(raw.split(b"\r\n\r\n", 1)[1])
+
+
+def test_a_large_body_leaves_the_heap_and_its_pages_end_before_it_is_parsed(
+    server, pages, monkeypatch
+):
+    parsed, decode = [], json.JSONDecoder.decode
+
+    def decoded(self, text, *args):
+        if len(text) > 32_000_000:
+            parsed.append([page() is None or page().closed for page in pages])
+        return decode(self, text, *args)
+
+    monkeypatch.setattr(json.JSONDecoder, "decode", decoded)
+    body = json.dumps(body_of(CHAT, 32_000_000)).encode()
+    with connect(server) as client:
+        tracemalloc.start()
+        try:
+            client.sendall(head_of(CHAT, len(body)) + body[:-1000])
+            until(lambda: server.served.bodies.taken == len(body) - 1000)
+            in_heap = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        client.sendall(body[-1000:])
+        assert answer_of(client)[0] == 200
+    # It took 37 MB where the body lay there, and 0.5 beside it (2027-01-01, M5 Ultra).
+    assert in_heap < 8_000_000
+    assert parsed == [[True]]
+
+
+def test_a_body_has_no_pages_until_more_of_it_is_there(server, pages):
+    with connect(server) as client:
+        client.sendall(head_of(CHAT, 60_000_000) + b" " * 2_000_000)
+        time.sleep(0.2)
+        assert not pages
+        client.sendall(b" " * 1_000_000)
+        until(lambda: pages)
+
+
+def test_a_body_without_room_has_no_pages_while_the_rest_comes(server, pages):
+    bodies = server.served.bodies
+    bodies.take(bodies.most)
+    with connect(server) as client:
+        client.sendall(head_of(CHAT, 6_000_000) + b" " * 5_000_000)
+        until(lambda: bodies.refused)
+        until(lambda: [page() for page in pages] == [None])
+        client.sendall(b" " * 1_000_000)
+        assert answer_of(client)[0] == 503
+
+
+def test_a_body_that_the_system_has_no_memory_for_gets_an_answer(server, monkeypatch):
+    def none(*_, **__):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(mmap, "mmap", none)
+    # Larger than what the sockets hold, so the client still sends when that is known.
+    status, _, raw = call(server, "POST", CHAT, body_of(CHAT, 5_000_000))
+    assert status == 500 and b"no memory for a body" in raw
+    assert server.served.bodies.taken == 0
+
+
+# One that stays in the heap, and one that does not.
+LENGTHS = [10, 3_000_000]
+
+
+@pytest.mark.parametrize("length", LENGTHS)
+@pytest.mark.parametrize(
+    "encoding",
+    "utf-8 utf-8-sig utf-16 utf-16-le utf-16-be utf-32 utf-32-le utf-32-be".split(),
+)
+def test_a_body_is_read_in_each_encoding_of_json(server, pages, encoding, length):
+    body = body_of(RESPONSES, length) | {"metadata": {"name": "\u00e9\U0001f600"}}
+    raw = json.dumps(body, ensure_ascii=False).encode(encoding)
+    with connect(server) as client:
+        client.sendall(head_of(RESPONSES, len(raw)) + raw)
+        status, answer = answer_of(client)
+    assert (status, answer["metadata"]) == (200, body["metadata"])
+    assert len(pages) == (length > 10)
+
+
+@pytest.mark.parametrize("length", LENGTHS)
+@pytest.mark.parametrize(
+    "begin, why",
+    [
+        (codecs.BOM_UTF8, "invalid JSON: Expecting value"),
+        (codecs.BOM_UTF8 * 2, "invalid JSON: Expecting value"),
+        (b'"\xff', "request body is not UTF-8: invalid start byte"),
+    ],
+)
+def test_a_body_that_is_no_json_is_refused(server, begin, why, length):
+    raw = begin + b" " * length
+    with connect(server) as client:
+        client.sendall(head_of(CHAT, len(raw)) + raw)
+        status, answer = answer_of(client)
+    assert (status, answer["error"]["message"]) == (400, why)
 
 
 def test_a_body_without_room_is_refused_and_a_text_is_not(server, monkeypatch):
