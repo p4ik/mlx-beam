@@ -21,6 +21,7 @@ from mlx_beam._vendor.mlx_lm.models import qwen4_exp
 from mlx_beam._vendor.mlx_lm.models.cache import CacheList, make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy, exact
+from mlx_beam.engine.core import ONE_AT_A_TIME
 from mlx_beam.engine.proposer import bundled_head_files, load_bundled_head
 from mlx_beam.engine.speculative import width_check
 from tests import test_model_classes_text as classes
@@ -513,6 +514,33 @@ def serve_until_started(monkeypatch, folder, model, *flags):
         return main([*argv, *flags])
     except Started as e:
         return e.args[0]
+
+
+@pytest.mark.parametrize(
+    "flags, rows, source",
+    [
+        ([], 8, "default"),
+        (["--decode-concurrency", "auto"], 8, "default"),
+        (["--decode-concurrency", "3"], 3, "flag"),
+        (["--prompt-concurrency", "12"], 12, "as --prompt-concurrency"),
+        (["--exact-verify", "on"], 1, ONE_AT_A_TIME),
+        (["--exact-verify", "on", "--decode-concurrency", "1"], 1, ONE_AT_A_TIME),
+    ],
+)
+def test_the_start_says_how_many_requests_run_and_why(
+    checkpoint, flags, rows, source, monkeypatch, caplog
+):
+    folder, _ = checkpoint
+    with caplog.at_level("INFO"):
+        engine = serve_until_started(monkeypatch, folder, tiny(MOE), *flags)
+    try:
+        batching = engine.health()["batching"]
+    finally:
+        engine.stop()
+    told = batching["decode_concurrency"], batching["decode_concurrency_source"]
+    assert told == (rows, source)
+    line = f"decode concurrency {rows} ({source}; default 8)"
+    assert (line in caplog.text) is (rows != 8)
 
 
 @pytest.mark.parametrize("verify", ["auto", "off"])

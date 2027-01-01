@@ -205,12 +205,27 @@ PREFILL_STEP_SIZE = 2048
 PREFILL_SLICE = 512
 
 
-def batch_rows(decode: int | None, prompt: int | None) -> tuple[int, int]:
+# A step that requests share rounds in another way than one of a request alone.
+ONE_AT_A_TIME = "--exact-verify on runs one request at a time"
+
+
+def batch_rows(
+    decode: int | None, prompt: int | None, is_exact: bool = False
+) -> tuple[int, int]:
     """The decode and the prompt concurrency: a value that was set holds, and
-    the default beside it gives way. `ValueError` when both are set and more
-    prompts would prefill than rows decode, or a value is below 1."""
+    the default beside it gives way; `is_exact` makes that one request. `ValueError`
+    when both are set and more prompts would prefill than rows decode, when a value is
+    below 1, or above it beside `is_exact`."""
     if min(1 if decode is None else decode, 1 if prompt is None else prompt) < 1:
         raise ValueError("the decode and the prompt concurrency must be at least 1")
+    if is_exact:
+        for name, rows in (("decode", decode), ("prompt", prompt)):
+            if rows is not None and rows > 1:
+                raise ValueError(
+                    f"{ONE_AT_A_TIME}, and --{name}-concurrency {rows} asks for more: "
+                    "leave it out, or take --exact-verify auto"
+                )
+        return 1, 1
     if prompt is None:
         decode = DECODE_CONCURRENCY if decode is None else decode
         return decode, min(PROMPT_CONCURRENCY, decode)
@@ -223,6 +238,16 @@ def batch_rows(decode: int | None, prompt: int | None) -> tuple[int, int]:
             "--decode-concurrency or leave --prompt-concurrency unset"
         )
     return decode, prompt
+
+
+def why_so_many(decode: int, is_told: bool, is_exact: bool) -> str:
+    """Where a decode concurrency of `batch_rows` comes from, for the log and /health.
+    `is_exact` is named also beside a flag: without drafts nothing else tells it."""
+    if is_exact:
+        return ONE_AT_A_TIME
+    if is_told:
+        return "flag"
+    return "default" if decode == DECODE_CONCURRENCY else "as --prompt-concurrency"
 
 
 class Engine:
@@ -291,6 +316,13 @@ class Engine:
         # The projections this start swapped for the exact kernels, the ones
         # it gives back at the end; set by the worker under `kernels`.
         self._exact_swapped: list | None = None
+        if exact_verify not in ("auto", "on", "off", "positions"):
+            raise ValueError(
+                f"exact_verify must be auto, on, off or positions, got {exact_verify!r}"
+            )
+        is_exact = exact_verify == "on"
+        # Whether a stored state may come from the fast verify of an earlier run.
+        self._takes_fast_states = exact_verify in ("auto", "off")
         if proposer is not None:
             if max_draft_tokens < 1:
                 raise ValueError("max_draft_tokens must be at least 1")
@@ -304,11 +336,6 @@ class Engine:
                 self._spec_coupling.get,
                 self._ends_run,
             )
-            if exact_verify not in ("auto", "on", "off", "positions"):
-                raise ValueError(
-                    "exact_verify must be auto, on, off or positions, "
-                    f"got {exact_verify!r}"
-                )
             # "auto" and "off": the block verify, whose width check /health
             # reports; "on": the block through the exact kernels; "positions":
             # the reference mode, one forward per token (plain decoding's cost,
@@ -367,13 +394,16 @@ class Engine:
                 type(model).__module__,
             )
         self._dead = False
+        is_told = decode_concurrency is not None
         decode_concurrency, prompt_concurrency = batch_rows(
-            decode_concurrency, prompt_concurrency
+            decode_concurrency, prompt_concurrency, is_exact
         )
+        source = why_so_many(decode_concurrency, is_told, is_exact)
         # Our names on the outside (mlx-lm's server flags), the generator's
         # keyword names on the inside.
         self.batching = dict(
             decode_concurrency=decode_concurrency,
+            decode_concurrency_source=source,
             prompt_concurrency=prompt_concurrency,
             prefill_step_size=prefill_step_size,
             prefill_slice=prefill_slice,
@@ -988,7 +1018,7 @@ class Engine:
                 classes=persist.class_tree(
                     for_store(make_request_cache(self.model, self.kv_policy))
                 ),
-                exact=self.speculator is not None and self.speculator.mode != "block",
+                exact=not self._takes_fast_states,
             )
         except Exception:  # noqa: BLE001 - counted; the engine serves cold
             p["failures"] += 1
@@ -1841,16 +1871,12 @@ class Engine:
         measured cycle of a batch does not pay for the block's first
         shapes."""
         spec = self.speculator
-        kernels = spec.mode == "kernels"
-        if not kernels:
-            spec.exact["rows"][2] = width_check(
-                self.model, self.kv_policy, *probe, rows=2
-            )
+        spec.exact["rows"][2] = width_check(self.model, self.kv_policy, *probe, rows=2)
         held_back = spec.held_back(2)
         if held_back is not None:
             self._exact_reason(f"{held_back}; a batch decodes plainly")
             return
-        rollback_check(self.model, self.kv_policy, *probe, exact=kernels, rows=2)
+        rollback_check(self.model, self.kv_policy, *probe, rows=2)
         # Both rows prefill in one call, whatever the prompt concurrency, so
         # they meet at the first step.
         prefill_batch_size = gen.prefill_batch_size

@@ -18,6 +18,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#200](https://github.com/p4ik/mlx-beam/pull/200))
 - `--exact-verify on` takes Qwen4 MoE: with drafts a request that runs alone gets what
   the model writes without them ([#213](https://github.com/p4ik/mlx-beam/pull/213))
+- `--decode-concurrency` takes `auto`, the default: 8 requests, or one with
+  `--exact-verify on`; `/health.batching` names the reason
+  ([#215](https://github.com/p4ik/mlx-beam/pull/215))
 
 ### Changed
 - An answer has at most 32,768 tokens, or what the context leaves, where neither the
@@ -47,10 +50,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A tool call that names an unknown tool or does not fit its schema goes to the client as
   the model wrote it, so an agent can answer with the error
   ([#212](https://github.com/p4ik/mlx-beam/pull/212))
-- `--exact-verify on` replaces `kernels`. It drafts only while one request runs, and
-  stops the start for a model that it does not reach, such as one with a sliding window
-  or Mamba-2 layers
-  ([#213](https://github.com/p4ik/mlx-beam/pull/213))
+- `--exact-verify on` replaces `kernels`. It runs one request at a time, also without
+  drafts, and refuses drafts for a model that it does not reach, such as one with a
+  sliding window
+  ([#213](https://github.com/p4ik/mlx-beam/pull/213),
+  [#215](https://github.com/p4ik/mlx-beam/pull/215))
 - An answer with drafts from a head is written faster: their check is built while the GPU
   drafts
   ([#214](https://github.com/p4ik/mlx-beam/pull/214))

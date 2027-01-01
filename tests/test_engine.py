@@ -287,7 +287,36 @@ def test_a_concurrency_that_is_set_holds(decode, prompt, rows):
         batching = engine.health()["batching"]
         out = collect(engine.submit(GenerationRequest([1, 2, 3], max_tokens=2)))
     assert (batching["decode_concurrency"], batching["prompt_concurrency"]) == rows
+    source = (
+        "flag" if decode else "default" if rows[0] == 8 else "as --prompt-concurrency"
+    )
+    assert batching["decode_concurrency_source"] == source
     assert len(out) == 2
+
+
+def test_the_exact_verify_runs_one_request_at_a_time_without_drafts_too(monkeypatch):
+    """A step that two requests share rounds in another way than one of each alone."""
+    model, rows = tiny_llama(), set()
+    forward = type(model).__call__
+
+    def watched(self, inputs, *args, **kwargs):
+        rows.add(inputs.shape[0])
+        return forward(self, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(type(model), "__call__", watched)
+    requests = [GenerationRequest([n, 2, 3], max_tokens=30) for n in (1, 4)]
+    with Engine(model, exact_verify="on") as engine:
+        streams = [engine.submit(r) for r in requests]
+        events = [[(e.token, e.logprob) for e in s] for s in streams]
+        batching = engine.health()["batching"]
+    assert batching["decode_concurrency"] == 1 and rows == {1}
+    for request, got in zip(requests, events, strict=True):
+        with Engine(model) as alone:
+            assert got == [(e.token, e.logprob) for e in alone.submit(request)]
+    with pytest.raises(ValueError, match="one request at a time"):
+        Engine(model, exact_verify="on", decode_concurrency=2)
+    with pytest.raises(ValueError, match="must be auto, on, off"):
+        Engine(model, exact_verify="kernels")
 
 
 @pytest.mark.parametrize("rows", [(0, None), (None, 0), (2, 0)])
