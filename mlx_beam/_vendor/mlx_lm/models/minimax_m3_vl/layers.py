@@ -10,6 +10,7 @@ from mlx_beam._vendor.mlx_lm.layers.attention import scaled_dot_product_attentio
 from mlx_beam._vendor.mlx_lm.layers.common import SwigluOAI, ZeroCenteredRMSNorm
 from mlx_beam._vendor.mlx_lm.layers.moe import SwitchGLU
 from mlx_beam._vendor.mlx_lm.layers.rope import initialize_rope
+from mlx_beam._vendor.mlx_lm.models.cache import dynamic_roll
 from mlx_beam._vendor.mlx_lm.models.minimax_m3_vl.config import TextArgs
 
 __all__ = [
@@ -171,13 +172,27 @@ class Attention(nn.Module):
         q = self.index_q_norm(q).transpose(0, 2, 1, 3)
         q = self.index_rope(q, offset=offset)
 
-        # Blocks are cut over cache slots, so place queries by slot, not content.
         qpos = mx.arange(S - L, S)
         causal = mx.arange(S)[None] <= qpos[:, None]
-        scores = q.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
         # A future key must not win a block, so mask before pooling.
         per_key = mask if isinstance(mask, mx.array) else causal
-        scores = mx.where(per_key, scores, -mx.inf)
+        visible = per_key
+        # The reference lets the padding of a batch move the blocks. Here each row has
+        # them where it has them alone: as much padding as moves them goes to the end.
+        # One row has none (VENDORED.md, blocks of each row).
+        pad = getattr(cache, "left_padding", None) if B > 1 else None
+        # Of the keys and their scores what is smaller is turned.
+        turns_scores = pad is not None and H * L <= D
+        if pad is not None:
+            shift = (pad % block_size)[:, None]
+            qpos = (qpos - shift)[:, None]
+            if not turns_scores:
+                k = dynamic_roll(k, -shift, axis=2)
+                visible = dynamic_roll(per_key, -shift[:, None], axis=3)
+        scores = q.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
+        scores = mx.where(visible, scores, -mx.inf)
+        if turns_scores:
+            scores = dynamic_roll(scores, -shift[:, None], axis=3)
         split = full_blocks * block_size
         block_scores = scores[..., :split].reshape(B, H, L, full_blocks, block_size)
         block_scores = block_scores.max(axis=-1)
@@ -185,9 +200,12 @@ class Attention(nn.Module):
             tail_score = scores[..., split:].max(axis=-1, keepdims=True)
             block_scores = mx.concatenate([block_scores, tail_score], axis=-1)
         if self.index_local_blocks > 0:
-            q_block = (qpos // block_size)[:, None]
+            q_block = (qpos // block_size)[..., None]
             ids = mx.arange(n_blocks)
             is_local = (ids <= q_block) & (ids > q_block - self.index_local_blocks)
+            if pad is not None:
+                # A block of padding takes no place.
+                is_local = is_local & (block_scores > -mx.inf)
             block_scores = mx.where(is_local, mx.inf, block_scores)
 
         inds = mx.argpartition(-block_scores, kth=topk - 1, axis=-1)[..., :topk]
@@ -198,8 +216,13 @@ class Attention(nn.Module):
             mx.array(True),
             axis=-1,
         )
+        if pad is None:
+            keep = mx.repeat(keep, block_size, axis=-1)[..., :S]
+        else:
+            block_of_key = mx.maximum(mx.arange(S) - shift, 0) // block_size
+            keep = mx.take_along_axis(keep, block_of_key[:, None, None], axis=3)
         # A kept block still holds future keys, so mask again.
-        keep = mx.repeat(keep, block_size, axis=-1)[..., :S] & per_key
+        keep = keep & per_key
         # One selection per KV group, so widen it to every query head in the group.
         return mx.repeat(keep, self.num_attention_heads // H, axis=1)
 

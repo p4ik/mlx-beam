@@ -241,9 +241,6 @@ TEXT = {
     "spark2_5": (spark2_5, SPARK2_5),
 }
 REFUSED = {"deepseek_v41": (deepseek_v41, DEEPSEEK_V41), "llama4": (llama4, LLAMA4)}
-# minimax_m3_vl cuts its key blocks over cache slots: a row padded by a part
-# of a block picks other blocks than alone, in the model's own forward too.
-PADDED = [name for name in TEXT if name != "minimax_m3_vl"]
 # mlx-lm runs muse_spark's attention through Metal kernels, no other path.
 METAL = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels only")
 
@@ -279,7 +276,7 @@ def test_the_engine_decodes_as_the_model_s_own_forward(name):
     assert out == own_forward(model, prompt, 6)
 
 
-@pytest.mark.parametrize("name", cases(PADDED))
+@pytest.mark.parametrize("name", cases(TEXT))
 def test_a_padded_row_decodes_as_the_model_s_own_forward(name):
     model = tiny(name)
     a, b = SYSTEM + A, SYSTEM[:10] + B

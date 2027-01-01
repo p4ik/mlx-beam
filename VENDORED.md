@@ -268,6 +268,16 @@ round trip. Tests: `tests/test_kv_prefill.py` (exact mode matches
 8 and 4 bit, for one and for several prefill chunks; a cancelled prefill
 is stored quantized).
 
+`blocks of each row` - `models/minimax_m3_vl/layers.py`,
+`Attention._block_mask`: the blocks of keys that the indexer picks from start at
+the first token of each row. Upstream and the authors' code in Transformers cut
+them over the slots of the cache, so the padding of a batch moves them, and a
+request beside a longer one reads other keys than alone. The scores of a row are
+turned by the part of its padding that does not fill a block; for a wide call,
+which has more scores than the indexer's keys have values, the keys are. A block
+of padding does not count as a local one. One row has no padding and runs as
+upstream's. Tests: `tests/test_blocks_of_each_row.py`.
+
 `prefill valve` - `generate.py`, `BatchGenerator`: one constructor
 argument, `prefill_valve`, an object asked before every prefill call for
 the width the call may have (`width(tokens)`: the width, or None for no

@@ -109,6 +109,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   its arguments ([#217](https://github.com/p4ik/mlx-beam/pull/217))
 - The memory of a large request body goes back to the system once it is read
   ([#218](https://github.com/p4ik/mlx-beam/pull/218))
+- Several requests at once to MiniMax M3 could read other parts of their prompts than
+  each alone ([#219](https://github.com/p4ik/mlx-beam/pull/219))
 
 ## [0.1.0a14] - 2026-12-26
 
