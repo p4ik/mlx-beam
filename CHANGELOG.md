@@ -21,6 +21,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--decode-concurrency` takes `auto`, the default: 8 requests, or one with
   `--exact-verify on`; `/health.batching` names the reason
   ([#215](https://github.com/p4ik/mlx-beam/pull/215))
+- `parallel_tool_calls: false`, and `disable_parallel_tool_use` on `/v1/messages`, give at
+  most one tool call: the answer ends behind the first
+  ([#217](https://github.com/p4ik/mlx-beam/pull/217))
 
 ### Changed
 - An answer has at most 32,768 tokens, or what the context leaves, where neither the
@@ -102,6 +105,8 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With a reasoning budget of 0, `count_tokens` and the check of the context took the
   prompt with thinking on, not the one without it that runs
   ([#216](https://github.com/p4ik/mlx-beam/pull/216))
+- The log held the beginning of a tool call that could not be read, with the values of
+  its arguments ([#217](https://github.com/p4ik/mlx-beam/pull/217))
 
 ## [0.1.0a14] - 2026-12-26
 

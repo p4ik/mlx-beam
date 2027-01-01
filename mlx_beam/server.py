@@ -748,6 +748,10 @@ class Handler(BaseHTTPRequestHandler):
                 events = self._events(first, result)
                 try:
                     for payload in responder.stream(events, result.prompt_cached):
+                        if responder.assembler.stopped:
+                            # Ahead of the end: the client may read it slowly, or
+                            # send a next turn that wants the prompt cache at once.
+                            result.cancel()
                         self._pending += self._sse_bytes(
                             payload, payload.get("type") if sse_events else None
                         )
@@ -773,6 +777,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError("the engine produced nothing", status=500)
                 events = self._events(first, result, keepalive=False)
                 answer = responder.complete(events, result.prompt_cached)
+                result.cancel()  # As above.
                 self._send_json(200, answer, headers)
         finally:
             # A text-level stop word or an exception may end the response

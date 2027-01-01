@@ -318,6 +318,15 @@ def _written_with(stand_in: dict[str, str], marker: str) -> str:
 JSON_DIALECTS = frozenset(
     {"json_tools", "mistral", "harmony", "gemma4", "function_gemma", "kimi_k3"}
 )
+# What ends one call of a block that has several, by dialect. The others write a
+# block for each call, or have to be read to the end of the block.
+CALL_ENDS = {
+    "atem": "</atem:invoke>",
+    "kimi_k2": "<|tool_call_end|>",
+    "kimi_k3": "<|close|>call<|sep|>",
+    "minimax_m2": "</invoke>",
+    "muse_spark": "</atem:invoke>",
+}
 # TypeError: a set or bytes literal; KeyError: no arguments; OverflowError: an
 # infinite number read as an integer; RecursionError: JSON nested too deep.
 _UNREADABLE = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
@@ -353,6 +362,8 @@ class ToolCallParser:
         self._streaming = streaming
         self._start = start or ""
         self._end = end or ""
+        # Without an end marker, the start of the next call ends one.
+        self._call_end = CALL_ENDS.get(dialect, "" if self._end else self._start)
         self._idx = 0
         self._ids: set[str] = set()
         # The text repair mends JSON; a dialect whose call text is XML or
@@ -386,9 +397,8 @@ class ToolCallParser:
                 # A marker inside a JSON string is never a cut: the prefix
                 # ending inside the string does not parse.
                 for pos in self._marker_positions(text):
-                    head = self._parse(text[:pos], closed, in_thought)
-                    if head is not None:
-                        calls.extend(head)
+                    if self._is_call(text[:pos], closed, in_thought=in_thought):
+                        calls.extend(self._parse(text[:pos], closed, in_thought))
                         # From the marker of the next call on, which it holds.
                         unparsed.append(text[pos:] + end)
                         break
@@ -403,6 +413,27 @@ class ToolCallParser:
                 calls.extend(parsed)
         repair.log_repairs(calls)
         return calls, unparsed
+
+    def first_of(
+        self, text: str, begin: int, *, in_thought: bool = False
+    ) -> list[dict]:
+        """The first call of a block that is still open, once it is whole; `text` is
+        new from `begin` on. Empty also where the end of a call is a part of its
+        text."""
+        mark, at = self._call_end, max(0, begin - len(self._call_end) + 1)
+        while mark and (at := text.find(mark, at)) >= 0:
+            whole = text[: at + len(mark)] if self._end else text[:at]
+            if self._is_call(whole, in_thought=in_thought):
+                return self([(whole, True)], in_thought=in_thought)[0]
+            at += 1
+        return []
+
+    def _is_call(
+        self, text: str, closed: bool = True, *, in_thought: bool = False
+    ) -> bool:
+        """A look ahead: it leaves nothing in the log and the counters. 4,096 markers
+        in an argument of 100 KiB cost 0.14 s (Mistral, 2027-01-01, M5 Ultra)."""
+        return bool(self._parse(text, closed, in_thought, is_try=True))
 
     def _is_name(self, name: object) -> bool:
         return isinstance(name, str) and self._names.fullmatch(name) is not None
@@ -436,7 +467,11 @@ class ToolCallParser:
         return head + end + repair.repair_json_text(body, self._quote)
 
     def _parse(
-        self, text: str, closed: bool = True, in_thought: bool = False
+        self,
+        text: str,
+        closed: bool = True,
+        in_thought: bool = False,
+        is_try: bool = False,
     ) -> list[dict] | None:
         """The repair ladder: the parser's own reading, validated against
         the tool's schema; a reading of the mended text when the parser
@@ -448,27 +483,34 @@ class ToolCallParser:
         cannot be read, and for a call that does not fit a `strict` tool. A
         block the stream cut off (`closed` false) gets no mending: closing
         its open string and brackets would make a call with truncated
-        values look valid."""
+        values look valid. `is_try`: the block goes on, so nothing is mended, and
+        neither the log nor the counters nor the call's id take note."""
         if self._label_end and not closed:
             if not text.partition(self._label_end)[2].strip():
                 # Harmony reads no body as no arguments: here the model had
                 # not begun to write them.
-                logger.warning("tool call cut before its arguments: %r", text[:200])
+                if not is_try:
+                    logger.warning(
+                        "a tool call was cut before its arguments, after %d characters",
+                        len(text),
+                    )
                 return None
         actions: list[str] = []
         try:
             calls = self._read(text)
         except _UNREADABLE as e:
             # Without an end marker nothing says that the model wrote it all.
-            may_mend = closed and self._json and self._end
+            may_mend = closed and self._json and self._end and not is_try
             mended = self._mended(text) if may_mend else text
             if mended == text:
-                logger.warning("tool call not parseable (%s): %r", e, text[:200])
+                if not is_try:
+                    repair.log_unread(e, text)
                 return None
             try:
                 calls = self._read(mended)
             except _UNREADABLE as e2:
-                logger.warning("tool call not parseable (%s): %r", e2, text[:200])
+                if not is_try:
+                    repair.log_unread(e2, text)
                 return None
             actions.append("json repaired")
         out, rungs, given, unfit = [], [], set(), []
@@ -516,16 +558,19 @@ class ToolCallParser:
                         schema is None and (in_thought or not self._is_name(tc["name"]))
                     )
                 ):
-                    repair.log_misfit(tc["name"], misfits, "stays text")
+                    if not is_try:
+                        repair.log_misfit(tc["name"], misfits, "stays text")
                     return None
             tc_id = self._id_of(tc.pop("id", None), given, written)
             given.add(tc_id)
             try:
                 tc["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError, RecursionError) as e:
+            except (TypeError, ValueError, RecursionError):
                 # A literal the parser evaluated (a set, bytes), a number (NaN,
                 # infinity) JSON cannot carry, or a value nested too deep.
-                repair.log_misfit(tc["name"], [str(e)], "stays text")
+                if not is_try:
+                    why = ["JSON has no form for a value"]
+                    repair.log_misfit(tc["name"], why, "stays text")
                 return None
             item = {"id": tc_id, "type": "function", "function": tc}
             if own:
@@ -536,7 +581,8 @@ class ToolCallParser:
                 if misfits
                 else "coerced" if coerced else "repaired" if actions else "strict"
             )
-        # Only here: a block is read more than once where a part of it may be a call.
+        if is_try:
+            return out
         for name, misfits in unfit:
             repair.log_misfit(name, misfits, "goes out as it is")
         self._ids |= given
@@ -593,8 +639,10 @@ class TextAssembler:
         raw: bool = False,
         goes_on: bool = False,
         message_break: str = "",
+        one_call: bool = False,
     ):
-        """`goes_on`: the prompt ends in the answer's text."""
+        """`goes_on`: the prompt ends in the answer's text. `one_call`: the output
+        ends behind the first call that goes out."""
         self._tokenizer = tokenizer
         self._detok = tokenizer.detokenizer
         if raw or goes_on:
@@ -626,6 +674,8 @@ class TextAssembler:
         # Whether the held text begins with a space that no text has (`_content`).
         self._unseen = 0
         self.stopped_word: str | None = None
+        self._one_call = one_call
+        self._ended_by_call = False
         # Behind the end of a block or a call, up to the next text.
         self._behind_end = False
         self._restart_match()
@@ -748,8 +798,9 @@ class TextAssembler:
 
     @property
     def stopped(self) -> bool:
-        """Whether a stop string of the client ended the output."""
-        return self.stopped_word is not None
+        """Whether the output ended here, whatever the model still writes: at a stop
+        string of the client, or behind the one call that it takes."""
+        return self.stopped_word is not None or self._ended_by_call
 
     def feed(self, event: TokenEvent) -> TextDelta:
         """One token in, the text it releases out."""
@@ -758,7 +809,6 @@ class TextAssembler:
         self.tokens += 1
         self.reasoning_tokens += event.reasoning_counted
         self.thinking_truncated |= event.thinking_truncated
-        self.response_truncated |= event.response_truncated
         self._event, self._steps = event, []
 
         # An eos is no text or marker.
@@ -786,6 +836,8 @@ class TextAssembler:
             is_end = self._ends_with_output or event.token == self._call_end
             self._finish(is_whole=unread and is_end)
 
+        # A call that is whole has nothing behind it that the limit cut.
+        self.response_truncated |= event.response_truncated and not self._ended_by_call
         delta = self._joined()
         if self.stopped or end:
             delta.finish_reason = "stop" if self.stopped else event.finish_reason
@@ -847,8 +899,11 @@ class TextAssembler:
         """The stream's next characters, written in `state`; `opens`: what
         follows is the opener of a block."""
         if state == "tool":
+            begin = len(self._tool_text)
             self._tool_text += text
             self._decide(len(text), _CALL)
+            if self._one_call:
+                self._end_first_call(begin)
         elif state == "label":
             self._label += text
             self._label_text(text)
@@ -914,6 +969,7 @@ class TextAssembler:
             self._answered = True
         elif state == "tool":
             self._end_call_at(marker)
+            self._ended_by_call = self._one_call and self._made_tool_call
         elif state in ("reasoning", "label"):
             self._end_block(state, marker)
         elif to == "reasoning":
@@ -1102,6 +1158,22 @@ class TextAssembler:
         # not know whether the call went out as one.
         self._answered = False
 
+    def _end_first_call(self, begin: int) -> None:
+        """The client takes one call, so the next one of the same block is not waited
+        for. The block's text is new from `begin` on. The start of the next one, which
+        ends a call of Mistral's, counts in the usage: the model wrote it."""
+        calls = self._parse_tools.first_of(
+            self._tool_text, begin, in_thought=self._is_call_in_thought
+        )
+        if calls:
+            self._send_calls(calls)
+            self._ended_by_call = True
+
+    def _send_calls(self, calls: list[dict]) -> None:
+        self._made_tool_call = True
+        sent = calls[:1] if self._one_call else calls
+        self._steps.append(TextDelta(tool_calls=sent))
+
     def _end_call(self, *, closed: bool, end: str | None = None) -> None:
         """Parses the call whose text is all there (`closed` by its marker, or
         cut off): its calls go out, and the text of one that does not parse is
@@ -1116,8 +1188,7 @@ class TextAssembler:
         back = "".join(unparsed)
         self._behind_end = True
         if calls:
-            self._made_tool_call = True
-            self._steps.append(TextDelta(tool_calls=calls))
+            self._send_calls(calls)
         # Behind calls that parsed only the text's last part comes back.
         self._give_back(back, _CALL, self._decided - len(back) if calls else 0)
 

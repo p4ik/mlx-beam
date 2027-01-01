@@ -247,28 +247,30 @@ def test_a_value_that_asks_for_what_the_server_does_is_no_error(server, url, cap
     assert "is ignored" not in caplog.text
 
 
+@pytest.mark.parametrize("has_tools", [False, True])
 @pytest.mark.parametrize(
-    "url, field, name",
+    "url, field",
     [
-        (CHAT, {"parallel_tool_calls": False}, "parallel_tool_calls"),
-        (RESPONSES, {"parallel_tool_calls": False}, "parallel_tool_calls"),
+        (CHAT, {"parallel_tool_calls": False}),
+        (RESPONSES, {"parallel_tool_calls": False}),
         (
             MESSAGES,
             {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}},
-            "tool_choice.disable_parallel_tool_use",
         ),
     ],
 )
-def test_one_call_per_turn_is_served_and_named(server, url, field, name, caplog):
-    body = {**BODIES[url], **field, "tools": OFFERED[url]}
+def test_one_call_per_turn_is_served(server, url, field, has_tools, caplog):
+    tools = {"tools": OFFERED[url]} if has_tools else {}
     with caplog.at_level("WARNING"):
-        for _ in range(2):
-            status, out = post(server, url, body)
-            assert status == 200, out
-    [said] = named(caplog)
-    assert f'"{name}" is ignored: the model decides how many calls' in said
-    # The answer says what happens, not what was asked for.
-    assert url != RESPONSES or out["parallel_tool_calls"] is True
+        status, out = post(server, url, {**BODIES[url], **field, **tools})
+    assert status == 200, out
+    assert not named(caplog)
+
+
+@pytest.mark.parametrize("sent, told", [(False, False), (True, True), (None, True)])
+def test_responses_says_whether_a_turn_has_more_than_one_call(server, sent, told):
+    body = {**BODIES[RESPONSES], "parallel_tool_calls": sent}
+    assert post(server, RESPONSES, body)[1]["parallel_tool_calls"] is told
 
 
 def test_a_field_of_another_endpoint_that_asks_for_the_usual_is_not_named(

@@ -190,7 +190,7 @@ A field that the API of the endpoint has and the server cannot serve is a 400 wi
 | `service_tier` or `speed` other than the standard one | 400: one tier for every request; ignored with `--compatibility-mode all` |
 | `truncation: auto`, `context_management` that takes something out | 400: the input is never shortened. `--compatibility-mode all` ignores `truncation: auto`. |
 | `thinking.display` on `/v1/messages` | `omitted` gives a thinking block without its text; its signature holds the reasoning for the next turn. `summarized` gives the whole reasoning, and the log says so. `updates` and `titles` are a 400; with `--compatibility-mode all` they give the whole reasoning. |
-| `parallel_tool_calls: false`, `tool_choice.disable_parallel_tool_use: true` | Ignored and logged: the model decides how many calls a turn has |
+| `parallel_tool_calls: false`, `tool_choice.disable_parallel_tool_use: true` | At most one tool call: the answer ends behind the first |
 | `prompt_cache_retention`, `prompt_cache_options.ttl` | Ignored and logged: the prompt cache keeps an entry until it needs the room |
 | `strict` of a tool | Logged: nothing holds the model to the schema. A call that does not fit it comes back as text; without `strict` it goes to the client as it is |
 | `eager_input_streaming` of a tool, `is_error` of a tool result, `detail` of an image | Ignored and logged: common clients send them on their own |

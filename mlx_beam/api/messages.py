@@ -443,15 +443,15 @@ def parse_messages_request(
     for i, m in enumerate(raw):
         messages.extend(_convert_message(m, i, places, vision))
     tools = _tools_to_chat(body.get("tools"))
-    choice = body.get("tool_choice")
+    choice, one_call = body.get("tool_choice"), False
     if isinstance(choice, dict):
         kind = choice.get("type")
         if kind == "none":
             tools = None
         elif kind != "auto":
             raise unsupported(f"tool_choice type {kind!r}", "tool_choice")
-        one_call = "disable_parallel_tool_use"
-        bool_field(choice, one_call, name=f"tool_choice.{one_call}")
+        key = "disable_parallel_tool_use"
+        one_call = bool_field(choice, key, name=f"tool_choice.{key}")
     max_tokens = _number(
         body, "max_tokens", defaults.max_completion_tokens, 1, None, int
     )
@@ -487,6 +487,7 @@ def parse_messages_request(
         stream=bool_field(body, "stream"),
         stop=list(stop),
         tools=tools,
+        one_call=one_call,
         max_reasoning_tokens=max_reasoning,
         images=images or [],
         unread_images=unread,
@@ -569,6 +570,7 @@ class MessagesResponder:
             streaming=False,
             route_thinking=route_thinking,
             tools_enabled=bool(req.chat.tools),
+            one_call=req.chat.one_call,
         )
         # On the responder, not in stream(): a keepalive goes out in between.
         self._started = False

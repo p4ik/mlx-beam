@@ -57,7 +57,8 @@ def model_writes(engine, monkeypatch):
             result.prompt_cached = cached
             for token in tokens[:-1]:
                 result.put(TokenEvent(token, -0.1))
-            result.put(TokenEvent(tokens[-1], -0.1, finish))
+            is_cut = finish == "length"
+            result.put(TokenEvent(tokens[-1], -0.1, finish, response_truncated=is_cut))
             return result
 
         monkeypatch.setattr(engine, "submit", submit)

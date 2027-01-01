@@ -182,7 +182,6 @@ _LABELS: Table = dict.fromkeys(
     )
 )
 _NO_TERM = "the prompt cache keeps an entry until it needs the room"
-_CALLS = "the model decides how many calls a turn has"
 _EARLIER_REASONING = "the chat template says which reasoning of earlier turns stays"
 _OPENAI: Table = {
     **_LABELS,
@@ -190,8 +189,7 @@ _OPENAI: Table = {
     "stream": None,
     "tools": None,
     "tool_choice": None,
-    # Agents turn it off for every model they do not know.
-    "parallel_tool_calls": Ignored(_CALLS, (True,)),
+    "parallel_tool_calls": None,
     "moderation": Refused(_NOT_HOSTED),
     "prompt_cache_options": {
         "mode": Refused(
@@ -481,7 +479,7 @@ MESSAGES: Table = {
     "tool_choice": {
         "type": None,
         "name": None,
-        "disable_parallel_tool_use": Ignored(_CALLS, (False,)),
+        "disable_parallel_tool_use": None,
     },
     "chat_template_kwargs": None,
     "metadata": None,
@@ -535,6 +533,8 @@ MESSAGES: Table = {
 }
 
 
+# The value with which a field that one endpoint reads asks another for nothing.
+_USUAL: dict[str, tuple] = {"parallel_tool_calls": (True,)}
 _LIMIT_NAMES = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _BUDGET_NAMES = ("max_reasoning_tokens", "thinking_token_budget")
 # What an endpoint has in place of a field of another one.
@@ -592,7 +592,8 @@ def _add_the_fields_of_other_endpoints() -> None:
                 why = f"this endpoint calls it {called[name]}"
             rule = rules[name]
             # An empty list asks for nothing.
-            fine = rule.fine if isinstance(rule, _Unserved) else ([],)
+            usual = _USUAL.get(name, ([],))
+            fine = rule.fine if isinstance(rule, _Unserved) else usual
             table[name] = Ignored(why, fine)
 
 
