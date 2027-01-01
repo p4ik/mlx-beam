@@ -243,8 +243,9 @@ class Served:
             # format has it; None: the format marks the ends of a value otherwise.
             "values_on_lines": getattr(t, "tool_values_on_lines", None),
             # The repair ladder's counters since start: calls read as they
-            # were, after the JSON was mended, after values were coerced,
-            # and calls no rung made valid (returned as text).
+            # were, after the JSON was mended, after values were coerced, calls
+            # that fit no tool or not its schema (sent as they are), and what
+            # could not be read or sent (returned as text).
             "repairs": dict(repair.STATS),
         }
 

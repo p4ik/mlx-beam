@@ -156,7 +156,13 @@ def with_resolved_references(tools: Any) -> list[dict]:
         properties = schema.get("properties") if isinstance(schema, dict) else None
         if isinstance(properties, dict):
             schema = {**schema, "properties": _Parameters(properties, schema)}
-        functions.append({"name": function.get("name"), "parameters": schema})
+        functions.append(
+            {
+                "name": function.get("name"),
+                "parameters": schema,
+                "strict": function.get("strict", tool.get("strict")),
+            }
+        )
     return functions
 
 
@@ -171,6 +177,15 @@ def schema_for(tools: Any, name: str) -> dict | None:
             params = fn.get("parameters") or fn.get("input_schema")
             return params if isinstance(params, dict) else {}
     return None
+
+
+def is_strict(tools: Any, name: str) -> bool:
+    """Whether the request declares the tool called `name` as `strict`."""
+    for tool in tools or ():
+        fn = tool.get("function", tool) if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and fn.get("name") == name:
+            return fn.get("strict", tool.get("strict")) is True
+    return False
 
 
 def declared_names(tools: Any) -> set[str]:
@@ -479,13 +494,15 @@ def typed_arguments(
     parameters, each read by its own schema."""
     schemas = declared_parameters(tools, name)
     is_closed = (schema_for(tools, name) or {}).get("additionalProperties") is False
+    is_held = is_closed and is_strict(tools, name)
     arguments = {}
     for key, text in values:
         # A tag inside a value looks like another parameter: a name given twice,
-        # or one the schema rules out, is that case or a broken call.
+        # or one the schema rules out, is that case or a broken call. But for a
+        # strict tool the client tells, which sees the name that it ruled out.
         if key in arguments:
             raise ValueError(f"Parameter {key!r} given twice.")
-        if is_closed and key not in schemas:
+        if is_held and key not in schemas:
             raise ValueError(f"Parameter {key!r} is not in the schema.")
         arguments[key] = read(text, schemas.get(key))
     return arguments

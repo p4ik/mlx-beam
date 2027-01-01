@@ -8,7 +8,8 @@ code fence, braces left open). Arguments the schema rejects by type are
 coerced where the value plainly is the declared type written another way
 ("42" for an integer, "true" for a boolean, a JSON text for an object);
 anything else fails the rung. What each rung did is the call's
-`repair_actions`, and a call no rung can make valid comes back as text.
+`repair_actions`. A call that no rung makes fit goes to the client as the model
+wrote it, and one that cannot be read comes back as text.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from mlx_beam.tool_schema import HeldTexts, allowed_types, read_number
 logger = logging.getLogger(__name__)
 
 # Counters since start, for /health.tools.repairs.
-STATS = {"strict": 0, "repaired": 0, "coerced": 0, "failed": 0}
+STATS = {"strict": 0, "repaired": 0, "coerced": 0, "misfit": 0, "failed": 0}
 
 # The JSON types whose check is a plain isinstance; integer and number
 # exclude bool by hand (bool is an int in Python).
@@ -274,6 +275,18 @@ def _loads_repaired(text: str) -> Any:
         return json.loads(repair_json_text(text))
     except json.JSONDecodeError:
         return None
+
+
+def log_misfit(name: Any, problems: list[str], fate: str) -> None:
+    """A call that does not fit the tools of the request: names, but no value of it.
+    The model writes them, so their length is bounded."""
+    logger.warning(
+        "tool call %.*r does not fit the request's tools (%s); it %s",
+        MAX_NAME,
+        name,
+        shortened("; ".join(problems)),
+        fate,
+    )
 
 
 def log_repairs(calls: list[dict]) -> None:

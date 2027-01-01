@@ -458,7 +458,7 @@ def test_a_refused_call_at_the_start_has_the_space_the_model_wrote(
         "<|channel|>",
         "commentary",
         "<|message|>",
-        "{}",
+        "{no",
     ]
     tok = EuroScriptTokenizer(HARMONY, [*pieces, "<|call|>"])
     asm = TextAssembler(

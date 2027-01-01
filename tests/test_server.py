@@ -80,7 +80,8 @@ def test_health_and_models(server):
     assert entry["max_completion_tokens"] == min(told["value"], room)
     assert entry["capabilities"]["effort"] == {"source": "none"}
     assert h["reasoning"]["start"] == "<think>" and h["tools"]["start"] == "<tool_call>"
-    assert set(h["tools"]["repairs"]) == {"strict", "repaired", "coerced", "failed"}
+    rungs = {"strict", "repaired", "coerced", "misfit", "failed"}
+    assert set(h["tools"]["repairs"]) == rungs
     assert h["api"]["reasoning_field"] == "reasoning"
     assert h["api"]["reasoning_keys_read"] == ["reasoning_content"]
     assert h["api"]["defaults"]["temperature"] == {"value": 0.0, "source": "mlx-lm"}

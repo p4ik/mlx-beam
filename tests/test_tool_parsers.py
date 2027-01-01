@@ -36,6 +36,7 @@ WRITE = [
         "type": "function",
         "function": {
             "name": "write",
+            "strict": True,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -177,15 +178,7 @@ def test_qwen_text_between_parameters_is_an_error_not_dropped():
 
 
 def one_parameter(schema):
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "write",
-                "parameters": {"type": "object", "properties": {"content": schema}},
-            },
-        }
-    ]
+    return [strict("write", {"type": "object", "properties": {"content": schema}})]
 
 
 @pytest.mark.parametrize(
@@ -367,9 +360,16 @@ def test_qwen_a_parameter_the_schema_does_not_name_keeps_its_text():
     assert got == [("f", {"x": "12"})]
 
 
+def strict(name, parameters) -> dict:
+    """What fits such a tool is a call, and what does not comes back as text."""
+    return {
+        "type": "function",
+        "function": {"name": name, "parameters": parameters, "strict": True},
+    }
+
+
 def function(name, **properties):
-    parameters = {"type": "object", "properties": properties}
-    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+    return strict(name, {"type": "object", "properties": properties})
 
 
 def through_the_ladder(module, tools, text, dialect):
@@ -909,7 +909,7 @@ def test_the_type_of_a_value_comes_from_the_schema(written, text, schema, want):
 )
 def test_a_schema_that_says_nothing_about_a_parameter_is_no_error(written, parameters):
     module, call, _ = AS_WRITTEN[written]
-    tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    tools = [strict("f", parameters)]
     try:
         got = arguments_read(module, tools, call(x="a b"))
     except (AttributeError, TypeError) as error:
@@ -1127,6 +1127,56 @@ def test_a_tag_of_no_parameter_in_a_value_is_text(written):
 
 
 @as_written
+def test_a_call_that_does_not_fit_is_read_in_each_format(written):
+    """A field or a tool that the request does not have: the client says so."""
+    module, call, _ = AS_WRITTEN[written]
+    parameters = {"type": "object", "properties": {"x": {"type": "string"}}}
+    parameters["additionalProperties"] = False
+    for name in ("f", "other"):
+        function = {"name": name, "parameters": parameters}
+        tools = [{"type": "function", "function": function}]
+        got = arguments_read(module, tools, call(x="a b", timeout="soon"))
+        assert got == {"x": "a b", "timeout": "soon"}
+
+
+@pytest.mark.parametrize("name", ["run", "nope"])
+def test_kimi_k3_drops_no_argument_without_its_end(name):
+    def argument(key, value, end="<|close|>argument<|sep|>"):
+        head = f'<|open|>argument key="{key}" type="string"<|sep|>'
+        return head + value + end
+
+    def call(body):
+        head = f'<|open|>call tool="{name}" index="1"<|sep|>'
+        return f"{head}\n{body}\n<|close|>call<|sep|>"
+
+    tools = [
+        {"type": "function", "function": {"name": "run", "parameters": {}}},
+    ]
+    whole = argument("a", "1") + "\n" + argument("cmd", "rm -rf /x")
+    want = {"a": "1", "cmd": "rm -rf /x"}
+    assert arguments_read(kimi_k3, tools, call(whole)) == want
+    json_body = '<|open|>json type="object"<|sep|>{"a": 1}<|close|>json<|sep|>'
+    assert arguments_read(kimi_k3, tools, call(json_body)) == {"a": 1}
+    for body in (
+        argument("a", "1") + argument("cmd", "rm -rf /x", end=""),
+        "junk",
+        json_body + "junk",
+    ):
+        text = call(body)
+        back = kimi_k3.tool_call_start + text + kimi_k3.tool_call_end
+        assert arguments_read(kimi_k3, tools, text) == back
+
+
+@pytest.mark.parametrize("module", [glm47, longcat])
+@pytest.mark.parametrize("word", ["...", "and", "x y"])
+def test_a_word_between_the_markers_calls_no_unknown_tool(module, word):
+    """As in "wrap it in <tool_call>...</tool_call>"."""
+    back = module.tool_call_start + word + module.tool_call_end
+    assert arguments_read(module, [function("f")], word) == back
+    assert arguments_read(module, [function("f"), function(word)], word) == {}
+
+
+@as_written
 def test_no_argument_is_lost_without_a_word(written):
     """A parameter without an end, one given twice and text between two of them
     make the call text again."""
@@ -1158,6 +1208,21 @@ OPTIONAL_CALLS = {
     "mistral": (mistral, 'f[ARGS]{"x": "42"}'),
     "pythonic": (pythonic, '[f(x="42")]'),
 }
+
+
+@pytest.mark.parametrize("dialect", OPTIONAL_CALLS)
+def test_a_call_that_does_not_fit_is_read_in_the_other_formats(dialect):
+    """`x` is none of the parameters, then `f` none of the tools."""
+    module, text = OPTIONAL_CALLS[dialect]
+    parameters = {"type": "object", "properties": {"y": {}}, "required": ["y"]}
+    parameters["additionalProperties"] = False
+    for name in ("f", "other"):
+        function = {"name": name, "parameters": parameters}
+        tools = [{"type": "function", "function": function}]
+        assert through_the_ladder(module, tools, text, dialect) == [("f", {"x": "42"})]
+        if name == "f":
+            function["strict"] = True
+            assert isinstance(arguments_read(module, tools, text), str)
 
 
 @pytest.mark.parametrize("dialect", OPTIONAL_CALLS)

@@ -71,6 +71,7 @@ def _parse_single_call(attrs_text: str, body: str) -> dict:
         arguments = json.loads(raw)
         if not isinstance(arguments, dict):
             raise ValueError("Kimi K3 tool call JSON block must be an object.")
+        outside = _json_regex.sub("", body, count=1)
     else:
         arguments = {}
         for arg in _argument_regex.finditer(body):
@@ -81,6 +82,10 @@ def _parse_single_call(attrs_text: str, body: str) -> dict:
             arguments[key] = _decode_value(
                 arg.group("value"), arg_attrs.get("type", "string")
             )
+        outside = _argument_regex.sub("", body)
+    # (Local) Such as an argument without its end: a call without it says less.
+    if outside.strip():
+        raise ValueError("Kimi K3 tool call has text outside its arguments.")
 
     return dict(name=name, arguments=arguments)
 

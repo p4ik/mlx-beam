@@ -6,6 +6,7 @@ from typing import Any
 import regex as re
 
 from mlx_beam.tool_schema import (
+    declared_names,
     declared_parameters,
     read_json_first,
     tagged_values,
@@ -41,6 +42,10 @@ def parse_tool_call(text: str, tools: list[Any] | None = None):
         _value_end,
         declared_parameters(tools, func_name),
     )
+    # (Local) A word between the markers is no call to a tool that nobody declared.
+    names = declared_names(tools)
+    if not values and names and func_name not in names:
+        raise ValueError("No function provided.")
     return dict(
         name=func_name,
         arguments=typed_arguments(func_name, values, tools, read_json_first),

@@ -396,6 +396,7 @@ def _tools_to_chat(tools: Any) -> list[dict] | None:
                     "name": t["name"],
                     "description": t.get("description", ""),
                     "parameters": t.get("input_schema") or {"type": "object"},
+                    **({"strict": True} if t.get("strict") is True else {}),
                 },
             }
         )

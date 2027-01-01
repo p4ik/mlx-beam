@@ -8,8 +8,8 @@ from mlx_beam.tool_schema import decode_value, typed_arguments
 
 def parse_tool_call(text: str, tools=None):
     """One call: qwen3_coder's reading of the markup, each value typed by
-    `decode_value`. A parameter named twice, or one a closed schema rules out,
-    raises `ValueError`."""
+    `decode_value`. A parameter named twice, or one that the closed schema of a
+    strict tool rules out, raises `ValueError`."""
     from mlx_beam._vendor.mlx_lm.tool_parsers import qwen3_coder as parser
 
     found = parser._function_regex.findall(text)

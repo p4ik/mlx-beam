@@ -42,6 +42,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - With a chat template that cannot be traced, the name of a control token in a text is
   refused also where the template leaves that text out
   ([#202](https://github.com/p4ik/mlx-beam/pull/202))
+- A tool call that names an unknown tool or does not fit its schema goes to the client as
+  the model wrote it, so an agent can answer with the error
+  ([#212](https://github.com/p4ik/mlx-beam/pull/212))
 
 ### Fixed
 - `/v1/messages` failed with an error of the server for Qwen4 where `thinking` was among

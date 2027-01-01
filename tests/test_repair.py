@@ -23,6 +23,7 @@ SCHEMA = {
     "additionalProperties": False,
 }
 TOOLS = [{"type": "function", "function": {"name": "weather", "parameters": SCHEMA}}]
+STRICT = [{"type": "function", "function": {**TOOLS[0]["function"], "strict": True}}]
 
 
 def parse(text, tools=TOOLS, closed=True, dialect="json_tools"):
@@ -55,7 +56,11 @@ def test_every_call_of_a_block_is_counted_at_its_own_rung():
     calls, unparsed = parse(json.dumps([call, text_for_a_number, call]))
     assert len(calls) == 3 and not unparsed
     counted = {rung: n - before[rung] for rung, n in repair.STATS.items()}
-    assert counted == {"strict": 2, "repaired": 0, "coerced": 1, "failed": 0}
+    assert counted == {
+        **dict.fromkeys(before, 0),
+        "strict": 2,
+        "coerced": 1,
+    }
     before = dict(repair.STATS)
     parser = ToolCallParser(
         json_tools.parse_tool_call, TOOLS, streaming=False, start="[CALL]"
@@ -63,7 +68,7 @@ def test_every_call_of_a_block_is_counted_at_its_own_rung():
     calls, unparsed = parser([(f"{json.dumps(call)}[CALL]not a call", True)])
     assert len(calls) == 1 and unparsed == ["[CALL]not a call"]
     counted = {rung: n - before[rung] for rung, n in repair.STATS.items()}
-    assert counted == {"strict": 1, "repaired": 0, "coerced": 0, "failed": 1}
+    assert counted == {**dict.fromkeys(before, 0), "strict": 1, "failed": 1}
 
 
 def test_mended_json_is_read_and_reported():
@@ -127,29 +132,79 @@ def test_arguments_as_a_json_string_are_decoded_and_reported():
     assert not calls and unparsed
 
 
-def test_what_the_schema_still_rejects_comes_back_as_text():
-    before = repair.STATS["failed"]
-    # A required key is missing: nothing is invented.
-    calls, unparsed = parse('{"name": "weather", "arguments": {"days": 2}}')
-    assert not calls and unparsed[0].startswith("<tool_call>")
-    # A value that is not plainly the type.
+MISFITS = {
+    # Nothing is invented for a required key that is missing.
+    "missing": ({"days": 2}, "missing required 'city'"),
+    "no number": ({"city": "secret", "days": "soon"}, "'days' is not integer"),
+    "forbidden": ({"city": "secret", "timeout": 10000}, "unknown key 'timeout'"),
+    # One value that could be made to fit beside one that cannot: both stay.
+    "two": ({"city": 7, "days": "soon"}, "'city' is not string"),
+}
+
+
+@pytest.mark.parametrize("args, why", MISFITS.values(), ids=MISFITS)
+def test_a_call_that_does_not_fit_its_schema_goes_out_as_it_was_written(
+    args, why, caplog
+):
+    """The client answers with the error, and the model corrects itself. Of a strict
+    tool it comes back as text. The log names the fields, but no value."""
+    text = json.dumps({"name": "weather", "arguments": args})
+    before = dict(repair.STATS)
+    (call,), unparsed = parse(text)
+    assert json.loads(call["function"]["arguments"]) == args and not unparsed
+    assert "repair_actions" not in call
+    assert repair.STATS["misfit"] == before["misfit"] + 1
+    calls, (back,) = parse(text, STRICT)
+    assert not calls and back == f"<tool_call>{text}</tool_call>"
+    assert repair.STATS["failed"] == before["failed"] + 1
+    lines = [r.getMessage() for r in caplog.records]
+    assert [why in line and "weather" in line for line in lines] == [True, True]
+    assert lines[0].endswith("goes out as it is") and lines[1].endswith("stays text")
+    assert not any("secret" in line or "10000" in line for line in lines)
+
+
+@pytest.mark.parametrize("name", ["weather", "other"])
+@pytest.mark.parametrize(
+    "arguments, closed",
+    [
+        ("[1]", True),
+        ('"x"', True),
+        ('{"k": 1e999, "s": "secret"}', True),
+        ("{}", False),
+    ],
+    ids=["a list", "a text", "no JSON", "cut"],
+)
+def test_what_no_client_could_send_back_is_no_call(name, arguments, closed, caplog):
+    """The APIs take an object alone in the next request."""
     calls, unparsed = parse(
-        '{"name": "weather", "arguments": {"city": "Oslo", "days": "soon"}}'
+        f'{{"name": "{name}", "arguments": {arguments}}}', closed=closed
     )
-    assert not calls and unparsed
-    # A key the schema forbids.
-    calls, unparsed = parse(
-        '{"name": "weather", "arguments": {"city": "Oslo", "x": 1}}'
+    assert not calls and unparsed and "secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"name": "other", "arguments": {"cmd": "rm -rf /tmp/a',
+        '{"name": "weather", "arguments": {"days": 2',
+        '{"name": "weather", "arguments": {',
+    ],
+)
+def test_what_had_to_be_mended_and_does_not_fit_is_no_call(text):
+    """A marker in a value ends the block there: the rest of the call is missing."""
+    calls, (back,) = parse(text)
+    assert not calls and back == f"<tool_call>{text}</tool_call>"
+
+
+def test_a_block_that_is_read_more_than_once_is_logged_once(caplog):
+    """One that is no call in the end sends out the calls in front of it."""
+    parser = ToolCallParser(
+        json_tools.parse_tool_call, TOOLS, streaming=False, start="[CALL]"
     )
-    assert not calls and unparsed
-    assert repair.STATS["failed"] == before + 3
-    # A tool the request did not declare is text, not a call the client
-    # could run - unless the request declared no names at all (then the
-    # parser's reading stands, unvalidated).
-    calls, unparsed = parse('{"name": "other", "arguments": {"z": 1}}')
-    assert not calls and unparsed
-    calls, unparsed = parse('{"name": "other", "arguments": {"z": 1}}', tools=[])
-    assert calls and not unparsed
+    misfit = '{"name": "other", "arguments": {}}'
+    calls, unparsed = parser([(f"{misfit}[CALL]not a call[CALL]nor this", True)])
+    assert len(calls) == 1 and unparsed
+    assert len([m for m in caplog.messages if "goes out" in m]) == 1
 
 
 def test_validate_and_coerce_directly():
@@ -221,16 +276,31 @@ def test_a_number_is_a_text_before_it_is_a_list_of_one():
 def test_the_name_of_a_refused_call_forges_no_line_of_the_log(caplog):
     name = "weather\nWARNING forged " + "x" * 500
     tools = [{"type": "function", "function": {"name": name, "parameters": SCHEMA}}]
-    calls, unparsed = parse(json.dumps({"name": name, "arguments": {}}), tools)
-    assert not calls and unparsed
-    [line] = [r.getMessage() for r in caplog.records if "its schema" in r.getMessage()]
+    key = "a\nWARNING forged " + "x" * 5000
+    calls, _ = parse(json.dumps({"name": name, "arguments": {key: 1}}), tools)
+    assert calls
+    [line] = [r.getMessage() for r in caplog.records if "fit" in r.getMessage()]
     assert line.startswith(r"tool call 'weather\nWARNING forged x") and "\n" not in line
-    assert len(line.split(" fails its schema")[0]) == len("tool call ") + 80
+    assert len(line.split(" does not fit")[0]) == len("tool call ") + 80
+    assert len(line) < 1500
 
 
-def test_a_call_to_an_undeclared_tool_is_text():
-    calls, unparsed = parse('{"name": "rm_rf", "arguments": {"path": "/"}}')
-    assert not calls and unparsed and "rm_rf" in unparsed[0]
+def test_a_call_to_an_undeclared_tool_goes_out_as_it_was_written(caplog):
+    """An agent names tools in its prompt that it does not offer, and a model calls
+    them: the client's error is what ends that."""
+    text = '{"name": "rm_rf", "arguments": {"path": "/secret", "n": "1"}}'
+    (call,), unparsed = parse(text)
+    assert call["function"]["name"] == "rm_rf" and not unparsed
+    assert json.loads(call["function"]["arguments"]) == {"path": "/secret", "n": "1"}
+    [line] = [r.getMessage() for r in caplog.records]
+    assert "'rm_rf'" in line and "no such tool" in line and "secret" not in line
+
+
+@pytest.mark.parametrize("name", ["a b", "f</arg_value>", "", "x" * 129, 7])
+def test_what_is_no_name_of_a_tool_is_no_call_to_one(name):
+    """Of a broken call the rest can stand in the place of the name."""
+    calls, unparsed = parse(json.dumps({"name": name, "arguments": {}}))
+    assert not calls and unparsed
 
 
 def test_single_quoted_strings_keep_their_apostrophes():
