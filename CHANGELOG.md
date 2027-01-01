@@ -51,6 +51,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   stops the start for a model that it does not reach, such as one with a sliding window
   or Mamba-2 layers
   ([#213](https://github.com/p4ik/mlx-beam/pull/213))
+- An answer with drafts from a head is written faster: their check is built while the GPU
+  drafts
+  ([#214](https://github.com/p4ik/mlx-beam/pull/214))
 
 ### Fixed
 - `/v1/messages` failed with an error of the server for Qwen4 where `thinking` was among

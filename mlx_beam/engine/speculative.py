@@ -844,7 +844,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         recurrent, self._window_states = arm(self.prompt_cache)
         return recurrent
 
-    def _processed(self, i: int, logits: mx.array, fed: list[int]) -> mx.array:
+    def _processed(self, i: int, logits: mx.array, fed: mx.array) -> mx.array:
         """Row i's logits processors over the cycle's positions, each with
         the context a plain step would have handed it: the tokens before
         the cycle plus `fed` up to and including the token that produced
@@ -854,13 +854,14 @@ class SpeculativeGenerationBatch(GenerationBatch):
         processors = self.logits_processors[i] if self.logits_processors else ()
         if processors:
             base = self._token_context[i].tokens
+            fed = fed.astype(mx.int32)
             rows = []
             n = logits.shape[1]
             for j in range(n):
                 # The positions are the last n of `fed`: the block verify
                 # hands all of them, the per-position one the latest only.
                 upto = len(fed) - n + j + 1
-                context = mx.concatenate([base, mx.array(fed[:upto], dtype=mx.int32)])
+                context = mx.concatenate([base, fed[:upto]])
                 row = logits[:, j, :]
                 for processor in processors:
                     row = processor(context, row)
@@ -905,7 +906,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
         m, finish, compared = 0, None, True
         for j, token in enumerate(tokens):
             hidden, logits = self._forward(mx.array([[token]], dtype=dtype))
-            logprobs = self._processed(0, logits[:, -1:, :], tokens[: j + 1])
+            fed = mx.array(tokens[: j + 1])
+            logprobs = self._processed(0, logits[:, -1:, :], fed)
             nxt = self._choose(uid, logprobs[:, -1, :], j)
             hiddens.append(hidden)
             logprob_rows.append(logprobs[0, -1])
@@ -976,10 +978,11 @@ class SpeculativeGenerationBatch(GenerationBatch):
             )
             for i, uid in enumerate(uids)
         ]
-        # One evaluation for the drafts of all rows.
-        mx.eval(y, *[d for d in proposals if d is not None])
-        y_l = y.tolist()
-        drafts = [d.tolist() if d is not None and d.ndim else [] for d in proposals]
+        # The GPU drafts while the verify is built: no step up to it asks what the
+        # drafts are, only how many.
+        mx.async_eval(y, *[d for d in proposals if d is not None])
+        none = mx.zeros((0,), y.dtype)
+        drafts = [d if d is not None and d.ndim else none for d in proposals]
         cleared = [
             self._cleared(uid, d, max(k, 1))
             for uid, d in zip(uids, drafts, strict=True)
@@ -992,7 +995,8 @@ class SpeculativeGenerationBatch(GenerationBatch):
                     cut(uid, len(c))
         drafts = cleared
         sources = [
-            spec.source(uid) if d else None for uid, d in zip(uids, drafts, strict=True)
+            spec.source(uid) if len(d) else None
+            for uid, d in zip(uids, drafts, strict=True)
         ]
         # A proposer may draft fewer than asked, or on its own depth: the block
         # is as deep as the longest draft.
@@ -1004,16 +1008,21 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 spec.deepest = max(spec.deepest, len(d))
                 spec.fell_short |= len(d) < k
         if spec.mode == "positions":
-            return (*self._cycle_by_position(y_l[0], lp_y[0], drafts[0]), sources)
-        for i, uid in enumerate(uids):
-            if not drafts[i]:
-                # An empty draft did not consume the pair (hidden, y).
-                spec.proposer.follow(uid, h[i : i + 1], y[i : i + 1])
+            (first,), (alone,) = y.tolist(), (d.tolist() for d in drafts)
+            return (*self._cycle_by_position(first, lp_y[0], alone), sources)
         # A short row is padded with its own y: a valid id that is never
         # committed, the row accepts at most its own drafts.
-        inputs = mx.array(
-            [[y_l[i], *drafts[i], *[y_l[i]] * (depth - len(drafts[i]))] for i in rows],
-            dtype=y.dtype,
+        inputs = mx.stack(
+            [
+                mx.concatenate(
+                    [
+                        y[i : i + 1],
+                        drafts[i].astype(y.dtype),
+                        mx.broadcast_to(y[i : i + 1], (depth - len(drafts[i]),)),
+                    ]
+                )
+                for i in rows
+            ]
         )
         total = 1 + depth
         if spec.mode == "block":
@@ -1027,11 +1036,10 @@ class SpeculativeGenerationBatch(GenerationBatch):
             else:
                 hidden, logits = self._forward(inputs)
             # Processors and draws over a row's own positions, not the padding.
+            owns = [1 + len(d) for d in drafts]
             logprobs = [
-                self._processed(
-                    i, logits[i : i + 1, : 1 + len(drafts[i])], [y_l[i], *drafts[i]]
-                )
-                for i in rows
+                self._processed(i, logits[i : i + 1, :n], inputs[i, :n])
+                for i, n in enumerate(owns)
             ]
             sampled = [
                 mx.concatenate(
@@ -1043,6 +1051,13 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 for i in rows
             ]
             mx.eval(*sampled)
+            y_l = y.tolist()
+            drafts = [d.tolist() for d in drafts]
+            for i, uid in enumerate(uids):
+                if not drafts[i]:
+                    # An empty draft did not consume the pair (hidden, y). Not before:
+                    # a proposer that reads y waits for the drafts of the others.
+                    spec.proposer.follow(uid, h[i : i + 1], y[i : i + 1])
             accepted, rejected, responses, finishes = [], [], [], []
             for i in rows:
                 sampled_l = sampled[i].tolist()
@@ -1073,7 +1088,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         )
         return out, [len(d) for d in drafts], accepted, rejected, sources
 
-    def _cleared(self, uid: int, drafts: list[int], cleared: int) -> list[int]:
+    def _cleared(self, uid: int, drafts: mx.array, cleared: int) -> mx.array:
         """A row's drafts as far as they may run: no more than the `cleared`
         it was asked for where the regulator picks the depth, which it could
         not measure otherwise. Those of a part on its own depth: under an exact
@@ -1128,7 +1143,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
                 # takes the snapshot for the store before it drops the row.
                 at = len(committed) - 1
             if drafts[i]:
-                # A row without drafts was followed before the forward.
+                # A row without drafts was followed behind the forward.
                 spec.proposer.commit(uid, hidden[i : i + 1, :at, :], drafts[i][:at])
             row = logprobs[i]
             next_tokens.append(sampled[i][at : at + 1])
