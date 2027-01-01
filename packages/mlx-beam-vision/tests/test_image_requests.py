@@ -2346,7 +2346,6 @@ class _HeldBack:
         submit = engine.submit
 
         def held(request):
-            self.submitted.append(request)
             result = submit(request)
             next_event = result.next_event
 
@@ -2356,6 +2355,7 @@ class _HeldBack:
                 return next_event(timeout)
 
             result.next_event = after
+            self.submitted.append(request)  # Now nothing can refuse it any more.
             return result
 
         monkeypatch.setattr(engine, "submit", held)
@@ -2441,7 +2441,9 @@ def test_images_do_not_wait_for_an_engine_that_stopped(
         thread.join(10)
     [(status, _, raw)] = answers
     assert (status, json.loads(raw)["error"]["code"]) == (503, "engine_dead")
-    assert (tokens.describe()["waiting"], served.served.bodies.taken) == (0, 0)
+    assert tokens.describe()["waiting"] == 0
+    # A refused request gives its room back behind the answer.
+    _until(lambda: served.served.bodies.taken == 0)
 
 
 @pytest.mark.parametrize("served", [{}], indirect=True)
