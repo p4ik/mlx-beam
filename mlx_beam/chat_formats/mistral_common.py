@@ -25,6 +25,8 @@ def _request_fields() -> frozenset[str]:
 FORMAT = PromptFormat(
     name="mistral-common",
     has_nine_character_ids=True,
+    # Its validator refuses the whole conversation for another one.
+    tool_names=re.compile(r"[a-zA-Z0-9_-]{1,64}"),
     renders_ids=True,
     finds_parser_in_vocabulary=True,
     own_arguments=_request_fields,

@@ -2231,7 +2231,7 @@ def test_a_value_is_typed_as_the_family_s_serving_parser_types_it():
     }
 
 
-def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
+def test_a_value_the_schema_refuses_makes_a_call_but_of_a_strict_tool(tok):
     markup = g_call(n="9007199254740993", s="null")
     ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
     got = answer(tok, ids, tools=VALUE_TOOLS)
@@ -2241,6 +2241,15 @@ def test_values_the_schema_takes_make_a_call_and_one_it_refuses_goes_back(tok):
     markup = g_call(flag="unknown")
     ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
     got = answer(tok, ids, tools=VALUE_TOOLS)
+    assert got["tool_calls"] == [{"name": "g", "arguments": {"flag": "unknown"}}]
+    closed = g_tool("wrapped", {"properties": {}, "additionalProperties": False})
+    closed[0].pop("strict")
+    markup_of_more = g_call(timeout="soon")
+    more = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup_of_more), TOOL_CALL_END]
+    got = answer(tok, [*more, IM_END], tools=closed)
+    assert got["tool_calls"] == [{"name": "g", "arguments": {"timeout": "soon"}}]
+    strict = [{**tool, "strict": True} for tool in VALUE_TOOLS]
+    got = answer(tok, ids, tools=strict)
     assert got["tool_calls"] == []
     assert got["content"] == "<tool_call>" + markup + "</tool_call>"
 
@@ -2328,7 +2337,12 @@ def test_a_value_is_typed_by_the_schema_it_refers_to(schema, raw, value):
     reference = {"$ref": "#/$defs/S"}
     properties = {"x": reference, "o": {"anyOf": [reference, {"type": "null"}]}}
     parameters = {"properties": properties, "$defs": {"S": schema}}
-    tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "f", "strict": True, "parameters": parameters},
+        }
+    ]
     markup = "".join(f"<parameter={k}>\n{raw}\n</parameter>\n" for k in "xo")
     read = tool_parser.parse_tool_call(
         f"<function=f>\n{markup}</function>", with_resolved_references(tools)
@@ -2393,12 +2407,24 @@ def g_tool(shape: str, parameters) -> list[dict]:
     """A tool `g`: in the `function` wrapper, flat beside `type`, or wrapped
     with its schema as `input_schema`; the chat parser admits all three."""
     if shape == "flat":
-        return [{"type": "function", "name": "g", "parameters": parameters}]
+        return [
+            {"type": "function", "strict": True, "name": "g", "parameters": parameters}
+        ]
     if shape == "input_schema":
         return [
-            {"type": "function", "function": {"name": "g", "input_schema": parameters}}
+            {
+                "type": "function",
+                "strict": True,
+                "function": {"name": "g", "input_schema": parameters},
+            }
         ]
-    return [{"type": "function", "function": {"name": "g", "parameters": parameters}}]
+    return [
+        {
+            "type": "function",
+            "strict": True,
+            "function": {"name": "g", "parameters": parameters},
+        }
+    ]
 
 
 def chat_reply(tok, tools, markup: str) -> tuple:
@@ -2460,7 +2486,7 @@ def test_a_tool_whose_parameters_are_no_object_is_called_without_a_schema(tok):
     ids=["number", "integer", "array", "nested-object", "nan"],
 )
 def test_a_call_with_a_value_json_cannot_carry_goes_back_as_text(tok, schema, raw):
-    tools = [{"type": "function", "function": {"name": "g", "parameters": {}}}]
+    tools = [{"type": "function", "function": {"name": "g", "strict": True}}]
     tools[0]["function"]["parameters"] = {"type": "object", "properties": {"v": schema}}
     markup = g_call(v=raw)
     ids = [THINK, THINK_END, TOOL_CALL, *plain(tok, markup), TOOL_CALL_END, IM_END]
@@ -2498,7 +2524,7 @@ def test_a_value_its_type_does_not_read_goes_back_as_text(tok, schema, raw):
 
 
 def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(tok):
-    tools = [{"type": "function", "function": {"name": "g", "parameters": {}}}]
+    tools = [{"type": "function", "function": {"name": "g", "strict": True}}]
     schema = {"type": "object", "properties": {"v": {"type": "integer"}}}
     tools[0]["function"]["parameters"] = schema
     markup = g_call(v="1" * (sys.get_int_max_str_digits() + 1))
@@ -2516,7 +2542,7 @@ def test_an_integer_of_more_digits_than_python_converts_goes_back_as_text(tok):
     ids=["integer", "array", "null", "no-type"],
 )
 def test_a_value_nested_deeper_than_python_reads_stays_its_text(schema):
-    tools = [{"type": "function", "function": {"name": "g", "parameters": {}}}]
+    tools = [{"type": "function", "function": {"name": "g", "strict": True}}]
     tools[0]["function"]["parameters"] = {"type": "object", "properties": {"v": schema}}
     markup = g_call(v=DEEP)
     ladder = ToolCallParser(

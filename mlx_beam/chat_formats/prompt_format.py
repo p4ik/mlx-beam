@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -22,6 +23,8 @@ class PromptFormat:
     takes_text_parts: bool = False
     # Tool-call ids have nine characters; the validator refuses another form.
     has_nine_character_ids: bool = False
+    # The names of tools that it takes in an earlier turn; None: any.
+    tool_names: re.Pattern | None = None
     # The renderer gives ids. For a text it decodes them, with a warning each time.
     renders_ids: bool = False
     # No template names the tool-call parser: the vocabulary's marker does.

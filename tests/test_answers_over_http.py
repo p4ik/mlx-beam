@@ -183,13 +183,13 @@ class Writing(StubTokenizer):
         self.tool_parser = parser.parse_tool_call
 
 
-def one_call(serve, model_writes, parser, text, schema):
+def one_call(serve, model_writes, parser, text, schema, *, strict=False):
     """The message the client gets for a call of the tool `f`, whose parameter `x`
     has the schema, in the text of the model."""
     model_writes([TOOL_START, 30, TOOL_END, EOS])
     body = chat_body(["f"])
     parameters = {"type": "object", "properties": {"x": schema}}
-    body["tools"][0]["function"]["parameters"] = parameters
+    body["tools"][0]["function"] |= {"parameters": parameters, "strict": strict}
     answer = post(serve(Writing(parser, text)), CHAT, body)
     return answer["choices"][0]["message"]
 
@@ -205,10 +205,17 @@ def one_call(serve, model_writes, parser, text, schema):
         ("null", "string"),
     ],
 )
-def test_a_value_of_another_type_makes_no_call(serve, model_writes, value, kind):
-    """The tool would run with what the model did not say; the text shows it."""
+def test_a_value_of_another_type_stays_what_the_model_said(
+    serve, model_writes, value, kind
+):
+    """Made to fit, the tool would run with something else. A strict tool is not
+    called with it."""
     text = f'{{"name": "f", "arguments": {{"x": {value}}}}}'
-    message = one_call(serve, model_writes, json_tools, text, {"type": kind})
+    asked = (serve, model_writes, json_tools, text, {"type": kind})
+    [call] = one_call(*asked)["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {"x": json.loads(value)}
+    assert "repair_actions" not in call
+    message = one_call(*asked, strict=True)
     assert "tool_calls" not in message
     assert message["content"] == f"<tool_call>{text}</tool_call>"
 

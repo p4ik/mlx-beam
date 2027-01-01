@@ -1426,14 +1426,18 @@ def test_a_call_the_stop_token_ends_is_the_text_the_model_wrote(
 
 @pytest.mark.parametrize("way", WAYS)
 @CALL_HEADS
-def test_a_call_to_a_tool_that_is_not_on_offer_is_the_text_the_model_wrote(
+def test_a_call_to_a_tool_that_is_not_on_offer_goes_out(
     family, head, good, bad, end, way
 ):
+    """A model that reads of a tool in an agent's prompt calls it."""
     pieces = [p.replace("get_weather", "get_time") for p in (*head, good, end)]
     tok = ScriptTokenizer(family, pieces)
     content, reasoning, calls, shown = fed(tok, pieces, FRAME, **WAYS[way])
-    assert (content, reasoning, calls) == ("".join(pieces), "", [])
-    assert all(shown)
+    if way == "raw":
+        assert (content, reasoning, calls) == ("".join(pieces), "", [])
+    else:
+        assert (content, reasoning, calls) == ("", "", ["get_time"])
+        assert not any(shown)
 
 
 @pytest.mark.parametrize("way", WAYS)
@@ -2011,7 +2015,7 @@ def test_a_refused_call_behind_the_prompt_s_opener_is_as_the_model_wrote_it(
 ):
     """Not routed, the client gets the opener the prompt wrote too."""
     frame = ["<|start|>", "assistant", "<|channel|>"]
-    pieces = [*head, "<|message|>", "{}", "<|call|>"]
+    pieces = [*head, "<|message|>", "{no", "<|call|>"]
     tok = ScriptTokenizer(HARMONY, [*frame, *pieces])
     asm = TextAssembler(
         tok, prompt_tokens=tok.ids(frame), tools=TOOLS, route_thinking=route
@@ -2736,20 +2740,32 @@ def test_a_harmony_call_that_was_cut_is_not_mended(body, finish):
     assert reason == ("length" if finish == "limit" else "stop")
 
 
+GEMMA = SimpleNamespace(
+    think_markers=families.think_markers(GEMMA_SPECIALS),
+    think_start="<|channel>",
+    think_end="<channel|>",
+    tool_call_start=gemma4.tool_call_start,
+    tool_call_end=gemma4.tool_call_end,
+    tool_parser=gemma4.parse_tool_call,
+    tool_parser_type="gemma4",
+    structural_markers=(),
+)
+
+
+@pytest.mark.parametrize("name", ["get_weather", "nope"])
+@pytest.mark.parametrize("begun", [["thought"], ["thought", "\n", "Hm."]])
+def test_in_gemma_s_channel_only_a_tool_of_the_request_is_called(name, begun):
+    call = [gemma4.tool_call_start, f"call:{name}{{}}", gemma4.tool_call_end]
+    pieces = ["<|channel>", *begun, *call]
+    tok = ScriptTokenizer(GEMMA, pieces)
+    *_, calls, _ = fed(tok, pieces, [])
+    assert calls == ["get_weather"] * (name == "get_weather")
+
+
 def test_a_readable_gemma_call_that_was_cut_stays_one():
     """Its channel has a label too, but no call comes through it."""
-    wrapped = SimpleNamespace(
-        think_markers=families.think_markers(GEMMA_SPECIALS),
-        think_start="<|channel>",
-        think_end="<channel|>",
-        tool_call_start=gemma4.tool_call_start,
-        tool_call_end=gemma4.tool_call_end,
-        tool_parser=gemma4.parse_tool_call,
-        tool_parser_type="gemma4",
-        structural_markers=(),
-    )
     pieces = [gemma4.tool_call_start, "call:get_weather{}"]
-    tok = ScriptTokenizer(wrapped, pieces)
+    tok = ScriptTokenizer(GEMMA, pieces)
     asm = TextAssembler(tok, prompt_tokens=[], tools=TOOLS)
     first, last = tok.ids(pieces)
     asm.feed(TokenEvent(first, -0.1))

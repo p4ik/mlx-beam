@@ -24,11 +24,16 @@ from mlx_beam.engine.request import TokenEvent
 from mlx_beam.tool_schema import (
     STRING_QUOTES,
     declared_names,
+    is_strict,
     schema_for,
     with_resolved_references,
 )
 
 logger = logging.getLogger(__name__)
+
+# A name that the request does not declare, in the characters a name has, and no longer
+# than Anthropic's rule lets one be: what is left of a broken call can stand there.
+_PLAIN_NAME = re.compile(r"[\w.\-]{1,128}")
 
 
 @dataclass
@@ -339,8 +344,11 @@ class ToolCallParser:
         dialect=None,
         nine_character_ids=False,
         label_end=None,
+        names=None,
     ):
+        """`names`: those that the renderer takes of a tool, where it is particular."""
         self._parser = tool_parser
+        self._names = names or _PLAIN_NAME
         self._tools = with_resolved_references(tools)
         self._streaming = streaming
         self._start = start or ""
@@ -358,23 +366,27 @@ class ToolCallParser:
         # What stands between the head of a label family's call and its body.
         self._label_end = label_end
 
-    def __call__(self, blocks: Iterable[tuple]) -> tuple[list[dict], list[str]]:
+    def __call__(
+        self, blocks: Iterable[tuple], *, in_thought: bool = False
+    ) -> tuple[list[dict], list[str]]:
         """``blocks`` are (text, closed) pairs, with the opener the model
         wrote and the end marker to hand back when they are not the parser's
-        own; an unclosed block was cut off and gets no end marker back."""
+        own; an unclosed block was cut off and gets no end marker back.
+        `in_thought`: they stood in the reasoning, where a name that the request
+        does not declare is no call."""
         calls: list[dict] = []
         unparsed: list[str] = []
         for block in blocks:
             text, closed = block[0], block[1]
             opener = block[2] if len(block) > 2 else None
             end = block[3] if len(block) > 3 else self._end if closed else ""
-            parsed = self._parse(text, closed)
+            parsed = self._parse(text, closed, in_thought)
             if parsed is None and self._start and not self._end:
                 # Try the text up to each later start marker, longest first.
                 # A marker inside a JSON string is never a cut: the prefix
                 # ending inside the string does not parse.
                 for pos in self._marker_positions(text):
-                    head = self._parse(text[:pos], closed)
+                    head = self._parse(text[:pos], closed, in_thought)
                     if head is not None:
                         calls.extend(head)
                         # From the marker of the next call on, which it holds.
@@ -391,6 +403,9 @@ class ToolCallParser:
                 calls.extend(parsed)
         repair.log_repairs(calls)
         return calls, unparsed
+
+    def _is_name(self, name: object) -> bool:
+        return isinstance(name, str) and self._names.fullmatch(name) is not None
 
     def _marker_positions(self, text: str) -> list[int]:
         positions = []
@@ -420,12 +435,17 @@ class ToolCallParser:
         head, end, body = text.partition(self._label_end)
         return head + end + repair.repair_json_text(body, self._quote)
 
-    def _parse(self, text: str, closed: bool = True) -> list[dict] | None:
+    def _parse(
+        self, text: str, closed: bool = True, in_thought: bool = False
+    ) -> list[dict] | None:
         """The repair ladder: the parser's own reading, validated against
         the tool's schema; a reading of the mended text when the parser
         refused; the values coerced to the declared types when the schema
-        objected. Every rung is validated again, what a rung did is the
-        call's `repair_actions`, and a call no rung makes valid is None. A
+        objected. Every rung is validated again, and what a rung did is the
+        call's `repair_actions`. A call that fits no tool of the request, or not
+        the schema of its tool, goes out as the model wrote it: the client
+        answers with the error, and the model corrects itself. None for what
+        cannot be read, and for a call that does not fit a `strict` tool. A
         block the stream cut off (`closed` false) gets no mending: closing
         its open string and brackets would make a call with truncated
         values look valid."""
@@ -439,7 +459,9 @@ class ToolCallParser:
         try:
             calls = self._read(text)
         except _UNREADABLE as e:
-            mended = self._mended(text) if closed and self._json else text
+            # Without an end marker nothing says that the model wrote it all.
+            may_mend = closed and self._json and self._end
+            mended = self._mended(text) if may_mend else text
             if mended == text:
                 logger.warning("tool call not parseable (%s): %r", e, text[:200])
                 return None
@@ -449,13 +471,13 @@ class ToolCallParser:
                 logger.warning("tool call not parseable (%s): %r", e2, text[:200])
                 return None
             actions.append("json repaired")
-        out, rungs, given = [], [], set()
+        out, rungs, given, unfit = [], [], set(), []
         written = {i for tc in calls if isinstance(i := tc.get("id"), str)}
         for tc in calls:
             if "arguments" not in tc or "name" not in tc:
                 return None
             args = tc["arguments"]
-            own, coerced = list(actions), []
+            own, coerced, misfits = list(actions), [], []
             if isinstance(args, str):
                 # The wire format's own shape (arguments as a JSON string),
                 # which Granite writes inside its block: decoded, not refused.
@@ -468,32 +490,33 @@ class ToolCallParser:
                     own.append("arguments decoded")
             schema = schema_for(self._tools, tc["name"])
             if schema is None and declared_names(self._tools):
-                # A tool the request never declared: the model's text, not a
-                # call the client could run.
-                logger.warning("tool call to an undeclared tool %r", tc["name"])
-                return None
+                misfits = ["no such tool"]
             if schema is not None:
-                problems = repair.validate(args, schema)
-                if problems and isinstance(args, dict):
+                misfits = repair.validate(args, schema)
+                if misfits and isinstance(args, dict):
                     try:
-                        args, coerced = repair.coerce(args, schema)
-                    except (ValueError, RecursionError) as e:
+                        fitted, coerced = repair.coerce(args, schema)
+                    except (ValueError, RecursionError):
                         # An integer of more digits than Python converts, or
                         # JSON nested deeper than it reads.
-                        logger.warning(
-                            "tool call not parseable (%s): %r", e, text[:200]
-                        )
-                        return None
-                    own += coerced
-                    problems = repair.validate(args, schema)
-                if problems:
-                    logger.warning(
-                        "tool call %.*r fails its schema (%s): %r",
-                        repair.MAX_NAME,
-                        tc["name"],
-                        "; ".join(problems),
-                        text[:200],
+                        fitted, coerced = args, []
+                    if not repair.validate(fitted, schema):
+                        args, misfits = fitted, []
+                        own += coerced
+            if misfits:
+                coerced = []  # A call that does not fit keeps each value.
+                unfit.append((tc["name"], misfits))
+                # What had to be mended and still does not fit is the rest of a call.
+                if (
+                    not closed
+                    or actions
+                    or not isinstance(args, dict)
+                    or is_strict(self._tools, tc["name"])
+                    or (
+                        schema is None and (in_thought or not self._is_name(tc["name"]))
                     )
+                ):
+                    repair.log_misfit(tc["name"], misfits, "stays text")
                     return None
             tc_id = self._id_of(tc.pop("id", None), given, written)
             given.add(tc_id)
@@ -502,13 +525,20 @@ class ToolCallParser:
             except (TypeError, ValueError, RecursionError) as e:
                 # A literal the parser evaluated (a set, bytes), a number (NaN,
                 # infinity) JSON cannot carry, or a value nested too deep.
-                logger.warning("tool call not parseable (%s): %r", e, text[:200])
+                repair.log_misfit(tc["name"], [str(e)], "stays text")
                 return None
             item = {"id": tc_id, "type": "function", "function": tc}
             if own:
                 item["repair_actions"] = own
             out.append(item)
-            rungs.append("coerced" if coerced else "repaired" if actions else "strict")
+            rungs.append(
+                "misfit"
+                if misfits
+                else "coerced" if coerced else "repaired" if actions else "strict"
+            )
+        # Only here: a block is read more than once where a part of it may be a call.
+        for name, misfits in unfit:
+            repair.log_misfit(name, misfits, "goes out as it is")
         self._ids |= given
         for rung in rungs:
             repair.STATS[rung] += 1
@@ -658,8 +688,13 @@ class TextAssembler:
             self._think_start if self._lead and start == "label" else ""
         )
         self._tool_opener: str | None = None
+        # Whether a call stands in the reasoning. One that does ends it for the
+        # automaton, but the model can go on, up to the end that it writes.
+        self._is_call_in_thought = False
         call_end = getattr(tokenizer, "tool_call_end_tokens", None) or ()
         self._call_end = call_end[0] if len(call_end) == 1 else None
+        # A format without an end marker (Mistral's): the end of the output is it.
+        self._ends_with_output = not getattr(tokenizer, "tool_call_end", None)
         self._made_tool_call = False
         # An eos token ends the output unseen (feed).
         self._eos = set(getattr(tokenizer, "eos_token_ids", None) or ())
@@ -681,6 +716,7 @@ class TextAssembler:
             dialect=getattr(tokenizer, "tool_parser_type", None),
             nine_character_ids=renderer.prompt_format(tokenizer).has_nine_character_ids,
             label_end=markers.label_end if markers.calls_via_label else None,
+            names=renderer.prompt_format(tokenizer).tool_names,
         )
         self.tokens = 0
         # Events since the last chunk went out, each with whether text of its
@@ -747,7 +783,8 @@ class TextAssembler:
         if end and not self.stopped:
             # A call its own end marker ends is whole, also where that marker
             # is the eos (gpt-oss).
-            self._finish(is_whole=unread and event.token == self._call_end)
+            is_end = self._ends_with_output or event.token == self._call_end
+            self._finish(is_whole=unread and is_end)
 
         delta = self._joined()
         if self.stopped or end:
@@ -856,6 +893,8 @@ class TextAssembler:
     def _marker(self, state: str, marker: str) -> None:
         """A marker that was read in `state`."""
         to = self._state[0]
+        if marker in (self._think_end, self._frame):
+            self._is_call_in_thought = False
         if state == "label" and marker == self._label_end:
             self._end_label()
         elif to == "label":
@@ -866,6 +905,8 @@ class TextAssembler:
             self._label_text(marker, self._label_opener)
             self._opener_shown = not self._route
         elif to == "tool":
+            # Gemma can write one right behind the name of its channel.
+            self._is_call_in_thought |= state in ("reasoning", "label")
             self._cut_marker(marker, _CALL)
             # A block the prompt opened and the call ends at once was never
             # shown: its opener does not come out later.
@@ -962,6 +1003,7 @@ class TextAssembler:
             self._restart_match()
             self._resolve(_LABEL, _CALL)
             self._lead = self._label_out = ""
+            self._is_call_in_thought = False  # A message of its own.
             self._tool_opener = self._label_opener
             self._tool_text = label + self._label_end
             if self._tool_opener.strip() not in ("", self._think_start.strip()):
@@ -1068,7 +1110,9 @@ class TextAssembler:
         if end is not None:
             block += (end,)
         self._tool_text = ""
-        calls, unparsed = self._parse_tools([block])
+        calls, unparsed = self._parse_tools(
+            [block], in_thought=self._is_call_in_thought
+        )
         back = "".join(unparsed)
         self._behind_end = True
         if calls:

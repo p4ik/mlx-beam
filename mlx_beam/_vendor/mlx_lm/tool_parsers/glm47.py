@@ -117,6 +117,9 @@ def _parse_plain_text_tool_call(text: str, tools: list[Any] | None):
     name, _, rest = stripped.partition(" ")
     if not name:
         return None
+    # (Local) A word between the markers is no call to a tool that nobody declared.
+    if not rest and declared_names(tools):
+        return None
     if (arguments := _object(rest)) is not None:
         return dict(name=name, arguments=arguments)
 

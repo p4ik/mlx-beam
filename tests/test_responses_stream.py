@@ -30,7 +30,8 @@ FUNCTION = {"name": "weather", "parameters": SCHEMA}
 WHOLE = '{"name": "weather", "arguments": {"city": "Zürich \\"HB\\"", "days": 2}}'
 COERCED = '{"name": "weather", "arguments": {"city": "Oslo", "days": "2"}}'
 MENDED = "{'name': 'weather', 'arguments': {'city': 'Oslo'}}"
-REFUSED = '{"name": "weather", "arguments": {"days": 2}}'
+MISFIT = '{"name": "weather", "arguments": {"days": 2}}'
+UNREADABLE = '{"name": "weather", "arguments": [no]}'
 TEXT, WHY = "Let me look.", "I need the tool."
 
 # What a model writes, by the kinds of the items that come out.
@@ -53,7 +54,8 @@ ANSWERS = {
         [TOOL_START, WHOLE, TOOL_END, THINK_START, WHY, THINK_END, TEXT],
         ["function_call", "reasoning", "message"],
     ),
-    "a call the schema refuses": ([TOOL_START, REFUSED, TOOL_END], ["message"]),
+    "a call that does not fit": ([TOOL_START, MISFIT, TOOL_END], ["function_call"]),
+    "a call nobody can read": ([TOOL_START, UNREADABLE, TOOL_END], ["message"]),
     "a repaired call": ([TOOL_START, COERCED, TOOL_END], ["function_call"]),
     "nothing": ([], []),
 }
@@ -232,11 +234,11 @@ def test_every_item_is_opened_filled_and_closed(name, finish):
 @pytest.mark.parametrize(
     "parts, finish",
     [
-        ([TOOL_START, REFUSED, TOOL_END], "stop"),
-        ([TOOL_START, '{"name": "nope", "arguments": {}}', TOOL_END], "stop"),
+        ([TOOL_START, UNREADABLE, TOOL_END], "stop"),
+        ([TOOL_START, '{"name": "no name", "arguments": {}}', TOOL_END], "stop"),
         ([TOOL_START, WHOLE[:-9]], "length"),
     ],
-    ids=["fails its schema", "names no tool", "cut by the limit"],
+    ids=["cannot be read", "has no name", "cut by the limit"],
 )
 def test_a_call_that_comes_out_as_text_is_never_a_call_on_the_wire(parts, finish):
     stream = answered(parts, finish)
@@ -245,6 +247,30 @@ def test_a_call_that_comes_out_as_text_is_never_a_call_on_the_wire(parts, finish
     assert item["type"] == "message" and item["content"][0]["text"].startswith(
         "<tool_call>"
     )
+
+
+@pytest.mark.parametrize("first", ["weather", "nope"])
+def test_a_second_call_in_the_reasoning_is_still_in_it(first):
+    """The first one ends the block for the automaton, but not for the model."""
+    calls = [
+        (TOOL_START, json.dumps({"name": n, "arguments": {"city": "x"}}), TOOL_END)
+        for n in (first, "nope")
+    ]
+    thought = [THINK_START, WHY, *calls[0], WHY, *calls[1], WHY, THINK_END]
+    names = [name for name, *_ in calls_in(answered([*thought, TEXT]))]
+    assert names == ["weather"] * (first == "weather")
+    names = [name for name, *_ in calls_in(answered([*thought, TEXT, *calls[1]]))]
+    assert names[-1:] == ["nope"]
+
+
+@pytest.mark.parametrize("name, is_call", [("weather", True), ("nope", False)])
+def test_in_the_reasoning_only_a_tool_of_the_request_is_called(name, is_call):
+    """There a model also writes about calls that it does not make."""
+    call = json.dumps({"name": name, "arguments": {"city": "Oslo", "x": 1}})
+    stream = answered([THINK_START, WHY, TOOL_START, call, TOOL_END])
+    assert bool(calls_in(stream)) is is_call
+    stream = answered([THINK_START, WHY, THINK_END, TOOL_START, call, TOOL_END])
+    assert calls_in(stream)
 
 
 @pytest.mark.parametrize(
@@ -465,7 +491,8 @@ def test_the_schema_of_a_tool_holds_when_the_answers_tools_come_back():
     assert prompt == second and '"required"' in tok.decode(prompt)
     assert not list(ignored_fields({"tools": tools}, RESPONSES))
     for sent in (tools, req.tools):
-        response = answered([TOOL_START, REFUSED, TOOL_END], tools=sent)[-1]["response"]
+        sent = [{**tool, "strict": True} for tool in sent]
+        response = answered([TOOL_START, MISFIT, TOOL_END], tools=sent)[-1]["response"]
         assert [item["type"] for item in response["output"]] == ["message"]
         check(response)
 
@@ -677,6 +704,56 @@ def test_a_stream_that_fails_says_what_was_repaired_before(
     assert last.get("repair_actions") == want
 
 
+def answered_with_an_error(api, sent):
+    """The next request of the client, which cannot do what the calls of `sent` say."""
+    if api == "chat":
+        turn = sent["choices"][0]["message"]
+        ids = [c["id"] for c in turn["tool_calls"]]
+        results = [{"role": "tool", "tool_call_id": i, "content": "w7"} for i in ids]
+        return [*QUESTION, turn, *results]
+    if api == "messages":
+        ids = [b["id"] for b in sent["content"] if b["type"] == "tool_use"]
+        error = {"type": "tool_result", "is_error": True, "content": "w7"}
+        results = [{**error, "tool_use_id": i} for i in ids]
+        answer = {"role": "assistant", "content": sent["content"]}
+        return [*QUESTION, answer, {"role": "user", "content": results}]
+    ids = [i["call_id"] for i in sent["output"] if i["type"] == "function_call"]
+    error = {"type": "function_call_output", "output": "w7"}
+    return [*QUESTION, *sent["output"], *({**error, "call_id": i} for i in ids)]
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_a_call_that_does_not_fit_comes_back_with_the_error(api):
+    """The server takes each call that it sent, and the model sees what went wrong."""
+    unknown = '{"name": "nope", "arguments": {"city": "Oslo", "n": "1"}}'
+    (sent,) = sent_by(api, [MISFIT, unknown], False)
+    assert "nope" in json.dumps(sent) and sent != sent_by(api, [], False)[0]
+    parse, _, key = APIS[api]
+    body = {key: answered_with_an_error(api, sent), "tools": [TOOLS[api]]}
+    if api == "messages":
+        body["max_tokens"] = 9
+    req = parse(body, "m")
+    turns = (req if api == "chat" else req.chat).messages
+    calls = [c["function"] for m in turns for c in m.get("tool_calls") or ()]
+    assert [c["name"] for c in calls] == ["weather", "nope"]
+    values = [c["arguments"] for c in calls]
+    values = [json.loads(v) if isinstance(v, str) else v for v in values]
+    assert values == [{"days": 2}, {"city": "Oslo", "n": "1"}]
+    assert [m["role"] for m in turns].count("tool") == 2
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_the_call_of_a_strict_tool_is_held_to_its_schema(api, monkeypatch):
+    tool = TOOLS[api]
+    where = tool["function"] if api == "chat" else tool
+    strict = {**where, "strict": True}
+    monkeypatch.setitem(
+        TOOLS, api, {**tool, "function": strict} if api == "chat" else strict
+    )
+    (sent,) = sent_by(api, [MISFIT], False)
+    assert json.dumps(MISFIT)[1:-1] in json.dumps(sent)
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("api", APIS)
 def test_an_answer_without_a_repair_says_nothing_of_one(api, stream, caplog):
@@ -716,9 +793,9 @@ def test_a_call_that_comes_out_as_text_is_not_logged_as_repaired(caplog):
     """Both calls of one block fail with the second one."""
     caplog.set_level("INFO", logger="mlx_beam.api")
     tok, events = written([TOOL_START, COERCED, TOOL_END])
-    calls = [json.loads(COERCED), json.loads(REFUSED)]
+    calls = [json.loads(COERCED), json.loads(MISFIT)]
     tok.tool_parser = staticmethod(lambda text, tools: json.loads(json.dumps(calls)))
-    body = {"input": "w1", "tools": [TOOLS["responses"]]}
+    body = {"input": "w1", "tools": [{**TOOLS["responses"], "strict": True}]}
     req = responses.parse_responses_request(body, "m")
     made = responses.ResponsesResponder(tok, req, [6, 1, 7])
     out = made.complete(iter(events), 0)

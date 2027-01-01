@@ -214,7 +214,9 @@ _OPENAI: Table = {
 
 # The helpers of the OpenAI SDK always send it.
 _STRICT = Ignored(
-    "of its schema, a call is checked for the types and the required fields", (False,)
+    "nothing holds the model to the schema; a call is checked for the types and the "
+    "required fields, and one that does not fit comes back as text",
+    (False,),
 )
 _CALLERS = Refused("only the model calls tools here", (["direct"], []))
 _DEFERRED = Refused(

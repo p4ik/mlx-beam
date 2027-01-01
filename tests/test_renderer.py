@@ -400,6 +400,51 @@ def _started(folder, monkeypatch, *flags, tokenizer=None, code=0):
     return served[0] if served else None
 
 
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ('calc[ARGS]{"expr": "1", "timeout": 5}', "calc"),
+        ('nope[ARGS]{"expr": "1"}', "nope"),
+        # Its validator takes no such name in the next request.
+        ('functions.nope[ARGS]{"expr": "1"}', None),
+        (f'{"n" * 65}[ARGS]{{"expr": "1"}}', None),
+        ('nope[ARGS]{"expr": "1', None),
+        ("calc", None),
+    ],
+)
+@pytest.mark.parametrize("version", ["v7", "v11", "v13"])
+def test_a_call_of_mistral_that_does_not_fit_goes_out_and_comes_back(
+    tmp_path, version, text, want
+):
+    """The format has no end marker: the stop token ends a call."""
+    tok = tekken_of(tmp_path, version)
+    mistral_common.install_tool_parser(tok)
+    tools = json.loads(json.dumps(TOOLS))
+    tools[0]["function"]["parameters"]["additionalProperties"] = False
+    marker = tok.convert_tokens_to_ids("[TOOL_CALLS]")
+    args = tok.convert_tokens_to_ids("[ARGS]")
+    name, sep, values = text.partition("[ARGS]")
+    enc = lambda s: tok.encode(s, add_special_tokens=False)  # noqa: E731
+    ids = [marker, *enc(name), *([args] if sep else []), *enc(values)]
+    for last, reason in ((tok.eos_token_id, "stop"), (ids[-1], "length")):
+        asm = TextAssembler(tok, prompt_tokens=[1], tools=tools)
+        sent = [*ids, last] if reason == "stop" else ids
+        deltas = [asm.feed(TokenEvent(t, -0.1)) for t in sent[:-1]]
+        deltas.append(asm.feed(TokenEvent(sent[-1], -0.1, reason)))
+        calls = [c for d in deltas for c in d.tool_calls]
+        is_call = want is not None and reason == "stop"
+        assert [c["function"]["name"] for c in calls] == [want] * is_call
+        if not is_call:
+            assert name in "".join(d.content for d in deltas)
+            continue
+        turn = {"role": "assistant", "tool_calls": calls}
+        result = {"role": "tool", "tool_call_id": calls[0]["id"], "content": "error"}
+        asked = [{"role": "user", "content": "hi"}, turn, result]
+        body = {"messages": asked, "tools": tools}
+        ids_again = chat.build_prompt(tok, chat.parse_chat_request(body, "m"))
+        assert want in tok.decode(ids_again)
+
+
 def test_a_start_with_mistral_common_takes_the_parser_from_the_vocabulary(
     tekken_folder, monkeypatch, caplog
 ):

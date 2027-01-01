@@ -1035,6 +1035,15 @@ first. Text that is no call is an error; upstream makes an argument `raw` of
 it. A LongCat call without arguments is one, not an `AttributeError`. Tests:
 `test_glm_reads_every_call_of_a_json_list`, `test_glm_invents_no_argument`,
 `test_longcat_reads_a_call_without_arguments`.
+A single word between the markers is a call only to a tool that the request
+declares: the API sends a call to another tool on to the client, and in a text
+about the markers such a word is none. Test:
+`tests/test_tool_parsers.py` (`test_a_word_between_the_markers_calls_no_unknown_tool`).
+
+`whole calls` - `tool_parsers/kimi_k3.py`, `_parse_single_call`: text in a call
+outside its arguments is an error, as in the formats with tags. Upstream reads the
+arguments that are whole and drops the rest without a word. Test:
+`tests/test_tool_parsers.py` (`test_kimi_k3_drops_no_argument_without_its_end`).
 
 `quoted strings` - `tool_parsers/gemma4.py`, `tool_parsers/function_gemma.py`:
 both formats are one, with other quotes around a string (`STRING_QUOTES` in
