@@ -434,6 +434,21 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "folders go while they exceed it, the least recently saved first, "
         "never one another process holds",
     )
+    p.add_argument_group("memory").add_argument(
+        "--max-memory-bytes",
+        type=_positive_int,
+        metavar="BYTES",
+        help="limit for the memory of the whole process as the system counts it, with "
+        "the weights and what is held beside MLX, but for images that are read and large "
+        "requests that wait; near it stored prefixes go first, "
+        "then new prompts wait, then the youngest answers pause until there is room "
+        "(default: none, only the limit of the device). A tenth of the room beside "
+        "the model stays free, at least 96 MiB, and more where the work of the model "
+        "takes more for a moment. A paused answer waits in --prompt-cache-dir and goes "
+        "on as it was; without that folder, or where its file cannot be written or read, "
+        "its text is read again, which can round in another way. /health.memory_limit "
+        "says what is used",
+    )
     memory = p.add_argument_group(
         "weights on disk",
         "every weight is held in memory unless a flag here, or the package, leaves a "
@@ -985,12 +1000,12 @@ def _head_digest(model_path: Path, info: dict) -> str | None:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def proposer_from_args(args, model, model_path: Path, log, loaded_head=None):
+def proposer_from_args(args, model, model_path: Path, log, loaded_head=None, read=None):
     """The proposer the flags name, or None: the bundled head
     (`--draft-model bundled`), the lookup (`--lookup`), or both chained,
     the lookup first. A checkpoint that ships a head but was started
     without the flag gets a hint, not a default. `loaded_head`: what
-    `load_bundled_head` gave, when it was called before."""
+    `load_bundled_head` gave, when it was called before. `read`: see there."""
     from mlx_beam.engine.lookup import ChainedProposer, LookupProposer
     from mlx_beam.engine.proposer import (
         BundledHeadProposer,
@@ -1012,7 +1027,7 @@ def proposer_from_args(args, model, model_path: Path, log, loaded_head=None):
         except (OSError, ValueError):
             pass
     else:
-        module, info = loaded_head or load_bundled_head(model, model_path)
+        module, info = loaded_head or load_bundled_head(model, model_path, read)
         head = BundledHeadProposer(model, module, args.max_draft_tokens, info)
     if not args.lookup:
         return head
@@ -1431,6 +1446,7 @@ def serve(args) -> int:
         limits_of_the_environment,
         read_limits,
     )
+    from mlx_beam.engine.memory import LimitTooLow, MemoryLimit
     from mlx_beam.engine.proposer import bundled_head_names, load_bundled_head
     from mlx_beam.engine.trace import check_caches, check_loaded
     from mlx_beam.foreign_text import one_line
@@ -1441,11 +1457,13 @@ def serve(args) -> int:
         level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s"
     )
     log = logging.getLogger("beam")
-    manifest = None
+    manifest = memory_limit = None
 
     def refuse(problem: object) -> int:
         """The reason in the log, which may quote the checkpoint, and the exit code."""
         log.error("%s", one_line(f"{problem}{package.behind_a_refusal(manifest)}"))
+        if memory_limit is not None:
+            memory_limit.release()
         return 3
 
     # Flags are checked before minutes of loading are spent on a typo: the
@@ -1468,6 +1486,8 @@ def serve(args) -> int:
         probe_port(args.host, args.port)
         if args.prompt_cache_dir:
             prepare_prompt_cache_dir(args.prompt_cache_dir)
+        limit = args.max_memory_bytes
+        memory_limit = None if limit is None else MemoryLimit(limit)
     except (StartupError, ValueError, OSError) as e:
         return refuse(e)
     if rows != (defaults := batch_rows(None, None)):
@@ -1686,15 +1706,18 @@ def serve(args) -> int:
         )
     except (OSError, ValueError) as e:
         return refuse(e)
+    import mlx.core as mx
+
+    # Reads the weights of every part: one that has no room ends the start before that.
+    read = mx.eval if memory_limit is None else memory_limit.load
     loaded_head = None
     if args.draft_model and bare_model is not None:
         try:
             # The head is small, and whatever is wrong with it shows here.
-            loaded_head = load_bundled_head(bare_model, model_path)
+            loaded_head = load_bundled_head(bare_model, model_path, read)
         # RuntimeError: a file that is no safetensors, or not all of it.
         except (OSError, KeyError, RuntimeError, ValueError) as e:
             return refuse(f"--draft-model {args.draft_model}: {e}")
-    import mlx.core as mx
 
     from mlx_beam.choice import Choice
     from mlx_beam.engine import ngram_table
@@ -1703,10 +1726,12 @@ def serve(args) -> int:
     streamed = {}
     while True:
         is_on_disk = table_place is not None and table_place.value == SSD
+        # Lazy, so the table is replaced, and the size of all known, before anything
+        # of it is read.
+        is_lazy = is_on_disk or memory_limit is not None
         try:
-            # Lazy, so the table is replaced before anything of it is read.
             model, _ = load_model(
-                model_path, lazy=is_on_disk, trust_remote_code=trust_remote_code
+                model_path, lazy=is_lazy, trust_remote_code=trust_remote_code
             )
             if is_on_disk:
                 try:
@@ -1721,7 +1746,8 @@ def serve(args) -> int:
                     del model
                     continue
                 streamed["ngram_table"] = stream
-                mx.eval(model.parameters())
+            if is_lazy:
+                read(model.parameters())
         except Exception as e:  # noqa: BLE001 - told apart by the files
             missing = missing_shards(model_path)
             known = isinstance(e, (OSError, RuntimeError, ValueError))
@@ -1759,19 +1785,26 @@ def serve(args) -> int:
                 packaged["not_used"].append(missed)
                 log.warning("package: %s", missed)
     try:
-        proposer = proposer_from_args(args, model, model_path, log, loaded_head)
+        proposer = proposer_from_args(args, model, model_path, log, loaded_head, read)
     except (OSError, KeyError, RuntimeError, ValueError) as e:
         return refuse(f"--draft-model {args.draft_model}: {e}")
     # A separate package may serve this checkpoint's images (entry point
     # group mlx_beam.modalities); without one the core is text only. Loaded
     # before the engine: the store's identity names the frontend.
-    frontend, vision_refused = modalities.load_frontend(
-        model,
-        model_path,
-        json.loads((model_path / "config.json").read_text()),
-        tokenizer,
-        trust_remote_code=trust_remote_code,
-    )
+    try:
+        frontend, vision_refused = modalities.load_frontend(
+            model,
+            model_path,
+            json.loads((model_path / "config.json").read_text()),
+            tokenizer,
+            trust_remote_code=trust_remote_code,
+            read=read,
+        )
+    except LimitTooLow as e:
+        return refuse(
+            f"the image part: {e}; take a higher limit, or uninstall the package for "
+            "images, without which the start goes on for text alone"
+        )
     identity = None
     if args.prompt_cache_dir:
         try:
@@ -1802,6 +1835,7 @@ def serve(args) -> int:
         cache_identity=identity,
         streamed=streamed or None,
         ngram_table=table_place,
+        memory_limit=memory_limit,
     )
     if args.lookup and proposer is not None:
         # A prompt of zeros the warm-up's lookup rows find their copy in.

@@ -10,6 +10,7 @@ first, wherever in the object graph it sits.
 from __future__ import annotations
 
 import types
+from collections.abc import Callable
 
 import mlx.core as mx
 
@@ -39,11 +40,12 @@ def _foreign(obj) -> bool:
     return module.split(".")[0] in _FOREIGN
 
 
-def materialize(*roots) -> int:
-    """Evaluate every mx.array reachable from `roots`; the count evaluated."""
+def materialize(*roots, read: Callable[[list[mx.array]], None] | None = None) -> int:
+    """Evaluate every mx.array reachable from `roots`, by `read` where it is given; the
+    count evaluated."""
     arrays = reachable(*roots)
     if arrays:
-        mx.eval(*arrays)
+        (read or mx.eval)(arrays)
     return len(arrays)
 
 

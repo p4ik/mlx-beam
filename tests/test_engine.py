@@ -1341,9 +1341,9 @@ def test_the_loader_reads_only_what_the_caps_keep(tmp_path, monkeypatch):
     reads = []
     real = persist.read_entry
 
-    def counting(path, expected):
+    def counting(path, *args):
         reads.append(path)
-        return real(path, expected)
+        return real(path, *args)
 
     monkeypatch.setattr(persist, "read_entry", counting)
     with persistent_engine(model, tmp_path, prompt_cache_size=2) as b:
@@ -1381,7 +1381,7 @@ def test_health_counts_an_entry_the_store_refuses_as_left_out(tmp_path, monkeypa
         run(a, list(range(1, 9)))
         small = a.prefix_store.nbytes
         run(a, [60 - i % 60 for i in range(400)])
-    monkeypatch.setattr(persist, "_within_caps", lambda records, store: records)
+    monkeypatch.setattr(persist, "_within_caps", lambda records, *_: records)
     with persistent_engine(model, tmp_path, prompt_cache_bytes=small) as b:
         wait_loaded(b)
         h = persistent(b)

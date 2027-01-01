@@ -127,7 +127,6 @@ class Tower:
         self.projector = loaded.fit(
             self.projector, loaded.part("multi_modal_projector"), self.dtype
         )
-        mx.eval(self.model.parameters(), self.projector.parameters())
         self.loaded_from = loaded.shards
         self.quantized = loaded.quantized
         self.index = loaded.index

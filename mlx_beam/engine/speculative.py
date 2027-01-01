@@ -759,6 +759,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         spec = self.speculator
         return (
             spec is not None
+            and not self.is_plain
             and bool(self.uids)
             and self._hidden_slot is not None
             and spec.held_back(len(self.uids)) is None
@@ -768,10 +769,15 @@ class SpeculativeGenerationBatch(GenerationBatch):
         # `rollback_window` writes a sliding window again in every cycle. A plain
         # step does not. Cycles go on every PROBE_EVERY steps, so more plain steps
         # than that in a row mean that none run, as in a park; fewer are a pause.
-        if self._plain_run > PROBE_EVERY:
-            return 0
-        windows = [c for c in self.prompt_cache if isinstance(c, BatchRotatingKVCache)]
-        return sum(c.nbytes for c in windows)
+        return 0 if self._plain_run > PROBE_EVERY else self.window_bytes()
+
+    @property
+    def widest_step(self):
+        return 1 if self.speculator is None else 1 + self.speculator.max_width
+
+    @property
+    def cycles(self):
+        return 0 if self.speculator is None else self.speculator.cycles
 
     def paused(self, is_idle=True):
         if self.speculator is not None:

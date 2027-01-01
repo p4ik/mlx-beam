@@ -282,7 +282,8 @@ upstream's. Tests: `tests/test_blocks_of_each_row.py`.
 `models/minimax_m3_vl/layers.py`, `Attention.kv_part`: the part of the layer's
 `CacheList` that has the attention's keys and values, which the engine quantizes
 for `--kv-bits`; the keys of the indexer stay, they decide which tokens are
-read. A `CacheList` whose attention does not say it is refused. `CacheList.quantized`
+read. A `CacheList` whose attention does not say it is refused. `Attention.unpacks` (Qwen4)
+is the most tokens that a query of one row unpacks. `CacheList.quantized`
 (`models/cache.py`) makes the handover for each part. Qwen4
 (`Attention._attend`, `_sparse_attention`) unpacks the picked rows alone where
 a call picks fewer than the cache has, else the whole cache
@@ -404,6 +405,40 @@ in the meantime, and holds the memory of an entry that was to go for want of roo
 `start_of` returns None, or `begin` False, for a prompt that cannot start: it goes,
 and the next one comes in. A prompt inserted with a cache keeps it, as upstream.
 Tests: `tests/test_waiting_prompts.py`.
+
+`decode gate` - `generate.py`, `BatchGenerator`, `_gated_step`, `beside`, `_may_decode`,
+`settle`, `_copy_layers`; `PromptProcessingBatch.quantize`; `GenerationBatch.widest_step`,
+`cycles`: one constructor argument, `decode_gate`, an object asked before every decode
+step whether it has room (`opens(bytes, rows, may_draft, rebuilt)`: what the buffers of the
+caches take new in it, by `_growth`, which counts sliding windows for a gate only, the rows,
+whether the step may draft, and the caches that one with drafts builds anew
+(`window_bytes`); one that may and has none goes without drafts where that has
+room, and none drafts while the gate's `is_last` is set). What such a step unpacks of
+quantized caches beside an indexer (`unpacked_bytes`, by `Attention.unpacks`) is set on the
+gate as `unpacks` before it is asked. Right before a prefill call the
+valve is asked whether what the call takes is free by now (`has_way`): where it is not the
+round stalls, and nothing of a prompt is taken yet. The gate is told when the
+step begins and ends (`begin_step()`, `end_step(is_price, has_drafted)`: the first is False
+where rows came to others or left them and the step copied caches), and asked before
+prompts that are read
+come into the decode batch, also an empty one, whose caches are padded to one length and
+which writes their first token (`joins(bytes, rows)`). Where a step has no room the round
+ends there and `decode_held` is set: the caller makes room. Prompts that have none wait as
+they are (`join_held`), and no other comes in meanwhile; where nobody decodes the round
+stalls. With a gate, and where there is no room for the copies of all layers at once, the
+caches of rows that come or go are copied some layers at a time, and quantized so for
+decoding; where not even one layer has room, buffer by buffer, and the gate is told of each
+(`make_way(bytes)`). The valve is asked for what lies there while they are copied, padded
+and joined rows beside each other: of all in one go (`_takes_in_one_go`) and of one layer
+(`LAYER_TAKES`), not for the size of the joined ones. `holds_prompts`
+keeps every prompt out for as long as the caller has it set, but those at the head
+of the queue whose uids are in `returning`: answers that paused. The engine hands in
+`mlx_beam.engine.memory.MemoryLimit` under `--max-memory-bytes`; with the argument
+left out nothing is asked. `note_row` is called after the first call of the warm-up: what
+the cache of a row takes (`row_bytes`) counts for prompts that begin from then on. Under a
+gate rows are read ahead (late rows) for no wider a
+call than had room. Tests: `tests/test_memory_limit.py`,
+`tests/test_pause.py`.
 
 `marker families` - `tokenizer_utils.py`, `_infer_thinking`,
 `_infer_structural_markers`, `_infer_tool_parser`, `load`,

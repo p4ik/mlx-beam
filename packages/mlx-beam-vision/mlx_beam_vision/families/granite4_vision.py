@@ -116,12 +116,6 @@ class Tower:
                     "checkpoint has none"
                 )
             self.image_newline = newline.astype(self.dtype)
-        mx.eval(
-            self.model.parameters(),
-            *(p.parameters() for p in self.layerwise_projectors),
-            *(p.parameters() for p in self.spatial_projectors),
-            *([self.image_newline] if self.image_newline is not None else []),
-        )
         self.loaded_from = loaded.shards
         self.quantized = loaded.quantized
         self.index = loaded.index

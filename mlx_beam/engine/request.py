@@ -191,6 +191,19 @@ class GenerationRequest:
         return keyed(token, index, (p, p, p))
 
 
+def continued(positions: Any, length: int, rope_delta: int) -> Any:
+    """A prompt's positions (3, L) for `length` tokens, those the row generated
+    included, each at its index plus `rope_delta` on every axis."""
+    import mlx.core as mx
+
+    known = positions.shape[1]
+    if length <= known:
+        return positions
+    more = mx.arange(known, length, dtype=positions.dtype) + rope_delta
+    more = mx.broadcast_to(more, (3, length - known)).astype(positions.dtype)
+    return mx.concatenate([positions, more], axis=1)
+
+
 def keyed(base: int, index: int, pos: tuple[int, int, int]) -> int:
     """A token's key at its positions: the id (or the image digest's
     hash in its place) when the token sits at its index on every axis, as
@@ -259,6 +272,10 @@ class ResultStream:
         self.reasoning_cap: int | None = None
         # How often it started again to leave its memory to others.
         self.restarts = 0
+        # Who gives way for want of memory is the one that came last.
+        self.arrived = time.monotonic()
+        # The tokens it had when it last came back from a pause.
+        self.back_at: int | None = None
         self._done = False
 
     def put(self, item) -> None:

@@ -20,6 +20,8 @@ import os
 import re
 import struct
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic, sleep  # module names, so a test can feed a clock
@@ -56,6 +58,8 @@ LOCK_POLL_S = 0.1
 MANIFEST = "manifest.json"
 LOCK = "lock"
 BUDGET_LOCK = "budget.lock"
+# What the name of a file begins with that holds the caches of a paused answer.
+PAUSED = "paused-"
 # Finder writes this file into each folder it shows: a look at a folder
 # must not stop the start, and the cache neither counts nor deletes it.
 FINDER_FILE = ".DS_Store"
@@ -95,6 +99,10 @@ class PartialEntry(Exception):
 class CorruptEntry(Exception):
     """The entry's file is truncated, unreadable or holds caches the model
     does not build."""
+
+
+class NoRoomForEntry(Exception):
+    """The entry's arrays have no room in memory now."""
 
 
 class NamespaceLocked(RuntimeError):
@@ -385,7 +393,7 @@ def write_tensors(path: str, arrays: dict, metadata: dict) -> int:
             f.flush()
             os.fsync(f.fileno())
     except BaseException:
-        _unlink(tmp)
+        unlink(tmp)
         raise
     os.replace(tmp, path)
     return os.stat(path).st_size
@@ -403,12 +411,15 @@ def write_entry(
     return write_tensors(path, arrays, metadata)
 
 
-def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
+def read_entry(
+    path: str, expected: dict, admits: Callable[[int], bool] | None = None
+) -> tuple[list[int], Entry]:
     """The entry in `path`, checked against `expected`: its `bytes` and
     `tensors` from the manifest, the `format`, the `classes` the model
     builds for the store, for an image entry the `vision` identity, and the
     `head_digest` its sidecar must match. Every
-    array is read here, so a bad file fails here and not in a request."""
+    array is read here, so a bad file fails here and not in a request. `admits`: asked
+    before that whether all of them have room, `NoRoomForEntry` where not."""
     try:
         size = os.stat(path).st_size
     except FileNotFoundError:
@@ -441,6 +452,9 @@ def read_entry(path: str, expected: dict) -> tuple[list[int], Entry]:
         written = json.loads(metadata["vision"]) if "vision" in metadata else None
         if written != expected.get("vision"):
             raise IncompatibleEntry(f"{path}: another vision identity")
+    size = sum(a.nbytes for a in arrays.values())
+    if admits is not None and not admits(size):
+        raise NoRoomForEntry(f"{path}: {size} bytes")
     try:
         mx.eval(*arrays.values())
     except Exception as e:  # noqa: BLE001
@@ -482,7 +496,7 @@ def write_manifest(ns_dir: str, manifest: dict) -> None:
     os.replace(tmp, path)
 
 
-def _unlink(path: str) -> int:
+def unlink(path: str) -> int:
     """Remove the file; its size, or 0 when it was not there."""
     try:
         size = os.stat(path).st_size
@@ -508,7 +522,8 @@ def _files(ns_dir: str) -> list:
 
 def _namespace_bytes(ns_dir: str) -> int:
     try:
-        return sum(e.stat(follow_symlinks=False).st_size for e in _files(ns_dir))
+        # One can go meanwhile: an answer of another process has come back.
+        return sum(_file_size(e.path) or 0 for e in _files(ns_dir))
     except FileNotFoundError:
         return 0
 
@@ -564,6 +579,11 @@ def namespace_dir(dir: str, ns: str) -> str:
     return ns_dir
 
 
+def free_bytes(folder: str) -> int:
+    st = os.statvfs(folder)
+    return st.f_bavail * st.f_frsize
+
+
 def lock_namespace(dir: str, ns: str) -> int:
     """Create the namespace folder and hold its lock; the fd keeps it."""
     ns_dir = namespace_dir(dir, ns)
@@ -574,11 +594,39 @@ def lock_namespace(dir: str, ns: str) -> int:
     raise NamespaceLocked(f"another process holds the prompt cache namespace {ns_dir}")
 
 
+@contextmanager
+def budget_lock(dir: str, deadline: float) -> Iterator[bool]:
+    """The lock for what all processes write into the folder; whether it was free
+    before `deadline`."""
+    fd = os.open(os.path.join(dir, BUDGET_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        yield _lock_until(fd, deadline)
+    finally:
+        os.close(fd)
+
+
 def unlock_namespace(fd: int) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _drop_paused(ns_dir: str, log) -> None:
+    """The files of answers that paused in a process that died: no manifest names
+    them."""
+    for e in _files(ns_dir):
+        if e.name.startswith(PAUSED):
+            try:
+                unlink(e.path)
+            except OSError as error:
+                log.warning("prompt cache: %s; the file stays", error)
+
+
+def disk_bytes(dir: str) -> int:
+    """The bytes of all namespaces in the folder now, other processes' included."""
+    with os.scandir(dir) as it:
+        return sum(_namespace_bytes(e.path) for e in it if _is_namespace(e))
 
 
 def _clear_namespace(ns_dir: str) -> int:
@@ -587,7 +635,7 @@ def _clear_namespace(ns_dir: str) -> int:
     freed = 0
     for e in _files(ns_dir):
         if e.name != LOCK:
-            freed += _unlink(e.path)
+            freed += unlink(e.path)
     return freed
 
 
@@ -602,10 +650,8 @@ def sweep(dir: str, own_ns: str, cap_bytes: int, deadline: float, log) -> SweepR
     the own one or one a process holds. Under the folder's budget lock,
     waited for until `deadline`; past it the run is skipped and says so."""
     r = SweepReport()
-    fd = os.open(os.path.join(dir, BUDGET_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        t0 = monotonic()
-        locked = _lock_until(fd, deadline)
+    t0 = monotonic()
+    with budget_lock(dir, deadline) as locked:
         r.waited_ms = int(round((monotonic() - t0) * 1000))
         found = {}
         with os.scandir(dir) as it:
@@ -673,8 +719,6 @@ def sweep(dir: str, own_ns: str, cap_bytes: int, deadline: float, log) -> SweepR
                 _mb(total),
                 _mb(cap_bytes),
             )
-    finally:
-        os.close(fd)
     return r
 
 
@@ -756,8 +800,7 @@ def save_store(
         else:
             pending.append((key, entry))
     need = sum(e.nbytes for _, e in pending)
-    st = os.statvfs(ns_dir)
-    free = st.f_bavail * st.f_frsize
+    free = free_bytes(ns_dir)
     # Old and new files lie side by side until the manifest turns.
     if free < need * 1.1:
         r.skipped_no_space = 1
@@ -815,18 +858,21 @@ def save_store(
     named = {rec["file"] for rec in ordered}
     for e in _files(ns_dir):
         if e.name.endswith(".safetensors") and e.name not in named:
-            _unlink(e.path)
+            unlink(e.path)
     r.disk_bytes = _namespace_bytes(ns_dir)
     r.sweep = sweep(dir, ns, cap_bytes, deadline, log)
     r.ms = int(round((monotonic() - started) * 1000))
     return r
 
 
-def _within_caps(records: list[dict], store: PrefixStore) -> list[dict]:
-    """The records the RAM store would keep: none that is too large with its
-    restore points, the others dropped as its eviction would, surplus system
-    entries first, then assistant before system, oldest first, until the
-    counts and bytes fit."""
+def _within_caps(
+    records: list[dict], store: PrefixStore, room: int | None = None
+) -> list[dict]:
+    """The records the RAM store would keep, in `room` bytes where that is less: none
+    that is too large with its restore points, the others dropped as its eviction
+    would, surplus system entries first, then assistant before system, oldest first,
+    until the counts and bytes fit."""
+    max_bytes = store.max_bytes if room is None else min(store.max_bytes, room)
 
     def nbytes(recs: list[dict]) -> int:
         return sum(int(rec.get("nbytes", 0)) for rec in recs)
@@ -834,21 +880,21 @@ def _within_caps(records: list[dict], store: PrefixStore) -> list[dict]:
     system = [
         rec
         for rec in records
-        if rec.get("cache_type") == "system" and nbytes([rec]) <= store.max_bytes
+        if rec.get("cache_type") == "system" and nbytes([rec]) <= max_bytes
     ]
-    while len(system) > store.system_cap or nbytes(system) > store.max_bytes:
+    while len(system) > store.system_cap or nbytes(system) > max_bytes:
         system.pop(0)
-    room = store.max_bytes - nbytes(system)
+    left = max_bytes - nbytes(system)
     assistant = [
         rec
         for rec in records
-        if rec.get("cache_type") != "system" and nbytes([rec]) <= room
+        if rec.get("cache_type") != "system" and nbytes([rec]) <= left
     ]
 
     def total() -> int:
         return nbytes(system + assistant)
 
-    while len(system) + len(assistant) > store.max_entries or total() > store.max_bytes:
+    while len(system) + len(assistant) > store.max_entries or total() > max_bytes:
         if assistant:
             assistant.pop(0)
         elif system:
@@ -870,15 +916,19 @@ def load_store(
     vision: Any = None,
     classes: list | None = None,
     exact: bool = False,
+    room: int | None = None,
+    admits: Callable[[int], bool] | None = None,
 ) -> LoadReport:
     """The namespace folder into the store: what the manifest names and the
-    caps would keep, each file read whole and checked; a miss is counted,
+    caps would keep, in `room` bytes where that is less, each file read whole, where
+    its arrays have room (`admits`), and checked; a miss is counted,
     logged and removed, never raised. Files the manifest does not name are
     leftovers of a save that never published them. `exact`: an entry is taken
     up to its first state of the fast verify of drafts."""
     r = LoadReport()
     started = monotonic()
     ns_dir = namespace_dir(dir, ns)
+    _drop_paused(ns_dir, log)
     try:
         manifest = read_manifest(ns_dir)
     except (OSError, ValueError) as e:
@@ -907,11 +957,11 @@ def load_store(
             len(records),
         )
         for rec in records:
-            _unlink(os.path.join(ns_dir, rec["file"]))
+            unlink(os.path.join(ns_dir, rec["file"]))
             r.incompatible += 1
         records = []
     named = {rec["file"] for rec in records}
-    wanted = _within_caps(records, store)
+    wanted = _within_caps(records, store, room)
     r.over_budget = len(records) - len(wanted)
     for rec in wanted:
         path = os.path.join(ns_dir, rec["file"])
@@ -923,11 +973,14 @@ def load_store(
             "head_digest": head_digest,
         }
         try:
-            key, entry = read_entry(path, expected)
+            key, entry = read_entry(path, expected, admits)
+        except NoRoomForEntry:
+            r.over_budget += 1
+            continue
         except IncompatibleEntry as e:
             r.incompatible += 1
             log.warning("prompt cache: entry is a miss (incompatible): %s", e)
-            _unlink(path)
+            unlink(path)
             continue
         except PartialEntry as e:
             r.partial += 1
@@ -936,7 +989,7 @@ def load_store(
         except CorruptEntry as e:
             r.corrupt += 1
             log.warning("prompt cache: entry is a miss (corrupt): %s", e)
-            _unlink(path)
+            unlink(path)
             continue
         if exact:
             length = entry.length
@@ -984,7 +1037,7 @@ def load_store(
         r.bytes += entry.nbytes
     for e in _files(ns_dir):
         if e.name.endswith(".safetensors") and e.name not in named:
-            _unlink(e.path)
+            unlink(e.path)
             r.partial += 1
     r.disk_bytes = _namespace_bytes(ns_dir)
     r.ms = int(round((monotonic() - started) * 1000))
