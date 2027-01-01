@@ -71,6 +71,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A Mistral model that its default system prompt makes think, such as Ministral 3
   Reasoning, counted as a model without thinking
   ([#209](https://github.com/p4ik/mlx-beam/pull/209))
+- Thinking that a request asked for beside a system prompt of its own had no effect on
+  such a Mistral model; the maker's instructions now stand behind that prompt
+  ([#210](https://github.com/p4ik/mlx-beam/pull/210))
 
 ## [0.1.0a14] - 2026-12-26
 
