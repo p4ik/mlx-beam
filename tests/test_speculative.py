@@ -1416,6 +1416,81 @@ def test_kernels_cycle_on_the_exact_classes_of_a_quantized_model(monkeypatch):
     assert {t for kind, t in entered if kind == "switch"} == {1}
 
 
+class Unread:
+    """Drafts that tell who reads them: the class of mx.array cannot be changed."""
+
+    def __init__(self, drafts: mx.array, events: list):
+        self.drafts, self.events = drafts, events
+        self.ndim = drafts.ndim
+
+    def __len__(self):
+        return len(self.drafts)
+
+    def __getitem__(self, part):
+        return Unread(self.drafts[part], self.events)
+
+    def astype(self, dtype):
+        return self.drafts.astype(dtype)
+
+    def tolist(self):
+        self.events.append("read")
+        return self.drafts.tolist()
+
+
+@pytest.mark.parametrize(
+    "mode, rows, drafting", [("off", 1, 1), ("on", 1, 1), ("off", 2, 2), ("off", 2, 1)]
+)
+def test_the_verify_is_built_before_anyone_reads_a_draft(
+    mode, rows, drafting, monkeypatch
+):
+    """The GPU drafts while the verify is built; waiting for the drafts first leaves
+    it idle for as long. A row that drafts nothing is told of its token behind it."""
+    events, widest = [], []
+    real_eval, real_send = mx.eval, mx.async_eval
+    forward = SpeculativeGenerationBatch._forward
+
+    def evaluated(*arrays):
+        events.append("eval")
+        return real_eval(*arrays)
+
+    def sent(*arrays):
+        events.append("sent")
+        return real_send(*(getattr(a, "drafts", a) for a in arrays))
+
+    def forwarded(self, inputs):
+        events.append("verify" if inputs.shape[1] > 1 else "step")
+        widest.append(inputs.shape[0])
+        return forward(self, inputs)
+
+    class Head(OracleProposer):
+        def propose(self, *args, **kwargs):
+            drafts = super().propose(*args, **kwargs)
+            events.append("draft")
+            return Unread(drafts, events)
+
+        def follow(self, *args):
+            events.append("follow")
+            return super().follow(*args)
+
+    model = tiny_qwen35()
+    prompts = [[3, 7, 11, 13], [5, 9, 13, 17]][:rows]
+    requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
+    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=2)]
+    oracle = Head(lambda call: [3, 1][call % 2])
+    engine = run_speculative(model, oracle, exact_verify=mode, prompt_concurrency=2)
+    with engine:
+        scripts = zip(prompts[:drafting], truth[:drafting], strict=True)
+        oracle.start({p[-1]: [t] for p, t in scripts})
+        monkeypatch.setattr(mx, "eval", evaluated)
+        monkeypatch.setattr(mx, "async_eval", sent)
+        monkeypatch.setattr(SpeculativeGenerationBatch, "_forward", forwarded)
+        outs = [collect(s) for s in submit_together(engine, requests)]
+    assert outs == truth
+    checks = [i for i, e in enumerate(events) if e == "verify"]
+    assert checks and all(events[i - 2 : i] == ["draft", "sent"] for i in checks)
+    assert max(widest) == rows
+
+
 def budget_that_arms(model, prompt, n):
     """A request whose seeded reasoning block is cut at its budget: for a
     stretch before the forced close the row may not draft."""

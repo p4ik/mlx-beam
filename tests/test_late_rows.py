@@ -31,6 +31,7 @@ from mlx_beam.engine import ngram_table as ngram
 from mlx_beam.engine import records as records_module
 from mlx_beam.engine.late_rows import LateRows, RowsLate, _Forward
 from mlx_beam.engine.lookup import LookupProposer
+from mlx_beam.engine.proposer import BundledHeadProposer
 from mlx_beam.engine.records import (
     ReadError,
     RecordGroup,
@@ -44,6 +45,7 @@ from mlx_beam.mlx_kernels import wait_for_host
 from mlx_beam.mlx_kernels.wait_for_host import EXPECTED, FAILED, HEAD, THERE
 from tests.test_held_prompt import Full, put_in
 from tests.test_model_classes import collect
+from tests.test_qwen4_mtp import new_head
 from tests.test_qwen4_ngram import checkpoints  # noqa: F401 - a fixture
 from tests.test_qwen4_ngram import (
     SLICE,
@@ -816,6 +818,30 @@ def test_a_start_without_its_rows_says_so(waiting, models, monkeypatch):
     with pytest.raises(EngineDead, match="came too late"):
         engine.start()
     assert reading_threads() == []
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_drafts_that_the_gpu_still_computes_get_the_right_rows(waiting, models, count):
+    """The check of a head's drafts is sent off before anyone knows them, so the thread
+    that reads their rows waits for them too."""
+    resident, model, stream = models
+    requests = [
+        GenerationRequest(prompt_of(60, 3 + i), max_tokens=20 + 3 * i)
+        for i in range(count)
+    ]
+
+    def answers(model, stream):
+        told = {"kind": "mtp", "form": "qwen4_mtp"}
+        head = BundledHeadProposer(model, new_head(model), 3, told)
+        with small_calls(model, stream, proposer=head, exact_verify="off") as engine:
+            engine.speculator.regulator.fixed = 3
+            streams = submit_together(engine, requests)
+            return [events(s) for s in streams], engine.speculator.cycles
+
+    want, _ = answers(resident, None)
+    got, cycles = answers(model, stream)
+    assert got == want and cycles > 5
+    assert stream.describe()["late_rows"]["forwards"] > cycles
 
 
 @pytest.mark.parametrize("cycle", [1, 2, 5])
