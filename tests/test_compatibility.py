@@ -16,6 +16,7 @@ from mlx_beam.api.default_request import (
 )
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
+from mlx_beam.api.reasoning import effort_capability
 from mlx_beam.engine import Engine
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
@@ -62,6 +63,30 @@ class PlainTokenizer(StubTokenizer):
     chat_template = "{{ messages }}"
     has_thinking = False
     thinking_switch = None
+
+
+def renderer(takes, default=None):
+    """One without a text, as mistral-common is: the words that it takes for the
+    effort, and the one that it writes without a word."""
+
+    class Renderer(StubTokenizer):
+        chat_template = None
+        has_thinking = False
+        thinking_switch = None
+
+        def apply_chat_template(self, messages, reasoning_effort=default, **kw):
+            if reasoning_effort is not None and reasoning_effort not in takes:
+                raise ValueError(f"reasoning_effort {reasoning_effort} is not known")
+            self.took = reasoning_effort
+            prompt = super().apply_chat_template(messages, **kw)
+            if isinstance(prompt, str):
+                return f"{prompt} {reasoning_effort}"
+            return [*prompt, 100 + WORDS.index(reasoning_effort)]
+
+    return Renderer()
+
+
+WORDS = [None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 
 class SwitchTokenizer(LevelTokenizer):
@@ -266,12 +291,12 @@ def test_a_renderer_that_nothing_is_known_of_judges_a_word_itself():
     for mode in compatibility.MODES:
         assert built(Unseen(), "chat", mode, asks("medium")).adjusted == {}
     with pytest.raises(
-        ApiError, match="^chat_template_kwargs.reasoning_effort: the chat .* low"
+        ApiError, match="low is no level of this model; send one of medium"
     ):
         built(Unseen(), "chat", "off", asks("low"))
     req = built(Unseen(), "chat", "reasoning", asks("low"))
     assert req.adjusted == {name: "medium"}
-    with pytest.raises(ValueError, match="the chat template refuses low"):
+    with pytest.raises(ValueError, match="low is no level of this model"):
         low = {"reasoning_effort": "low"}
         check_default_thinking(Unseen(), RequestDefaults(chat_template_args=low))
     # A field of the request reaches it too.
@@ -279,25 +304,11 @@ def test_a_renderer_that_nothing_is_known_of_judges_a_word_itself():
     assert req.template_kwargs["reasoning_effort"] == "medium"
 
 
-class OnlyHigh(StubTokenizer):
-    """A renderer without a text that takes one level, as mistral-common does."""
-
-    chat_template = None
-    has_thinking = False
-    thinking_switch = None
-
-    def apply_chat_template(self, messages, reasoning_effort=None, **kw):
-        self.took = reasoning_effort
-        if reasoning_effort not in (None, "high"):
-            raise ValueError(f"reasoning effort {reasoning_effort} is not known")
-        return super().apply_chat_template(messages, **kw)
-
-
 @pytest.mark.parametrize("mode", compatibility.MODES)
 @pytest.mark.parametrize("surface", ["chat", "arguments"])
 def test_true_takes_the_level_that_such_a_renderer_has(surface, mode):
     asks, _ = LEVELS[surface]
-    tok = OnlyHigh()
+    tok = renderer(("high",))
     assert built(tok, surface, mode, asks(True)).adjusted == {} and tok.took == "high"
     server = {"chat_template_args": {"reasoning_effort": True}}
     assert built(tok, surface, mode, {}, **server).adjusted == {} and tok.took == "high"
@@ -306,7 +317,7 @@ def test_true_takes_the_level_that_such_a_renderer_has(surface, mode):
 
 @pytest.mark.parametrize("word", ["minimal", "low", "medium", "xhigh", "max"])
 def test_the_nearest_level_of_such_a_renderer_is_found_from_each(word):
-    req = built(OnlyHigh(), "chat", "reasoning", {"reasoning_effort": word})
+    req = built(renderer(("high",)), "chat", "reasoning", {"reasoning_effort": word})
     assert req.adjusted == {"reasoning_effort": "high"}
 
 
@@ -351,13 +362,6 @@ def test_the_lowest_level_that_a_prompt_takes_is_the_one_in_the_header():
     assert req.adjusted == {"enable_thinking": "xhigh"}
     with pytest.raises(ApiError, match="ask for less with reasoning_effort: medium"):
         built(Picky(), "chat", "off", {"enable_thinking": False})
-
-
-@pytest.mark.parametrize("mode", compatibility.MODES)
-def test_thinking_off_leaves_no_level_for_a_renderer_without_a_text(mode):
-    fields = {"enable_thinking": False, "reasoning_effort": "low"}
-    tok = OnlyHigh()
-    assert built(tok, "chat", mode, fields).adjusted == {} and tok.took is None
 
 
 @pytest.mark.parametrize("mode", compatibility.MODES)
@@ -491,27 +495,162 @@ def test_a_model_that_takes_a_level_thinks_though_its_marks_are_unknown(mode):
         has_thinking = False
         thinking_switch = None
 
-    class Unseen(Unmarked):
-        chat_template = None
-
     fields = {"thinking": {"type": "adaptive"}, "output_config": {"effort": "xhigh"}}
-    for tok in (Unmarked(), Unseen()):
-        req = built(tok, "messages", mode, fields)
-        assert req.adjusted == {} and tok.seen[-1] == "xhigh"
+    tok = Unmarked()
+    req = built(tok, "messages", mode, fields)
+    assert req.adjusted == {} and tok.seen[-1] == "xhigh"
     assert built(Unmarked(), "chat", mode, {"enable_thinking": True}).adjusted == {}
 
 
-def test_a_switch_for_a_model_of_which_nothing_is_known():
-    class Unseen(StubTokenizer):
-        chat_template = None
-        has_thinking = False
-        thinking_switch = None
+@pytest.mark.parametrize(
+    "takes, default, told",
+    [
+        ((), None, {"source": "none"}),
+        (("none", "high"), "high", {"takes_off": True, "default": "high"}),
+        (("none", "high"), "none", {"takes_off": True, "default": "none"}),
+        (("none", "high"), None, {"takes_off": True, "default": None}),
+        (("high",), "high", {"takes_off": False, "default": "high"}),
+        (("high",), None, {"takes_off": False, "default": None}),
+    ],
+)
+def test_a_renderer_without_a_text_shows_in_its_prompts_what_it_reads(
+    takes, default, told
+):
+    shown = effort_capability(renderer(takes, default)).describe()
+    if takes:
+        kwarg = {"source": "renderer", "kwarg": "reasoning_effort", "validates": True}
+        told = {**kwarg, "levels": ["high"], **told}
+    assert shown == told
+    # One that writes the same prompt for each word that it takes reads none.
+    assert effort_capability(Ignores()).describe() == {"source": "none"}
 
-    fields = {"enable_thinking": True}
-    with pytest.raises(ApiError, match="^enable_thinking: nothing says .*reasoning_ef"):
-        built(Unseen(), "chat", "off", fields)
-    req = built(Unseen(), "chat", "reasoning", fields)
-    assert req.adjusted == {"enable_thinking": "ignored"}
+    class Restless(type(renderer(("none", "high"), "high"))):
+        """Its prompts differ on their own, so they show nothing."""
+
+        def apply_chat_template(self, *a, **kw):
+            self.turn = getattr(self, "turn", 0) + 1
+            return [*super().apply_chat_template(*a, **kw), self.turn]
+
+    assert effort_capability(Restless()).describe() == {"source": "none"}
+
+
+class Ignores(StubTokenizer):
+    chat_template = None
+    has_thinking = False
+    thinking_switch = None
+
+
+@pytest.mark.parametrize("mode", compatibility.MODES)
+@pytest.mark.parametrize("default", ["high", "none", None])
+@pytest.mark.parametrize("surface, name", OFF)
+def test_such_a_renderer_is_told_to_stop_thinking(surface, name, default, mode):
+    tok = renderer(("none", "high"), default)
+    assert built(tok, surface, mode, OFF[surface, name]).adjusted == {}
+    assert tok.took == "none"
+    for server in (
+        {"chat_template_args": {"enable_thinking": False}},
+        {"max_reasoning_tokens": 0},
+    ):
+        assert built(tok, surface, mode, {}, **server).adjusted == {}
+        assert tok.took == "none"
+        told = chat.thinking_default(tok, RequestDefaults(**server))
+        assert told == {"value": "off", "source": "flag"}
+        # The request goes before the server.
+        level = {"chat_template_kwargs": {"reasoning_effort": "high"}}
+        assert built(tok, surface, mode, level, **server).adjusted == {}
+        assert tok.took == "high"
+    built(tok, surface, mode, {})
+    assert tok.took == default
+
+
+@pytest.mark.parametrize("mode", compatibility.MODES)
+@pytest.mark.parametrize("default", ["high", "none", None])
+@pytest.mark.parametrize("surface, name", ON)
+def test_such_a_renderer_is_told_to_think(surface, name, default, mode):
+    tok = renderer(("none", "high"), default)
+    assert built(tok, surface, mode, ON[surface, name]).adjusted == {}
+    assert tok.took == "high"
+
+
+def test_such_a_renderer_without_a_level_does_not_think():
+    for tok in (renderer(()), Ignores()):
+        for mode in compatibility.MODES:
+            assert built(tok, "chat", mode, {"enable_thinking": False}).adjusted == {}
+        with pytest.raises(ApiError, match="this model does not think"):
+            built(tok, "chat", "off", {"enable_thinking": True})
+        for fields in ({"enable_thinking": True}, {"reasoning_effort": "low"}):
+            req = built(tok, "chat", "reasoning", fields)
+            assert req.adjusted == dict.fromkeys(fields, "off")
+
+
+@pytest.mark.parametrize("default", ["none", "high"])
+def test_the_level_of_messages_alone_switches_nothing_on_there(default):
+    asks, name = LEVELS["messages"]
+    tok = renderer(("none", "high"), default)
+    for mode in compatibility.MODES:
+        assert built(tok, "messages", mode, asks("high")).adjusted == {}
+        assert tok.took == default
+    with pytest.raises(ApiError, match=f"^{name}: low is no level of this model"):
+        built(tok, "messages", "off", asks("low"))
+    req = built(tok, "messages", "reasoning", asks("low"))
+    assert req.adjusted == {name: "ignored" if default == "none" else "high"}
+    fields = {**asks("high"), "thinking": {"type": "adaptive"}}
+    built(tok, "messages", "off", fields)
+    assert tok.took == "high"
+
+
+def test_a_renderer_that_cannot_stop_beside_tools_refuses_it():
+    class Picky(type(renderer(("none", "high"), "high"))):
+        def apply_chat_template(self, messages, reasoning_effort="high", **kw):
+            if kw.get("tools") and reasoning_effort == "none":
+                raise ValueError("reasoning_effort none is not for tools")
+            return super().apply_chat_template(messages, reasoning_effort, **kw)
+
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+    fields = {"enable_thinking": False}
+    assert built(Picky(), "chat", "off", fields).adjusted == {}
+    for mode in compatibility.MODES:
+        for off in ("enable_thinking", "reasoning_effort", "max_reasoning_tokens"):
+            fields = {**OFF["chat", off], "tools": tools}
+            with pytest.raises(ApiError, match=f"^{off}: .* thinking off here"):
+                built(Picky(), "chat", mode, fields)
+
+
+@pytest.mark.parametrize("surface, name", OFF)
+def test_a_budget_of_zero_where_nothing_can_end_the_block(surface, name):
+    """Its model always thinks, and its vocabulary has no marks."""
+    tok, fields = renderer(("low", "high"), "high"), OFF[surface, name]
+    with pytest.raises(ApiError, match="cannot switch its reasoning off"):
+        built(tok, surface, "off", fields)
+    req = built(tok, surface, "reasoning", fields)
+    assert req.adjusted == {name: "low"} and tok.took == "low"
+    for server, said in OFF_BY_DEFAULT:
+        with pytest.raises(ValueError, match=f"^{said}: "):
+            check_default_thinking(tok, RequestDefaults(**server))
+        defaults = RequestDefaults(**server, compatibility_mode="reasoning")
+        told = chat.thinking_default(tok, defaults)
+        assert told == {"value": "on", "source": "compatibility mode"}
+        assert built(tok, "chat", "reasoning", {}, **server).adjusted == {said: "low"}
+
+
+@pytest.mark.parametrize("mode", compatibility.MODES)
+def test_a_reserve_without_room_is_no_wish_for_thinking_off(mode):
+    tok = renderer(("low", "high"), "high")
+    fields = {"min_response_tokens": 64, "max_tokens": 64}
+    for asked in ({}, {"enable_thinking": True}):
+        assert built(tok, "chat", mode, {**fields, **asked}).adjusted == {}
+        assert tok.took == "high"
+
+
+@pytest.mark.parametrize("default", ["high", None])
+def test_such_a_renderer_that_always_thinks(default):
+    tok = renderer(("low", "high"), default)
+    with pytest.raises(ApiError, match="cannot switch its reasoning off") as refused:
+        built(tok, "chat", "off", {"enable_thinking": False})
+    assert "ask for less with reasoning_effort: low" in str(refused.value)
+    assert "bound it" not in str(refused.value)
+    req = built(tok, "chat", "reasoning", {"enable_thinking": False})
+    assert req.adjusted == {"enable_thinking": "low"} and tok.took == "low"
 
 
 def test_a_level_under_the_template_s_own_name_is_compared_too():

@@ -75,6 +75,15 @@ def install_tool_parser(tokenizer) -> str | None:
     return "mistral"
 
 
+def use_think_marks(tokenizer) -> None:
+    """For a renderer that takes an effort level: the model thinks then, between the
+    pair of marks that the vocabulary has. The pair alone proves nothing."""
+    if tokenizer.think_start is not None:
+        tokenizer._has_thinking = True
+        # As the library writes it: no line break stands beside a mark.
+        tokenizer._think_close_tokens = tuple(tokenizer.think_end_tokens)
+
+
 def mistral_tool_call_id() -> str:
     """A fresh tool-call id in the form mistral-common's validators take."""
     return "".join(random.choices(_BASE62, k=9))

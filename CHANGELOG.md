@@ -60,6 +60,11 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#202](https://github.com/p4ik/mlx-beam/pull/202))
 - A control token that a chat template takes apart into characters could be read as text
   ([#204](https://github.com/p4ik/mlx-beam/pull/204))
+- With a renderer that has no chat template of its own, such as mistral-common, thinking
+  off, and a reasoning budget of 0, had no effect where the model thinks by default
+  ([#208](https://github.com/p4ik/mlx-beam/pull/208))
+- The reasoning of a model that mistral-common renders stood in the answer, between its
+  marks, and no budget bounded it ([#208](https://github.com/p4ik/mlx-beam/pull/208))
 
 ## [0.1.0a14] - 2026-12-26
 

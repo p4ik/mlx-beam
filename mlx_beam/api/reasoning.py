@@ -32,7 +32,8 @@ from mlx_beam.renderer import prompt_format
 ORDINAL = ("minimal", "low", "medium", "high", "xhigh", "max")
 EFFORT_ALIASES = {"ultra": "max"}
 # Words that mean thinking off.
-EFFORT_OFF = ("none", "false", "off")
+OFF_WORD = "none"
+EFFORT_OFF = (OFF_WORD, "false", "off")
 # The effort that says how much a model thinks and never whether, as at Anthropic:
 # clients send it with every request. It takes no word for off.
 LEVEL_FIELD = "output_config.effort"
@@ -53,12 +54,16 @@ class EffortCapability:
     """What the loaded model's template does with an effort: nothing (no
     kwarg in its source), takes it under `kwarg` without checking, or
     checks it against a set (`levels` - the words it rendered, `rejected`
-    the ones it refused)."""
+    the ones it refused). A renderer without a template's text shows it in its
+    prompts: whether it takes the word for off, and which word it stands for without
+    one."""
 
-    source: str  # "template" or "none"
+    source: str  # "template", "renderer" or "none"
     kwarg: str | None = None
     validates: bool = False
     levels: tuple[str, ...] = ()
+    takes_off: bool = False
+    default: str | None = None
 
     @property
     def takes_words(self) -> bool:
@@ -74,7 +79,14 @@ class EffortCapability:
             out["takes"] = "tokens"
         if self.validates:
             out["levels"] = list(self.levels)
+        if self.source == "renderer":
+            out |= {"takes_off": self.takes_off, "default": self.default}
         return out
+
+    @property
+    def needs_a_word(self) -> bool:
+        """Of a renderer: whether only a level is known to ask for thinking."""
+        return self.source == "renderer" and self.default in (None, OFF_WORD)
 
 
 # message.thinking, message["thinking"], msg.get("thinking"): an access, not
@@ -118,9 +130,10 @@ def probe_effort(tokenizer) -> EffortCapability:
     A template that rejects nothing does not check; its accepted set says
     nothing about the model and is not reported as levels."""
     source = _template_source(tokenizer)
-    kwarg = _declared(tokenizer, "effort_kwarg", str) or next(
-        (k for k in EFFORT_KWARGS if k in source), None
-    )
+    declared = _declared(tokenizer, "effort_kwarg", str)
+    if declared is None and not source:
+        return _probe_renderer(tokenizer)
+    kwarg = declared or next((k for k in EFFORT_KWARGS if k in source), None)
     if kwarg is None:
         # Another reasoning_* name read as a variable, not a message key
         # (`message.reasoning_content` is the turn's own field).
@@ -153,6 +166,41 @@ def _renders(tokenizer, kwarg: str, word: str) -> bool:
     return True
 
 
+def _probe_renderer(tokenizer) -> EffortCapability:
+    """The same for a renderer that has no text to look at, such as mistral-common. One
+    that takes several words and writes the same prompt for them does not read it."""
+
+    def prompt(**effort) -> Any:
+        try:
+            return tokenizer.apply_chat_template(
+                [{"role": "user", "content": "hi"}],
+                add_generation_prompt=True,
+                tokenize=True,
+                **effort,
+            )
+        except Exception:  # noqa: BLE001 - the renderer's verdict is the data
+            return None
+
+    plain = prompt()
+    if plain is None or plain != prompt():
+        return EffortCapability("none")  # Two prompts of its own cannot be compared.
+    written = {word: prompt(reasoning_effort=word) for word in (OFF_WORD, *PROBE_WORDS)}
+    taken = {word: text for word, text in written.items() if text is not None}
+    levels = tuple(word for word in PROBE_WORDS if word in taken)
+    texts = list(taken.values())
+    is_read = len(texts) == 1 or any(text != texts[0] for text in texts[1:])
+    if not levels or not is_read:
+        return EffortCapability("none")
+    return EffortCapability(
+        "renderer",
+        "reasoning_effort",
+        validates=len(levels) < len(PROBE_WORDS),
+        levels=levels,
+        takes_off=OFF_WORD in taken,
+        default=next((word for word, text in taken.items() if text == plain), None),
+    )
+
+
 def effort_capability(tokenizer) -> EffortCapability:
     """The probe's result, kept on the tokenizer after the first call."""
     cached = getattr(tokenizer, "_effort_capability", None)
@@ -165,11 +213,25 @@ def effort_capability(tokenizer) -> EffortCapability:
     return cached
 
 
-def reads_unseen(tokenizer) -> bool:
-    """Whether nothing says what the renderer reads, as with mistral-common: it
-    judges an effort word among the template arguments itself."""
-    declared = _declared(tokenizer, "effort_kwarg", str)
-    return declared is None and not _template_source(tokenizer)
+def can_think(tokenizer) -> bool:
+    return (
+        getattr(tokenizer, "has_thinking", False)
+        or getattr(tokenizer, "thinking_switch", "template") is not None
+        or effort_capability(tokenizer).source != "none"
+    )
+
+
+def can_stop_thinking(tokenizer) -> bool:
+    """Whether a prompt can switch thinking off: by the switch of the template, or by
+    the word for off of a renderer."""
+    has_switch = getattr(tokenizer, "thinking_switch", "template") is not None
+    return has_switch or effort_capability(tokenizer).takes_off
+
+
+def always_thinks(tokenizer) -> bool:
+    by_renderer = effort_capability(tokenizer).source == "renderer"
+    thinks = getattr(tokenizer, "has_thinking", False) or by_renderer
+    return thinks and not can_stop_thinking(tokenizer)
 
 
 @cache
