@@ -1625,7 +1625,12 @@ def serve(args) -> int:
             log.info(
                 "template: a chat without a system prompt gets the one of the %s%s",
                 maker_prompt.source,
-                ", and the model thinks by it" if tokenizer.thinks_by_prompt else "",
+                (
+                    ", and the model thinks by it. A chat with one that asks for "
+                    "thinking gets it behind its own"
+                    if tokenizer.thinks_by_prompt
+                    else ""
+                ),
             )
     on_lines = getattr(tokenizer, "tool_values_on_lines", None)
     if on_lines is not None:
