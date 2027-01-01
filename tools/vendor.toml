@@ -58,6 +58,7 @@ modified = [
   "models/gemma4_text/model.py",
   "models/glm4_moe_lite/layers.py",
   "models/glm_moe_dsa/layers.py",
+  "models/minimax_m3_vl/layers.py",
   "models/granite/model.py",
   "models/granitemoehybrid/checkpoint.py",
   "models/granitemoehybrid/layers.py",
