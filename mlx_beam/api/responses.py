@@ -30,6 +30,7 @@ from mlx_beam.api.chat import (
     parse_sampling,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
+from mlx_beam.api.compatibility import MODES
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
@@ -126,7 +127,8 @@ def _content_parts(content: Any, where: str):
                 }
             )
         elif kind == "input_image":
-            parts.append({"type": "input_image", "image_url": part.get("image_url")})
+            source = {key: part.get(key) for key in ("image_url", "file_id")}
+            parts.append({"type": "input_image", **source})
         elif kind in ("input_audio", "input_file"):
             raise unsupported(f"input part {kind}", "input")
         else:
@@ -465,7 +467,8 @@ def parse_responses_request(
     """`vision` and `images_refused` say how images are served (as for chat)."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    refuse_unserved(body, RESPONSES)
+    adjusts = MODES[defaults.compatibility_mode]
+    adjusted = refuse_unserved(body, RESPONSES, adjusts)
     include = body.get("include") or []
     if not isinstance(include, list):
         raise ApiError("include must be a list", param="include")
@@ -516,7 +519,10 @@ def parse_responses_request(
     order = turns.take_parts(messages)
     unread = 0
     if images is None:
-        messages, unread = with_notes(messages, lambda i, j: places[i].part(j))
+        messages, unread, noted = with_notes(
+            messages, lambda i, j: places[i].part(j), adjusts
+        )
+        adjusted |= noted
     chat = ChatRequest(
         messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
@@ -532,6 +538,7 @@ def parse_responses_request(
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         images=images or [],
         unread_images=unread,
+        adjusted=adjusted,
         surface="responses",
         text_parts=parts,
         turns=order,

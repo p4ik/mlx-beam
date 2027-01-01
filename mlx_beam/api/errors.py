@@ -73,21 +73,23 @@ def missing_extra(feature: str, extra: str) -> ApiError:
     )
 
 
-def no_vision(refused: str | None = None) -> ApiError:
+def no_vision(refused: str | None = None, way_out: str = "") -> ApiError:
     """Images are served by the vision package for a checkpoint with a
     tower the text trunk can take; this server has no such frontend -
     the package is missing, or the checkpoint brings no tower, or the
     provider was refused, and /health.vision says which. `refused`: the
-    reason the provider was refused, when there is one."""
+    reason the provider was refused, when there is one. `way_out`: what else
+    would let the request through."""
+    way_out = way_out and f"; or {way_out}"
     if refused:
         return ApiError(
-            f"image input is not served for this model: {refused}",
+            f"image input is not served for this model: {refused}{way_out}",
             code="extra_not_installed" if refused == NOT_INSTALLED else "unsupported",
         )
     return ApiError(
         "image input needs the 'vision' extra (mlx-beam[vision]) and a "
         "checkpoint with a vision tower; this server serves text only - "
-        "/health.vision says why",
+        f"/health.vision says why{way_out}",
         code="extra_not_installed",
     )
 

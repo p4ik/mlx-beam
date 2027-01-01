@@ -38,7 +38,13 @@ from mlx_beam.api.errors import (
     unsupported,
 )
 from mlx_beam.api.fields import CHAT, refuse_unserved
-from mlx_beam.api.image_note import IMAGE_PARTS, note, start_of_image, with_notes
+from mlx_beam.api.image_note import (
+    IMAGE_PARTS,
+    check_image,
+    note,
+    start_of_image,
+    with_notes,
+)
 from mlx_beam.api.reasoning import (
     EFFORT_ALIASES,
     EFFORT_KWARGS,
@@ -350,12 +356,14 @@ def stop_strings(stop: list[str], field: str) -> list[str]:
     return stop
 
 
-def _reject_unsupported(body: dict) -> None:
-    refuse_unserved(body, CHAT)
+def _reject_unsupported(body: dict, adjusts: frozenset[str]) -> dict[str, str]:
+    """Returns what the server leaves out instead, by the field."""
+    left_out = refuse_unserved(body, CHAT, adjusts)
     if object_field(body, "response_format").get("type") not in (None, "text"):
         raise missing_extra("response_format", "structured")
     if body.get("tool_choice") not in (None, "auto", "none"):
         raise unsupported("tool_choice other than auto or none", "tool_choice")
+    return left_out
 
 
 def decode_image(part: dict, where: str) -> Image:
@@ -479,7 +487,11 @@ def _normalise_messages(
                     )
                 elif kind in IMAGE_PARTS:
                     if images is None:
-                        raise no_vision(images_refused)
+                        check_image(part, where)
+                        does = "gives the model a note in place of an image"
+                        lifted = compatibility.way_out(compatibility.IMAGES, does)
+                        is_users = m["role"] == "user"
+                        raise no_vision(images_refused, lifted if is_users else "")
                     if m["role"] == "tool":
                         parts.append(_of_result(part, where, images, absent))
                     else:
@@ -620,7 +632,8 @@ def parse_chat_request(
     a note takes its place."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    _reject_unsupported(body)
+    adjusts = compatibility.MODES[defaults.compatibility_mode]
+    adjusted = _reject_unsupported(body, adjusts)
     images: list[Image] | None = [] if vision else None
     # max_tokens is OpenAI's old name; it is accepted here and nowhere else.
     # An explicit null under the new name does not hide a value under the old.
@@ -662,9 +675,10 @@ def parse_chat_request(
     places: list[Place] = []
     messages, unread = body.get("messages"), 0
     if images is None:
-        messages, unread = with_notes(
-            messages, lambda i, j: f"messages[{i}].content[{j}]"
+        messages, unread, noted = with_notes(
+            messages, lambda i, j: f"messages[{i}].content[{j}]", adjusts
         )
+        adjusted |= noted
     messages = _normalise_messages(messages, images, parts, images_refused, places)
     return ChatRequest(
         messages=messages,
@@ -683,6 +697,7 @@ def parse_chat_request(
         max_prompt_tokens=_number(body, "max_prompt_tokens", None, 1, None, int),
         images=images or [],
         unread_images=unread,
+        adjusted=adjusted,
         text_parts=parts,
         places=places,
         **thinking,

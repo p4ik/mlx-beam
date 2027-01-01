@@ -18,7 +18,7 @@ Flags take mlx-lm's names where mlx-lm has one. `beam serve --help` prints the s
 |---|---|---|---|
 | `--model` | text | — | <span class="hint" tabindex="0" data-tip="local path or Hugging Face repo id; from a repo id, an image part in a file of its own is fetched only when an installed package serves it">local path or Hugging Face repo id</span> |
 | `--model-alias` | text | — | <span class="hint" tabindex="0" data-tip="model id shown to clients (default: --model)">model id shown to clients</span> |
-| `--compatibility-mode` | `off` / `reasoning` | `off` | <span class="hint" tabindex="0" data-tip="what happens when a request asks for what the model cannot do: &#x27;off&#x27; refuses it with the reason; &#x27;reasoning&#x27; takes what comes nearest for thinking: the nearest effort level, on where the model has no levels, its lowest level where it always thinks, and an answer without thinking where it has none. The header x-mlx-beam-adjusted of the answer, the log and /health.api.compatibility say what was adjusted">what happens when a request asks for what the model cannot do</span> |
+| `--compatibility-mode` | `off` / `reasoning` / `all` | `off` | <span class="hint" tabindex="0" data-tip="what happens when a request asks for what the model cannot do: &#x27;off&#x27; refuses it with the reason; &#x27;reasoning&#x27; takes what comes nearest for thinking: the nearest effort level, on where the model has no levels, its lowest level where it always thinks, and an answer without thinking where it has none; &#x27;all&#x27; also ignores a field without which the answer is still whole, such as a service tier, and gives a model without vision a note for an image. The header x-mlx-beam-adjusted of the answer, the log and /health.api.compatibility say what was adjusted">what happens when a request asks for what the model cannot do</span> |
 | `--reasoning-field` | `reasoning` / `reasoning_content` / `both` / `none` | `reasoning` | <span class="hint" tabindex="0" data-tip="where a chat completion carries the model&#x27;s thinking: the field name(s), or none to leave it in the content, with the markers that the model writes around it and around its notes to the user">where a chat completion carries the model's thinking</span> |
 | `--host` | text | `127.0.0.1` | <span class="hint" tabindex="0" data-tip="address to listen on, IPv4 or IPv6; a name with both listens on IPv4">address to listen on, IPv4 or IPv6</span> |
 | `--port` | integer 1-65535 | `8000` | TCP port to listen on |
@@ -170,7 +170,7 @@ Every weight is held in memory unless a flag here, or the package, leaves a part
 | `stream` | boolean | <span class="hint" tabindex="0" data-tip="While a request waits, an event without content goes out every 5 seconds. On /v1/messages a message_delta without a stop reason is one of them, after 480 seconds before the first token or 240 between two blocks; LiteLLM&#x27;s anthropic provider takes it for the end, its openai provider has none.">Server-sent events, also while a request waits</span> |
 | `stream_options.include_usage` | boolean | With `stream`, the last event carries `usage`. |
 
-A field that the API of the endpoint has and the server cannot serve is a 400 with the reason. A field that it does not have is ignored, and the log names it once per run.
+A field that the API of the endpoint has and the server cannot serve is a 400 with the reason, which names `--compatibility-mode` where that would ignore it. A field that it does not have is ignored, and the log names it once per run.
 
 | Field | What happens |
 |---|---|
@@ -179,15 +179,17 @@ A field that the API of the endpoint has and the server cannot serve is a 400 wi
 | `defer_loading: true` of a tool | 400: there is no tool search |
 | A tool of type `web_search` on `/v1/responses` | Left out and logged: agents offer it on their own |
 | A tool of another type, such as `custom` or `file_search` | 400, also with `tool_choice: none`: the server takes functions only |
-| An image that cannot reach the model: the server cannot read it, or reads none, or the prompt format takes none in a tool result | In a tool result a note with its type and the reason stands in its place, and the log says it too; on `/v1/chat/completions` that is an image in a `tool` message. An image in a user message is a 400, also when it comes from a tool. |
+| An image that cannot reach the model: the server cannot read it, or reads none, or the prompt format takes none in a tool result | In a tool result a note with its type and the reason stands in its place, and the log says it too; on `/v1/chat/completions` that is an image in a `tool` message. An image in a user message is a 400, also when it comes from a tool; for a model without vision, `--compatibility-mode all` gives the note there too. |
 | Images whose tokens do not fit beside those of other requests that the engine has not read yet; together they have as many as one prompt can | The request waits for its turn before an image is decoded |
 | A body that comes with less than 32 KiB a second, beside the first 30 s | the connection ends. |
 | A body that does not fit in 1 GiB beside the others whose prompts are not built yet; one up to 4 MiB counts only when it has images | 503 with `Retry-After`. `/health.room` shows what is taken of both. |
 | `echo` with `logprobs` | 400: no log probabilities for the prompt |
-| `store: true`, `background: true`, `previous_response_id`, `conversation`, `thread`, an `item_reference` in `input` | 400: the server keeps no state. With `store: false`, a client sends the items in place of references. |
-| `service_tier` or `speed` other than the standard one | 400: one tier for every request |
-| `truncation: auto`, `context_management` that takes something out | 400: the input is never shortened |
-| `thinking.display` on `/v1/messages` | `omitted` gives a thinking block without its text; its signature holds the reasoning for the next turn. `summarized` gives the whole reasoning, and the log says so. `updates` and `titles` are a 400. |
+| `verbosity`, `text.verbosity` other than `medium` | 400: no chat template has a switch for it; ignored with `--compatibility-mode all` |
+| `prediction`, `fallbacks`, `prompt_cache_options.mode: explicit` | 400: the server writes every token itself, serves one model and stores every prompt; ignored with `--compatibility-mode all` |
+| `store: true`, `background: true`, `previous_response_id`, `conversation`, `thread`, an `item_reference` in `input` | 400: the server keeps no state. With `store: false`, a client sends the items in place of references. `--compatibility-mode all` ignores `store: true`. |
+| `service_tier` or `speed` other than the standard one | 400: one tier for every request; ignored with `--compatibility-mode all` |
+| `truncation: auto`, `context_management` that takes something out | 400: the input is never shortened. `--compatibility-mode all` ignores `truncation: auto`. |
+| `thinking.display` on `/v1/messages` | `omitted` gives a thinking block without its text; its signature holds the reasoning for the next turn. `summarized` gives the whole reasoning, and the log says so. `updates` and `titles` are a 400; with `--compatibility-mode all` they give the whole reasoning. |
 | `parallel_tool_calls: false`, `tool_choice.disable_parallel_tool_use: true` | Ignored and logged: the model decides how many calls a turn has |
 | `prompt_cache_retention`, `prompt_cache_options.ttl` | Ignored and logged: the prompt cache keeps an entry until it needs the room |
 | `strict` and `eager_input_streaming` of a tool, `is_error` of a tool result, `detail` of an image | Ignored and logged: common clients send them on their own |

@@ -32,6 +32,7 @@ Everything the engine does, with where each piece stands.
 | **N-gram table streaming** | With `--ngram-table ssd`, a Qwen4 MoE checkpoint's affine-quantized n-gram embedding table stays in the checkpoint files; only the rows of the tokens at hand and of the next part of a prompt are read. A table it cannot stream stops the start with the reason. | built |
 | **Expert streaming** | Models larger than memory run with experts streamed from SSD. | planned |
 | **Reasoning control** | Thinking on or off, a budget per request, effort levels, marker families. | built |
+| **Compatibility mode** | With `--compatibility-mode`, a request for thinking that the model does not have, or for an extra such as a service tier, is served as far as the answer stays right and whole, and says so; without it, a 400 with the reason. | built |
 | **Tool calling** | Parsers per model family and a repair ladder that reports every step. | built |
 | **Sampling controls** | Temperature, top-p/k, min-p, penalties, logit bias, seeds and defaults. | built |
 

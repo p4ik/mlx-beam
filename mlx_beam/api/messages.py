@@ -35,6 +35,7 @@ from mlx_beam.api.chat import (
     stop_strings,
 )
 from mlx_beam.api.chat import to_generation_request as chat_to_generation_request
+from mlx_beam.api.compatibility import MODES
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import (
     ApiError,
@@ -133,14 +134,20 @@ def _result_content(content: Any, where: str, vision: bool):
     return parts
 
 
-def _image_part(block: dict, where: str) -> dict:
+def _image_part(block: dict, where: str, vision: bool) -> dict:
     """An Anthropic image block as the part the chat path decodes: a
     base64 source becomes a `data:` URL; nothing is fetched, so a URL
-    source is refused with that reason."""
+    source is refused with that reason. Without `vision` the chat path judges
+    each kind of source: no image is read there."""
     source = block.get("source")
     if not isinstance(source, dict):
         raise ApiError(f"{where}.source must be an object", param="messages")
     kind = source.get("type")
+    if not vision and kind in ("url", "file"):
+        key = "url" if kind == "url" else "file_id"
+        if not isinstance(source.get(key), str) or not source[key]:
+            raise ApiError(f"{where}.source.{key} must be a string", param="messages")
+        return {"type": "image_url", "image_url": {"url": source[key]}}
     if kind == "url":
         raise ApiError(
             f"{where}: only base64 image sources are accepted; the server "
@@ -153,6 +160,9 @@ def _image_part(block: dict, where: str) -> dict:
     if not isinstance(data, str) or not data:
         raise ApiError(f"{where}.source.data must be a base64 string", param="messages")
     media = source.get("media_type") or "image/png"
+    if not isinstance(media, str):
+        raise ApiError(f"{where}.source.media_type must be a string", param="messages")
+    data = data if vision else data[:NOTED_CHARS]
     return {"type": "image_url", "image_url": {"url": f"data:{media};base64,{data}"}}
 
 
@@ -298,7 +308,7 @@ def _convert_message(m: Any, i: int, places: list[Place], vision: bool) -> list[
             places.append(Place(here))
         elif kind == "image":
             first_part = first_part or here
-            parts.append(_image_part(block, here))
+            parts.append(_image_part(block, here, vision))
             part_places.append(here)
         elif kind == "document":
             raise unsupported("document blocks", "messages")
@@ -405,7 +415,8 @@ def parse_messages_request(
     takes its place."""
     if not isinstance(body, dict):
         raise ApiError("the request body must be a JSON object")
-    refuse_unserved(body, MESSAGES)
+    adjusts = MODES[defaults.compatibility_mode]
+    adjusted = refuse_unserved(body, MESSAGES, adjusts)
     output = object_field(body, "output_config")
     for name, schema in (
         ("output_config.format", object_field(output, "format", "output_config")),
@@ -463,7 +474,10 @@ def parse_messages_request(
     order = turns.take_parts(messages)
     unread = 0
     if images is None:
-        messages, unread = with_notes(messages, lambda i, j: places[i].part(j))
+        messages, unread, noted = with_notes(
+            messages, lambda i, j: places[i].part(j), adjusts
+        )
+        adjusted |= noted
     chat = ChatRequest(
         messages=_normalise_messages(messages, images, parts, images_refused, places),
         model=body.get("model") or default_model,
@@ -475,6 +489,7 @@ def parse_messages_request(
         max_reasoning_tokens=max_reasoning,
         images=images or [],
         unread_images=unread,
+        adjusted=adjusted,
         surface="messages",
         text_parts=parts,
         turns=order,

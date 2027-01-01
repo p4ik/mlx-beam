@@ -100,7 +100,9 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "refuses it with the reason; 'reasoning' takes what comes nearest for "
         "thinking: the nearest effort level, on where the model has no levels, its "
         "lowest level where it always thinks, and an answer without thinking where "
-        "it has none. The "
+        "it has none; 'all' also ignores a field without which the answer is still "
+        "whole, such as a service tier, and gives a model without vision a note for "
+        "an image. The "
         "header x-mlx-beam-adjusted of the answer, the log and "
         "/health.api.compatibility say what was adjusted",
     )

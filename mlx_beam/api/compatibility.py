@@ -21,11 +21,27 @@ EFFORT = "effort"
 ALWAYS_THINKS = "always_thinks"
 # Thinking switched on on a model that does not think.
 NEVER_THINKS = "never_thinks"
+# An image that the user sends to a model without vision.
+IMAGES = "images"
+# Fields without which the answer is still right and whole.
+CACHE_MODE = "cache_mode"
+DISPLAY = "display"
+FALLBACKS = "fallbacks"
+PREDICTION = "prediction"
+STORE = "store"
+TIER = "tier"
+TRUNCATION = "truncation"
+VERBOSITY = "verbosity"
 
+_THINKING = frozenset((EFFORT, ALWAYS_THINKS, NEVER_THINKS))
+_FIELDS = frozenset(
+    (CACHE_MODE, DISPLAY, FALLBACKS, PREDICTION, STORE, TIER, TRUNCATION, VERBOSITY)
+)
 # From the strictest on.
 MODES: dict[str, frozenset[str]] = {
     "off": frozenset(),
-    "reasoning": frozenset((EFFORT, ALWAYS_THINKS, NEVER_THINKS)),
+    "reasoning": _THINKING,
+    "all": _THINKING | _FIELDS | {IMAGES},
 }
 HEADER = "x-mlx-beam-adjusted"
 # `http.server` writes a header as it is, so nothing of a client may get into one.
@@ -65,7 +81,7 @@ class Adjustments:
                     continue
                 self._named.add(pair)
             logger.warning(
-                '%s: "%s" asks for what this model cannot do, it gets %s '
+                "%s: %s=%s, since this server cannot do what the request asks for "
                 "(--compatibility-mode %s)",
                 endpoint,
                 name,

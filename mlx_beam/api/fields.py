@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from mlx_beam.api import compatibility
 from mlx_beam.api.errors import ApiError, field_of
 from mlx_beam.api.sealed import is_own
 
@@ -48,12 +49,20 @@ class _Unserved:
 @dataclass(frozen=True)
 class Refused(_Unserved):
     """A 400 with the reason, except for the values in `logged`: they pass as
-    `Ignored` does."""
+    `Ignored` does. `case`: where the compatibility mode has it, the server leaves the
+    field out if its value is one of `drops`, or of that type."""
 
     logged: tuple = ()
+    case: str | None = None
+    drops: tuple | type = ()
 
     def ignores(self, value: Any) -> bool:
         return _is_one_of(value, self.logged)
+
+    def may_drop(self, value: Any) -> bool:
+        if isinstance(self.drops, type):
+            return isinstance(value, self.drops)
+        return _is_one_of(value, self.drops)
 
 
 class Ignored(_Unserved):
@@ -126,6 +135,12 @@ _SEALED = "only the server that wrote it can read it"
 _NO_PLACE = "no chat template has a place for it"
 _VERBOSITY = "no chat template has a switch for it, ask for it in the prompt"
 _NO_PADDING = Refused("this server does not pad its events", (False,))
+_NO_VERBOSITY = Refused(
+    _VERBOSITY,
+    ("medium",),
+    case=compatibility.VERBOSITY,
+    drops=("low", "high"),
+)
 
 SAMPLING: Table = dict.fromkeys(
     (
@@ -179,14 +194,22 @@ _OPENAI: Table = {
     "parallel_tool_calls": Ignored(_CALLS, (True,)),
     "moderation": Refused(_NOT_HOSTED),
     "prompt_cache_options": {
-        "mode": Refused("the prompt cache stores every prompt", ("implicit",)),
+        "mode": Refused(
+            "the prompt cache stores every prompt",
+            ("implicit",),
+            case=compatibility.CACHE_MODE,
+            drops=("explicit",),
+        ),
         "ttl": Ignored(_NO_TERM),
         "prewarm": Refused("this server answers every request", (False,)),
         "comparison_response_id": Refused(_NO_STATE),
     },
     "prompt_cache_retention": Ignored(_NO_TERM, ("in_memory",)),
-    "service_tier": Refused(_ONE_TIER, ("auto", "default")),
-    "store": Refused(_NO_STATE, (False,)),
+    # New tiers get names of their own.
+    "service_tier": Refused(
+        _ONE_TIER, ("auto", "default"), case=compatibility.TIER, drops=str
+    ),
+    "store": Refused(_NO_STATE, (False,), case=compatibility.STORE, drops=(True,)),
 }
 
 # The helpers of the OpenAI SDK always send it.
@@ -252,8 +275,12 @@ CHAT: Table = {
     "modalities": Refused(_TEXT_ONLY, (["text"], [])),
     "function_call": Refused("send tool_choice instead", ("auto", "none")),
     "functions": Refused("send tools instead", ([],)),
-    "prediction": Refused("this server takes no predicted output"),
-    "verbosity": Refused(_VERBOSITY, ("medium",)),
+    "prediction": Refused(
+        "this server takes no predicted output",
+        case=compatibility.PREDICTION,
+        drops=dict,
+    ),
+    "verbosity": _NO_VERBOSITY,
     "web_search_options": Refused(_NOT_HOSTED),
 }
 
@@ -366,10 +393,15 @@ RESPONSES: Table = {
     "stream_options": {"include_obfuscation": _NO_PADDING},
     "text": {
         "format": None,
-        "verbosity": Refused(_VERBOSITY, ("medium",)),
+        "verbosity": _NO_VERBOSITY,
     },
     "top_logprobs": Refused("only /v1/chat/completions gives log probabilities", (0,)),
-    "truncation": Refused("this server never shortens the input", ("disabled",)),
+    "truncation": Refused(
+        "this server never shortens the input",
+        ("disabled",),
+        case=compatibility.TRUNCATION,
+        drops=("auto",),
+    ),
     "access_programs": {"cyber": Refused(_NOT_HOSTED, ("standard",))},
     "background": Refused(_NO_STATE, (False,)),
     "background_options": Refused(_NO_STATE, ({},)),
@@ -462,7 +494,13 @@ MESSAGES: Table = {
         "block_binding": Ignored(
             "no thinking block is checked against the conversation", ({},)
         ),
-        "display": Refused(_SHOWS_THINKING, ("omitted",), ("summarized",)),
+        "display": Refused(
+            _SHOWS_THINKING,
+            ("omitted",),
+            ("summarized",),
+            compatibility.DISPLAY,
+            ("updates", "titles"),
+        ),
     },
     "output_config": {
         "effort": None,
@@ -480,13 +518,17 @@ MESSAGES: Table = {
     ),
     "diagnostics": Refused(_NO_STATE),
     "fallback_credit_token": Refused(_NOT_HOSTED),
-    "fallbacks": Refused("this server serves one model", ([],)),
+    "fallbacks": Refused(
+        "this server serves one model", ([],), case=compatibility.FALLBACKS, drops=list
+    ),
     "inference_geo": Refused("the server runs where it was started"),
     "mcp_servers": Refused(_NOT_HOSTED, ([],)),
     "resumption": Refused(_NO_STATE, ({"type": "disabled"},)),
     "server_timeout_minutes": Refused("max_tokens is the limit here"),
-    "service_tier": Refused(_ONE_TIER, ("auto", "standard_only")),
-    "speed": Refused(_ONE_TIER, ("standard",)),
+    "service_tier": Refused(
+        _ONE_TIER, ("auto", "standard_only"), case=compatibility.TIER, drops=str
+    ),
+    "speed": Refused(_ONE_TIER, ("standard",), case=compatibility.TIER, drops=str),
     "thread": Refused(f"{_NO_STATE}, send all messages"),
 }
 
@@ -562,19 +604,32 @@ def _table_of(item: dict, rule: list) -> Table:
     return rule[0]
 
 
-def refuse_unserved(body: dict, table: Table, prefix: str = "") -> None:
+def refuse_unserved(
+    body: dict, table: Table, adjusts: frozenset[str] = frozenset(), prefix: str = ""
+) -> dict[str, str]:
     """The 400 for the first field of `body` that asks for something the server
-    cannot do; `prefix` is where the object stands in the request."""
+    cannot do. Returns the ones that it leaves out instead, since their case is in
+    `adjusts`; `prefix` is where the object stands in the request."""
+    left_out: dict[str, str] = {}
     for name, value in body.items():
         rule = table.get(name)
         if rule is None or value is None or isinstance(rule, Ignored):
             continue
         path = f"{prefix}{name}"
         if isinstance(rule, Refused):
-            if not rule.passes(value) and not rule.ignores(value):
+            if rule.passes(value) or rule.ignores(value):
+                continue
+            may_drop = rule.may_drop(value)
+            if may_drop and rule.case in adjusts:
+                left_out[path] = "ignored"
+            else:
                 shown = "" if isinstance(value, (dict, list)) else f": {_shown(value)}"
+                lifted = ""
+                if may_drop:
+                    lifted = compatibility.way_out(rule.case, "ignores it")
+                    lifted = f"; leave it out, or {lifted}"
                 raise ApiError(
-                    f"{path}{shown} is not supported: {rule.why}",
+                    f"{path}{shown} is not supported: {rule.why}{lifted}",
                     param=field_of(path),
                     code="unsupported",
                 )
@@ -582,11 +637,14 @@ def refuse_unserved(body: dict, table: Table, prefix: str = "") -> None:
             # The parser refuses what is no list of objects, in its own words.
             for i, item in enumerate(value if isinstance(value, list) else ()):
                 if isinstance(item, dict):
-                    refuse_unserved(item, _table_of(item, rule), f"{path}[{i}].")
+                    left_out |= refuse_unserved(
+                        item, _table_of(item, rule), adjusts, f"{path}[{i}]."
+                    )
         elif isinstance(value, dict):
-            refuse_unserved(value, rule, f"{path}.")
+            left_out |= refuse_unserved(value, rule, adjusts, f"{path}.")
         elif "*" not in rule:
             raise ApiError(f"{path} must be a JSON object", param=field_of(path))
+    return left_out
 
 
 def _shown(value: Any) -> str:
