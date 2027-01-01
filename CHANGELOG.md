@@ -18,6 +18,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#200](https://github.com/p4ik/mlx-beam/pull/200))
 
 ### Changed
+- An answer has at most 32,768 tokens, or what the context leaves, where neither the
+  request nor `--max-completion-tokens` says otherwise; it had 512
+  ([#211](https://github.com/p4ik/mlx-beam/pull/211))
 - An effort level that the model does not have, and thinking on for a model that does
   not think, are refused; beam took the nearest level, or ignored the field
   ([#203](https://github.com/p4ik/mlx-beam/pull/203))

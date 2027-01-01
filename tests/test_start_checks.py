@@ -104,18 +104,19 @@ def test_a_plain_start_reaches_the_weights(start):
 
 
 @pytest.mark.parametrize("tokenizer", [MUSE, HARMONY], ids=["muse", "harmony"])
-def test_a_reserve_that_leaves_the_default_limit_no_reasoning_stops_the_start(
+def test_a_reserve_that_leaves_a_limit_of_the_server_no_reasoning_stops_the_start(
     start, tokenizer
 ):
-    """512 tokens per answer when no flag says otherwise, and the reserve takes
-    all of them: both values are in the message."""
-    said = start("--min-response-tokens", "512", tokenizer=tokenizer)
+    """The reserve takes all of the limit: both values are in the message. Without a
+    limit it has room."""
+    limit = ["--max-completion-tokens", "512"]
+    said = start("--min-response-tokens", "512", *limit, tokenizer=tokenizer)
     assert "min_response_tokens=512 (flag)" in said
-    assert "max_completion_tokens=512 (mlx-lm)" in said
+    assert "max_completion_tokens=512 (flag)" in said
     assert "give max_completion_tokens at least" in said
     for flags in (
-        ["--min-response-tokens", "512", "--max-completion-tokens", "4096"],
-        ["--min-response-tokens", "400"],
+        ["--min-response-tokens", "512"],
+        ["--min-response-tokens", "400", *limit],
         ["--max-reasoning-tokens", "0", "--compatibility-mode", "reasoning"],
     ):
         assert start(*flags, tokenizer=tokenizer) == "weights"
@@ -131,9 +132,11 @@ def test_a_reserve_beside_an_open_block_without_a_switch_stops_the_start(start):
         def apply_chat_template(self, messages, add_generation_prompt=True, **kwargs):
             return [1, 2, *self.think_start_tokens][: 3 if add_generation_prompt else 2]
 
-    said = start("--min-response-tokens", "512", tokenizer=Opens())
+    limit = ["--max-completion-tokens", "512"]
+    said = start("--min-response-tokens", "512", *limit, tokenizer=Opens())
     assert "the prompt opens a think block" in said
-    assert start("--min-response-tokens", "400", tokenizer=Opens()) == "weights"
+    enough = ["--min-response-tokens", "400", *limit]
+    assert start(*enough, tokenizer=Opens()) == "weights"
 
 
 @pytest.mark.parametrize(

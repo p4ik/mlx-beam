@@ -217,17 +217,17 @@ def test_a_bound_below_the_smallest_block_is_refused(
 @pytest.mark.parametrize("effort", [None, "low"])
 @pytest.mark.parametrize("surface", list(ANSWER))
 def test_a_reserve_that_leaves_no_block_is_refused(surface, effort, tools):
-    """Also where the limit is only the server's default, 512."""
+    """Without a limit the reserve of 512 has room beside it."""
     name = ANSWER[surface]
     asked = {}
     if effort and surface != "messages":
         key = "reasoning_effort" if surface == "chat" else "reasoning"
         asked = {key: effort if surface == "chat" else {"effort": effort}}
     room = ROOM_WITH_TOOLS if tools else ROOM
-    limits = [{name: 64}, {name: room - 1}]
     if surface != "messages":
-        limits.append({})
-    for limit in limits:
+        gen = _generation(HARMONY, surface, _with(surface, asked, tools), RESERVE)
+        assert gen.reasoning.max_tokens > 1000 * SMALLEST
+    for limit in ({name: 64}, {name: room - 1}):
         fields = _with(surface, {**asked, **limit}, tools)
         err = _no_block(HARMONY, surface, fields, RESERVE)
         assert err.param == name and err.code is None

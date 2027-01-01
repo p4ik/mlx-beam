@@ -9,6 +9,7 @@ import time
 import pytest
 
 from mlx_beam.api.access import Access
+from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.engine import Engine
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
@@ -46,6 +47,20 @@ def sse_payloads(raw: bytes):
     return out
 
 
+@pytest.mark.parametrize(
+    "context, limit, told", [(512, 64, 64), (512, 1000, 512), (None, 1000, 1000)]
+)
+def test_the_models_name_the_limit_that_holds(
+    server, monkeypatch, context, limit, told  # noqa: F811
+):
+    served = server.served
+    defaults = RequestDefaults.resolve(flags={"max_completion_tokens": limit})
+    monkeypatch.setattr(served, "defaults", defaults)
+    monkeypatch.setattr(served.engine, "max_context", context)
+    (entry,) = served.models()["data"]
+    assert entry["max_completion_tokens"] == told
+
+
 def test_health_and_models(server):
     status, _, raw = call(server, "GET", "/health")
     h = json.loads(raw)
@@ -58,10 +73,11 @@ def test_health_and_models(server):
     assert entry["capabilities"]["tools"] is True
     assert entry["owned_by"] == "mlx-beam" and entry["input_modalities"] == ["text"]
     assert entry["context_length"] == entry["max_model_len"] == h["max_context"]
-    assert (
-        entry["max_completion_tokens"]
-        == h["api"]["defaults"]["max_completion_tokens"]["value"]
-    )
+    told = h["api"]["defaults"]["max_completion_tokens"]
+    assert told == {"value": 32768, "source": "mlx-beam"}
+    # No answer is longer than the context.
+    room = h["max_context"] or told["value"]
+    assert entry["max_completion_tokens"] == min(told["value"], room)
     assert entry["capabilities"]["effort"] == {"source": "none"}
     assert h["reasoning"]["start"] == "<think>" and h["tools"]["start"] == "<tool_call>"
     assert set(h["tools"]["repairs"]) == {"strict", "repaired", "coerced", "failed"}

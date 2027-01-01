@@ -8,8 +8,10 @@ import pytest
 
 from mlx_beam._vendor.mlx_lm.tool_parsers import json_tools
 from mlx_beam.api import chat, completions, messages, responses
+from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.api.text import TextAssembler, initial_state
+from mlx_beam.engine import Engine
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ReasoningLimits, ThinkingBudget
 from mlx_beam.families import Markers
@@ -41,6 +43,7 @@ from tests.stub_tokenizer import (
     XtmlStubTokenizer,
     pair,
 )
+from tests.test_quantized_kv import tiny_llama
 from tests.test_thinking import Steps
 from tests.tracked import limits_for, tracked_events
 
@@ -65,6 +68,32 @@ def events(ids, finish="stop"):
     else:
         out[-1] = TokenEvent(ids[-1], -0.1, "length")
     return out
+
+
+ASKED = {"messages": [{"role": "user", "content": "w1"}]}
+SURFACES = {
+    "chat": (chat, chat.parse_chat_request, ASKED),
+    "messages": (messages, messages.parse_messages_request, ASKED),
+    "responses": (responses, responses.parse_responses_request, {"input": "w1"}),
+    "completions": (
+        completions,
+        completions.parse_completion_request,
+        {"prompt": "w1"},
+    ),
+}
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_an_answer_without_a_limit_has_room_for_reasoning(surface):
+    """The same on each endpoint, and what the context leaves where that is less."""
+    api, parse, body = SURFACES[surface]
+    tok, engine = StubTokenizer(), Engine(tiny_llama(), max_context=100)
+    request = api.to_generation_request(tok, parse(body, "m"))
+    assert request.max_tokens == 32768
+    assert engine.admit(request)[0] == 100 - len(request.tokens)
+    defaults = RequestDefaults.resolve(flags={"max_completion_tokens": 64})
+    request = api.to_generation_request(tok, parse(body, "m", defaults))
+    assert request.max_tokens == engine.admit(request)[0] == 64
 
 
 def test_chat_request_defaults_and_limits():
