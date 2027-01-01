@@ -579,7 +579,7 @@ def test_kernels_refuse_a_latent_that_the_heads_share(tmp_path):
         if name in ("deepseek_v32", "glm_moe_dsa"):
             config["sparse_prefill"] = False
         (tmp_path / "config.json").write_text(json.dumps(config))
-        flags = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+        flags = SimpleNamespace(lookup=True, draft_model=None, exact_verify="on")
         with pytest.raises(StartupError, match=f"{name}.*one latent"):
             check_kernels_coverage(tmp_path, flags)
 

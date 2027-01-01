@@ -22,6 +22,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import CacheList, make_prompt_cache
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy, exact
 from mlx_beam.engine.proposer import bundled_head_files, load_bundled_head
+from mlx_beam.engine.speculative import width_check
 from tests import test_model_classes_text as classes
 from tests.test_engine import IDENTITY, assert_same_entry, persistent, run, wait_loaded
 from tests.test_layout import QWEN4_EXP
@@ -344,16 +345,17 @@ def test_the_engine_decodes_a_loaded_checkpoint_as_its_own_forward(checkpoint):
     assert out == classes.own_forward(loaded, SYSTEM + A, 6)
 
 
-def test_the_exact_switch_counts_every_packed_projection(checkpoint):
+def test_the_exact_switch_counts_every_projection(checkpoint):
     loaded, _ = utils.load_model(checkpoint[0])
     kinds = collections.Counter(type(m).__name__ for _, m in loaded.named_modules())
     swapped = exact.install(loaded)
     counts = exact.counts(loaded)
-    # Three expert projections a layer; the router is not packed.
-    assert counts == {"linear": kinds["QuantizedLinear"], "switch": 3 * 4}
-    assert counts["linear"] == 57
+    # A router a layer, which is not packed, and a block of experts.
+    assert kinds["QuantizedLinear"] == 57 and kinds["Linear"] == 4
+    embeddings = kinds["QuantizedEmbedding"]
+    assert counts == {"linear": 57 + 4, "switch": 4, "embedding": embeddings}
     after = {type(m).__name__ for _, m in loaded.named_modules()}
-    assert not after & {"QuantizedLinear", "QuantizedSwitchLinear"}
+    assert not after & {"Linear", "QuantizedLinear", "SwitchGLU", "QuantizedEmbedding"}
     exact.uninstall(swapped)
 
 
@@ -367,32 +369,38 @@ def test_the_bundled_head_is_found_and_an_incomplete_one_refused(checkpoint):
         load_bundled_head(loaded, folder)
 
 
-VERIFY = ("auto", "off", "kernels")
+VERIFY = ("auto", "off", "on")
 
 
 @pytest.mark.parametrize(
     "model_type,proposing,verify,refused",
     [
-        ("qwen4_moe", ["--lookup"], "kernels", True),
-        ("qwen4_exp", ["--lookup"], "kernels", True),
-        ("qwen4_moe", ["--draft-model", "bundled"], "kernels", True),
-        ("qwen4_moe", ["--lookup"], "auto", False),
-        ("qwen4_moe", ["--lookup"], "off", False),
-        ("qwen4_moe", [], "kernels", False),
+        ("deepseek_v32", ["--lookup"], "on", True),
+        ("deepseek_v32", ["--draft-model", "bundled"], "on", True),
+        ("deepseek_v32", ["--lookup"], "auto", False),
+        ("deepseek_v32", ["--lookup"], "off", False),
+        ("deepseek_v32", [], "on", False),
+        ("qwen4_moe", ["--lookup"], "on", False),
+        ("qwen4_exp", ["--lookup"], "on", False),
     ],
 )
 def test_the_kernels_coverage_is_read_before_the_load(
     tmp_path, model_type, proposing, verify, refused
 ):
-    """Read from config.json by the loader's classes (`qwen4_exp`, under
-    either model type), with the class's default where the file names no
-    value: a proposer asked for under `kernels` on this family's sparse
-    attention stops the start with the reason; every other case passes."""
+    """Read from config.json by the loader's classes, with the class's default
+    where the file names no value: a proposer asked for under `on` stops the
+    start with the reason where a sparse attention is not reached; every other
+    case passes."""
     from types import SimpleNamespace
 
     from mlx_beam.cli import StartupError, check_kernels_coverage
+    from tests.test_speculative import TINY_DSA
 
-    (tmp_path / "config.json").write_text(json.dumps({**MOE, "model_type": model_type}))
+    config = TINY_DSA if model_type == "deepseek_v32" else MOE
+    config = {k: v for k, v in config.items() if k != "sparse_prefill"}
+    (tmp_path / "config.json").write_text(
+        json.dumps(config | {"model_type": model_type})
+    )
     args = SimpleNamespace(
         lookup="--lookup" in proposing,
         draft_model="bundled" if "--draft-model" in proposing else None,
@@ -404,7 +412,7 @@ def test_the_kernels_coverage_is_read_before_the_load(
     with pytest.raises(StartupError) as stopped:
         check_kernels_coverage(tmp_path, args)
     reason = str(stopped.value)
-    assert model_type in reason and "sparse_attention" in reason
+    assert model_type in reason and "sparse_prefill" in reason
     assert "positions" not in reason
 
 
@@ -415,7 +423,7 @@ def test_a_config_the_kernels_coverage_cannot_read_stops_the_start(tmp_path):
 
     config = {k: v for k, v in MOE.items() if k != "model_type"}
     (tmp_path / "config.json").write_text(json.dumps(config))
-    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="on")
     with pytest.raises(StartupError, match="config.json"):
         check_kernels_coverage(tmp_path, args)
 
@@ -439,7 +447,7 @@ def test_a_config_its_class_refuses_stops_the_start_with_the_reason(tmp_path):
         "loop_share_kv": True,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
-    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="on")
     with pytest.raises(StartupError) as refused:
         check_kernels_coverage(tmp_path, args)
     assert "config.json" in str(refused.value)
@@ -457,7 +465,7 @@ def test_a_checkpoint_with_its_own_class_is_left_to_the_engine(tmp_path, model_t
 
     config = {**MOE, "model_type": model_type, "model_file": "model.py"}
     (tmp_path / "config.json").write_text(json.dumps(config))
-    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="kernels")
+    args = SimpleNamespace(lookup=True, draft_model=None, exact_verify="on")
     try:
         check_kernels_coverage(tmp_path, args)
     except StartupError as e:
@@ -556,35 +564,39 @@ def no_download(monkeypatch) -> list:
 
 
 @pytest.mark.parametrize("proposing", [["--lookup"], ["--draft-model", "bundled"]])
-def test_kernels_stop_this_family_before_the_download(
-    checkpoint, proposing, monkeypatch, caplog
+def test_the_exact_verify_stops_a_family_before_the_download(
+    tmp_path, proposing, monkeypatch, caplog
 ):
-    """The exact kernels do not reach this family's sparse attention: the
-    start ends with exit code 3 and the reason, read from config.json alone,
-    before the weights are fetched."""
-    folder, _ = checkpoint
+    """The switch does not reach the sparse attention of this family: the start
+    ends with exit code 3 and the reason, read from config.json alone, before
+    the weights are fetched."""
+    from tests.test_speculative import TINY_DSA
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_DSA))
     fetched = no_download(monkeypatch)
-    flags = [*proposing, "--exact-verify", "kernels"]
-    code = serve_until_started(monkeypatch, folder, None, *flags)
+    flags = [*proposing, "--exact-verify", "on"]
+    code = serve_until_started(monkeypatch, tmp_path, None, *flags)
     assert code == 3 and fetched == []
-    assert "sparse_attention" in caplog.text and "positions" not in caplog.text
+    assert "sparse_prefill" in caplog.text and "positions" not in caplog.text
 
 
-def test_positions_is_no_choice_of_the_server(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("value", ["positions", "kernels"])
+def test_the_server_names_the_verifies_it_has(value, tmp_path, monkeypatch, capsys):
     (tmp_path / "config.json").write_text(json.dumps(MOE))
     no_download(monkeypatch)
-    flags = ["--lookup", "--exact-verify", "positions"]
+    flags = ["--lookup", "--exact-verify", value]
     with pytest.raises(SystemExit) as refused:
         serve_until_started(monkeypatch, tmp_path, None, *flags)
     assert refused.value.code == 2
     err = capsys.readouterr().err
-    assert "--exact-verify" in err and "invalid choice: 'positions'" in err
+    assert "--exact-verify" in err and f"invalid choice: '{value}'" in err
+    assert all(known in err.rpartition("choose from")[2] for known in VERIFY)
 
 
 @pytest.mark.parametrize("verify", VERIFY)
 def test_another_family_runs_the_verify_it_asks_for(tmp_path, verify, monkeypatch):
     """A family whose recurrent layers are taken back: `auto` and `off` are
-    the block verify, `kernels` keeps its kernels; /health names the
+    the block verify, `on` keeps its kernels; /health names the
     setting beside the verify."""
     from tests.test_engine import TINY_QWEN35_WRAPPED
     from tests.test_speculative import tiny_qwen35
@@ -599,7 +611,7 @@ def test_another_family_runs_the_verify_it_asks_for(tmp_path, verify, monkeypatc
         engine.stop()
     assert spec["active"] and spec["cycles"] >= 1
     assert spec.get("exact_verify") == verify
-    assert spec["mode"] == ("kernels" if verify == "kernels" else "block")
+    assert spec["mode"] == ("kernels" if verify == "on" else "block")
 
 
 def test_the_lookup_serves_this_family_under_the_positions_verify(
@@ -636,6 +648,47 @@ def test_the_lookup_serves_this_family_under_the_positions_verify(
         assert spec.mode == "positions" and spec.cycles > cycles
     assert out == truth and 9 in out
     assert 0 < lookup.accepted - accepted < lookup.drafted - drafted
+
+
+METAL = pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal kernels only",
+)
+
+
+def exact_model(dtype, **text):
+    """A tiny model, packed as the converted checkpoints are, for an exact forward:
+    of widths that the kernels of the projections and of the attention take."""
+    sizes = {"hidden_size": 512, "head_dim": 64}
+    model = tiny(MOE | {"text_config": MOE["text_config"] | sizes | text})
+    model.set_dtype(dtype)
+    model = packed(model, class_predicate=packing)
+    exact.install(model)
+    return model
+
+
+@METAL
+@pytest.mark.exactness
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=str)
+@pytest.mark.parametrize("width", [2, 4, 9, 17])
+@pytest.mark.parametrize("context", [3, 7, 30])
+def test_an_exact_verify_gives_the_bytes_of_single_steps(context, width, dtype):
+    """From contexts where all keys fit the indexer's budget of 8, where it runs out
+    inside the block, and where every query picks its keys."""
+    prompt = [3 + (i * 7) % 50 for i in range(context)]
+    found = width_check(exact_model(dtype), KVPolicy(), prompt, width, exact=True)
+    assert found["block_equals_positions"], found
+
+
+@METAL
+@pytest.mark.exactness
+def test_an_exact_verify_reads_as_many_keys_as_each_step_did():
+    """From 1,024 keys on MLX takes another attention kernel on a Max or an Ultra; the
+    steps of this block reach them at its third token."""
+    model = exact_model(mx.float32, indexer_budget=4096)
+    prompt = [3 + (i * 7) % 50 for i in range(1021)]
+    found = width_check(model, KVPolicy(), prompt, 4, exact=True)
+    assert found["block_equals_positions"], found
 
 
 def test_prefill_and_steps_equal_a_whole_prefill_past_the_indexer_budget():

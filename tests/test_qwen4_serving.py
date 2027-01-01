@@ -29,7 +29,7 @@ from mlx_beam.api.reasoning import (
 )
 from mlx_beam.api.text import TextAssembler, ToolCallParser
 from mlx_beam.chat_formats import qwen4 as chat_format
-from mlx_beam.engine import Engine
+from mlx_beam.engine import Engine, exact
 from mlx_beam.engine.request import TokenEvent
 from mlx_beam.engine.thinking import ThinkingBudget
 from mlx_beam.server import BeamServer, Served
@@ -2786,17 +2786,18 @@ def test_the_template_flag_is_refused_before_a_wrong_template_argument(
 
 
 def test_a_wrong_template_argument_is_refused_before_kernels_that_do_not_cover_the_model(
-    folder, caplog
+    folder, caplog, monkeypatch
 ):
+    monkeypatch.setattr(exact, "kernels_gap", lambda args: "a gap this test makes")
     wrong = json.dumps({"reasoning_effort": "bogus"})
-    kernels = ("--exact-verify", "kernels", "--lookup")
+    kernels = ("--exact-verify", "on", "--lookup")
     with caplog.at_level("ERROR"):
         assert cli.main(serve_arguments(folder, *kernels)) == 3
         uncovered = caplog.text
         caplog.clear()
         flags = (*kernels, "--chat-template-args", wrong)
         assert cli.main(serve_arguments(folder, *flags)) == 3
-    assert "--exact-verify kernels" in uncovered
+    assert "--exact-verify on" in uncovered
     assert "--chat-template-args: " in caplog.text
     assert "--exact-verify" not in caplog.text
 

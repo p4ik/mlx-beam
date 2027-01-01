@@ -2240,6 +2240,11 @@ def test_a_damaged_or_partial_file_is_refused(tmp_path):
         mx.save_safetensors(str(named), arrays, {**metadata, "turn": turn})
         with pytest.raises(CorruptEntry):
             read_entry(str(named), {})
+    for position in ('"7"', "-1", "true", "1.5", "[]", "{}"):
+        named = tmp_path / "fast.1.safetensors"
+        mx.save_safetensors(str(named), arrays, {**metadata, "fast_from": position})
+        with pytest.raises(CorruptEntry):
+            read_entry(str(named), {})
     half = tmp_path / "half.1.safetensors"
     half.write_bytes(good.read_bytes()[: n // 2])
     with pytest.raises(CorruptEntry):

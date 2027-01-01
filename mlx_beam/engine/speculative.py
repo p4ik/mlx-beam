@@ -29,8 +29,8 @@ exact by construction, `kernels` runs the block through per-row kernels
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
 regulator measures the plain step and the cycle per batch width, takes the
-faster one and parks a width that keeps losing. `positions` verifies one row at a time: a batch decodes
-plainly under it. No block runs wider than `max_width`. Logits
+faster one and parks a width that keeps losing. `positions` and `kernels`
+verify one row at a time: a batch decodes plainly under them. No block runs wider than `max_width`. Logits
 processors run per row and verify
 position over the context that position would have seen in a plain step; a
 thinking budget only while its state cannot change within the cycle, up to a
@@ -61,12 +61,10 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchRotatingKVCache,
 )
 from mlx_beam.engine.exact import (
+    coverage_gap,
     exact_forward,
-    fused_gap,
-    kernels_gap,
     stock_projections,
 )
-from mlx_beam.engine.layout import text_model
 from mlx_beam.engine.proposer import Proposer, begin_takes, trunk
 from mlx_beam.engine.regulator import MEASURED, PROBE_EVERY, Regulator
 
@@ -113,6 +111,8 @@ class Speculator:
         self.mode = "block"
         # The setting the mode came from: `auto` picks the block verify.
         self.exact_verify = "off"
+        # uid -> the tokens that the row had read before its first fast verify.
+        self.fast_from: dict[int, int] = {}
         # The warm-up's width check of the block verify: the block forward
         # against single forwards from the same state, logits compared bit
         # for bit; `rows` holds it per row count (1, and 2 where a batch can
@@ -207,6 +207,10 @@ class Speculator:
             return None
         if self.mode == "positions":
             return "exact-verify positions verifies one row at a time"
+        if self.mode == "kernels":
+            # A plain step over several rows has kernels of its own (MLX takes another
+            # product from two rows on, experts sort from 64 picks on).
+            return "exact-verify on verifies one row at a time"
         return None
 
     def _width(self, width: int) -> dict:
@@ -628,12 +632,11 @@ class SpeculativeGenerationBatch(GenerationBatch):
         self._inner, self._lm_head, _ = trunk(model)
         # A batch bound outside the engine meets the start's check too.
         if self.speculator is not None and self.speculator.mode == "kernels":
-            gap = kernels_gap(text_model(model).args) or fused_gap(model)
-            if gap is not None:
-                raise RuntimeError(f"--exact-verify kernels: {gap}")
+            if (gap := coverage_gap(model)) is not None:
+                raise RuntimeError(f"--exact-verify on: {gap}")
             if stock_projections(model):
                 raise RuntimeError(
-                    "--exact-verify kernels: the model's quantized projections "
+                    "--exact-verify on: the model's projections "
                     "are not the exact classes; exact.install puts them in"
                 )
         # The post-norm hidden state of every row at the position that
@@ -1013,6 +1016,9 @@ class SpeculativeGenerationBatch(GenerationBatch):
             dtype=y.dtype,
         )
         total = 1 + depth
+        if spec.mode == "block":
+            for uid, read in zip(uids, self.tokens, strict=True):
+                spec.fast_from.setdefault(uid, len(read))
         recurrent = self._arm()
         try:
             if spec.mode == "kernels":

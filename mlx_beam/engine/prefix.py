@@ -167,6 +167,9 @@ class Entry:
     file: str | None = None
     # None for a system entry and where its file does not say it.
     turn: Turn | None = None
+    # The states behind this position can come from a fast verify of drafts, which
+    # rounds in another way than single steps; None: no state does.
+    fast_from: int | None = None
 
     def __post_init__(self):
         self.nbytes = sum(c.nbytes for c in self.cache) + sum(
@@ -232,6 +235,8 @@ class Hit:
     checkpoints: dict[int, dict] = field(default_factory=dict)
     # `Turn.question` of the entry, where the prompt has that question too.
     question: int | None = None
+    # `Entry.fast_from`, where the restored cache goes past it.
+    fast_from: int | None = None
 
 
 class Origin(NamedTuple):
@@ -242,6 +247,8 @@ class Origin(NamedTuple):
     shared: int
     # `Hit.question`
     question: int | None = None
+    # `Hit.fast_from`
+    fast_from: int | None = None
 
 
 @dataclass
@@ -304,6 +311,27 @@ def cut_back(cache: list[Any], entry_len: int, target: int, checkpoints) -> int:
     return pos
 
 
+def earliest(*positions: int | None) -> int | None:
+    """The first of the positions; None where none is known."""
+    return min((p for p in positions if p is not None), default=None)
+
+
+def before_the_fast_verify(
+    key: list[int], entry: Entry
+) -> tuple[list[int], Entry] | None:
+    """The entry up to the last position that it can be cut back to without a state
+    of the fast verify; itself where it has none. None: there is no such position.
+    The caches of `entry` are cut in place."""
+    if entry.fast_from is None or entry.fast_from >= entry.length:
+        return key, entry
+    at = cut_back(entry.cache, entry.length, entry.fast_from, entry.checkpoints)
+    if at <= 0:
+        return None
+    compact_kv(entry.cache)
+    checkpoints = {p: s for p, s in entry.checkpoints.items() if p <= at}
+    return key[:at], Entry(entry.cache, at, checkpoints, entry.cache_type)
+
+
 class PrefixStore:
     def __init__(self, max_entries: int = 16, max_bytes: int = 1 << 63):
         self.max_entries = max_entries
@@ -359,7 +387,10 @@ class PrefixStore:
         question = None if entry.turn is None else entry.turn.question
         if question is not None and question > shared:
             question = None
-        return Hit(key, shared, cache, pos, kind, carried, question)
+        fast_from = entry.fast_from
+        if fast_from is not None and fast_from >= pos:
+            fast_from = None
+        return Hit(key, shared, cache, pos, kind, carried, question, fast_from)
 
     def _best(self, model, tokens) -> tuple[list[int], Entry, int, int] | None:
         """The entry a prompt starts from: its key, the entry, the tokens it shares
@@ -396,9 +427,11 @@ class PrefixStore:
         resume_at: int | None = None,
         turn: Turn | None = None,
         origin: Origin | None = None,
+        fast_from: int | None = None,
     ) -> bool:
         """Takes a finished cache in, in place of the entries it continues.
         `resume_at`: see `GenerationRequest`. `origin`: what its request started from.
+        `fast_from`: see `Entry`.
         Returns False for one that the budget has no room for even alone, and for a
         system entry without a place in the store: every other entry stays as it
         is."""
@@ -411,6 +444,7 @@ class PrefixStore:
             cache_type,
             file=file,
             turn=turn,
+            fast_from=fast_from,
         )
         room, shared = self.max_bytes, set()
         if cache_type == "assistant":
@@ -479,6 +513,8 @@ class PrefixStore:
                     ):
                         entry.add_checkpoint(position, snap)
                         self._hold(_snapshot_arrays(snap))
+                        if old.fast_from is not None and position > old.fast_from:
+                            entry.fast_from = earliest(entry.fast_from, old.fast_from)
             self._forget(prefix, old, heir=tokens)
         # An entry that cannot be cut back serves nothing but what goes on from its end.
         if cuttable and origin and self._is_taken_on(model, origin, tokens, turn):
@@ -533,6 +569,7 @@ class PrefixStore:
         checkpoints: dict[int, dict],
         upto: int,
         cache_type: str = "system",
+        fast_from: int | None = None,
     ) -> bool:
         """Store the first ``upto`` tokens of a finished cache as an entry of
         its own; a recurrent layer needs a checkpoint at exactly ``upto``.
@@ -552,7 +589,11 @@ class PrefixStore:
             if i in stateful:
                 put_state(copy_[i], state)
         kept = {p: s for p, s in checkpoints.items() if p <= upto}
-        return self.insert(model, tokens[:upto], copy_, kept, cache_type)
+        if fast_from is not None and fast_from >= upto:
+            fast_from = None
+        return self.insert(
+            model, tokens[:upto], copy_, kept, cache_type, fast_from=fast_from
+        )
 
     # A key is told by the list the trie keeps: two that are as long and begin alike
     # would be compared over all of that, for each entry and each prompt.

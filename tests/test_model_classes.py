@@ -224,6 +224,13 @@ CLASSES = {
 LEAVES_EMPTY = ["nemotron_nas", "nemotron_nas_linear_first", "nemotron_h"]
 # Its text model has other names than the drafts look for; a start with them stops.
 DRAFTS = [name for name in CLASSES if name != "nemotron_h"]
+# Why `--exact-verify on` refuses a class: a block cannot have the bytes of its tokens.
+NOT_EXACT = {
+    "gpt_oss": "sliding window",
+    "muse_glimmer": "sliding window",
+    "glm4_moe_lite": "one latent",
+    "granitemoehybrid": "in closed form",
+}
 # The 80 blocks of Llama 3.1 Nemotron 51B.
 NEMOTRON_51B = (
     "AAAAAAAAAAALAAALAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -581,20 +588,19 @@ def test_speculative_verify_matches_plain_greedy(name, mode):
     mode never feeds a rejected draft and rolls nothing back; it is the
     reference the block mode is measured against."""
     model = tiny(name)
-    if mode == "kernels" and CLASSES[name]["unquantizable"] == "MLA":
+    if mode == "kernels" and name in NOT_EXACT:
         engine = run_speculative(
-            model, OracleProposer(lambda call: 0), exact_verify=mode
+            model, OracleProposer(lambda call: 0), exact_verify="on"
         )
-        with pytest.raises(EngineDead, match="one latent"):
+        with pytest.raises(EngineDead, match=NOT_EXACT[name]):
             engine.start()
         return
     prompt = SYSTEM + A
     n = 12
     truth = plain(model, prompt, n)
     oracle = OracleProposer(lambda call: [0, 3, 1, 2, 0, 1][call % 6])
-    engine = run_speculative(
-        model, oracle, exact_verify="off" if mode == "block" else mode
-    )
+    setting = {"block": "off", "positions": "positions", "kernels": "on"}[mode]
+    engine = run_speculative(model, oracle, exact_verify=setting)
     with engine:
         oracle.start(truth)
         out = collect(engine.submit(GenerationRequest(prompt, max_tokens=n)))
@@ -605,9 +611,7 @@ def test_speculative_verify_matches_plain_greedy(name, mode):
     assert spec["cycles"] > 0
     assert spec["mode"] == mode
     if mode == "kernels":
-        # The tiny models are not quantized, so nothing gets swapped and the
-        # exact path is the per-query attention alone; the start measures
-        # nothing of it.
+        # The start measures nothing of it.
         assert spec["exact"]["path"] == "kernels"
         assert "block_equals_positions" not in spec["exact"]
     else:

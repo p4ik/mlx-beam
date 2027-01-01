@@ -1,11 +1,13 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+from collections.abc import Iterator
 from functools import cached_property
 from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_map
 
 from mlx_beam._vendor.mlx_lm.kernels import sparse_attention
 from mlx_beam._vendor.mlx_lm.layers.attention import scaled_dot_product_attention
@@ -18,6 +20,7 @@ from mlx_beam._vendor.mlx_lm.models.mrope import (
 )
 from mlx_beam._vendor.mlx_lm.models.qwen4_exp.config import TextArgs
 from mlx_beam.mlx_kernels import gated_delta_net, residual_streams, routed_experts
+from mlx_beam.mlx_kernels.fused import AS_SINGLE_TOKENS
 from mlx_beam.mlx_kernels.residual_streams import Strengths
 
 __all__ = [
@@ -257,6 +260,16 @@ class GatedDeltaNet(nn.Module):
         return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))
 
 
+class IndexRows(NamedTuple):
+    """What the indexer reads of a call: the raw queries [B, S, heads, head_dim], the
+    raw keys up to the last of them [B, kv_len, head_dim], and the position of the
+    first."""
+
+    queries: mx.array
+    keys: mx.array
+    offset: int | mx.array
+
+
 class QSAIndexer(nn.Module):
     """Select, per query, a budget of compressed key blocks."""
 
@@ -323,17 +336,11 @@ class QSAIndexer(nn.Module):
         cache.values[..., n - S : n, :] = block_keys[:, None]
         return keys
 
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Any | None = None,
-        positions: Positions | None = None,
-    ) -> tuple[mx.array, mx.array] | None:
-        """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
-        picked blocks, then the query's own partial block. None when all keys fit in
-        the budget (causal attention)."""
+    def read(
+        self, x: mx.array, cache: Any | None, positions: Positions | None
+    ) -> IndexRows:
+        """The queries and the raw keys of the call, its keys in the cache."""
         B, S, _ = x.shape
-        r = self.compress_ratio
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.head_dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.head_dim)
@@ -341,10 +348,22 @@ class QSAIndexer(nn.Module):
         raw_k = qk[..., split:].reshape(B, S, self.head_dim)
 
         offset = cache.offset if cache is not None else 0
+        if cache is not None:
+            pad = getattr(cache, "left_padding", None)
+            raw_k = self._update_cache(raw_k, cache, pad, positions)
+        return IndexRows(q, raw_k, offset)
+
+    def pick(
+        self, rows: IndexRows, cache: Any | None, positions: Positions | None
+    ) -> tuple[mx.array, mx.array] | None:
+        """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
+        picked blocks, then the query's own partial block. None when all keys fit in
+        the budget (causal attention)."""
+        q, raw_k, offset = rows
+        B, S = q.shape[:2]
+        r = self.compress_ratio
         # With left padding, each row's blocks start at its first real token.
         pad = getattr(cache, "left_padding", None)
-        if cache is not None:
-            raw_k = self._update_cache(raw_k, cache, pad, positions)
         kv_len = raw_k.shape[1]
 
         # Every visible token fits in the budget: the causal mask is enough.
@@ -444,6 +463,32 @@ def _key_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:
     return mx.put_along_axis(keep, tok, mx.array(True), axis=-1)[:, None, :, :kv_len]
 
 
+def _queries_as_steps(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    rows: IndexRows,
+    mask: mx.array | str | None,
+    positions: Positions | None,
+) -> Iterator[tuple]:
+    """The queries of a call, each with what a step of one token has: the keys up to
+    its own, whose count picks the kernel that sums them (VENDORED.md, exact verify)."""
+    S = q.shape[2]
+    before = rows.keys.shape[1] - S
+    for i in range(S):
+        end = before + i + 1
+        own_k, own_v = tree_map(lambda x, end=end: x[:, :, :end], (k, v))
+        own_rows = IndexRows(
+            rows.queries[:, i : i + 1], rows.keys[:, :end], rows.offset + i
+        )
+        # "causal" says no more than that the keys end at the query.
+        own_mask = mask[..., i : i + 1, :end] if isinstance(mask, mx.array) else None
+        at = positions
+        if at is not None and at.ids is not None:
+            at = at._replace(ids=at.ids[..., i : i + 1])
+        yield q[:, :, i : i + 1], own_k, own_v, own_rows, own_mask, at
+
+
 class Attention(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -502,7 +547,36 @@ class Attention(nn.Module):
         if kv_cache is not None:
             k, v = kv_cache.update_and_fetch(k, v)
 
-        selection = self.indexer(x, idx_cache, positions)
+        rows = self.indexer.read(x, idx_cache, positions)
+        if AS_SINGLE_TOKENS.get() and S > 1 and cache is not None:
+            out = mx.concatenate(
+                [
+                    self._attend(*of_query, cache)
+                    for of_query in _queries_as_steps(q, k, v, rows, mask, positions)
+                ],
+                axis=2,
+            )
+        else:
+            out = self._attend(q, k, v, rows, mask, positions, cache)
+        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+        return self.o_proj(out * mx.sigmoid(gate))
+
+    def _attend(
+        self,
+        q: mx.array,
+        k: mx.array,
+        v: mx.array,
+        rows: IndexRows,
+        mask: mx.array | str | None,
+        positions: Positions | None,
+        cache: Any | None,
+    ) -> mx.array:
+        """The values that the queries read, of the keys that the indexer picks."""
+        B, S = rows.queries.shape[:2]
+        kv_cache, idx_cache = (
+            (cache[0], cache[1]) if cache is not None else (None, None)
+        )
+        selection = self.indexer.pick(rows, idx_cache, positions)
         # A hand-built quantized cache gives (packed keys, scales, biases) and uses
         # the masked path (quantized SDPA).
         quantized = hasattr(kv_cache, "bits")
@@ -522,21 +596,18 @@ class Attention(nn.Module):
             keys, values = (
                 (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
             )
-            out = self._sparse_attention(q, keys, values, *selection)
-        else:
-            if selection is not None:
-                # The selection is causal and has no padding: it replaces `mask`.
-                mask = _key_mask(*selection, kv_len)
-            elif kv_cache is not None:
-                # Nothing reads the indexer cache: keep its graph from growing.
-                kv_cache.keys = mx.depends(
-                    kv_cache.keys, (idx_cache.keys, idx_cache.values)
-                )
-            out = scaled_dot_product_attention(
-                q, k, v, cache=kv_cache, scale=self.scale, mask=mask
+            return self._sparse_attention(q, keys, values, *selection)
+        if selection is not None:
+            # The selection is causal and has no padding: it replaces `mask`.
+            mask = _key_mask(*selection, kv_len)
+        elif kv_cache is not None:
+            # Nothing reads the indexer cache: keep its graph from growing.
+            kv_cache.keys = mx.depends(
+                kv_cache.keys, (idx_cache.keys, idx_cache.values)
             )
-        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-        return self.o_proj(out * mx.sigmoid(gate))
+        return scaled_dot_product_attention(
+            q, k, v, cache=kv_cache, scale=self.scale, mask=mask
+        )
 
     def _sparse_attention(
         self,

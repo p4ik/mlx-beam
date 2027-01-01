@@ -415,10 +415,11 @@ def test_the_rewrite_rules_reach_every_import_the_tree_must_not_keep(tmp_path):
 
 
 def test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from():
-    # The switch is a module global: set beside another copy of the function
-    # it would switch nothing, and nothing would say so.
+    # Another copy of the function would not read the switch, and nothing would say
+    # so.
     from mlx_beam._vendor.mlx_lm.layers import attention
     from mlx_beam.engine.exact import exact_forward
+    from mlx_beam.mlx_kernels.fused import AS_SINGLE_TOKENS
 
     name = "scaled_dot_product_attention"
     root = Path(vendored.__file__).parent
@@ -436,11 +437,11 @@ def test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from():
             if stray:
                 strays.append(f"{file.relative_to(root)}:{node.lineno}")
     assert strays == []
-    switch = getattr(attention, name).__globals__
-    assert switch["EXACT_PER_QUERY"] is False
+    assert getattr(attention, name).__globals__["AS_SINGLE_TOKENS"] is AS_SINGLE_TOKENS
+    assert AS_SINGLE_TOKENS.get() is False
     with exact_forward():
-        assert switch["EXACT_PER_QUERY"] is True
-    assert switch["EXACT_PER_QUERY"] is False
+        assert AS_SINGLE_TOKENS.get() is True
+    assert AS_SINGLE_TOKENS.get() is False
 
 
 def test_a_batch_of_new_arrays_caches_masks_nothing():

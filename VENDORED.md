@@ -670,26 +670,48 @@ with the arguments left out the defaults are upstream's classes. Tests:
 `tests/test_speculative.py`.
 
 `exact verify` - `layers/attention.py`, `scaled_dot_product_attention`: with
-`EXACT_PER_QUERY` set (by `mlx_beam.engine.exact.exact_forward`) a block of
-L queries is attended one query at a time with its own mask row, so the
-quantized KV path sums the way plain decoding does; off, the function is
-upstream's. The switch is a global of the module the function is defined
-in, and every model imports the function from there. Test:
-`test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from`.
+`AS_SINGLE_TOKENS` set (`mlx_beam/mlx_kernels/fused.py`, by
+`mlx_beam.engine.exact.exact_forward`) a block of
+L queries is attended one query at a time over the keys that its decode step
+has, and without a mask where that step has none: how many keys there are
+decides which kernel of MLX adds them up (from 1,024 on another one), and
+quantized KV sums with the width too; off, the function is upstream's. The switch is a context variable, so it holds for the thread of
+the forward alone, and every model imports the function from this file. Tests:
+`test_the_exact_switch_sits_on_the_module_every_model_s_attention_is_from`,
+`tests/test_exact_verify.py`
+(`test_each_query_of_an_exact_block_is_attended_over_the_keys_of_its_step`,
+`test_an_exact_verify_crosses_a_number_of_keys_as_single_steps_do`).
 Attention a model computes without that function is outside the switch, for
-example the sparse paths of `models/qwen4_exp/layers.py` (mlx-lm #2112: the
-picked keys go through `mx.fast.scaled_dot_product_attention` or the index
-kernel of `kernels/sparse_attention.py`), the sparse path of the DSA models
+example the sparse path of the DSA models
 (`sparse_attention` in `layers/attention.py`; any call of one row and more
 than one token takes it past the threshold, a prefill chunk and a verify
-block alike), `models/deepseek_v41/layers.py` and Muse Spark's vision tower.
+block alike), `models/deepseek_v41/layers.py`, the selection of blocks in
+`models/minimax_m3_vl/layers.py`, the capped scores of Gear and Gemma 2, the
+attention of Phi-3-small, and Muse Spark's vision tower.
 A model whose configuration turns on a sparse flag (`sparse_prefill`,
-`sparse_attention`) is refused under `--exact-verify kernels` at start
+`sparse_attention`) is refused under `--exact-verify on` at start
 (`mlx_beam.engine.exact.kernels_gap`): the server reads the flags from
-`config.json` before the download, the engine from the loaded model. No
-local change in the attention classes. A model with latent attention
-(`kv_lora_rank`) is refused too: a block and a single token read the latent that
-its heads share in different ways. `models/deepseek_v2/config.py`,
+`config.json` before the download, the engine from the loaded model.
+Qwen4 MoE is not: `models/qwen4_exp/layers.py`, `Attention.__call__`, reads
+the switch itself. Under it each query of a block goes through `_attend`
+alone (`_queries_as_steps`), with the keys up to its own, as a decode step
+has them: how many keys there are decides which kernel of MLX adds them up
+and from where on the indexer picks, and the picked keys of one query and of
+several go through different kernels (mlx-lm #2112). For that
+`QSAIndexer.__call__` is two methods, `read` (the projection and the cache)
+and `pick` (the selection); without the switch the operations are
+upstream's. `models/qwen4_exp/config.py` says `sparse_by_token` in
+`TextArgs`: the switch reaches the sparse path. Tests:
+`tests/test_qwen4_moe.py`
+(`test_an_exact_verify_gives_the_bytes_of_single_steps`,
+`test_an_exact_verify_reads_as_many_keys_as_each_step_did`).
+`models/muse_spark/layers.py`: the product of the router stands in
+`MoEGate.__call__`, upstream's in `MoE.__call__`, because the exact forward
+reaches a product by the call of the module that has the weights. Test:
+`tests/test_exact_verify.py`
+(`test_every_product_of_an_exact_block_is_the_one_of_a_step`). A model with
+latent attention (`kv_lora_rank`) is refused: a block and a single token read the
+latent that its heads share in different ways. `models/deepseek_v2/config.py`,
 `models/minicpm3/config.py` and `models/youtu_llm/config.py` say
 `caches_latent = False` in `ModelArgs`: these expand the latent for each head
 before the cache, and their attention goes through the switch. Tests:
@@ -743,8 +765,7 @@ the short conv's window) put the input their slot keeps the last rows of
 under `windows`, by slot. The rollback sets each such slot to a slice of
 that input, per row where rows keep different counts
 (`speculative._rollback_windows`). The block verify of this family runs
-on it under `--exact-verify auto` and `off`; `kernels` refuses the family
-at start (`exact.kernels_gap`). Tests: `tests/test_qwen4_mtp.py`
+on it under each value of `--exact-verify`. Tests: `tests/test_qwen4_mtp.py`
 (`test_the_gated_delta_rollback_on_metal_matches_a_shorter_forward`,
 `test_the_n_gram_layer_rolls_back_all_four_slots_on_metal`,
 `test_rows_of_the_n_gram_layer_roll_back_to_their_own_counts_on_metal`, and
@@ -1413,8 +1434,8 @@ changed.
   mlx 0.32.4 and 0.32.5 (old text 195 734 of 414 720, new text none) and
   the opposite one on mlx 0.32.3 (old text none, new text 195 734), so
   the floor of mlx is 0.32.4 with this pin, as upstream's is. For the
-  engine: a model with 4- or 5-bit layers failed the warm-up check under
-  `--exact-verify kernels` from mlx 0.32.4 on and ran the plain block
+  engine: a model with 4- or 5-bit layers failed the warm-up check of
+  the exact verify from mlx 0.32.4 on and ran the plain block
   verify (`/health.speculative.exact` said so); the kernel is no longer
   the reason. On a 4-bit Qwen3.5 9B with its bundled draft head the
   engine now keeps the kernels, bit-equal at warm-up, where it fell back
@@ -1424,20 +1445,19 @@ changed.
 - mlx-vlm #2696: `supports_quantization` takes
   `nn.QuantizedAllToShardedLinear` beside `nn.QuantizedLinear`, and the
   module imports `mlx.nn.layers.distributed.sum_gradients` (present from
-  the mlx floor on). The engine swaps its subclass in only where the type
-  is exactly `nn.QuantizedLinear`, so no other layer reaches the kernels.
+  the mlx floor on). The engine hands the kernels only layers whose type
+  is exactly `nn.QuantizedLinear`.
 - mlx-vlm #2697: `exact_quantized_linear` sends a block to a batch kernel
   in `models/quantized.py`, imported inside the function. That file is
   not vendored, so here `exact_quantized_linear` and the two functions
   that call it, `decode_quantized_linear` and `decode_quantized_argmax`,
   raise `ModuleNotFoundError` for a block of an affine, mxfp4 or mxfp8
   layer, and `exact_quantized_linear` also for nvfp4 (one row still
-  works). The engine calls none of them
-  (`optimized_affine_linear`, `_exact_time_batch` and
-  `supports_quantization` are what it takes, and none of them leads
+  works). The engine calls none of them (`optimized_affine_linear` is what
+  it takes, and it does not lead
   there). `test_the_engine_reaches_no_function_that_needs_a_file_the_tree_lacks`
   holds both halves: which function imports outside the tree, and that
-  the engine's three do not reach it.
+  the engine's one does not reach it.
 
 `exact_speculative_verify.py`: unchanged.
 
@@ -1453,14 +1473,18 @@ verifier).
 `mlx_beam/engine/exact.py`: inside `exact_forward()` every
 `nn.QuantizedLinear` of the model (its class swapped to a subclass of ours at
 start, the instance and its weights untouched) projects through
-`optimized_affine_linear`, falling back to `_exact_time_batch`; the vendored
+`optimized_affine_linear`; where that does not serve the block, and for every
+other module that multiplies by weights of its own (a `nn.Linear`, a router, a
+`SwitchGLU` or `SwitchMLP` as a whole, an embedding that is the output
+projection too), each token takes the native call of a step. The vendored
 `scaled_dot_product_attention` attends one query at a time under the same
-switch (`EXACT_PER_QUERY`, the `exact verify` change to mlx-lm's
-`layers/attention.py`).
+switch (`AS_SINGLE_TOKENS`, the `exact verify` change to mlx-lm's
+`layers/attention.py`). Our own fused kernels (`mlx_beam/mlx_kernels/`) then take
+a block of any length where they take its tokens one by one.
 The engine measures nothing of it at start: `/health.speculative.exact`
 names the path and the exact classes on the model, and a model the switch
-does not cover is refused (`exact.kernels_gap`). Tests:
-`tests/test_speculative.py` (`test_exact_install_…`, `test_width_check_…`,
+does not cover is refused (`exact.coverage_gap`). Tests:
+`tests/test_exact_verify.py`, `tests/test_speculative.py` (`test_exact_install_…`, `test_width_check_…`,
 `test_kernels_…`), the `kernels` mode of `tests/test_model_classes.py`;
 most tiny models of those tests do not reach the Metal block kernel
 (unquantized, or not 512 wide):

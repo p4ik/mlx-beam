@@ -70,11 +70,7 @@ def test_the_engine_reaches_no_function_that_needs_a_file_the_tree_lacks():
         and node.module == "mlx_beam._vendor.mlx_vlm.quantized_verifier"
         for alias in node.names
     }
-    assert used == {
-        "_exact_time_batch",
-        "optimized_affine_linear",
-        "supports_quantization",
-    }
+    assert used == {"optimized_affine_linear"}
     assert reached_from(verifier, used) & set(outside) == set()
 
 
@@ -143,18 +139,18 @@ def test_an_exact_forward_projects_a_block_through_the_kernel_bit_equal(
         axis=0,
     )
     kernel, fallback = [], []
-    real_kernel, real_fallback = exact.optimized_affine_linear, exact._exact_time_batch
+    real_kernel, real_fallback = exact.optimized_affine_linear, exact._token_by_token
 
     def through_kernel(linear, block):
         kernel.append(real_kernel(linear, block))
         return kernel[-1]
 
-    def per_position(linear, block):
+    def per_position(call, axis, block):
         fallback.append(block.shape)
-        return real_fallback(linear, block)
+        return real_fallback(call, axis, block)
 
     monkeypatch.setattr(exact, "optimized_affine_linear", through_kernel)
-    monkeypatch.setattr(exact, "_exact_time_batch", per_position)
+    monkeypatch.setattr(exact, "_token_by_token", per_position)
     with exact.exact_forward():
         block = layer(x)
     assert fallback == []

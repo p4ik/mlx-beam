@@ -340,23 +340,18 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     spec.add_argument(
         "--exact-verify",
-        choices=("auto", "off", "kernels"),
+        choices=("auto", "on", "off"),
         default="auto",
-        help="how the verify runs: 'auto' picks the block verify for every "
-        "model, and the log and /health.speculative name the setting and the "
-        "verify it picked; 'off' forces the block verify, a cycle's drafts in "
-        "one forward (the fast path); /health.speculative.exact reports the "
-        "warm-up's measurement of it; its block_equals_positions is false "
-        "where the block forward differs from one-token forwards; 'kernels' "
-        "runs that forward through projections and attention that keep "
-        "single-row arithmetic for a block (vendored from mlx-vlm), in every "
-        "batch, with no measurement at start; a model whose attention these "
-        "kernels do not reach is refused at start: one with a sparse path or with "
-        "a latent for all heads (MLA: DeepSeek-V3, GLM-4.7-Flash and others). On "
-        "Metal the kernels do not always compute bit-equal to one-token "
-        "forwards. A model with blocks in fused kernels (/health.kernels) is "
-        "refused once it is loaded. Under each mode a model whose recurrent "
-        "layers cannot take a verify block back is refused at start",
+        help="how the verify runs: 'off' checks a cycle's drafts in one fast forward, "
+        "which on Metal can round in another way than one-token forwards and so pick "
+        "another of two almost equal tokens; 'on' keeps the arithmetic of one-token "
+        "forwards, for some speed, so that a request that runs alone gets what the model "
+        "writes without drafts; 'auto' is the fast forward for every model. With 'on' "
+        "there are drafts only while one request runs (steps that requests share round in "
+        "another way), and the start stops for a model that it does not "
+        "reach (a sliding window as in gpt-oss, Mamba-2 layers, the sparse attention of "
+        "DeepSeek-V3.2, one latent for all heads as in DeepSeek-V3); "
+        "/health.speculative names the setting and the verify that runs",
     )
     spec.add_argument(
         "--max-draft-tokens",
@@ -645,7 +640,7 @@ def check_idle_flags(args, policy) -> None:
         "prompt_cache_disk_bytes": (args.prompt_cache_dir, "--prompt-cache-dir"),
         # The other two choices ask for nothing that is not so without a draft.
         "exact_verify": (
-            drafts or args.exact_verify != "kernels",
+            drafts or args.exact_verify != "on",
             "--draft-model bundled or --lookup",
         ),
         "prefill_step_size": (
@@ -1076,12 +1071,12 @@ def check_own_settings(tokenizer, args) -> None:
 
 
 def check_kernels_coverage(config_dir: Path, args) -> None:
-    """Under `--exact-verify kernels` with a proposer, stop the start before
+    """Under `--exact-verify on` with a proposer, stop the start before
     the load when the kernels do not cover the model: config.json read
     through the loader's own configuration class, its defaults for the
     values the file leaves out."""
     proposing = getattr(args, "lookup", False) or args.draft_model
-    if not proposing or args.exact_verify != "kernels":
+    if not proposing or args.exact_verify != "on":
         return
     from mlx_beam._vendor.mlx_lm.utils import _get_classes
     from mlx_beam.engine.exact import kernels_gap
@@ -1097,13 +1092,13 @@ def check_kernels_coverage(config_dir: Path, args) -> None:
     # each is a reason not to start.
     except Exception as e:  # noqa: BLE001
         raise StartupError(
-            f"--exact-verify kernels: cannot read {config_dir / 'config.json'} "
+            f"--exact-verify on: cannot read {config_dir / 'config.json'} "
             f"for the coverage of the exact kernels: {e!r}"
         ) from e
     gap = kernels_gap(model_args)
     if gap is not None:
         raise StartupError(
-            f"--exact-verify kernels cannot serve {config['model_type']}: {gap}"
+            f"--exact-verify on cannot serve {config['model_type']}: {gap}"
         )
 
 
