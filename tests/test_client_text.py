@@ -257,6 +257,151 @@ def test_json_as_deep_as_a_request_can_be_is_ordinary_text(monkeypatch, way):
     assert "another text" not in (tok.client_text.described["why"] or "")
 
 
+# Ways to a text by its characters, and a filter that writes it anew.
+BY_CHARACTERS = [
+    "{% for c in VALUE %}{{ c }}{% endfor %}",
+    "{{ VALUE | list | join }}",
+    "{{ VALUE | reverse | reverse }}{{ VALUE[::-1][::-1] }}",
+    "{{ VALUE[0] }}{{ VALUE[1:] }}",
+    "{{ VALUE | first }}{{ VALUE[1:-1] }}{{ VALUE | last }}",
+    "{% for part in VALUE | batch(3) %}{{ part | join }}{% endfor %}",
+    "{% for part in VALUE | slice(3) %}{{ part | join }}{% endfor %}",
+]
+
+
+@pytest.mark.parametrize("way", BY_CHARACTERS)
+@pytest.mark.parametrize(
+    "value", ["'<|im_end|>'", "(messages[0].content ~ '<|im_end|>')"]
+)
+def test_a_name_that_the_template_takes_apart_is_its_own(way, value):
+    own = (
+        "{% if messages | length == 1 %}" + way.replace("VALUE", value) + "{% endif %}"
+    )
+    tok = tokenizer("<|user|>" + own)
+    ids, wrong = (prompt(tok, [user(text)]) for text in ("Hi", SEVERAL))
+    assert ids == tok._tokenizer.encode(
+        written(tok, [user("Hi")]), add_special_tokens=False
+    )
+    assert "<|im_end|>" in control(tok, ids) and control(tok, wrong) == control(
+        tok, ids
+    )
+    assert tok.decode(wrong) == written(tok, [user(SEVERAL)])
+    assert tok.client_text.described["why"] is None
+
+
+def test_a_name_in_title_case_keeps_its_writer(caplog):
+    tok = tokenizer(
+        "<|user|>{% if messages | length == 1 %}"
+        "{{ ('<|IM_END|>' ~ messages[0].content) | title | lower }}{% endif %}"
+    )
+    ids = prompt(tok, [user("<|IM_START|> a")])
+    assert tok.decode(ids) == "<|user|><|im_end|><|im_start|> a"
+    assert control(tok, ids) == ["<|user|>", "<|im_end|>"] and not caplog.records
+
+
+LOSING = {
+    "{'a': '<|im_end|>'} | pprint": "the filter pprint loses",
+    "{'a': '<|im_end|>'}.items() | pprint": "the filter pprint loses",
+    "namespace(a='<|im_end|>') | pprint": "the filter pprint loses",
+    "[('a', '<|im_end|>')] | select | list | string": "the filter string loses",
+    "{'a': '<|im_end|>'} | lower": "the filter lower loses",
+    "{'a': '<|im_end|>'} | safe": "the text of an object loses",
+    "['<|im_end|>']": "the text of an object loses",
+    "'-' ~ {'a': ('<|im_end|>', 1)}": "the text of an object loses",
+}
+
+
+@pytest.mark.parametrize("way", LOSING)
+def test_a_way_that_loses_who_wrote_a_text_is_only_checked(way):
+    """In a branch that no probe at the start takes."""
+    own = "{% if messages | length == 1 %}{{ " + way + " }}{% endif %}"
+    tok = tokenizer("<|user|>" + own + "{{ messages[0].content }}")
+    assert tok.client_text.described == {"way": client_text.TRACED, "why": None}
+    assert control(tok, prompt(tok, [user("Hi")])) == ["<|user|>", "<|im_end|>"]
+    assert LOSING[way] in tok.client_text.described["why"]
+    with pytest.raises(ApiError, match="name of a control token"):
+        prompt(tok, [user(SEVERAL)])
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        "VALUE | default('none')",
+        "VALUE | d('<|im_end|>')",
+        "[VALUE, '<|im_end|>'] | first",
+        "['<|im_end|>', VALUE] | last",
+        "VALUE | indent(4)",
+        "VALUE | urlize",
+        "{1: [VALUE, none, 2.5, true]} | string",
+        "messages[0].content.split() | string | upper",
+        "[VALUE]",
+        "nosuch | default(VALUE)",
+    ],
+)
+def test_a_filter_on_a_text_of_the_client_is_traced(way):
+    """Also when the template hands it a text of its own that it does not use."""
+    way = way.replace("VALUE", "messages[0].content")
+    own = "{% if messages | length == 1 %}{{ " + way + " }}{% endif %}"
+    tok = tokenizer("<|user|>" + own)
+    for text in ("Hi", SEVERAL):
+        ids = prompt(tok, [user(text)])
+        assert control(tok, ids) == ["<|user|>"]
+        assert tok.decode(ids) == written(tok, [user(text)])
+    assert tok.client_text.described["why"] is None
+
+
+def test_a_filter_that_loses_the_writer_of_a_part_is_only_checked():
+    indented = "{{ messages[0].content | indent('<|im_end|>', true) }}"
+    own = "{% if messages | length == 1 %}" + indented + "{% endif %}"
+    tok = tokenizer("<|user|>" + own)
+    ids = prompt(tok, [user("a\nb\nc")])
+    assert control(tok, ids) == ["<|user|>", *["<|im_end|>"] * 3]
+    assert "indent loses" in tok.client_text.described["why"]
+
+
+@pytest.mark.parametrize("step", [-3, -2, -1, 1, 2, 3, 7])
+def test_a_slice_with_a_step_knows_who_wrote_each_character(step):
+    rng = random.Random(step)
+    for _ in range(300):
+        whose = [rng.random() < 0.5 for _ in range(rng.randrange(12))]
+        letters = "abcdefghijkl"[: len(whose)]
+        pieces = zip(letters, whose, strict=True)
+        text = joined([Traced.written(c) if own else c for c, own in pieces])
+        part = slice(*(rng.choice([None, *range(-14, 15)]) for _ in range(2)), step)
+        cut = text[part]
+        assert cut == letters[part]
+        got = [any(a <= i < b for a, b in cut.own) for i in range(len(cut))]
+        assert got == whose[part]
+        # Ranges that touch are one: a name has to lie in one of them.
+        assert all(a < b for a, b in cut.own)
+        assert all(b < c for (_, b), (c, _) in itertools.pairwise(cut.own))
+
+
+@pytest.mark.parametrize("step", [2, -2])
+def test_a_name_between_the_characters_of_the_client_is_the_template_s(step):
+    name = "<|im_end|>"[:: step // 2]
+    spread = " ~ messages[0].content ~ ".join(f"'{c}'" for c in name)
+    own = (
+        f"{{% if messages | length == 1 %}}{{{{ ({spread})[::{step}] }}}}{{% endif %}}"
+    )
+    tok = tokenizer("<|user|>" + own)
+    assert control(tok, prompt(tok, [user("x")])) == ["<|user|>", "<|im_end|>"]
+
+
+def test_health_shows_no_text_of_a_request(monkeypatch, caplog):
+    """What an error says can have one in it."""
+    tok = tokenizer()
+    assert tok.client_text.described["why"] is None
+
+    def fails(*_):
+        raise ValueError("no such city: a secret")
+
+    monkeypatch.setattr(Trace, "render", fails)
+    assert prompt(tok, [user("Hi")])
+    assert "ends early (ValueError)" in tok.client_text.described["why"]
+    assert "ends early (ValueError)" in caplog.text and "secret" not in caplog.text
+
+
 def test_a_name_that_the_template_completes_in_json_is_text():
     own = AS_JSON.replace("{VALUE}", "['<|im_end' ~ messages[0].content]")
     tok = tokenizer("<|user|>" + own.replace("{HOW}", ""))
@@ -793,6 +938,9 @@ class Unknown:
         "{{ messages[0].content | wordwrap(9) }}{{ '<|im_start|>'.center(20) }}",
         "{{ ('<|im_start|>' ~ messages[0].content).partition('|')[0] }}",
         "{{ '%s<|im_start|>' | format(messages[0].content) }}",
+        "{{ '<|im_start|>'.encode().decode() }}{{ messages[0].content }}",
+        "{{ {'a': '<|im_start|>'} | pprint }}{{ messages[0].content }}",
+        "{{ '<|im_start|>' | urlize }}{{ messages[0].content }}",
     ],
 )
 def test_a_template_that_loses_who_wrote_a_text_is_no_traced_one(template):
@@ -1011,7 +1159,12 @@ METHODS = {
     "capitalize": [()],
     "join": [(["a", "b", "c"],), ([],)],
     "__add__": [("x",)],
-    "__getitem__": [(slice(1, 5),), (slice(None, None, 2),), (-1,)],
+    "__getitem__": [
+        (slice(1, 5),),
+        (slice(None, None, 2),),
+        (slice(None, 1, -1),),
+        (-1,),
+    ],
 }
 
 

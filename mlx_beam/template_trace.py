@@ -7,16 +7,18 @@ without a trace; `client_text` compares the two."""
 
 from __future__ import annotations
 
+import functools
 import itertools
 import re
 import secrets
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Set, ValuesView
 from operator import itemgetter
 from typing import Any
 
-from jinja2 import nodes, pass_eval_context
-from jinja2.filters import make_attrgetter
+from jinja2 import Environment, Undefined, nodes, pass_eval_context
+from jinja2.filters import do_title, make_attrgetter
+from jinja2.nodes import EvalContext
 from jinja2.runtime import Macro
 from jinja2.visitor import NodeTransformer
 
@@ -50,6 +52,11 @@ def changed(value: Any, change: Callable[[str], str], order: Callable = iter) ->
     return whole[0]
 
 
+class Untraced(NotImplementedError):
+    """The trace cannot follow the template here; says why, without a text of the
+    request."""
+
+
 class Traced(str):
     """A text and the ranges of it that the template wrote, in their order."""
 
@@ -70,7 +77,7 @@ class Traced(str):
 
     def _cut(self, start: int, end: int) -> Traced:
         own, at = [], bisect_right(self.own, start, key=itemgetter(1))
-        while at < len(self.own) and self.own[at][0] < end:
+        while start < end and at < len(self.own) and self.own[at][0] < end:
             a, b = self.own[at]
             own.append((max(a, start) - start, min(b, end) - start))
             at += 1
@@ -91,7 +98,29 @@ class Traced(str):
             start, end, step = key.indices(len(self))
             if step == 1:
                 return self._cut(start, max(start, end))
-        return super().__getitem__(key)
+            return self._each(range(start, end, step), str.__getitem__(self, key))
+        at = range(len(self))[key]
+        return self._cut(at, at + 1)
+
+    def _each(self, places: range, text: str) -> Traced:
+        """The characters at `places`, which are `text`."""
+        own: list[tuple[int, int]] = []
+        for a, b in self.own if places.step > 0 else reversed(self.own):
+            # How many of the places are ahead of the range, and up to its end.
+            ends = [-((places.start - edge) // places.step) for edge in (a, b)]
+            if places.step < 0:
+                ends = [(places.start - edge) // -places.step + 1 for edge in (b, a)]
+            first, last = (min(max(n, 0), len(places)) for n in ends)
+            if first < last and own and own[-1][1] == first:
+                own[-1] = (own[-1][0], last)
+            elif first < last:
+                own.append((first, last))
+        return Traced(text, own)
+
+    def __iter__(self):
+        if not self.own:
+            return super().__iter__()
+        return (self._cut(i, i + 1) for i in range(len(self)))
 
     def __add__(self, other):
         return joined((self, other)) if isinstance(other, str) else NotImplemented
@@ -124,13 +153,11 @@ class Traced(str):
         if old not in self:
             return self
         if not old:
-            raise NotImplementedError("replace of an empty text")
+            raise Untraced("replace of an empty text loses who wrote the text")
         return Traced.of(new).join(self.split(old, count))
 
 
-def _in_place(name: str):
-    plain = getattr(str, name)
-
+def _in_place(plain: Callable[[str], str]):
     def method(self):
         text = plain(self)
         if not self.own or len(text) == len(self):
@@ -153,18 +180,18 @@ def _untraced(name: str):
 
     def method(self, *args, **kwargs):
         if self.own:
-            raise NotImplementedError(f"{name} loses who wrote the text")
+            raise Untraced(f"{name} loses who wrote the text")
         return plain(self, *args, **kwargs)
 
     return method
 
 
 for _name in ("lower", "upper", "title", "capitalize", "swapcase"):
-    setattr(Traced, _name, _in_place(_name))
+    setattr(Traced, _name, _in_place(getattr(str, _name)))
 for _name in (
     *("__mod__", "__mul__", "__rmul__", "format", "format_map", "center", "ljust"),
     *("rjust", "zfill", "expandtabs", "translate", "casefold", "splitlines"),
-    *("partition", "rpartition", "removeprefix", "removesuffix"),
+    *("partition", "rpartition", "removeprefix", "removesuffix", "encode"),
 ):
     setattr(Traced, _name, _untraced(_name))
 
@@ -173,8 +200,33 @@ _METHODS = frozenset(
 )
 
 
+_PLAIN = (type(None), bool, int, float, Undefined, Environment, EvalContext)
+
+
+def _can_have_own(value: Any) -> bool:
+    """Whether the template can have written a part of a text in `value`. One that
+    cannot be looked through, such as an iterator, can have such a part."""
+    todo = [value]
+    while todo:
+        value = todo.pop()
+        if isinstance(value, str):
+            if getattr(value, "own", ()):
+                return True
+        elif isinstance(value, Mapping):
+            todo += [*value.keys(), *value.values()]
+        elif isinstance(value, (list, tuple, Set, ValuesView)):
+            todo += value
+        elif not isinstance(value, _PLAIN):
+            return True
+    return False
+
+
 def _as_text(value: Any = "") -> str:
-    return value if isinstance(value, str) else str(value)
+    if isinstance(value, str):
+        return value
+    if _can_have_own(value):
+        raise Untraced("the text of an object loses who wrote the texts in it")
+    return str(value)
 
 
 def joined(pieces: Iterable[Any]) -> Traced:
@@ -208,9 +260,42 @@ def _replace(s, old, new, count=None):
     )
 
 
+_title = _in_place(do_title)
 # Behind `tojson` many templates have `safe`, which makes another text of it.
-_FILTERS = {"join": _join, "replace": _replace, "safe": Traced.of}
+_FILTERS = {
+    "join": _join,
+    "replace": _replace,
+    "safe": Traced.of,
+    "title": lambda s: _title(Traced.of(s)),
+}
+# Filters of Jinja that hand on one of the values they get, and those that make a text
+# by methods that are traced.
+_CHOOSING = frozenset(
+    ("attr", "d", "default", "first", "last", "max", "min", "random", *_FILTERS)
+)
+_BY_METHODS = frozenset(
+    ("capitalize", "lower", "reverse", "string", "trim", "truncate", "upper")
+)
 _HELD = secret()
+
+
+def _checked(name: str, plain: Callable) -> Callable:
+    """A filter that raises where it makes a text of one of the template: that one can
+    have lost its writer, in a part of it too."""
+    if name in _CHOOSING:
+        return plain
+
+    @functools.wraps(plain)
+    def filtered(*args, **kwargs):
+        out = plain(*args, **kwargs)
+        given = [*args, *kwargs.values()]
+        if name in _BY_METHODS:
+            given = [value for value in given if not isinstance(value, str)]
+        if isinstance(out, str) and out and any(map(_can_have_own, given)):
+            raise Untraced(f"the filter {name} loses who wrote the text")
+        return out
+
+    return filtered
 
 
 def _json_of(to_json: Callable[..., str]) -> Callable[..., Traced]:
@@ -283,8 +368,8 @@ class Trace:
 
         plain = _compile_jinja_template(source).environment
         env = plain.overlay(autoescape=True, optimized=False)
-        to_json = _json_of(env.filters["tojson"])
-        env.filters = {**env.filters, **_FILTERS, "tojson": to_json}
+        kept = {**_FILTERS, "tojson": _json_of(env.filters["tojson"])}
+        env.filters = {n: kept.get(n) or _checked(n, f) for n, f in env.filters.items()}
         env.concat = joined
 
         def call(context, called, *args, **kwargs):
