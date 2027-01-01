@@ -29,8 +29,9 @@ exact by construction, `kernels` runs the block through per-row kernels
 The rows of a batch speculate together: one block, the drafts of each row
 padded to the longest, acceptance, limits and rollback per row. The
 regulator measures the plain step and the cycle per batch width, takes the
-faster one and parks a width that keeps losing. `positions` and `kernels`
-verify one row at a time: a batch decodes plainly under them. No block runs wider than `max_width`. Logits
+faster one and parks a width that keeps losing. `positions` verifies one row at
+a time: a batch decodes plainly under it. `kernels` takes no second row, a plain
+step over several has kernels of its own. No block runs wider than `max_width`. Logits
 processors run per row and verify
 position over the context that position would have seen in a plain step; a
 thinking budget only while its state cannot change within the cycle, up to a
@@ -207,10 +208,6 @@ class Speculator:
             return None
         if self.mode == "positions":
             return "exact-verify positions verifies one row at a time"
-        if self.mode == "kernels":
-            # A plain step over several rows has kernels of its own (MLX takes another
-            # product from two rows on, experts sort from 64 picks on).
-            return "exact-verify on verifies one row at a time"
         return None
 
     def _width(self, width: int) -> dict:
@@ -628,7 +625,15 @@ class SpeculativeGenerationBatch(GenerationBatch):
             {"speculator": speculator, "delta_of": staticmethod(delta_of)},
         )
 
-    def __init__(self, model, *args, **kwargs):
+    def _hold_one_row(self, rows: int) -> None:
+        """The engine runs one request at a time under `on`; so does a batch that is
+        bound outside of it."""
+        is_exact = self.speculator is not None and self.speculator.mode == "kernels"
+        if is_exact and rows > 1:
+            raise RuntimeError("--exact-verify on: a batch of one row at most")
+
+    def __init__(self, model, uids, *args, **kwargs):
+        self._hold_one_row(len(uids))
         self._inner, self._lm_head, _ = trunk(model)
         # A batch bound outside the engine meets the start's check too.
         if self.speculator is not None and self.speculator.mode == "kernels":
@@ -644,7 +649,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
         self._hidden_slot: mx.array | None = None
         # The plain steps since the last cycle; there was none yet.
         self._plain_run = math.inf
-        super().__init__(model, *args, **kwargs)
+        super().__init__(model, uids, *args, **kwargs)
 
     # -- the plain step, with the hidden state kept ---------------------------
 
@@ -723,6 +728,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
     def extend(self, batch):
         mine, theirs = self._hidden_slot, getattr(batch, "_hidden_slot", None)
         had_rows = bool(self.uids)
+        self._hold_one_row(len(self.uids) + len(batch.uids))
         super().extend(batch)
         if not had_rows:
             self._hidden_slot = theirs

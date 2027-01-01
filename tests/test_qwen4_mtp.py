@@ -593,15 +593,23 @@ def test_committed_tokens_equal_plain_greedy_at_one_row(plan, mode):
     assert_caches_hold_exactly(model, engine, prompt, out)
 
 
+def plain_answers(model, requests, mode):
+    """The reference of requests that come together: `on` runs each alone."""
+    if mode == "kernels":
+        return [plain_transcript(model, r.tokens, r.max_tokens) for r in requests]
+    return [tokens_of(e) for e in plain_rows(model, requests)]
+
+
 @pytest.mark.parametrize("mode", list(MODES))
 @pytest.mark.parametrize("plan", list(PLANS))
 def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
     """Two rows that step together are held to the plain tokens of the same
     two rows; block mode verifies them in one forward and rolls each back to
-    its own count, the exact modes decode the batch plainly."""
+    its own count, `positions` decodes the batch plainly. Under `on` they run one
+    after the other, each with the tokens that it gets alone."""
     model = trunk_model()
     requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
-    ta, tb = (tokens_of(e) for e in plain_rows(model, requests))
+    ta, tb = plain_answers(model, requests, mode)
     oracle = OracleProposer(PLANS[plan])
     engine = run_speculative(model, oracle, exact_verify=MODES[mode])
     with engine:
@@ -613,21 +621,22 @@ def test_committed_tokens_equal_plain_greedy_at_two_rows(plan, mode):
     assert (oa, ob) == (ta, tb) and not oracle.diverged
     cycles = cycles_at(spec, 2) - before
     assert cycles > 0 if mode == "block" else cycles == 0
+    assert (2 in spec["by_width"]) is (mode != "kernels")
     for prompt, out in ((ROW_A, oa), (ROW_B, ob)):
         assert_caches_hold_exactly(model, engine, prompt, out)
 
 
 @pytest.mark.parametrize("mode", list(MODES))
 def test_the_head_drafts_and_every_row_keeps_its_plain_tokens(mode):
-    """The head itself as proposer, random and so mostly wrong: one row and
-    two rows commit the plain tokens of the same rows, their caches and the
+    """The head itself as proposer, random and so mostly wrong: one request and
+    two together commit their plain tokens, their caches and the
     head's stored history hold exactly those tokens, and the rows leave no
     history behind."""
     model = trunk_model()
     alone = SYSTEM[6:18] + A
     truth = plain_transcript(model, alone, 20)
     requests = [GenerationRequest(p, max_tokens=20) for p in (ROW_A, ROW_B)]
-    rows = [tokens_of(e) for e in plain_rows(model, requests)]
+    rows = plain_answers(model, requests, mode)
     proposer = proposer_of(model)
     with Engine(model, proposer=proposer, exact_verify=MODES[mode]) as engine:
         engine.speculator.regulator.fixed = 3
@@ -1013,14 +1022,16 @@ def test_off_reports_the_width_check_the_warm_up_measured():
 
 
 @pytest.mark.parametrize("kind", ["head", "lookup", "chain"])
-def test_health_says_that_the_exact_verify_covers_one_row(kind):
+def test_health_says_that_the_exact_verify_runs_one_request(kind):
     model = trunk_model()
     with Engine(model, proposer=lookup_and(model, kind), exact_verify="on") as engine:
-        spec = engine.health()["speculative"]
+        health = engine.health()
+    spec = health["speculative"]
     assert spec["exact_verify"] == "on" and spec["mode"] == "kernels"
     assert spec["cycles"] >= 1 and set(spec["by_width"]) == {1}
     assert spec["exact"]["path"] == "kernels"
-    assert "one row at a time" in spec["exact"]["reason"]
+    source = health["batching"]["decode_concurrency_source"]
+    assert "one request at a time" in source and "reason" not in spec["exact"]
 
 
 @pytest.mark.parametrize("mode", ["block", "kernels"])

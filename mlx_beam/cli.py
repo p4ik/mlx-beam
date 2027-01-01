@@ -293,9 +293,12 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     batching = p.add_argument_group("batching")
     batching.add_argument(
         "--decode-concurrency",
-        type=_positive_int,
-        help="sequences in one batch, those still prefilled included (default: 8, or "
-        "--prompt-concurrency where that is more)",
+        type=_auto_or_positive_int,
+        metavar="{auto,REQUESTS}",
+        default="auto",
+        help="sequences in one batch, those still prefilled included: 'auto' is 8, or "
+        "--prompt-concurrency where that is more, and 1 with --exact-verify on, which "
+        "takes no more; the log and /health.batching name the number and the reason",
     )
     batching.add_argument(
         "--prompt-concurrency",
@@ -342,16 +345,18 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         "--exact-verify",
         choices=("auto", "on", "off"),
         default="auto",
-        help="how the verify runs: 'off' checks a cycle's drafts in one fast forward, "
+        help="how drafts are checked: 'off' checks a cycle's drafts in one fast forward, "
         "which on Metal can round in another way than one-token forwards and so pick "
         "another of two almost equal tokens; 'on' keeps the arithmetic of one-token "
         "forwards, for some speed, so that a request that runs alone gets what the model "
         "writes without drafts; 'auto' is the fast forward for every model. With 'on' "
-        "there are drafts only while one request runs (steps that requests share round in "
-        "another way), and the start stops for a model that it does not "
+        "one request runs at a time, also without drafts, since steps that requests "
+        "share round in another way; it does not promise that a request sent twice gets "
+        "the same text. With drafts the start then stops for a model that it does not "
         "reach (a sliding window as in gpt-oss, Mamba-2 layers, the sparse attention of "
         "DeepSeek-V3.2, one latent for all heads as in DeepSeek-V3); "
-        "/health.speculative names the setting and the verify that runs",
+        "/health.speculative names the setting and the verify that runs, without drafts "
+        "/health.batching names 'on'",
     )
     spec.add_argument(
         "--max-draft-tokens",
@@ -623,7 +628,6 @@ def check_idle_flags(args, policy) -> None:
 
     parser = argparse.ArgumentParser()
     add_serve_arguments(parser)
-    drafts = args.draft_model or args.lookup
     needs = {
         # A profile names the size itself.
         "kv_group_size": (args.kv_bits in (4, 8), "--kv-bits 4 or 8"),
@@ -638,11 +642,6 @@ def check_idle_flags(args, policy) -> None:
         "min_lookup_match": (args.lookup, "--lookup"),
         "prompt_cache_save_seconds": (args.prompt_cache_dir, "--prompt-cache-dir"),
         "prompt_cache_disk_bytes": (args.prompt_cache_dir, "--prompt-cache-dir"),
-        # The other two choices ask for nothing that is not so without a draft.
-        "exact_verify": (
-            drafts or args.exact_verify != "on",
-            "--draft-model bundled or --lookup",
-        ),
         "prefill_step_size": (
             args.prefill_slice == "auto"
             or args.prefill_step_size in (None, PREFILL_STEP_SIZE)
@@ -1426,6 +1425,7 @@ def serve(args) -> int:
         missing_shards,
     )
     from mlx_beam.engine import Engine, EngineDead, batch_rows
+    from mlx_beam.engine.core import why_so_many
     from mlx_beam.engine.decode_buffer import (
         MLX,
         limits_of_the_environment,
@@ -1453,7 +1453,9 @@ def serve(args) -> int:
     # the flags set, the access policy, the origin list, and the port.
     try:
         kv_told = kv_policy_from_args(args)
-        rows = batch_rows(args.decode_concurrency, args.prompt_concurrency)
+        decode = None if args.decode_concurrency == "auto" else args.decode_concurrency
+        is_exact = args.exact_verify == "on"
+        rows = batch_rows(decode, args.prompt_concurrency, is_exact)
         limits_of_the_environment()
         template = chat_template_from_args(args)
         check_speculative_flags(args)
@@ -1470,9 +1472,10 @@ def serve(args) -> int:
         return refuse(e)
     if rows != (defaults := batch_rows(None, None)):
         log.info(
-            "batching: decode concurrency %d (default %d), prompt concurrency %d "
+            "batching: decode concurrency %d (%s; default %d), prompt concurrency %d "
             "(default %d)",
             rows[0],
+            why_so_many(rows[0], decode is not None, is_exact),
             defaults[0],
             rows[1],
             defaults[1],
@@ -1779,8 +1782,8 @@ def serve(args) -> int:
         model,
         model_key=args.model,
         kv_policy=policy,
-        decode_concurrency=rows[0],
-        prompt_concurrency=rows[1],
+        decode_concurrency=decode,
+        prompt_concurrency=args.prompt_concurrency,
         prefill_step_size=args.prefill_step_size,
         prefill_slice=args.prefill_slice,
         decode_share=args.decode_share,

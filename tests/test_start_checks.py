@@ -442,7 +442,6 @@ def test_bits_no_layer_can_take_stop_the_start_before_the_weights(start):
         (["--kv-group-size", "32"], ["--kv-bits", "8"]),
         (["--max-lookup-tokens", "8"], ["--lookup"]),
         (["--min-lookup-match", "4"], ["--lookup"]),
-        (["--exact-verify", "on"], ["--lookup"]),
         (
             ["--prefill-step-size", "4096", "--prefill-slice", "512"],
             ["--prefill-slice", "4096"],
@@ -459,6 +458,18 @@ def test_a_flag_without_its_partner_stops_the_start(start, tmp_path, idle, partn
     assert f"{idle[0]} {idle[1]} has no effect without" in said
     assert partner[0] in said and f"leave {idle[0]} out" in said
     assert start(*idle, *partner) == "weights"
+
+
+def test_the_exact_verify_takes_one_request_at_a_time(start):
+    for drafts in ([], ["--lookup"]):
+        exact = *drafts, "--exact-verify", "on"
+        for flag in ("--decode-concurrency", "--prompt-concurrency"):
+            said = start(*exact, flag, "2")
+            assert f"runs one request at a time, and {flag} 2 asks for more" in said
+            assert "--exact-verify auto" in said
+            assert start(*exact, flag, "1") == "weights"
+            assert start(*drafts, flag, "2") == "weights"
+        assert start(*exact, "--decode-concurrency", "auto") == "weights"
 
 
 def test_a_flag_that_asks_for_what_is_so_anyway_starts(start):

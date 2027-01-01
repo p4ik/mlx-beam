@@ -9,6 +9,7 @@ import json
 import random
 import sys
 import time
+from collections import Counter
 from functools import partial
 from pathlib import Path
 
@@ -1303,10 +1304,11 @@ def test_positions_mode_decodes_plainly_beside_another_row():
     assert cycles_at(after, 1) > cycles_at(spec, 1)
 
 
-def test_kernels_mode_measures_nothing_and_holds_several_rows_back(monkeypatch):
+def test_kernels_mode_measures_nothing_and_runs_one_request_at_a_time(monkeypatch):
     """`on` runs the exact path without a check of its own at start:
-    no width check runs, /health names the mode and no measurement. Rows that
-    decode together take no drafts, and one alone does, with the plain tokens."""
+    no width check runs, /health names the mode and no measurement. Requests that
+    come together run one after the other, each with drafts and the tokens that it
+    gets alone."""
     from mlx_beam.engine import core
 
     checked = []
@@ -1320,26 +1322,36 @@ def test_kernels_mode_measures_nothing_and_holds_several_rows_back(monkeypatch):
     model = tiny_qwen35()
     prompts = [[3, 7, 11, 13], [5, 9, 13, 17], [2, 6, 4, 8]]
     requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
-    truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=3)]
-    solo = plain_transcript(model, prompts[0], 12)
+    truth = [plain_transcript(model, p, 12) for p in prompts]
     oracle = OracleProposer(lambda call: 3)
-    engine = run_speculative(model, oracle, exact_verify="on", prompt_concurrency=3)
+    engine = run_speculative(model, oracle, exact_verify="on")
     with engine:
         start = engine.speculator.describe()
+        engine.speculator.regulator.fixed = 3
         oracle.start({p[-1]: [t] for p, t in zip(prompts, truth, strict=True)})
+        oracle.asked.clear()
         outs = [collect(s) for s in submit_together(engine, requests)]
-        spec = engine.speculator.describe()
-        oracle.start(solo)
-        alone = collect(engine.submit(requests[0]))
-        after = engine.speculator.describe()
+        drafts = Counter(oracle.asked)
+        health = engine.health()
+    spec, batching = health["speculative"], health["batching"]
     assert checked == []
     assert start["mode"] == "kernels" and start.get("exact_verify") == "on"
-    assert start["exact"]["path"] == "kernels"
+    assert start["exact"]["path"] == "kernels" and "reason" not in start["exact"]
     assert "block_equals_positions" not in start["exact"]
-    assert cycles_at(spec, 3) == 0 and cycles_at(spec, 2) == 0
-    assert "one row at a time" in spec["by_width"][3]["reason"]
-    assert outs == truth
-    assert cycles_at(after, 1) > cycles_at(spec, 1) and alone == solo
+    assert outs == truth and set(spec["by_width"]) == {1}
+    assert len(drafts) == 3 and min(drafts.values()) >= 3
+    assert (batching["decode_concurrency"], batching["prompt_concurrency"]) == (1, 1)
+    assert "one request at a time" in batching["decode_concurrency_source"]
+
+
+@pytest.mark.parametrize("name", ["decode_concurrency", "prompt_concurrency"])
+def test_more_requests_at_a_time_do_not_go_with_the_exact_verify(name):
+    model, oracle = tiny_qwen35(), OracleProposer(lambda call: 3)
+    flag = f"--{name.replace('_', '-')} 2"
+    with pytest.raises(ValueError, match=f"one request at a time, and {flag}"):
+        Engine(model, proposer=oracle, exact_verify="on", **{name: 2})
+    Engine(model, proposer=oracle, exact_verify="on", **{name: 1})
+    Engine(model, proposer=oracle, exact_verify="auto", **{name: 2})
 
 
 @pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the Metal kernels")
@@ -1477,7 +1489,7 @@ def test_the_verify_is_built_before_anyone_reads_a_draft(
     requests = [GenerationRequest(p, max_tokens=12) for p in prompts]
     truth = [tokens_of(e) for e in plain_rows(model, requests, prompt_concurrency=2)]
     oracle = Head(lambda call: [3, 1][call % 2])
-    engine = run_speculative(model, oracle, exact_verify=mode, prompt_concurrency=2)
+    engine = run_speculative(model, oracle, exact_verify=mode, prompt_concurrency=rows)
     with engine:
         scripts = zip(prompts[:drafting], truth[:drafting], strict=True)
         oracle.start({p[-1]: [t] for p, t in scripts})

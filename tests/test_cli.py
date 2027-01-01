@@ -255,8 +255,10 @@ def test_the_start_logs_a_concurrency_other_than_the_default(
     if rows is None:
         assert not lines
     else:
+        is_told = "--decode-concurrency" in flags
+        source = "flag" if is_told else "as --prompt-concurrency"
         assert lines == [
-            f"batching: decode concurrency {rows[0]} (default 8), "
+            f"batching: decode concurrency {rows[0]} ({source}; default 8), "
             f"prompt concurrency {rows[1]} (default 2)"
         ]
 

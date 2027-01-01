@@ -394,8 +394,8 @@ def qwen4() -> nn.Module:
     return packed(tiny(MOE), class_predicate=packing)
 
 
-def test_two_rows_of_a_batch_that_no_engine_binds_decode_plainly():
-    """The exact verify takes one row at a time."""
+def test_a_batch_that_no_engine_binds_takes_no_second_row():
+    """The engine runs one request at a time; nothing else may join two."""
     model = qwen4()
     exact.install(model)
     oracle = OracleProposer(lambda call: 3)
@@ -404,45 +404,46 @@ def test_two_rows_of_a_batch_that_no_engine_binds_decode_plainly():
     batch = SpeculativeGenerationBatch.bound(spec)
     gen = BatchGenerator(model, stop_tokens=[], generation_batch=batch)
     gen.insert([A, B[: len(A)]], max_tokens=[6, 6])
-    for _ in range(32):
-        _, generated = gen.next()
-        if generated and all(r.finish_reason for r in generated):
-            break
-    assert spec.by_width[2]["plain_steps"] > 0 and spec.by_width[2]["cycles"] == 0
+    with pytest.raises(RuntimeError, match="a batch of one row at most"):
+        for _ in range(32):
+            gen.next()
 
 
-def test_an_answer_goes_on_exactly_when_another_comes_and_goes():
-    """One request, two, and one again in the middle of an answer: drafts run only
-    while it is alone, before and after. The steps that the two share round in another
-    way, with drafts and without; in this model no token depends on it."""
-    model, long, short = qwen4(), 200, 8
+def test_a_request_that_comes_during_an_answer_waits_for_its_end():
+    """Both have drafts from their first token to their last, and the tokens that they
+    get alone."""
+    model = qwen4()
     requests = [
-        GenerationRequest(A, max_tokens=long),
-        GenerationRequest(B[: len(A)], max_tokens=short),
+        GenerationRequest(A, max_tokens=60),
+        GenerationRequest(B[: len(A)], max_tokens=8),
     ]
-
     alone = [plain_transcript(model, r.tokens, r.max_tokens) for r in requests]
-    oracle = OracleProposer(lambda call: [3, 0, 2, 1][call % 4])
+    is_inside, goes_on, order = threading.Event(), threading.Event(), []
+
+    def plan(call):
+        if call == 4:  # in the middle of the first answer
+            is_inside.set()
+            assert goes_on.wait(60)
+        return [3, 0, 2, 1][call % 4]
+
+    oracle = OracleProposer(plan)
     engine = run_speculative(model, oracle, exact_verify="on")
     with engine:
         engine.speculator.regulator.fixed = 3
         oracle.start({A[-1]: [alone[0]], B[len(A) - 1]: [alone[1]]})
-
-        def cycles() -> int:
-            return engine.speculator.describe()["by_width"][1]["cycles"]
-
-        ran = [cycles()]
-        first = iter(engine.submit(requests[0]))
-        out = [next(first).token for _ in range(8)]
-        ran.append(cycles())
-        beside = collect(engine.submit(requests[1]))
-        ran.append(cycles())
-        out += collect(first)
-        ran.append(cycles())
-        together = engine.speculator.describe()["by_width"][2]
-    assert [out, beside] == alone and not oracle.diverged
-    assert ran[0] < ran[1] <= ran[2] < ran[3]
-    assert together["cycles"] == 0 and together["plain_steps"] > 0
+        oracle.calls = 0
+        oracle.asked.clear()
+        first = engine.submit(requests[0])
+        assert is_inside.wait(60)
+        second = engine.submit(requests[1])
+        goes_on.set()
+        out = [collect(first), collect(second)]
+        order += oracle.asked
+        widths = engine.speculator.describe()["by_width"]
+    assert out == alone and not oracle.diverged
+    # Every draft of the first before one of the second.
+    assert order == sorted(order) and len(set(order)) == 2
+    assert set(widths) == {1}
 
 
 # -- what a fast verify left on the disk --------------------------------------
@@ -465,24 +466,26 @@ def turn(engine, prompt: list[int], boundaries: list[int]) -> tuple[list[int], i
     return collect(stream), stream.prompt_cached
 
 
-def served(model, folder, verify: str | None, prompts: list[tuple]) -> list[tuple]:
-    """A run of the server over the store in `folder`: its turns; None: no drafts."""
+def served(
+    model, folder, verify: str, prompts: list[tuple], drafts: bool = True
+) -> list[tuple]:
+    """A run of the server over the store in `folder`: its turns."""
     store = dict(prompt_cache_dir=str(folder), cache_identity=IDENTITY)
-    if verify is None:
-        engine = Engine(model, **store)
+    if not drafts:
+        engine = Engine(model, exact_verify=verify, **store)
     else:
         scripts = {p[-1]: [plain_transcript(model, p, 12)] for p, _ in prompts}
         oracle = OracleProposer(lambda call: [3, 1, 0][call % 3])
         engine = run_speculative(model, oracle, exact_verify=verify, **store)
     with engine:
         wait_loaded(engine)
-        if verify is not None:
+        if drafts:
             engine.speculator.regulator.fixed = 3
             oracle.start(scripts)
             cycles = engine.speculator.cycles
         loaded = persistent(engine)["loaded_entries"]
         turns = [turn(engine, *p) for p in prompts]
-        if verify is not None:
+        if drafts:
             assert engine.speculator.cycles > cycles
     return [*turns, loaded]
 
@@ -496,13 +499,16 @@ def follow_up(answer: list[int]) -> tuple[list[int], list[int]]:
     return prompt, [len(SYSTEM_BLOCK), len(FIRST) - 1, len(prompt) - 1]
 
 
+@pytest.mark.parametrize("drafts", [True, False], ids=["drafts", "no drafts"])
 @pytest.mark.parametrize("name", MODELS)
-def test_the_exact_verify_takes_no_state_of_a_fast_one_from_the_disk(name, tmp_path):
+def test_the_exact_verify_takes_no_state_of_a_fast_one_from_the_disk(
+    name, drafts, tmp_path
+):
     """The prompt was read before the first draft: it stays, the answer goes."""
     model = MODELS[name]()
     (answer, _), _ = served(model, tmp_path, "auto", [OPENING])
     second = follow_up(answer)
-    (_, covered), loaded = served(model, tmp_path, "on", [second])
+    (_, covered), loaded = served(model, tmp_path, "on", [second], drafts)
     assert loaded >= 1
     assert len(SYSTEM_BLOCK) <= covered <= len(FIRST)
 
@@ -511,7 +517,8 @@ def test_the_exact_verify_takes_no_state_of_a_fast_one_from_the_disk(name, tmp_p
 @pytest.mark.parametrize("name", MODELS)
 def test_the_exact_verify_takes_every_other_state_whole(name, before, tmp_path):
     model = MODELS[name]()
-    (answer, _), _ = served(model, tmp_path, before, [OPENING])
+    opening = before or "off", [OPENING], before is not None
+    (answer, _), _ = served(model, tmp_path, *opening)
     (_, covered), _ = served(model, tmp_path, "on", [follow_up(answer)])
     # All but the last token of the answer was read.
     assert covered >= len(FIRST + answer) - 1
@@ -525,7 +532,8 @@ def test_another_run_takes_the_states_of_a_fast_verify_and_hands_them_on(
     model = qwen4()
     (answer, _), _ = served(model, tmp_path, "auto", [OPENING])
     second = follow_up(answer)
-    (more, covered), _ = served(model, tmp_path, after, [second])
+    again = after or "off", [second], after is not None
+    (more, covered), _ = served(model, tmp_path, *again)
     assert covered >= len(FIRST + answer) - 1
     prompt = second[0] + more + QUESTION
     third = prompt, [*second[1], len(prompt) - 1]
