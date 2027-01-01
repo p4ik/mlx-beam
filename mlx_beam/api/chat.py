@@ -1014,14 +1014,34 @@ def lowest(*limits: int | None) -> int | None:
     return min((limit for limit in limits if limit), default=None)
 
 
+def _reasoning_budget(
+    tokenizer, req: ChatRequest, defaults: RequestDefaults
+) -> int | None:
+    """The budget of the request, else of the server; None where only the room for
+    the answer bounds the reasoning."""
+    asked = req.max_reasoning_tokens
+    if asked is None or (asked == 0 and req.lifts_zero):
+        asked = default_budget(tokenizer, defaults)
+        if asked == 0 and req.thinking_requested and not req.lowered_by:
+            # A server budget of 0 is thinking switched off by default; a
+            # request that switched it on is bound by its room alone.
+            return None
+    return None if asked == 0 and req.lifts_zero else asked
+
+
 @_noting_unreadable
 def build_prompt(
-    tokenizer, req: ChatRequest, frontend=None, max_image_tokens: int | None = None
+    tokenizer,
+    req: ChatRequest,
+    frontend=None,
+    max_image_tokens: int | None = None,
+    defaults: RequestDefaults = DEFAULTS,
 ) -> list[int] | Built:
     """The prompt's token ids; with images, the prompt that the modality
     frontend built (`req.built`), no image decoded and its tokens not written
     out - through the same effort ladder and checks as text. `ContextTooLong`
-    when the images alone take more than `max_image_tokens`."""
+    when the images alone take more than `max_image_tokens`. `defaults` have the
+    budget of a request that names none: one of 0 switches thinking off."""
     if not getattr(tokenizer, "has_chat_template", True):
         raise ApiError("this model has no chat template; use /v1/completions")
     refuse_own_settings(tokenizer, req.template_kwargs, "chat_template_kwargs.")
@@ -1070,11 +1090,17 @@ def build_prompt(
             name = req.asked_names[0 if req.switches else 1]
         _think_after_all(tokenizer, req, name)
     effort_kwarg = cap.kwarg or "reasoning_effort"
-    place_effort(req, cap, can_stop_thinking(tokenizer))
+    can_be_off = can_stop_thinking(tokenizer)
+    place_effort(req, cap, can_be_off)
     is_strict = compatibility.EFFORT not in req.adjusts
     if is_strict:  # Nothing takes the place of a level: that is known here.
         _compare_effort(tokenizer, req, cap)
         _go_without_thinking(tokenizer, req)
+    if can_be_off and _reasoning_budget(tokenizer, req, defaults) == 0:
+        # Only here, since the checks above judge what the request itself says.
+        req.template_kwargs["enable_thinking"] = False
+        req.reasoning_effort = None  # A later render would place it beside the off.
+        place_effort(req, cap, can_be_off)
     if "enable_thinking" in req.template_kwargs and (
         "thinking" in req.template_kwargs
         or getattr(tokenizer, "thinking_kwarg", None) == "thinking"
@@ -1767,21 +1793,13 @@ def to_generation_request(
     `max_prompt_tokens` are the engine's."""
     prompt_cap = lowest(max_prompt_tokens, req.max_prompt_tokens)
     max_image_tokens = lowest(max_context, prompt_cap)
-    prompt = build_prompt(tokenizer, req, frontend, max_image_tokens)
+    prompt = build_prompt(tokenizer, req, frontend, max_image_tokens, defaults)
     min_response = (
         defaults.min_response_tokens
         if req.min_response_tokens is None
         else req.min_response_tokens
     )
-    max_reasoning = req.max_reasoning_tokens
-    if max_reasoning is None or (max_reasoning == 0 and req.lifts_zero):
-        max_reasoning = default_budget(tokenizer, defaults)
-        if max_reasoning == 0 and req.thinking_requested and not req.lowered_by:
-            # A server budget of 0 is thinking switched off by default; a
-            # request that switched it on is bound by its room alone.
-            max_reasoning = None
-    if max_reasoning == 0 and req.lifts_zero:
-        max_reasoning = None
+    max_reasoning = _reasoning_budget(tokenizer, req, defaults)
 
     def limits_of(prompt: list[int] | Built) -> ReasoningLimits | None:
         turn, has_tools = _from_assistant_start(prompt, req), bool(req.tools)
@@ -1857,7 +1875,7 @@ def to_generation_request(
             if prompt_format(tokenizer).checks_effort_pair:
                 # No room to think stands for the request's off in the pair.
                 req.asked_switch, req.asked_effort = False, None
-            prompt = build_prompt(tokenizer, req, frontend, max_image_tokens)
+            prompt = build_prompt(tokenizer, req, frontend, max_image_tokens, defaults)
             completion_cap, _ = budget(
                 max_context, len(prompt), req.max_tokens, min_response
             )

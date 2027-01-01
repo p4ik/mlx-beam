@@ -531,11 +531,12 @@ def count_tokens(
     req: MessagesRequest,
     frontend=None,
     max_image_tokens: int | None = None,
+    defaults: RequestDefaults = DEFAULTS,
 ) -> dict:
     """The prompt as the template renders it, counted - with images, as
     the frontend expands it, none of them decoded: an estimate where one turns out
     to be damaged. `ContextTooLong` as `build_prompt` raises it."""
-    prompt = build_prompt(tokenizer, req.chat, frontend, max_image_tokens)
+    prompt = build_prompt(tokenizer, req.chat, frontend, max_image_tokens, defaults)
     return {"input_tokens": len(prompt)}
 
 
