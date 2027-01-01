@@ -790,12 +790,15 @@ def refusal(model, policy):
     try:
         engine.start()
     except EngineDead as dead:
-        said = re.search(
-            r"asks for (\d) bits on (\d+) layer\(s\) the model cannot serve "
-            r"quantized \(([^;)]+); layers (\[[^\]]*\])",
+        said = re.findall(
+            r"for (\d) bits on (\d+) layer\(s\) the model cannot serve quantized "
+            r"\(([^;)]+); layers (\[[^\]]*\])",
             str(dead),
         )
-        return said and (int(said[1]), int(said[2]), said[3].split(", "), said[4])
+        bits, counts, reasons, layers = zip(*said, strict=True)
+        [asked] = set(bits)
+        count = sum(map(int, counts))
+        return int(asked), count, sorted(reasons), ", ".join(layers)
     finally:
         engine.stop()
     return None
