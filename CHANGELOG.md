@@ -99,6 +99,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Under `--exact-verify kernels` a conversation from `--prompt-cache-dir` went on from
   what the fast verify of an earlier run had left
   ([#213](https://github.com/p4ik/mlx-beam/pull/213))
+- With a reasoning budget of 0, `count_tokens` and the check of the context took the
+  prompt with thinking on, not the one without it that runs
+  ([#216](https://github.com/p4ik/mlx-beam/pull/216))
 
 ## [0.1.0a14] - 2026-12-26
 

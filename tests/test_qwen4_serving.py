@@ -272,6 +272,19 @@ def test_thinking_off_writes_the_empty_block_into_the_prompt(tok):
     assert effort_of(tok, generation) == "off"
 
 
+def test_a_request_that_was_counted_runs_with_the_same_prompt(tok):
+    """A budget of 0 leaves no level behind that the next render would place."""
+    body = {
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "high"},
+        "chat_template_kwargs": {"thinking_budget": 0},
+    }
+    asked = messages.parse_messages_request(body, "m")
+    counted = messages.count_tokens(tok, asked)["input_tokens"]
+    assert len(chat.to_generation_request(tok, asked.chat).tokens) == counted
+
+
 def test_the_effort_capability_is_read_from_the_native_renderer(tok):
     capability = effort_capability(tok)
     assert capability.describe() == {

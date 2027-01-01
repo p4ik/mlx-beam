@@ -1025,7 +1025,11 @@ class Handler(BaseHTTPRequestHandler):
         engine = self.served.engine
         most = chat.lowest(engine.max_context, engine.max_prompt_tokens)
         counted = messages.count_tokens(
-            self.served.tokenizer, req, self.served.frontend, most
+            self.served.tokenizer,
+            req,
+            self.served.frontend,
+            most,
+            self.served.defaults,
         )
         self._note_adjusted(req.chat.adjusted)
         self._send_json(200, counted, compatibility.header(req.chat.adjusted))
