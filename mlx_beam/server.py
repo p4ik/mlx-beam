@@ -268,7 +268,9 @@ class Served:
                     # default a request may override.
                     "context_length": self.engine.max_context,
                     "max_model_len": self.engine.max_context,
-                    "max_completion_tokens": self.defaults.max_completion_tokens,
+                    "max_completion_tokens": chat.lowest(
+                        self.defaults.max_completion_tokens, self.engine.max_context
+                    ),
                     "input_modalities": modalities,
                     "capabilities": caps,
                 }

@@ -19,7 +19,6 @@ from mlx_beam.package import (
 
 # mlx-lm's defaults (sample_utils.make_sampler, server.py at the pin).
 MLX_LM_DEFAULTS = {
-    "max_completion_tokens": 512,
     "temperature": 0.0,
     "top_p": 1.0,
     "top_k": 0,
@@ -30,8 +29,12 @@ MLX_LM_DEFAULTS = {
     "chat_template_args": {},
 }
 
-# Ours, with no mlx-lm counterpart: no reasoning budget, no reserve.
+# Ours: no reasoning budget, no reserve, and room for reasoning before the answer, which
+# mlx-lm's 512 tokens are not: a model of 3B reasons for 1,300 to 2,000 on a hard
+# question (2027-01-01, M5 Ultra). 32768 is a placeholder for more than an answer takes:
+# a model in a loop still ends, at 50 tokens per second after 11 minutes.
 BEAM_DEFAULTS = {
+    "max_completion_tokens": 32768,
     "max_reasoning_tokens": None,
     "min_response_tokens": 0,
     "compatibility_mode": "off",
@@ -79,7 +82,7 @@ def is_finite_number(value) -> bool:
 
 @dataclass
 class RequestDefaults:
-    max_completion_tokens: int = 512
+    max_completion_tokens: int = BEAM_DEFAULTS["max_completion_tokens"]
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = 0

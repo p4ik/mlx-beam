@@ -204,8 +204,8 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
         type=_positive_int,
         default=None,
         help="generated tokens when the client sends no max_tokens / "
-        "max_completion_tokens / max_output_tokens; the request overrides "
-        "(mlx-lm: --max-tokens, default 512)",
+        "max_completion_tokens / max_output_tokens; the request overrides, and "
+        "the context ends an answer earlier (default: 32768; mlx-lm: --max-tokens)",
     )
     limits.add_argument(
         "--max-reasoning-tokens",
