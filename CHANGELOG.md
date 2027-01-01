@@ -20,6 +20,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#203](https://github.com/p4ik/mlx-beam/pull/203))
 - The start stops where a value of the server asks for such a level, or switches off a
   model that always thinks ([#203](https://github.com/p4ik/mlx-beam/pull/203))
+- `--ngram-table ssd` replaces `--stream-ngram-table`; with `auto`, the default, the
+  package can name the place in its manifest, and `/health.ngram_table` says who
+  decided ([#206](https://github.com/p4ik/mlx-beam/pull/206))
 - `/v1/messages` refuses a `thinking` that contradicts a switch in
   `chat_template_kwargs` of the same request
   ([#201](https://github.com/p4ik/mlx-beam/pull/201))

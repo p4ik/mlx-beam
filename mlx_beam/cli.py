@@ -14,6 +14,10 @@ from typing import Any
 from mlx_beam import __version__
 from mlx_beam.api.compatibility import MODES
 
+# Where the n-gram table of a model can lie.
+SSD, RAM = "ssd", "ram"
+NGRAM_PLACES = (SSD, RAM)
+
 
 def doctor(as_json: bool = False) -> int:
     """Report what this machine offers: Python, MLX, device, memory."""
@@ -430,18 +434,21 @@ def add_serve_arguments(p: argparse.ArgumentParser) -> None:
     )
     memory = p.add_argument_group(
         "weights on disk",
-        "every weight is held in memory unless a flag here leaves a part in the "
-        "checkpoint's files",
+        "every weight is held in memory unless a flag here, or the package, leaves a "
+        "part in the checkpoint's files",
     )
     memory.add_argument(
-        "--stream-ngram-table",
-        action="store_true",
-        help="read the n-gram table of a Qwen4 MoE checkpoint from its files "
-        "instead of holding it in memory: only the rows of the tokens at hand and "
-        "of the next part of a prompt are read, and they are dequantized as the "
-        "resident table does, with the same result bit for bit. "
-        "A checkpoint without such a table, or with one the reader cannot "
-        "stream, stops the start; /health.streamed reports the reads",
+        "--ngram-table",
+        default="auto",
+        choices=("auto", *NGRAM_PLACES),
+        help="where the n-gram table of a Qwen4 MoE checkpoint lies: 'ssd' leaves it "
+        "in the checkpoint's files and reads the rows of the tokens at hand and of "
+        "the next part of a prompt, with the same result bit for bit, and stops the "
+        "start where the checkpoint has no table that can be read so; 'ram' holds it "
+        "in memory; 'auto' does what the package names in its manifest, else 'ram', "
+        "also where a table named 'ssd' cannot be read so. "
+        "/health.ngram_table says what holds and who decided, /health.streamed "
+        "reports the reads",
     )
     p.add_argument(
         "--trust-remote-code",
@@ -1293,6 +1300,58 @@ def check_template_flags(args, tokenizer) -> None:
         )
 
 
+def choose_table_place(args, choices, folder: Path):
+    """The Choice of where the n-gram table lies, by the config.json in `folder`; None
+    for a model without one."""
+    from mlx_beam.choice import Choice
+    from mlx_beam.engine.ngram_table import check_family
+    from mlx_beam.foreign_text import shown
+
+    def read(place: object) -> str:
+        if place not in NGRAM_PLACES:
+            raise ValueError(f"the place is {shown(place)}, not {SSD} or {RAM}")
+        if place == SSD:
+            check_family(folder)
+        return place
+
+    asked = args.ngram_table
+    try:
+        place = choices.make(
+            "ngram_table",
+            Choice(RAM, "default"),
+            user=None if asked == "auto" else Choice(asked, "flag"),
+            package=choices.take("ngram_table"),
+            read=read,
+        )
+    except ValueError as e:
+        raise ValueError(f"--ngram-table {asked}: {e}") from None
+    try:
+        check_family(folder)
+    except ValueError:
+        return None
+    return place
+
+
+def log_streamed_table(table: dict, log) -> None:
+    log.info(
+        "n-gram table on disk: %d rows, %.2f GB in %d %s over %d files",
+        table["rows"],
+        table["bytes"] / 1e9,
+        table["groups"],
+        table["layout"],
+        table["files"],
+    )
+    late = table["late_rows"]
+    log.info(
+        "n-gram rows of a decode step: %s",
+        (
+            "a kernel waits for them while they are read"
+            if late["wait"] == "kernel"
+            else f"read before the step is sent off ({late['reason']})"
+        ),
+    )
+
+
 def idle_on_this_model(args, tokenizer) -> list[str]:
     """What was set and changes nothing because of the model. No reason to stop:
     a launcher sets such flags for every model alike."""
@@ -1454,10 +1513,7 @@ def serve(args) -> int:
         choices = package.choices(manifest)
         renderer.check_flags(config_folder, template)
         check_template_args(renderer.native_format(config_folder), args)
-        if args.stream_ngram_table:
-            from mlx_beam.engine import ngram_table
-
-            ngram_table.check_family(config_folder)
+        table_place = choose_table_place(args, choices, config_folder)
         # The format, the weights, the tokenizer and the table come from the
         # commit whose config.json was checked: the name can move meanwhile.
         folder = fetch_without_weights(
@@ -1616,21 +1672,51 @@ def serve(args) -> int:
         # RuntimeError: a file that is no safetensors, or not all of it.
         except (OSError, KeyError, RuntimeError, ValueError) as e:
             return refuse(f"--draft-model {args.draft_model}: {e}")
-    try:
-        # Lazy, so the table is replaced before anything of it is read.
-        model, _ = load_model(
-            model_path,
-            lazy=args.stream_ngram_table,
-            trust_remote_code=trust_remote_code,
-        )
-    except Exception as e:  # noqa: BLE001 - told apart by the files
-        missing = missing_shards(model_path)
-        known = isinstance(e, (OSError, RuntimeError, ValueError))
-        if not missing and not known:
-            raise
-        absent = f"{', '.join(missing)} is not there; " if missing else ""
-        reason = f"{absent}{e if known else repr(e)}"
-        return refuse(f"--model {args.model}: the weights do not load: {reason}")
+    import mlx.core as mx
+
+    from mlx_beam.choice import Choice
+    from mlx_beam.engine import ngram_table
+    from mlx_beam.engine.records import ReadError
+
+    streamed = {}
+    while True:
+        is_on_disk = table_place is not None and table_place.value == SSD
+        try:
+            # Lazy, so the table is replaced before anything of it is read.
+            model, _ = load_model(
+                model_path, lazy=is_on_disk, trust_remote_code=trust_remote_code
+            )
+            if is_on_disk:
+                try:
+                    stream = ngram_table.stream_tables(model, model_path)
+                except (OSError, ValueError, ReadError) as e:
+                    if table_place.source != "manifest":
+                        return refuse(f"--ngram-table {SSD}: {e}")
+                    missed = one_line(f"ngram_table: {e}")
+                    packaged["not_used"].append(missed)
+                    log.warning("package: %s", missed)
+                    table_place = Choice(RAM, "default")
+                    del model
+                    continue
+                streamed["ngram_table"] = stream
+                mx.eval(model.parameters())
+        except Exception as e:  # noqa: BLE001 - told apart by the files
+            missing = missing_shards(model_path)
+            known = isinstance(e, (OSError, RuntimeError, ValueError))
+            if not missing and not known:
+                raise
+            absent = f"{', '.join(missing)} is not there; " if missing else ""
+            reason = f"{absent}{e if known else repr(e)}"
+            return refuse(f"--model {args.model}: the weights do not load: {reason}")
+        break
+    if table_place is not None and not (streamed or ngram_table.has_table(model)):
+        table_place = None  # A model of the family can go without.
+    if table_place is not None:
+        log.info("n-gram table: %s (%s)", table_place.value, table_place.source)
+    elif args.ngram_table == RAM:
+        log.info("no effect here: --ngram-table: this model has no n-gram table")
+    if streamed:
+        log_streamed_table(streamed["ngram_table"].describe(), log)
     if policy.names_layers and not is_kv_known:
         # The same choice again, by what the loaded model carries.
         late = Choices()
@@ -1650,35 +1736,6 @@ def serve(args) -> int:
             if missed not in packaged["not_used"]:
                 packaged["not_used"].append(missed)
                 log.warning("package: %s", missed)
-    streamed = {}
-    if args.stream_ngram_table:
-        import mlx.core as mx
-
-        from mlx_beam.engine.records import ReadError
-
-        try:
-            streamed["ngram_table"] = ngram_table.stream_tables(model, model_path)
-        except (OSError, ValueError, ReadError) as e:
-            return refuse(f"--stream-ngram-table: {e}")
-        mx.eval(model.parameters())
-        table = streamed["ngram_table"].describe()
-        log.info(
-            "n-gram table on disk: %d rows, %.2f GB in %d %s over %d files",
-            table["rows"],
-            table["bytes"] / 1e9,
-            table["groups"],
-            table["layout"],
-            table["files"],
-        )
-        late = table["late_rows"]
-        log.info(
-            "n-gram rows of a decode step: %s",
-            (
-                "a kernel waits for them while they are read"
-                if late["wait"] == "kernel"
-                else f"read before the step is sent off ({late['reason']})"
-            ),
-        )
     try:
         proposer = proposer_from_args(args, model, model_path, log, loaded_head)
     except (OSError, KeyError, RuntimeError, ValueError) as e:
@@ -1722,6 +1779,7 @@ def serve(args) -> int:
         prompt_cache_disk_bytes=args.prompt_cache_disk_bytes,
         cache_identity=identity,
         streamed=streamed or None,
+        ngram_table=table_place,
     )
     if args.lookup and proposer is not None:
         # A prompt of zeros the warm-up's lookup rows find their copy in.

@@ -495,14 +495,25 @@ def check_family(model_path: str | Path) -> None:
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except (OSError, ValueError) as e:
-        raise ValueError(f"--stream-ngram-table: config.json: {e}") from None
+        raise ValueError(f"config.json: {e}") from None
     kind = config.get("model_type") if isinstance(config, dict) else None
-    if not isinstance(kind, str) or not families.has_ngram_table(model_package(config)):
+    try:
+        has_one = isinstance(kind, str) and families.has_ngram_table(
+            model_package(config)
+        )
+    except (AttributeError, TypeError) as e:
+        # Another check names the field; it is no family that is known here.
+        raise ValueError(f"config.json: {e}") from None
+    if not has_one:
         named = f"a {kind} checkpoint" if kind else "a checkpoint without a model_type"
         raise ValueError(
-            f"--stream-ngram-table: {named} has no n-gram table to stream "
-            "(a Qwen4 MoE checkpoint has one)"
+            f"{named} has no n-gram table to stream " "(a Qwen4 MoE checkpoint has one)"
         )
+
+
+def has_table(model) -> bool:
+    """Whether the loaded model has an n-gram table in memory."""
+    return bool(_ple_layers(model))
 
 
 def stream_tables(model, model_path: str | Path) -> NGramStream:
