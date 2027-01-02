@@ -392,15 +392,63 @@ def _shared_exceptions(
     return {i: excepted[of[i]] for i in shared if of[i] in excepted}
 
 
+def _excepted(model: Any, policy: KVPolicy, caches: list[Any]) -> dict[int, str]:
+    """The reason of each layer that the policy cannot quantize, also of one that it
+    names and that reads the cache of such a layer."""
+    excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
+    return excepted | _shared_exceptions(model, policy, caches, excepted)
+
+
+def _stops_the_start(reason: str) -> bool:
+    """Whether a layer that is named with bits is refused for this reason: it has nothing
+    to quantize. MLA and attention sinks in a plain cache stop the start in any case. For
+    any other reason the layer keeps full precision, with a notice: the bits can be right,
+    and beam lacks the form for them."""
+    return reason in NOT_KV.values()
+
+
+def _refusal(policy: KVPolicy, refused: dict[int, str]) -> str:
+    """Each layer with the bits that are asked for and the reason against them."""
+    alike: dict[tuple[int | None, str], list[int]] = {}
+    for i, reason in sorted(refused.items()):
+        alike.setdefault((policy.bits_for(i), reason), []).append(i)
+    told = (
+        f"{bits} bits on {len(layers)} layer(s) the model cannot serve quantized "
+        f"({reason}; layers {layers[:8]}{'...' if len(layers) > 8 else ''})"
+        for (bits, reason), layers in alike.items()
+    )
+    return f"kv policy asks for {', and for '.join(told)}"
+
+
+def kept_notice(model: Any, policy: KVPolicy) -> str | None:
+    """What an operator has to know of the layers that the policy names and that keep
+    full precision all the same; None where there are none."""
+    named = [i for i, bits in policy.layers.items() if bits]
+    if not named:
+        return None
+    excepted = _excepted(model, policy, make_prompt_cache(model))
+    kept = {i: excepted[i] for i in named if i in excepted}
+    kept = {i: reason for i, reason in kept.items() if not _stops_the_start(reason)}
+    if not kept:
+        return None
+    reasons = ", ".join(sorted(set(kept.values())))
+    return (
+        f"{len(kept)} of the {len(named)} layers that the KV profile names keep "
+        f"full precision ({reasons}): beam has no quantized form for them, so the KV "
+        "cache takes more memory than the profile says"
+    )
+
+
 def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     """A fresh per-request cache list, quantized where the policy says so.
 
     Starts from what the model asks for (hybrids bring their own layout via
     ``make_cache``) and swaps only plain ``KVCache`` entries, alone or as a part
-    of a ``CacheList``, that the model can serve quantized (``kv_exceptions``);
-    bits on an excepted layer are an error here, at start, not a dead worker at
-    the first decode step, and so are bits that no layer of the model takes or
-    for a layer it does not have.
+    of a ``CacheList``, that the model can serve quantized (``kv_exceptions``).
+    Bits for all layers leave out those that cannot take them. A layer that is
+    named with bits and can have none (``_stops_the_start``) is an error here, at
+    start, not a dead worker at the first decode step, and so are bits that no
+    layer of the model takes or for a layer it does not have.
     """
     caches = make_prompt_cache(model)
     if not policy.names_layers:
@@ -413,25 +461,21 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
             f"kv policy names layer {unknown[0]}, and the model has the layers 0 to "
             f"{layers - 1}"
         )
-    excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model, caches)}
-    excepted |= _shared_exceptions(model, policy, caches, excepted)
+    excepted = _excepted(model, policy, caches)
     quantized = [
         i
         for i, c in enumerate(caches)
         if policy.bits_for(i) is not None
         and (type(c) is KVCache or type(c) is CacheList and i not in excepted)
     ]
-    refused = [i for i in quantized if i in excepted]
+    named = (i for i, bits in policy.layers.items() if bits and i in excepted)
+    refused = {i for i in named if _stops_the_start(excepted[i])}
+    refused |= {i for i in quantized if i in excepted}
     if not quantized:
         # No layer takes the bits: the policy would hold in name only.
-        refused = [i for i in excepted if policy.bits_for(i) is not None]
+        refused = {i for i in excepted if policy.bits_for(i) is not None}
     if refused:
-        reasons = sorted({excepted[i] for i in refused})
-        raise ValueError(
-            f"kv policy asks for {policy.bits_for(refused[0])} bits on "
-            f"{len(refused)} layer(s) the model cannot serve quantized "
-            f"({', '.join(reasons)}; layers {refused[:8]}{'...' if len(refused) > 8 else ''})"
-        )
+        raise ValueError(_refusal(policy, {i: excepted[i] for i in refused}))
     if quantized:
         # mx.quantize wants the head dim divisible by the group; say so in
         # terms of the policy instead of a kernel error at warm-up.

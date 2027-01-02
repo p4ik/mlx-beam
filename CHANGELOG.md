@@ -117,6 +117,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - Attention over a quantized KV cache could give NaN in float16 where a prompt is read
   beside one that is more than 512 tokens longer
   ([#220](https://github.com/p4ik/mlx-beam/pull/220))
+- A KV profile with bits that a layer cannot take was silently followed in part: now the
+  start stops, or the log says so for a sliding window
+  ([#223](https://github.com/p4ik/mlx-beam/pull/223))
 
 ## [0.1.0a14] - 2026-12-26
 

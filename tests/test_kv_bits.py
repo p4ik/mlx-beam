@@ -13,10 +13,12 @@ from mlx.utils import tree_flatten
 
 from mlx_beam import cli, families, server
 from mlx_beam._vendor.mlx_lm import utils
-from mlx_beam._vendor.mlx_lm.models import llama
-from mlx_beam.engine import KVPolicy, persist
+from mlx_beam._vendor.mlx_lm.models import gemma4, llama
+from mlx_beam._vendor.mlx_lm.models.cache import KVCache
+from mlx_beam.engine import Engine, EngineDead, KVPolicy, persist
 from mlx_beam.package import sha256_of
 from tests.stub_tokenizer import StubTokenizer
+from tests.test_engine import GEMMA4_MEROMERO
 from tests.test_model_classes import CLASSES
 from tests.test_model_classes import tiny as tiny_class
 from tests.test_quantized_kv import TINY_LLAMA, tiny_llama
@@ -548,6 +550,124 @@ def test_a_profile_that_the_loaded_model_carries_is_in_use(tmp_path, serve):
     # Decided twice, told once.
     [missed] = health["package"]["not_used"]
     assert "of_tomorrow" in missed and said.count("of_tomorrow") == 1
+
+
+# -- layers that a profile names and that cannot take the bits ----------------
+
+# Of six layers the third and the sixth read the whole context, the others a window.
+# OptiQ's converter measures each layer and names them all.
+GEMMA4 = dict(model_type="gemma4", vocab_size=64, text_config=GEMMA4_MEROMERO)
+EVERY_LAYER = [
+    {"layer_idx": i, "bits": 8 if i % 3 == 2 else 4, "group_size": 64} for i in range(6)
+]
+IN_USE = [None, None, 8, None, None, 8]
+
+
+def tiny_gemma4():
+    mx.random.seed(0)
+    model = gemma4.Model(gemma4.ModelArgs.from_dict(GEMMA4))
+    mx.eval(model.parameters())
+    return model
+
+
+def of_class(folder, config):
+    """The folder's config.json for another model, its package manifest still named."""
+    shipped = json.loads((folder / "config.json").read_text())
+    extras = {k: v for k, v in shipped.items() if k == "extras"}
+    (folder / "config.json").write_text(json.dumps(config | extras))
+
+
+@pytest.mark.parametrize("prefill", ["exact", "quantized"])
+@pytest.mark.parametrize("way", ["manifest", "bundled", "file"])
+def test_windows_that_a_profile_names_keep_full_precision_with_a_notice(
+    tmp_path, serve, way, prefill
+):
+    if way == "manifest":
+        package(tmp_path, EVERY_LAYER)
+    else:
+        checkpoint(tmp_path, "kv_config.json", profile=EVERY_LAYER)
+    of_class(tmp_path, GEMMA4)
+    word = {"manifest": "auto", "file": str(tmp_path / "kv_config.json")}.get(way, way)
+    flags = ["--kv-bits", word, "--kv-prefill", prefill]
+    health, said = serve(tmp_path, *flags, model=tiny_gemma4)
+    assert in_use(health) == IN_USE
+    notice = health["kv"]["notice"]
+    assert "4 of the 6 layers" in notice and "(sliding window)" in notice
+    assert "more memory than the profile says" in notice
+    assert said.count(notice) == 1
+
+
+def test_bits_for_all_layers_need_no_notice_of_the_windows(tmp_path, serve):
+    (tmp_path / "config.json").write_text(json.dumps(GEMMA4))
+    health, said = serve(tmp_path, "--kv-bits", "8", model=tiny_gemma4)
+    assert in_use(health) == IN_USE and health["kv"]["notice"] is None
+    assert "keep full precision" not in said
+
+
+@pytest.mark.parametrize("word", ["auto", "bundled", "file"])
+def test_a_recurrent_layer_that_a_profile_names_is_told_with_the_reason(
+    tmp_path, serve, word
+):
+    """The profile that the package brings goes unused, with the reason; one that was
+    asked for stops the start."""
+    package(tmp_path, [{"layer_idx": i, "bits": 8, "group_size": 32} for i in range(2)])
+    of_class(tmp_path, CLASSES["granitemoehybrid"]["cfg"])
+    health, said = serve(
+        tmp_path,
+        "--kv-bits",
+        str(tmp_path / SHIPS) if word == "file" else word,
+        model=lambda: tiny_class("granitemoehybrid"),
+    )
+    assert "recurrent state; layers [0]" in said
+    if word != "auto":
+        assert health is None
+        return
+    [missed] = health["package"]["not_used"]
+    assert "recurrent state; layers [0]" in missed and not any(in_use(health))
+
+
+def notice_of(model, **bits):
+    with Engine(model, kv_policy=KVPolicy(**bits)) as engine:
+        kv = engine.health()["kv"]
+    return [layer.get("bits") for layer in kv["applied"]], kv["notice"]
+
+
+def test_bits_for_all_layers_with_an_exception_that_is_named():
+    """What is named counts, whatever holds for the others: a window gets a notice, a
+    recurrent layer stops the start."""
+    used, notice = notice_of(tiny_gemma4(), bits=8, layers={0: 4, 2: 4})
+    assert used == [None, None, 4, None, None, 8]
+    assert notice.startswith("1 of the 2 layers") and "(sliding window)" in notice
+    with pytest.raises(EngineDead, match=r"for 4 bits .*recurrent state; layers \[0\]"):
+        notice_of(tiny_class("granitemoehybrid"), bits=8, group_size=32, layers={0: 4})
+
+
+def test_a_refusal_gives_each_layer_its_bits_and_its_reason():
+    model = tiny_class("nemotron_h")
+    layers = {0: 8, 1: 4, 2: 8, 3: 8}
+    with pytest.raises(EngineDead) as dead:
+        notice_of(model, layers=layers, group_size=32)
+    assert (
+        "asks for 8 bits on 2 layer(s) the model cannot serve quantized (no attention; "
+        "layers [0, 2]), and for 4 bits on 1 layer(s) the model cannot serve quantized "
+        "(recurrent state; layers [1])"
+    ) in str(dead.value)
+
+
+class OfItsOwn(KVCache):
+    """A cache class that beam does not know."""
+
+
+def test_a_named_layer_with_a_cache_of_its_own_keeps_full_precision(monkeypatch):
+    model = tiny_llama()
+
+    def make_cache(self):
+        return [OfItsOwn(), KVCache()]
+
+    monkeypatch.setattr(llama.Model, "make_cache", make_cache, raising=False)
+    used, notice = notice_of(model, layers={0: 8, 1: 8}, group_size=32)
+    assert used == [None, 8]
+    assert notice.startswith("1 of the 2 layers") and "(OfItsOwn cache)" in notice
 
 
 # -- when a layer becomes quantized --------------------------------------------

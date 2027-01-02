@@ -40,6 +40,7 @@ from mlx_beam.engine.kv import (
     for_prefill,
     for_store,
     keeps_codes,
+    kept_notice,
     kv_exceptions,
     make_request_cache,
 )
@@ -478,6 +479,8 @@ class Engine:
         self._counted = self._count(None)
         self._last_step = 0.0
         self._applied_caches: list[dict] | None = None
+        # Of layers that the KV policy names and that keep full precision.
+        self._kv_notice: str | None = None
         # Finished rows whose store entry could not be written (health).
         self.store_failures = 0
         # Checkpoints of running rows that went for a prompt without room (health).
@@ -907,6 +910,7 @@ class Engine:
                 "policy": self.kv_policy.describe(),
                 # What the last batch was built from, layer by layer.
                 "applied": self._applied_caches,
+                "notice": self._kv_notice,
                 # Layers the policy may quantize, and the ones it must not,
                 # each with the reason (sinks, MLA, sliding window, recurrent, no
                 # attention).
@@ -1758,6 +1762,9 @@ class Engine:
         self.prefill_valve.end_warm_up(len(self.warmup_tokens))
         self._forget_row(uid)
         self._applied_caches = describe_caches(cache)
+        self._kv_notice = kept_notice(self.model, self.kv_policy)
+        if self._kv_notice:
+            logger.warning("kv: %s", self._kv_notice)
         if self.speculator is not None or self.image_capabilities["position_ids"]:
             # The trunk's head must give the model's own logits: a family
             # whose post-processing it does not compose is refused here.

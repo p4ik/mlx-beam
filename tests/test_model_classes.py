@@ -30,6 +30,7 @@ from mlx_beam._vendor.mlx_lm.models.cache import (
     save_prompt_cache,
 )
 from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy
+from mlx_beam.engine.kv import kv_exceptions
 from mlx_beam.engine.speculative import SpeculativeGenerationBatch
 from tests.test_engine import persistent_engine, run, wait_loaded
 from tests.test_speculative import (
@@ -416,15 +417,43 @@ def test_the_blocks_of_a_real_checkpoint_answer_as_the_model_alone():
     assert (len(kv["applied"]), kv["quantizable_layers"]) == (80, 54)
 
 
+@pytest.mark.parametrize(
+    "name, layer, reason",
+    [
+        ("nemotron_nas_linear_first", 0, "no attention"),
+        ("nemotron_h", 0, "no attention"),
+        ("nemotron_h", 1, "recurrent state"),
+        ("granitemoehybrid", 0, "recurrent state"),
+    ],
+)
+@pytest.mark.parametrize("is_alone", [True, False])
+def test_bits_for_a_named_layer_that_can_have_none_stop_the_start(
+    name, layer, reason, is_alone
+):
+    """Also beside a layer that takes them. Bits for all layers leave it out."""
+    model = tiny(name)
+    excepted = {e["layer"]: e["reason"] for e in kv_exceptions(model)}
+    free = next(i for i in range(len(model.layers)) if i not in excepted)
+    assert excepted[layer] == reason
+    named = {layer: 8} if is_alone else {layer: 8, free: 8}
+    engine = Engine(model, kv_policy=KVPolicy(layers=named, group_size=32))
+    with pytest.raises(EngineDead, match=rf"{reason}; layers \[{layer}\]"):
+        engine.start()
+    for policy in (
+        KVPolicy(bits=8, group_size=32),
+        KVPolicy(layers={layer: None, free: 8}, group_size=32),
+    ):
+        with Engine(model, kv_policy=policy) as engine:
+            kv = engine.health()["kv"]
+        assert kv["applied"][free]["bits"] == 8 and "bits" not in kv["applied"][layer]
+        assert {"layer": layer, "reason": reason} in kv["exceptions"]
+        assert kv["notice"] is None
+
+
 def test_kv_bits_go_only_to_layers_that_keep_something():
-    """A profile for the linear layer alone would hold in name only and is
-    refused. Beside another layer it is an exception with a reason, and Health
-    gives bits only to a layer whose stored cache has them."""
+    """Health gives bits only to a layer whose stored cache has them."""
     model = tiny("nemotron_nas_linear_first")
-    only = Engine(model, kv_policy=KVPolicy(layers={0: 8}, group_size=32))
-    with pytest.raises(EngineDead, match="no attention"):
-        only.start()
-    policy = KVPolicy(layers={0: 8, 1: 8}, group_size=32)
+    policy = KVPolicy(layers={1: 8}, group_size=32)
     with Engine(model, kv_policy=policy) as engine:
         out, _ = run(engine, SYSTEM)
         kv, entry = engine.health()["kv"], entry_of(engine, SYSTEM, out)
