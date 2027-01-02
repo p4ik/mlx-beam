@@ -1697,20 +1697,24 @@ PROPOSING = {
 
 @pytest.mark.parametrize("verify", ["auto", "on", "off"])
 @pytest.mark.parametrize("proposing", list(PROPOSING))
+@pytest.mark.parametrize("bits", ["auto", "8"])
 def test_each_verify_starts_with_the_head_the_lookup_and_both(
-    checkpoint, proposing, verify, monkeypatch
+    checkpoint, bits, proposing, verify, monkeypatch
 ):
     """`auto` and `off` speculate with each proposer through the block
-    verify, `on` through the exact one."""
+    verify, `on` through the exact one, with the keys and values quantized too."""
     folder, _, _ = checkpoint
     loaded, _ = utils.load_model(folder)
-    flags = [*PROPOSING[proposing], "--exact-verify", verify]
+    flags = [*PROPOSING[proposing], "--exact-verify", verify, "--kv-bits", bits]
+    if bits == "8":
+        flags += ["--kv-group-size", "32"]
     engine = serve_until_started(monkeypatch, folder, loaded, *flags)
     assert isinstance(engine, Engine), engine
     try:
-        h = engine.health()["speculative"]
+        h, kv = engine.health()["speculative"], engine.health()["kv"]
     finally:
         engine.stop()
+    assert kv["applied"][3].get("bits") == (8 if bits == "8" else None)
     assert h["active"] and h["cycles"] >= 1
     assert h.get("exact_verify") == verify
     assert h["mode"] == ("kernels" if verify == "on" else "block")

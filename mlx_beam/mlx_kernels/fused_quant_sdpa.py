@@ -79,11 +79,14 @@ def fused_quantized_scaled_dot_product_attention(
         else:
             mask_arr = mask
         if n_repeats > 1 and mask_arr.ndim > 3:
-            mask_arr = mx.expand_dims(mask_arr, -3)
+            # One mask for all heads, or one for each query head.
+            by_kv_head = (min(mask_arr.shape[-3], n_kv_heads), -1)
+            mask_arr = mx.unflatten(mask_arr, -3, by_kv_head)
 
     # The running max, sum and output accumulate in float32 across tiles;
     # fp16 stops resolving the sum past a few thousand tokens.
     acc_dtype = mx.float32
+    hides_tiles = mask is not None and queries.dtype == mx.float16
     o_acc = None
     row_max = None
     row_sum = None
@@ -114,6 +117,10 @@ def fused_quantized_scaled_dot_product_attention(
                 scores = scores + mask_chunk
 
         chunk_max = mx.max(scores, axis=-1, keepdims=True)
+        if hides_tiles:
+            # A tile without a visible key gets no weight: its values, all added up,
+            # can be more than float16 holds.
+            chunk_max = mx.maximum(chunk_max, mx.finfo(acc_dtype).min / 2)
         if o_acc is None:
             row_max = chunk_max
             exps = mx.exp(scores - row_max)
@@ -145,6 +152,8 @@ def fused_quantized_scaled_dot_product_attention(
             row_max = new_max
             row_sum = new_sum
 
+    if hides_tiles:
+        row_sum = mx.maximum(row_sum, 1)  # Less is a query that sees no key at all.
     out = (o_acc / row_sum).astype(queries.dtype)
 
     if n_repeats > 1:

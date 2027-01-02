@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,6 +10,7 @@ import mlx.core as mx
 
 from mlx_beam._vendor.mlx_lm.models.cache import (
     BatchKVCache,
+    CacheList,
     KVCache,
     make_prompt_cache,
 )
@@ -58,7 +59,8 @@ class KVPolicy:
     layers (mixed precision, set at conversion time and carried in the
     package). Recurrent state, sliding-window and chunked caches are never
     quantized here: their size is bounded and the batch path has no quantized
-    form for them.
+    form for them. Of a ``CacheList`` only the keys and values of the attention
+    are quantized; the keys of an indexer stay, they say what is read.
 
     ``prefill`` says when a layer's cache becomes quantized. ``exact`` keeps
     the prompt's keys and values at model precision while it is prefilled
@@ -130,6 +132,20 @@ def _write_packed(dst, src, row: int, start: int):
     n = src[0].shape[2]
     for d, s_ in zip(dst, src, strict=True):
         d[row : row + 1, :, start : start + n] = s_
+
+
+def leaves(caches: Iterable[Any]) -> Iterator[Any]:
+    """The caches of a list, of a CacheList its parts."""
+    for c in caches:
+        yield from c.caches if isinstance(c, CacheList) else (c,)
+
+
+def _each(caches: list[Any], change: Callable[[Any], Any]) -> list[Any]:
+    """The list with `change` of each cache, in a CacheList of each part."""
+    return [
+        CacheList(*map(change, c.caches)) if isinstance(c, CacheList) else change(c)
+        for c in caches
+    ]
 
 
 def _packed_bytes(prefixes: Iterable[Any]) -> int:
@@ -262,24 +278,25 @@ def for_prefill(caches: list[Any], policy: KVPolicy) -> list[Any]:
     """A restored cache list as this policy's prefill wants it."""
     if policy.prefill != "exact":
         return caches
-    return [
-        dequantized(c) if isinstance(c, MergeableQuantizedKVCache) else c
-        for c in caches
-    ]
+    return _each(
+        caches,
+        lambda c: dequantized(c) if isinstance(c, MergeableQuantizedKVCache) else c,
+    )
 
 
 def keeps_codes(caches: list[Any]) -> bool:
     """Whether a row of a prompt batch holds the codes of a restored prefix
     beside that prefix at model precision."""
-    return any(p is not None for c in caches for p in getattr(c, "packed_prefixes", ()))
+    prefixes = (getattr(c, "packed_prefixes", ()) for c in leaves(caches))
+    return any(p is not None for row in prefixes for p in row)
 
 
 def for_store(caches: list[Any]) -> list[Any]:
     """A cache list as the store keeps it: every deferred layer quantized."""
-    return [
-        c.to_quantized() if isinstance(c, DeferredQuantizedKVCache) else c
-        for c in caches
-    ]
+    return _each(
+        caches,
+        lambda c: c.to_quantized() if isinstance(c, DeferredQuantizedKVCache) else c,
+    )
 
 
 def _attention_modules(layer: Any) -> list[Any]:
@@ -295,6 +312,13 @@ def _attention_modules(layer: Any) -> list[Any]:
     return found
 
 
+def _kv_part(attentions: list[Any]) -> int | None:
+    """Which part of a layer's CacheList has the keys and values, where the
+    attention says so with `kv_part`: it reads that part packed too."""
+    parts = (getattr(a, "kv_part", None) for a in attentions)
+    return next((part for part in parts if part is not None), None)
+
+
 # Cache classes that hold no keys and values, by what the layer has instead.
 NOT_KV = {"ArraysCache": "recurrent state", "UnusedCache": "no attention"}
 
@@ -305,13 +329,20 @@ def kv_exceptions(model: Any, caches: list[Any] | None = None) -> list[dict]:
     without attention has nothing to quantize; an attention with sinks has no
     quantized SDPA (``layers/attention.py`` raises on it); an MLA attention
     keeps the latent projection in its cache and reads it back as an array,
-    which a quantized cache does not return.
-    Decided by what the module holds, not by the cache type - both of the
-    last two use a plain ``KVCache``."""
+    which a quantized cache does not return. Decided by what the module holds,
+    not by the cache type - both of the last two use a plain ``KVCache``. A
+    CacheList needs an attention that says which part is quantized (``_kv_part``)."""
     caches = make_prompt_cache(model) if caches is None else caches
     layers = list(getattr(model, "layers", []))
     out = []
     for i, c in enumerate(caches):
+        if type(c) is CacheList and i < len(layers):
+            attentions = _attention_modules(layers[i])
+            if any(hasattr(a, "kv_a_proj_with_mqa") for a in attentions):
+                out.append({"layer": i, "reason": "MLA latent cache"})
+                continue
+            part = _kv_part(attentions)
+            c = c if part is None else c[part]
         if type(c) is not KVCache:
             kind = type(c).__name__
             reason = NOT_KV.get(kind) or (
@@ -365,13 +396,15 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     """A fresh per-request cache list, quantized where the policy says so.
 
     Starts from what the model asks for (hybrids bring their own layout via
-    ``make_cache``) and swaps only plain ``KVCache`` entries the model can
-    serve quantized (``kv_exceptions``); bits on an excepted layer are an
-    error here, at start, not a dead worker at the first decode step, and
-    so are bits that no layer of the model takes or for a layer it does not
-    have.
+    ``make_cache``) and swaps only plain ``KVCache`` entries, alone or as a part
+    of a ``CacheList``, that the model can serve quantized (``kv_exceptions``);
+    bits on an excepted layer are an error here, at start, not a dead worker at
+    the first decode step, and so are bits that no layer of the model takes or
+    for a layer it does not have.
     """
     caches = make_prompt_cache(model)
+    if not policy.names_layers:
+        return caches
     # A layer that reads another one's cache has none of its own.
     layers = max(len(caches), len(getattr(model, "layers", [])))
     unknown = sorted(i for i in policy.layers if not 0 <= i < layers)
@@ -385,7 +418,8 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
     quantized = [
         i
         for i, c in enumerate(caches)
-        if policy.bits_for(i) is not None and type(c) is KVCache
+        if policy.bits_for(i) is not None
+        and (type(c) is KVCache or type(c) is CacheList and i not in excepted)
     ]
     refused = [i for i in quantized if i in excepted]
     if not quantized:
@@ -408,13 +442,16 @@ def make_request_cache(model: Any, policy: KVPolicy) -> list[Any]:
                 raise GroupSizeError(policy.group_size, {dim})
     for idx in quantized:
         if policy.prefill == "exact":
-            caches[idx] = DeferredQuantizedKVCache(
-                policy.bits_for(idx), policy.group_size
-            )
+            cache = DeferredQuantizedKVCache(policy.bits_for(idx), policy.group_size)
         else:
-            caches[idx] = MergeableQuantizedKVCache(
+            cache = MergeableQuantizedKVCache(
                 group_size=policy.group_size, bits=policy.bits_for(idx)
             )
+        if type(caches[idx]) is CacheList:
+            parts = list(caches[idx].caches)
+            parts[_kv_part(_attention_modules(model.layers[idx]))] = cache
+            cache = CacheList(*parts)
+        caches[idx] = cache
     return caches
 
 
@@ -431,5 +468,10 @@ def describe_caches(caches: list[Any]) -> list[dict]:
             entry["bits"] = c.pending_bits
             entry["group_size"] = c.pending_group_size
             entry["prefill"] = "exact"
+        elif isinstance(c, CacheList):
+            parts = describe_caches(c.caches)
+            packed = next((p for p in parts if "bits" in p), {})
+            if packed:
+                entry = packed | entry | {"parts": [p["type"] for p in parts]}
         out.append(entry)
     return out

@@ -2639,7 +2639,7 @@ def test_health_reports_the_native_renderer(server):
     assert health["reasoning"]["close_tokens"] == [THINK_END]
     assert health["tools"]["parser"] == "qwen4"
     assert health["tools"]["values_on_lines"] is True
-    assert health["kv"]["quantizable_layers"] == 0
+    assert health["kv"]["quantizable_layers"] == 1
 
 
 def test_chat_completions_count_the_format_s_prompt(server, tok):

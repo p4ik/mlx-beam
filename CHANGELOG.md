@@ -24,6 +24,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `parallel_tool_calls: false`, and `disable_parallel_tool_use` on `/v1/messages`, give at
   most one tool call: the answer ends behind the first
   ([#217](https://github.com/p4ik/mlx-beam/pull/217))
+- `--kv-bits` takes Qwen4 MoE and MiniMax M3: the keys and values of their attention are
+  quantized, those of the indexer are not
+  ([#220](https://github.com/p4ik/mlx-beam/pull/220))
 
 ### Changed
 - An answer has at most 32,768 tokens, or what the context leaves, where neither the
@@ -111,6 +114,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
   ([#218](https://github.com/p4ik/mlx-beam/pull/218))
 - Several requests at once to MiniMax M3 could read other parts of their prompts than
   each alone ([#219](https://github.com/p4ik/mlx-beam/pull/219))
+- Attention over a quantized KV cache could give NaN in float16 where a prompt is read
+  beside one that is more than 512 tokens longer
+  ([#220](https://github.com/p4ik/mlx-beam/pull/220))
 
 ## [0.1.0a14] - 2026-12-26
 

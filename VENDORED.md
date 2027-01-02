@@ -278,6 +278,20 @@ which has more scores than the indexer's keys have values, the keys are. A block
 of padding does not count as a local one. One row has no padding and runs as
 upstream's. Tests: `tests/test_blocks_of_each_row.py`.
 
+`keys of an indexer` - `models/qwen4_exp/layers.py` and
+`models/minimax_m3_vl/layers.py`, `Attention.kv_part`: the part of the layer's
+`CacheList` that has the attention's keys and values, which the engine quantizes
+for `--kv-bits`; the keys of the indexer stay, they decide which tokens are
+read. A `CacheList` whose attention does not say it is refused. `CacheList.quantized`
+(`models/cache.py`) makes the handover for each part. Qwen4
+(`Attention._attend`, `_sparse_attention`) unpacks the picked rows alone where
+a call picks fewer than the cache has, else the whole cache
+(`layers/attention.py`, `unpacked`), and computes as from a full-precision
+cache; upstream reads all keys of a quantized cache under a mask. MiniMax M3
+has a mask for each query head, which
+`quantized_scaled_dot_product_attention` takes beside one for all heads.
+Tests: `tests/test_kv_beside_an_indexer.py`.
+
 `prefill valve` - `generate.py`, `BatchGenerator`: one constructor
 argument, `prefill_valve`, an object asked before every prefill call for
 the width the call may have (`width(tokens)`: the width, or None for no
@@ -1359,14 +1373,17 @@ installer). Tests: `tests/test_quantized_kv.py`.
 `mlx_beam/mlx_kernels/fused_quant_sdpa.py` - the tiled attention as a plain
 function with the support check next to it; `install`/`uninstall` and the
 module-level original dropped. The chunk width is an argument (`n_chunk`, default 512).
-Three changes to the kernel itself: it accepts the bool masks the batch
+Five changes to the kernel itself: it accepts the bool masks the batch
 caches build (per-row left padding; the original only knew "causal", so it
-never ran on the batch path), it runs from `MIN_TILED_QUERIES` (64) query
+never ran on the batch path), it takes a mask for each query head beside one
+for all, it runs from `MIN_TILED_QUERIES` (64) query
 tokens on rather than from two - the original switched at one, and a
 speculative verify of four tokens paid +40 ms per step at 32k context on
 the tiles against the stock path (2026-09-19, M4 Pro, Qwen3.8-27B, 8-bit
 KV) - and the running max, sum and output accumulate in float32 across
-tiles - fp16 stops resolving the sum past a few thousand tokens. Tests:
+tiles - fp16 stops resolving the sum past a few thousand tokens. In fp16 a tile
+without a visible key gets no weight, because its values added up can be more
+than the type holds. Tests: `test_hidden_tiles_add_nothing_in_float16`,
 `test_tiled_sdpa_matches_stock`,
 `test_tiled_sdpa_matches_stock_with_a_batch_mask`,
 `test_prefill_takes_the_tiled_path`.

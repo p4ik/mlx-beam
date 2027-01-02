@@ -20,12 +20,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mlx.core as mx  # noqa: E402
 
 from mlx_beam import renderer  # noqa: E402
-from mlx_beam._vendor.mlx_lm.models.cache import (  # noqa: E402
-    KVCache,
-    make_prompt_cache,
-)
+from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache  # noqa: E402
 from mlx_beam._vendor.mlx_lm.utils import _download, load  # noqa: E402
 from mlx_beam.engine import Engine, GenerationRequest, KVPolicy  # noqa: E402
+from mlx_beam.engine.kv import kv_exceptions  # noqa: E402
 
 
 def run(model, tokens, policy, n):
@@ -60,9 +58,8 @@ def main():
     prompt = tokenizer.apply_chat_template(
         [{"role": "user", "content": args.prompt}], add_generation_prompt=True
     )
-    attention = [
-        i for i, c in enumerate(make_prompt_cache(model)) if type(c) is KVCache
-    ]
+    excepted = {e["layer"] for e in kv_exceptions(model)}
+    attention = sorted(set(range(len(make_prompt_cache(model)))) - excepted)
     layouts = {
         "fp16": KVPolicy(),
         "8bit": KVPolicy(bits=8),

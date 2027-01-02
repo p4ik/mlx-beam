@@ -861,6 +861,12 @@ class CacheList(_BaseCache):
     def extract(self, idx):
         return CacheList(*(c.extract(idx) for c in self.caches))
 
+    def quantized(self):
+        """The parts as decoding reads them (VENDORED.md, handover)."""
+        return CacheList(
+            *(c.quantized() if hasattr(c, "quantized") else c for c in self.caches)
+        )
+
     def prepare(self, **kwargs):
         for c in self.caches:
             c.prepare(**kwargs)
