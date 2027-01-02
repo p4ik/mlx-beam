@@ -99,7 +99,8 @@ class Proposer(Protocol):
         not known); a proposer that keeps no context ignores them, one
         written without an argument is called without it (`begin_takes`).
         A proposer with `sit_out(uid)` hears after `begin` of a row that
-        never drafts."""
+        never drafts. An answer that paused begins again with the length of its
+        prompt and covers more."""
 
     def prime(self, uid: int, hidden: mx.array, tokens: list[int], start: int) -> None:
         """A prefill chunk: `hidden` ((1, L, H)) the target's hidden state at
@@ -564,7 +565,6 @@ def _hyper_connection_head(
     head.load_weights(list(weights.items()), strict=True)
     # Its attention takes the sparse path in eval mode only.
     head.eval()
-    mx.eval(head.parameters())
     return head, {
         "packings": packings,
         "unpacked": unpacked,
@@ -573,14 +573,17 @@ def _hyper_connection_head(
     }
 
 
-def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
+def load_bundled_head(
+    model: Any, model_path: Path, read: Callable[[Any], None] | None = None
+) -> tuple[nn.Module, dict]:
     """The head from the checkpoint's own tensors, in the form the tensors
     (or the manifest's `parts.mtp.form`) say: Qwen's `mtp.*` head, Qwen4's
     or a NextN layer. Quantized as the pack says (the manifest's
     `parts.mtp`, or `mtplx_mtp_quantization`), else int4/64 - a Qwen4 head
     module by module as its tensors are; a Qwen head's norms shifted unless
     the manifest says they already are (`norm_convention` `mlx`), a NextN
-    head's never (its RMSNorm is the plain kind)."""
+    head's never (its RMSNorm is the plain kind). `read` evaluates its weights, None:
+    `mx.eval`."""
     text, inner, args = text_model(model)
     files, config = bundled_head_files(model_path)
     manifest = part(read_manifest(model_path), "mtp") or {}
@@ -633,6 +636,7 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
         head, found = _hyper_connection_head(
             inner, args, weights, quant, shifted=convention != "mlx"
         )
+        (read or mx.eval)(head.parameters())
         return head, {
             "kind": "mtp",
             "form": form,
@@ -695,7 +699,7 @@ def load_bundled_head(model: Any, model_path: Path) -> tuple[nn.Module, dict]:
     head.load_weights(list(weights.items()), strict=True)
     if not packed:
         nn.quantize(head, class_predicate=_quant_predicate(bits, group_size))
-    mx.eval(head.parameters())
+    (read or mx.eval)(head.parameters())
     return head, {
         "kind": "mtp",
         "form": form,
@@ -784,6 +788,8 @@ class BundledHeadProposer:
     27B head at 5 bit, 2048 tokens of history, M4 Pro 64 GB, 2026-12-06)."""
 
     kind = "mtp"
+    # Another cap of the queue than PENDING_CAP: the engine sets it under a limit.
+    pending_cap: int | None = None
 
     def __init__(self, model: Any, head: nn.Module, depth: int, info: dict):
         self._inner, self._lm_head, self._embed = trunk(model)
@@ -819,7 +825,7 @@ class BundledHeadProposer:
     def _queue(self, uid: int, hs: list[mx.array], ts: list[int]) -> None:
         old_h, old_t = self._pending.get(uid, ([], []))
         hs, ts = old_h + hs, old_t + ts
-        if len(ts) > PENDING_CAP:
+        if len(ts) > (self.pending_cap or PENDING_CAP):
             # Long plain runs (a row beside others): the queue goes into the
             # head now, in one call, so the history stays whole - throwing
             # the cache away would cost a third of the acceptance later.
@@ -867,8 +873,8 @@ class BundledHeadProposer:
         attn = getattr(self.head.layers[0], "self_attn", None)
         return [(1 if _mla(attn) else 0, getattr(attn, "rope", None))]
 
-    def _windowed(self, *arrays):
-        """The last HEAD_HISTORY pairs of a restored history (the keys and
+    def _windowed(self, *arrays, at_least=0):
+        """The last HEAD_HISTORY pairs, or `at_least` so many, of a restored history (the keys and
         values of each of the head's caches), as a head that started at the
         window would hold them: the kept rows carry their old rotary
         positions, so each is moved back by the count dropped - the cache
@@ -877,10 +883,11 @@ class BundledHeadProposer:
         rotates are read from the head; a layout or a rotary module this
         cannot read keeps the history whole (a wrong position is worse than
         a long history)."""
-        dropped = arrays[0].shape[2] - HEAD_HISTORY
+        pairs = max(HEAD_HISTORY, at_least)
+        dropped = arrays[0].shape[2] - pairs
         if dropped <= 0:
             return arrays
-        kept = [a[:, :, -HEAD_HISTORY:, :] for a in arrays]
+        kept = [a[:, :, -pairs:, :] for a in arrays]
         for i, rope in self._rotated():
             rows = kept[i]
             # One position per row, so the move is the same -dropped for all.
@@ -917,7 +924,10 @@ class BundledHeadProposer:
         # (keys, values) of each KV cache of the head's layer, the tail.
         *arrays, tail = snapshot
         if arrays:
-            arrays = self._windowed(*arrays)
+            # An answer that paused covers more than its prompt: the window begins
+            # where it did.
+            since_then = 0 if covered is None else covered - window
+            arrays = self._windowed(*arrays, at_least=since_then)
             cache = self._new_cache()
             for c, keys, values in zip(
                 getattr(cache[0], "caches", cache),

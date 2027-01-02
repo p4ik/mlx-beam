@@ -112,6 +112,7 @@ from mlx_beam.engine.thinking import (
     refuse_above,
 )
 from mlx_beam.engine.utf8 import UTF8Table
+from mlx_beam.engine.valve import PEAK
 from mlx_beam.foreign_text import one_line
 from mlx_beam.modalities import Built, Image, UnreadableImages
 from mlx_beam.renderer import prompt_format
@@ -1954,7 +1955,8 @@ def _with_images(
     request = replace(request, positions=positions, rope_delta=rope_delta)
     admit(request)
     try:
-        spans = tuple(frontend.encode(built, go_on))
+        with PEAK.shared():
+            spans = tuple(frontend.encode(built, go_on))
     except Exception as e:  # noqa: BLE001 - judged in _refusal
         if ended:
             # Not the frontend's: a client that left is no fault of the server.

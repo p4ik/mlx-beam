@@ -113,7 +113,6 @@ class Tower:
             }
         self.embedder = loaded.fit(self.embedder, embedder, self.dtype)
         self.projection = loaded.fit(self.projection, projection, self.dtype)
-        mx.eval(self.embedder.parameters(), self.projection.parameters())
         self.loaded_from = loaded.shards
         self.quantized = loaded.quantized
         self.index = loaded.index

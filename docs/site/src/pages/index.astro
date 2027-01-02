@@ -66,6 +66,12 @@ const featureGroups = [
         "built": false
       },
       {
+        "name": "Memory limit",
+        "text": "--max-memory-bytes holds the whole process under a limit, but for images that are read and large requests that wait: near it stored prefixes go first, then new prompts wait, then the youngest answers pause until there is room.",
+        "state": "built",
+        "built": true
+      },
+      {
         "name": "Mixed-precision KV cache",
         "text": "Bits per layer come from the conversion; quantized after or during prefill.",
         "state": "built",

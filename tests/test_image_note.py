@@ -14,6 +14,7 @@ from mlx_beam.api import chat, messages, responses
 from mlx_beam.api.defaults import RequestDefaults
 from mlx_beam.api.errors import ApiError
 from mlx_beam.engine import Engine
+from mlx_beam.engine.valve import PEAK
 from mlx_beam.modalities import Image, UnreadableImages
 from mlx_beam.server import BeamServer, Served
 from tests.stub_tokenizer import StubTokenizer
@@ -535,3 +536,21 @@ def test_a_frontend_that_refuses_an_image_of_nobody_is_the_server_s_error():
     req = chat.parse_chat_request(body(CHAT, b64(PNG)), "m", vision=True)
     with pytest.raises(RuntimeError, match="not the request's"):
         chat.build_prompt(StubTokenizer(), req, Wrong(StubTokenizer()))
+
+
+def test_what_an_image_takes_while_it_is_encoded_is_no_price_of_a_step():
+    """The step runs in another thread, and MLX has one peak for both."""
+    seen = []
+
+    class Watched(FakeFrontend):
+        def encode(self, *args):
+            seen.append((PEAK.of_call() is None, PEAK.of_call_alone()))
+            return super().encode(*args)
+
+    req = chat.parse_chat_request(body(CHAT, b64(PNG)), "m", vision=True)
+    PEAK.begin()
+    BUILDS[CHAT](StubTokenizer(), req, frontend=Watched(StubTokenizer()))
+    # Nor of one that began before it and ends after it.
+    assert seen == [(False, None)] and PEAK.of_call_alone() is None
+    PEAK.begin()
+    assert PEAK.of_call_alone() is not None

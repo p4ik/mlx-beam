@@ -30,7 +30,7 @@ class Memory:
         self.recommended = recommended
         self.given_back = self.outside = 0
 
-    def valve(self):
+    def valve(self, **options):
         ticks = iter(range(0, 10_000, 2))  # every reading is past the cache's TTL
         valve = PrefillValve(
             active=lambda: self.active,
@@ -42,6 +42,7 @@ class Memory:
             recommended=self.recommended,
             clock=lambda: float(next(ticks)),
             outside=lambda: self.outside,
+            **options,
         )
         valve.context = 0
         return valve
@@ -577,6 +578,148 @@ def test_a_shorter_context_is_no_reason_to_run_what_took_too_much():
         assert not v.fits(1120)
     mem.free = 5 * GIB + MIB
     assert v.fits(1120)
+
+
+@pytest.mark.parametrize("took", [300 * MIB, 800 * MIB])
+def test_an_image_block_of_the_last_request_is_tried_before_it_is_refused(took):
+    """64 tokens took nearly as much as all of the block: by their price it never ran,
+    and was never measured. What it takes then decides from there on."""
+    mem, is_last = Memory(active=20 * GIB, free=900 * GIB, recommended=0), False
+    v = mem.valve(limit=lambda: mem.active + mem.free, is_last=lambda: is_last)
+    mem.call(v, 64, 270 * MIB)
+    mem.free = 700 * MIB
+    assert not v.fits(266)
+    is_last = True
+    assert v.fits(266)
+    v.begin(266)
+    mem.peak = mem.active + took
+    v.observe(266)
+    assert v.fits(266) == (took < mem.free)
+    is_last = False
+    assert v.fits(266) == (took < mem.free)
+
+
+@pytest.mark.parametrize("most, rows", [(13, 1), (14, 2)])
+def test_prompts_that_begin_together_need_room_for_the_caches_of_all(most, rows):
+    """They have none yet: what one takes is known from the warm-up, under a limit."""
+    valve = Told()
+    valve.most = most
+    gen = BatchGenerator(tiny_llama(), prefill_valve=valve)
+    gen.row_bytes = 7
+    gen.insert([long_prompt(200), long_prompt(200, 1)], max_tokens=[1, 1])
+    gen.next()
+    assert len(gen._prompt_batch.uids) == rows
+    gen.close()
+
+
+def test_under_a_limit_the_warm_up_shows_what_the_first_call_takes():
+    """It read 64 tokens and the last one: nobody has to try that again without room."""
+    mem, is_last = Memory(active=20 * GIB, free=900 * GIB, recommended=0), False
+    v = mem.valve(limit=lambda: mem.active + mem.free, is_last=lambda: is_last)
+    v.begin_warm_up()
+    mem.peak = mem.active + 272 * MIB
+    assert v.end_warm_up(64) == 272 * MIB
+    mem.free = 271 * MIB
+    assert v.width(500) is None and v.needs(64) == 272 * MIB
+    mem.free = 280 * MIB
+    assert v.width(500) == 64 and not v.fits(266)
+    is_last = True
+    assert v.fits(266)
+
+
+def test_what_the_last_block_waits_for_is_what_it_runs_with():
+    """The engine asks for that before it refuses the request or waits for others."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve(limit=lambda: mem.active + mem.free, is_last=lambda: True)
+    mem.call(v, 64, 273 * MIB)
+    for mem.free in (1500 * MIB, 600 * MIB, 273 * MIB, 272 * MIB):
+        assert v.fits(266) == (v.needs_whole(266) <= mem.free)
+    assert v.needs_whole(266) == 273 * MIB
+
+
+def gemma_takes(tokens, end):
+    """Heads of 512 on this GPU: a call of fewer than 2,017 tokens keeps the scores of 16
+    heads, and some 3.4 times their size in all."""
+    scores = 0 if tokens >= 2017 else int(3.4 * 16 * 2) * tokens * end
+    return 300 * MIB + tokens * MIB // 3 + 16 * 1024 * end + scores
+
+
+def read(mem, v, context, widths, takes):
+    """Reads a prompt from `context` on as the valve lets it: the widths it gave."""
+    given = []
+    for wanted in widths:
+        v.context = context
+        given.append(width := v.width(wanted))
+        v.begin(width)
+        mem.peak = mem.active + takes(width, context + width)
+        v.observe(width)
+        context += width
+    return given
+
+
+@pytest.mark.parametrize("room, most", [(3, 256), (5, 576), (8, 960)])
+def test_a_wide_call_that_took_little_says_nothing_about_a_narrower_one(room, most):
+    """Each call is somewhat narrower than the last, as the model reads slower behind more
+    tokens. The first below 2,017 takes a multiple."""
+    gave_up = []
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve(
+        limit=lambda: mem.active + mem.free,
+        relieve=lambda: gave_up.append(1),
+        small=256,
+    )
+    read(mem, v, 0, [64, *[2600] * 17, 2200, 2100, 2040, 2020], gemma_takes)
+    context = v.context + 2020
+    mem.free = room * GIB
+    for wanted in range(2000, 1700, -20):
+        (width,) = read(mem, v, context, [wanted], gemma_takes)
+        context += width
+        assert gemma_takes(width, context) <= mem.free
+    # It was held back for a few calls, and nothing was given up for that.
+    assert width >= most and not gave_up
+
+
+@pytest.mark.parametrize("rows", [2, 3, 5, 6, 7])
+def test_a_call_of_many_rows_that_was_held_back_shows_what_the_next_takes(rows):
+    """64 tokens over three rows are 63: fewer than what counts as a price."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v, widths = mem.valve(limit=lambda: mem.active + mem.free), []
+    v.batch_rows, context = rows, 0
+    for wanted in (2048, 2048, 1500, 1400, 1300, 1200, 1100):
+        v.context = context * rows
+        width = v.width(wanted * rows) // rows
+        v.begin(width * rows)
+        mem.peak = mem.active + 300 * MIB + width * rows * MIB // 2
+        v.observe(width * rows)
+        context += width
+        widths.append(width)
+    # Nothing was known, then no call so narrow, and from then on that one was.
+    assert widths == [2048, 2048, 64 // rows, 1400, 1300, 1200, 1100]
+
+
+@pytest.mark.parametrize("beside", [0, GIB])
+def test_rows_that_ask_together_get_the_same_answer(beside):
+    """Two images at once: the scheduler peeks for both, and lets one wait."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve(limit=lambda: mem.active + mem.free)
+    read(mem, v, 0, [64, *[2600] * 18, 100], gemma_takes)
+    v.batch_rows, v.context, mem.free = 2, 2 * v.context, 6 * GIB + beside
+    assert v.peek(532, beside) < 532
+    mem.free = 30 * GIB + beside
+    assert v.peek(532, beside) == 532
+
+
+def test_with_room_enough_a_narrower_call_is_held_back_once():
+    """What 64 tokens take behind this context shows the rest."""
+    mem = Memory(active=20 * GIB, free=900 * GIB, recommended=0)
+    v = mem.valve(limit=lambda: mem.active + mem.free)
+    plain = lambda tokens, end: 300 * MIB + tokens * MIB // 2  # noqa: E731
+    read(mem, v, 0, [64, *[2600] * 18], plain)
+    mem.free = 30 * GIB
+    assert read(mem, v, 48_000, [1000, 1000, 900, 1500, 300], plain) == [
+        64,
+        *[1000, 900, 1500, 300],
+    ]
 
 
 def test_nobody_joins_where_not_even_a_narrow_call_has_room():
@@ -1187,6 +1330,9 @@ class Stalled:
     def make_room(self, sizes):
         return len(sizes)
 
+    def has_way(self, tokens):
+        return True
+
     def begin(self, tokens):
         pass
 
@@ -1224,6 +1370,9 @@ class Told(Stalled):
 
     def observe(self, tokens):
         self.taught.append(tokens)
+
+    def relieve(self):
+        return False
 
 
 def wide_llama(head_dim=64):

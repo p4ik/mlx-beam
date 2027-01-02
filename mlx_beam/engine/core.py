@@ -7,6 +7,7 @@ per-request stream. Nothing here knows about text, HTTP or chat formats.
 from __future__ import annotations
 
 import collections
+import copy
 import logging
 import queue
 import secrets
@@ -24,10 +25,12 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_beam._vendor.mlx_lm.generate import (
+    LAYER_TAKES,
     BatchGenerator,
     GenerationBatch,
     PromptStart,
     StopSequences,
+    _merge_caches,
 )
 from mlx_beam._vendor.mlx_lm.sample_utils import make_logits_processors
 from mlx_beam.choice import Choice
@@ -42,12 +45,16 @@ from mlx_beam.engine.kv import (
     keeps_codes,
     kept_notice,
     kv_exceptions,
+    leaves,
     make_request_cache,
 )
 from mlx_beam.engine.layout import text_model
-from mlx_beam.engine.pace import PrefillPace
+from mlx_beam.engine.memory import LimitTooLow, MemoryLimit
+from mlx_beam.engine.pace import SMALLEST, PrefillPace
+from mlx_beam.engine.pause import Paused, shapes
 from mlx_beam.engine.prefix import (
     HEAD,
+    Entry,
     Hit,
     Origin,
     PrefixStore,
@@ -73,6 +80,7 @@ from mlx_beam.engine.request import (
     ResultStream,
     SamplingParams,
     TokenEvent,
+    continued,
 )
 from mlx_beam.engine.sampling import SamplerPool, SeededSampler, is_greedy, top_logprobs
 from mlx_beam.engine.speculative import (
@@ -102,6 +110,23 @@ logger = logging.getLogger(__name__)
 # two of them while something else may free memory (placeholder).
 STALL_ROUNDS = 3
 STALL_SLEEP_S = 0.05
+# The caches of a paused answer go to disk where so many times their size is free
+# (placeholder).
+DISK_MARGIN = 1.1
+# All answers stand still while one that pauses waits for the lock of that folder. Who
+# has it lists the files and removes some: ms (placeholder).
+PAUSE_LOCK_WAIT_S = 0.5
+
+# What the log says when beam starts to do more about the memory limit.
+STAGE_NOTES = {
+    "frees": "entries of the prompt cache go",
+    "waits": "new prompts wait",
+    "pauses": "answers pause",
+}
+# An answer that paused comes back when each row, itself included, has room for so
+# many more tokens. 0, 512 and 2048 gave 10, 9 and 9 pauses at about the same speed
+# (2026-12-25, M5 Ultra).
+RESERVE_TOKENS = 512
 
 # An image row of a trunk that reads positions ahead of a call (Qwen4's key
 # blocks) takes drafts from no proposer until a verify cycle over it is proven.
@@ -280,6 +305,7 @@ class Engine:
         cache_identity: dict | None = None,
         streamed: dict[str, Any] | None = None,
         ngram_table: Choice | None = None,
+        memory_limit: MemoryLimit | None = None,
     ):
         self.model = model
         self.model_key = model_key
@@ -351,15 +377,44 @@ class Engine:
         # Proposes the width of a call; None: the slice is the width.
         self.prefill_pace = PrefillPace(prefill_step_size) if is_by_time else None
         self.kernels = self._fused_blocks()
-        # The prefill valve: the next call's peak estimated from the calls
-        # before, held under min(recommended working set, held + pool + free).
-        limits = [n for n in (prefill_slice, prefill_step_size) if isinstance(n, int)]
-        self.prefill_valve = PrefillValve(
-            narrowest=min([MIN_WIDTH, *limits]),
+
+        def outside() -> int:
             # Before the first call of a prompt its rows are not in it: 4 KiB a token,
             # 2 MiB for 512 (Qwen4-35B 4bit, 2026-12-25, reckoned).
-            outside=lambda: 0 if self._ahead is None else self._ahead.ahead_bytes,
+            return 0 if self._ahead is None else self._ahead.ahead_bytes
+
+        # What the process may hold in all; None: no limit but that of the device.
+        self.memory_limit = memory_limit
+        limited = {}
+        if memory_limit is not None:
+            limited = {
+                # It counts what is outside of MLX already.
+                "limit": lambda: memory_limit.for_prompts() + outside(),
+                "make_way": memory_limit.make_way,
+                "relieve": partial(self._evict_one, entries_only=True),
+                "is_last": lambda: memory_limit.is_last,
+                "small": SMALLEST,
+                "peak": PEAK.of_call_alone,
+            }
+        # The prefill valve: the next call's peak estimated from the calls before,
+        # held under min(recommended working set, held + pool + free, that limit).
+        limits = [n for n in (prefill_slice, prefill_step_size) if isinstance(n, int)]
+        self.prefill_valve = PrefillValve(
+            narrowest=min([MIN_WIDTH, *limits]), outside=outside, **limited
         )
+        if proposer is not None and memory_limit is not None:
+            # What plain steps leave for the draft head goes into it in one call, beside a
+            # step: 65 MiB for 512 tokens (Qwen4 35B, 2027-01-02, M5 Ultra).
+            head = getattr(proposer, "second", proposer)
+            head.pending_cap = self.prefill_valve.narrowest
+        # The answers whose memory the prompts wait for that were held back.
+        self._held_for: set[int] = set()
+        # The answers that paused, the one that waits longest first, and by uid those
+        # that came back and do not decode yet.
+        self._paused: collections.deque[Paused] = collections.deque()
+        self._returned: dict[int, Paused] = {}
+        # Why answers that paused were read again, each said once in the log.
+        self._read_again_for: set[str] = set()
         # Prompts refused because the stall could not end (health).
         self.stalls_refused = 0
         # Recurrent-state checkpoints inside a long prefill, every ``stride``
@@ -427,6 +482,7 @@ class Engine:
             max_bytes=prompt_cache_bytes if prompt_cache_bytes else 1 << 63,
         )
         self.prefix_store.queue = self._queue
+        self.prefix_store.has_room_for = self._has_room_for
         # The store on disk: None without a directory. The identity names
         # the model files, the mlx and mlx-beam versions, the vision
         # frontend and the draft head; the worker derives the namespace.
@@ -633,8 +689,8 @@ class Engine:
 
     def _running_and_waiting(self) -> tuple[int, int]:
         """The open requests, each once: those being prefilled or decoded, and
-        those whose prompt waits, for a slot, behind other prompts or parked at an
-        image block."""
+        those that wait: a prompt for a slot, behind other prompts or parked at an
+        image block, an answer that paused."""
         gen = self._gen
         with self._lock:
             if gen is None:
@@ -642,6 +698,7 @@ class Engine:
             # A row that is not in `_live` yet counts as on its way.
             waiting = [seq[0] for seq in list(gen._unprocessed_sequences)]
             waiting += [batch.uids[0] for batch in list(gen._parked)]
+            waiting += [paused.uid for paused in list(self._paused)]
             running = len(self._live) - sum(uid in self._live for uid in waiting)
             return running, self._open - running
 
@@ -837,6 +894,8 @@ class Engine:
         return out
 
     def _death_message(self) -> str:
+        if isinstance(self._error, LimitTooLow):
+            return str(self._error)
         if self._error is not None:
             return f"engine worker died: {self._error!r}"
         if self._thread is None:
@@ -860,6 +919,9 @@ class Engine:
         return {
             "alive": self.alive,
             "memory": memory_snapshot(),
+            # None: only the device limits what the process holds.
+            "memory_limit": self.memory_limit
+            and {**self.memory_limit.describe(), "paused": len(self._paused)},
             "error": repr(self._error) if self._error else None,
             "uptime_s": (
                 round(time.monotonic() - self._started_at, 1)
@@ -1023,6 +1085,11 @@ class Engine:
                     for_store(make_request_cache(self.model, self.kv_policy))
                 ),
                 exact=not self._takes_fast_states,
+                room=None if self.memory_limit is None else self.memory_limit.left(),
+                # With exact checks an entry may be cut and copied as it is read.
+                admits=lambda size: self._has_room_for(
+                    size if self._takes_fast_states else 2 * size
+                ),
             )
         except Exception:  # noqa: BLE001 - counted; the engine serves cold
             p["failures"] += 1
@@ -1113,7 +1180,8 @@ class Engine:
             self._loop()
         except BaseException as e:  # noqa: BLE001 - the death itself is the finding
             self._error = e
-            traceback.print_exc()
+            if not isinstance(e, LimitTooLow):
+                traceback.print_exc()
             self._wind_down(e)
         else:
             self._wind_down(RuntimeError("engine stopped"))
@@ -1156,6 +1224,8 @@ class Engine:
             self._live.clear()
         for stream in streams:
             stream.put(EngineDead(message))
+        self._paused.clear()
+        self._returned.clear()
         self._bookkeeping.clear()
         self._stride.clear()
         self._budgets.clear()
@@ -1182,10 +1252,13 @@ class Engine:
                 self._admitting = None
             return self._admitting
 
-    def _admit(self, gen: BatchGenerator, stream: ResultStream) -> None:
+    def _admit(
+        self, gen: BatchGenerator, stream: ResultStream, paused: Paused | None = None
+    ) -> None:
         """Into the queue; what the prompt goes on from is looked up as it comes in
-        (`_start_of`)."""
+        (`_start_of`). `paused`: the answer that comes back."""
         req = stream.request
+        text, left = req.tokens, stream.completion_cap
         try:
             # Whoever reads the queue takes the key from here: a digest or a token
             # that is none ends this request, not the worker.
@@ -1195,7 +1268,11 @@ class Engine:
             sampler = self._samplers.get(req.sampling)
             coupling = self._coupling_of(req.sampling, sampler)
             thinking = None
-            if req.reasoning is not None:
+            if paused is not None:
+                text, left = paused.text, paused.tokens_left
+                sampler, processors = paused.sampler, paused.processors
+                coupling, thinking = paused.coupling, paused.thinking
+            elif req.reasoning is not None:
                 # The tracker always runs, for the flags; it touches the
                 # logits only when there is a budget to enforce.
                 thinking = ThinkingBudget(
@@ -1204,16 +1281,20 @@ class Engine:
                 if stream.reasoning_cap is not None:
                     processors = [*processors, thinking]
             (uid,) = gen.insert(
-                [list(req.tokens)],
-                max_tokens=[stream.completion_cap],
+                [list(text)],
+                max_tokens=[left],
                 caches=[[]],
                 samplers=[sampler],
                 logits_processors=[processors],
                 stop_sequences=[stop],
             )
         except Exception as e:  # noqa: BLE001 - one bad request, not the worker
+            if paused is not None:
+                paused.forget_file()
             stream.put(e)
             return
+        if paused is not None:
+            self._returned[uid] = paused
         # The handler threads count `_live` under the lock (admission,
         # health); the worker changes it under the same lock.
         with self._lock:
@@ -1222,7 +1303,8 @@ class Engine:
         if req.spans:
             self._spans[uid] = tuple(req.spans)
         if req.positions is not None:
-            self._positions[uid] = (mx.array(req.positions), req.rope_delta)
+            positions = continued(mx.array(req.positions), len(text), req.rope_delta)
+            self._positions[uid] = (positions, req.rope_delta)
         if thinking is not None:
             self._budgets[uid] = thinking
         if self.speculator is not None:
@@ -1250,34 +1332,66 @@ class Engine:
             if uid in self._live
         ]
 
+    def _cached(self, uid: int) -> Hit | None:
+        """What is cached of a prompt, or of an answer that comes back."""
+        request, paused = self._live[uid].request, self._returned.get(uid)
+        if paused is None:
+            return self.prefix_store.fetch(self.model_key, request.cache_key)
+        if paused.path is not None:
+            try:
+                return paused.read(self._has_room_for)
+            except persist.NoRoomForEntry:
+                if self._gen._generation_batch.uids:
+                    raise  # it waits on until one of them has ended
+                self._say_read_again("its caches had no room in memory")
+            except Exception as e:  # noqa: BLE001 - slower, and the answer goes on
+                self._say_read_again("its file could not be read", e)
+            paused.forget_file()
+        key = self._store_key(request, paused.text)
+        return self.prefix_store.fetch(self.model_key, key)
+
+    def _text(self, uid: int) -> list[int]:
+        """What a prompt that waits reads: of an answer that paused all of it."""
+        paused = self._returned.get(uid)
+        return list(self._live[uid].request.tokens) if paused is None else paused.text
+
+    def _has_room_for(self, size: float) -> bool:
+        """Whether `size` bytes that only save time have room under the memory limit."""
+        limit = self.memory_limit
+        return limit is None or not size or limit.admits(int(size))
+
     def _start_of(self, uid: int) -> PromptStart | None:
         """What a prompt that could come in goes on from, by what the prompt cache
         has now. None ends its request, not the worker."""
-        req = self._live[uid].request
+        boundaries, tokens = self._live[uid].request.boundaries, self._text(uid)
         try:
-            hit = self.prefix_store.fetch(self.model_key, req.cache_key)
+            hit = self._cached(uid)
             if hit is None:
                 cache, covered = make_request_cache(self.model, self.kv_policy), 0
             else:
-                # The store keeps layers quantized; an exact prefill wants
-                # them back at model precision for the tokens it adds.
-                cache, covered = for_prefill(hit.cache, self.kv_policy), hit.covered
+                cache, covered = hit.cache, hit.covered
+                if uid not in self._returned or covered + 1 < len(tokens):
+                    # The store keeps layers quantized; an exact prefill wants
+                    # them back at model precision for the tokens it adds.
+                    cache = for_prefill(cache, self.kv_policy)
             # Segments end where a checkpoint is wanted; the generator reports
             # each end, and the last token always stands alone.
-            n = len(req.tokens)
-            ends = {b for b in req.boundaries if covered < b < n}
-            ends = [covered, *sorted(ends), n]
-            segments = [list(req.tokens[a:b]) for a, b in pairwise(ends)]
+            ends = {b for b in boundaries if covered < b < len(tokens)}
+            ends = [covered, *sorted(ends), len(tokens)]
+            segments = [tokens[a:b] for a, b in pairwise(ends)]
+        except persist.NoRoomForEntry:
+            self._read_again(self._gen, uid)
+            return None
         except Exception as e:  # noqa: BLE001 - one bad request, not the worker
             self._fail_waiting(uid, e)
             return None
         begin = partial(self._start, uid, hit)
-        return PromptStart(segments, cache, list(req.tokens[:covered]), begin)
+        return PromptStart(segments, cache, tokens[:covered], begin)
 
     def _start(self, uid: int, hit: Hit | None) -> bool:
         """The prompt comes in; False when it cannot, which ends its request."""
-        stream = self._live[uid]
-        tokens = stream.request.tokens
+        stream, paused = self._live[uid], self._returned.get(uid)
+        tokens = self._text(uid)
         covered, carried = (0, {}) if hit is None else (hit.covered, hit.checkpoints)
         if self.speculator is not None:
             # The head's history over the prompt: resumed from the store
@@ -1286,27 +1400,35 @@ class Engine:
             # prompt, the covered prefix included.
             history = carried.get(covered, {}).get(HEAD)
             try:
-                self._begin(uid, list(tokens), history, covered)
+                self._begin(uid, tokens, history, covered)
             except Exception as e:  # noqa: BLE001 - this row's, not the worker's
                 self._fail_waiting(uid, e)
                 return False
-        self.prefix_store.took(self.model_key, hit)
+        if paused is None:
+            self.prefix_store.took(self.model_key, hit)
         # Copies of the store's own checkpoint dicts: a sidecar written into
         # a row's checkpoints must never land in the entry it came from.
         checkpoints = {p: dict(c) for p, c in carried.items()}
         origin = None
-        if hit is not None:
+        if paused is not None:
+            origin = paused.origin
+            fast_from = earliest(paused.fast_from, hit and hit.fast_from)
+            if fast_from is not None:
+                origin = (origin or Origin(None, 0))._replace(fast_from=fast_from)
+        elif hit is not None:
             origin = Origin(hit.key, hit.shared, hit.question, hit.fast_from)
         self._bookkeeping[uid] = (covered, checkpoints, origin)
         self._stride[uid] = []
-        stream.prompt_cached = covered
-        stream.put(PromptProgress(0, len(tokens) - covered, covered))
+        if paused is None:
+            stream.prompt_cached = covered
+            stream.put(PromptProgress(0, len(tokens) - covered, covered))
         return True
 
     def _fail_waiting(self, uid: int, error: Exception) -> None:
         """A prompt that cannot start ends with `error`; the scheduler drops it."""
         with self._lock:
             stream = self._live.pop(uid)
+        self._forget_paused(self._gen, uid)
         self._budgets.pop(uid, None)
         self._forget_row(uid)
         stream.put(error)
@@ -1332,6 +1454,9 @@ class Engine:
         caches = batch.prompt_cache
         rec = recurrent_layers(caches)
         win = window_layers(caches) if windows else []
+        size = sum(caches[i].nbytes for i in (*rec, *win)) / len(batch)
+        if not self._has_room_for(size):
+            return
         # extract() copies the row, a window's in temporal order.
         snap = {i: caches[i].extract(idx).cache for i in rec}
         for i in win:
@@ -1425,6 +1550,7 @@ class Engine:
         self._check_rows()
         self._let_go_of_rows(gen)
         for u, stream in zip(uids, streams, strict=True):
+            self._forget_paused(gen, u)
             covered, checkpoints, origin = self._bookkeeping.pop(u, (0, {}, None))
             self._stride.pop(u, None)
             self._budgets.pop(u, None)
@@ -1440,7 +1566,11 @@ class Engine:
             if len(tokens) <= covered:
                 continue  # nothing new beyond what the store already had
             try:
-                cache = for_store(cache)
+                read, cache = cache, for_store(cache)
+                pairs = zip(leaves(cache), leaves(read), strict=True)
+                copies = [c for c, old in pairs if c is not old]
+                if not self._has_room_for(sum(c.nbytes for c in copies)):
+                    continue
                 request, key = stream.request, self._store_key(stream.request, tokens)
                 if request.system_end and len(tokens) >= len(request.tokens):
                     # The answer ended at a stop string, as far as anyone
@@ -1508,6 +1638,40 @@ class Engine:
                     thinking.reasoning_tokens - before,
                 )
             )
+
+    def _deliver_drawn(self, gen: BatchGenerator, stream: ResultStream, drawn) -> None:
+        """The token that an answer had drawn when it paused goes out. No step of the
+        generator counts it."""
+        self._on_step([drawn])
+        self._deliver(stream, drawn)
+        gen._counters.generation_tokens += 1
+
+    def _deliver(self, s: ResultStream, r) -> None:
+        """The token of a decode response to whoever reads the stream."""
+        # The budget saw this token in _on_step, before the step
+        # after it ran; what it said then is this token's.
+        seen = self._observed.get(r.uid)
+        forced, truncated, in_reasoning, suppressed, counted = (
+            seen.popleft() if seen else (False, False, False, False, 0)
+        )
+        cut = r.finish_reason == "length"
+        s.put(
+            TokenEvent(
+                token=r.token,
+                logprob=float(r.logprobs[r.token].item()),
+                finish_reason=r.finish_reason,
+                top_logprobs=(
+                    top_logprobs(r.logprobs, s.request.top_logprobs)
+                    if s.request.top_logprobs
+                    else None
+                ),
+                thinking_truncated=truncated,
+                response_truncated=cut and not in_reasoning,
+                forced=forced,
+                suppressed=suppressed,
+                reasoning_counted=counted,
+            )
+        )
 
     @staticmethod
     def _turn(request: GenerationRequest, origin: Origin | None) -> Turn | None:
@@ -1582,8 +1746,9 @@ class Engine:
         *_, position, uid = min(points)
         del self._bookkeeping[uid][1][position]
         self.checkpoints_given_up += 1
+        self._enter("frees")
         logger.info(
-            "a row gave up its checkpoint at token %d for a prompt without room; "
+            "a row gave up its checkpoint at token %d for want of memory; "
             "its memory is free when no other row shares it",
             position,
         )
@@ -1608,10 +1773,12 @@ class Engine:
                 # The read at hand has not ended: answers do not wait for a disk.
                 gen.hold_prefill(STALL_SLEEP_S)
             return
-        if self.prefix_store.evict_one():
+        if self._evict_one(entries_only=True):
             gen.stall_streak = 0
             return
         gave_up = self._give_up_checkpoint()
+        if not gave_up:
+            self._enter("waits")
         if len(gen._generation_batch) > 0:
             # Also with a checkpoint less: a try behind every step costs time, and
             # drafts get no price.
@@ -1640,6 +1807,20 @@ class Engine:
             for lot, seqs in lots
             for i, seq in enumerate(seqs)
         ]
+        has_others, limit = len(rows) > 1, self.memory_limit
+        if limit is not None:
+            if not has_others and not limit.is_last:
+                limit.is_last = True
+                return
+            copies = [LAYER_TAKES * size for _, size in gen._apart]
+            valve = self.prefill_valve
+            is_whole = block is not None and block.at_block
+            needs = (
+                valve.needs_whole(block.need) if is_whole else valve.needs(MIN_WIDTH)
+            )
+            needs = limit.needs if gen.join_held else max([needs, *copies])
+            if self._waits_for_others(gen, needs):
+                return
         # The one with the least to read again: the prompt cache is empty by now, a
         # follow-up would read its conversation too. One that started again for
         # others before goes last, so that new prompts cannot hold it back for
@@ -1657,12 +1838,13 @@ class Engine:
             )
         else:
             what = "the copy of its cache" if gen._apart else "the narrowest call"
+            what = "its first token" if gen.join_held else what
             why = f"the prefill valve found no room for {what}"
         error = ContextTooLong(
             f"the prompt does not fit in memory beside what is running "
             f"({prefilled} of it prefilled; {why})"
         )
-        cached, has_others = prefilled - read, len(rows) > 1
+        cached = prefilled - read
         # Alone, what has to go is the cached prefix: its copy that found no room,
         # or its codes. Read from its start the row needs neither.
         is_again = uid in live and (
@@ -1683,15 +1865,314 @@ class Engine:
         gen.block_stall = None
         if is_again:
             live[uid].restarts += has_others
+            paused = None if has_others else self._returned.get(uid)
+            if paused is not None and paused.path is not None:
+                # To read its text takes less.
+                self._say_read_again("its caches had no room in memory")
+                paused.forget_file()
             self._read_again_next(gen, uid)
             gen.is_closed = has_others
             return
+        if (paused := self._returned.get(uid)) is not None:
+            self._deliver_drawn(gen, self._live[uid], replace(paused.drawn, uid=uid))
+            self._end_for_memory(gen, uid, len(paused.text))
+            return
         self.stalls_refused += 1
+        self._end_with(gen, uid, error)
+
+    def _end_with(self, gen: BatchGenerator, uid: int, error: Exception | None) -> None:
+        self._forget_paused(gen, uid)
         self._take_out(gen, uid)
         with self._lock:
-            stream = live.pop(uid, None)
+            stream = self._live.pop(uid, None)
         if stream is not None:
             stream.put(error)
+
+    def _waits_for_others(self, gen: BatchGenerator, needs: float) -> bool:
+        """Before the last request ends for want of `needs` bytes: whether others than
+        the requests hold them, such as an image that is read. Then it waits."""
+        needs += gen.prompt_cache_nbytes
+        if not self.memory_limit.is_short_by_others(needs):
+            return False
+        time.sleep(STALL_SLEEP_S)
+        return True
+
+    def _keep_the_limit(self, gen: BatchGenerator) -> None:
+        """After a round: makes room for the decode step that had none, or for the
+        buffers MLX wants to keep for the steps, which are slower without them."""
+        limit = self.memory_limit
+        if gen.decode_held:
+            self._relieve_decode(gen)
+        elif gen.join_held:
+            # The prompt waits until an answer ends, unless something makes room.
+            if not self._evict_one():
+                self._enter("waits")
+        elif limit.was_tight:
+            limit.was_tight = False
+            # To be slower is no reason to read a conversation again.
+            self._evict_one(entries_only=True)
+        elif not (gen.holds_prompts or gen.is_prefill_held):
+            self._settle_stage()
+
+    def _settle_stage(self, is_idle: bool = False) -> None:
+        if self.memory_limit.settles(is_idle):
+            reading = self.memory_limit.reading()
+            logger.info("memory limit: nothing gives way any more (%s)", reading)
+
+    def _evict_one(self, entries_only: bool = False) -> bool:
+        """An entry of the prompt cache goes for want of memory. Without `entries_only`
+        what was read ahead goes before it, and when none is left a checkpoint of a row
+        that runs. False: nothing is left."""
+        if not entries_only and self._ahead is not None and self._ahead.ahead_bytes:
+            self._ahead.give_back(0)
+            if not self._ahead.ahead_bytes:
+                return True
+        if not self.prefix_store.evict_one():
+            return not entries_only and self._give_up_checkpoint()
+        if self.memory_limit is not None:
+            self.memory_limit.evicted += 1
+        self._enter("frees")
+        return True
+
+    def _enter(self, stage: str) -> None:
+        limit = self.memory_limit
+        if limit is not None and limit.enters(stage):
+            logger.warning("memory limit: %s (%s)", STAGE_NOTES[stage], limit.reading())
+
+    def _relieve_decode(self, gen: BatchGenerator) -> None:
+        """The next decode step has no room under the memory limit. One thing goes,
+        then the gate is asked again: what only saves later requests time
+        (`_evict_one`); the youngest prompt that is read, which starts again once an
+        answer has ended; the youngest answer, which pauses. The last one never does:
+        it goes on with the least that it takes, waits for what others hold, and ends
+        where it has no room alone."""
+        gen.decode_held = False
+        if self._evict_one():
+            return
+        self._enter("waits")
+        reading = [*gen._prompt_batch.uids, *(b.uids[0] for b in gen._parked)]
+        if reading:
+            self._held_for = set(gen._generation_batch.uids)
+            gen.holds_prompts = True
+            uid = max(reading, key=self._arrival)
+            logger.warning(
+                "read again a prompt, its memory goes to the answers that are "
+                "written (%s)",
+                self.memory_limit.reading(),
+            )
+            if uid in self._live:
+                self._live[uid].restarts += 1
+            self._read_again_next(gen, uid)
+            return
+        answers, limit = gen._generation_batch.uids, self.memory_limit
+        uid = max(answers, key=self._arrival)
+        drawn, _ = self._drawn(gen, uid)
+        if drawn.finish_reason is not None:
+            # It has its text, and what is stored of it would only take room.
+            self._deliver_drawn(gen, self._live[uid], drawn)
+            self._end_with(gen, uid, None)
+        elif len(answers) > 1:
+            self._pause(gen, uid)
+        elif not limit.is_last:
+            limit.is_last = True
+        elif not self._waits_for_others(gen, limit.needs):
+            (tokens,) = gen._generation_batch.tokens
+            self._deliver_drawn(gen, self._live[uid], drawn)
+            self._end_for_memory(gen, uid, len(tokens) + 1)
+
+    def _drawn(self, gen: BatchGenerator, uid: int) -> tuple[Any, Any]:
+        """The token of an answer that no step has taken in yet, with the reason where it
+        is the last, and its stop sequences behind that token."""
+        self._check_rows()
+        batch = gen._generation_batch
+        i = batch.uids.index(uid)
+        token, matcher = batch._next_tokens[i].item(), copy.copy(batch._matchers[i])
+        is_last = batch._num_tokens[i] + 1 >= batch.max_tokens[i]
+        reason = "length" if is_last else None
+        reason = "stop" if matcher.advance(token) else reason
+        logprobs = batch._next_logprobs[i]
+        return batch.Response(uid, token, logprobs, reason, None, None), matcher
+
+    def _arrival(self, uid: int) -> float:
+        stream = self._live.get(uid)
+        return float("inf") if stream is None else stream.arrived
+
+    def _end_for_memory(self, gen: BatchGenerator, uid: int, tokens: int) -> None:
+        """An answer ends for want of memory: what is written went out, an error
+        that says why follows."""
+        error = ContextTooLong(
+            f"the answer ends here: its {tokens} tokens, prompt included, do not "
+            f"fit under the memory limit ({self.memory_limit.reading()})"
+        )
+        logger.warning("%s", error)
+        self.memory_limit.ended += 1
+        self._end_with(gen, uid, error)
+
+    def _pause(self, gen: BatchGenerator, uid: int) -> None:
+        """An answer gives its memory to the others; `pause` says what stays."""
+        drawn, matcher = self._drawn(gen, uid)
+        batch, stream = gen._generation_batch, self._live[uid]
+        i = batch.uids.index(uid)
+        left = batch.max_tokens[i] - batch._num_tokens[i] - 1
+        self._enter("pauses")
+        kept = {
+            "sampler": batch.samplers[i],
+            "processors": batch.logits_processors[i],
+            "thinking": self._budgets.get(uid),
+            "coupling": self._spec_coupling.get(uid),
+        }
+        started = time.monotonic()
+        cache, tokens = gen.remove([uid], return_prompt_caches=True)[uid]
+        _, checkpoints, origin = self._bookkeeping.pop(uid)
+        kept |= {"origin": origin, "fast_from": self._fast_from(uid, origin)}
+        self._head_checkpoint(uid, checkpoints, len(tokens))
+        for of_row in (self._stride, self._budgets, self._observed):
+            of_row.pop(uid, None)
+        self._forget_row(uid)
+        entry = Entry(for_store(cache), len(tokens), checkpoints, "assistant")
+        kept |= {
+            "matcher": matcher,
+            "size": entry.nbytes,
+            "shapes": shapes(entry.cache),
+        }
+        paused = Paused(uid, stream, list(tokens), drawn, left, **kept)
+        why_not = self._write_paused(paused, entry)
+        self._paused.append(paused)
+        if stream.back_at is not None and len(tokens) - stream.back_at < RESERVE_TOKENS:
+            # It had less room than it seemed: one of the others has to end first.
+            self._held_for = set(batch.uids)
+        self.memory_limit.pauses += 1
+        logger.warning(
+            "an answer pauses at %d tokens, %.2f GiB in %.1f s: %s (%s)",
+            len(tokens),
+            entry.nbytes / 2**30,
+            time.monotonic() - started,
+            "its text is read again" if why_not else "its caches are on disk",
+            self.memory_limit.reading(),
+        )
+        if why_not:
+            self._say_read_again(why_not)
+
+    def _say_read_again(self, why: str, error: Exception | None = None) -> None:
+        """An answer does not go on from its caches: no reader of the text sees that, so
+        the log says it, once for each reason."""
+        if error is not None:
+            logger.error("the file of a paused answer", exc_info=error)
+        if why not in self._read_again_for:
+            self._read_again_for.add(why)
+            logger.warning(
+                "the text of a paused answer is read again because %s: it can go on in "
+                "another way. It goes on as it was with --prompt-cache-dir, where its "
+                "file has room and the disk works",
+                why,
+            )
+
+    def _write_paused(self, paused: Paused, entry: Entry) -> str | None:
+        """The caches of a paused answer to disk; else why its text is read again."""
+        if self._persist is None or self._namespace is None:
+            return "there is no --prompt-cache-dir"
+        above_cap = "--prompt-cache-disk-bytes has no room"
+        key = self._store_key(paused.stream.request, paused.tokens)
+        try:
+            folder = persist.namespace_dir(self.prompt_cache_dir, self._namespace)
+            until = time.monotonic() + PAUSE_LOCK_WAIT_S
+            with persist.budget_lock(self.prompt_cache_dir, until) as is_ours:
+                if not is_ours:
+                    return "another process holds the lock of --prompt-cache-dir"
+                left = self.prompt_cache_disk_bytes - persist.disk_bytes(
+                    self.prompt_cache_dir
+                )
+                if entry.nbytes > left:
+                    return above_cap
+                if persist.free_bytes(folder) < entry.nbytes * DISK_MARGIN:
+                    return "the disk has no room"
+                # Other processes count it from here on, and need not wait for the rest.
+                paused.reserve(folder, entry.nbytes)
+            paused.write(key, entry, self.cache_identity)
+            if paused.disk_bytes > left:
+                # With its key and its header it is larger than its caches.
+                paused.forget_file()
+                return above_cap
+        except Exception:  # noqa: BLE001 - slower, and the answer goes on
+            logger.exception("a paused answer could not be written")
+            paused.forget_file()
+            return "its file could not be written"
+        self.memory_limit.written += paused.disk_bytes
+        return None
+
+    def _bring_back(self, gen: BatchGenerator) -> None:
+        """The answer that waits longest comes back when it has room, or when
+        nothing else runs."""
+        if not self._paused or self._returned:
+            return
+        paused = self._paused[0]
+        if not self._may_return(gen, paused):
+            return
+        waiting = gen._unprocessed_sequences
+        before = len(waiting)
+        with self._lock:
+            self._paused.popleft()
+            self._admitting = self._live.pop(paused.uid, None)
+        self._admit(gen, paused.stream, paused)
+        self._admitting = None
+        waiting.rotate(len(waiting) - before)
+        gen.returning = set(self._returned)
+
+    def _may_return(self, gen: BatchGenerator, paused: Paused) -> bool:
+        """Not beside a prompt that is read, none of which comes in before it. With
+        nobody there it waits only for what can go, and comes back then at any rate."""
+        if self._held_for or gen._prompt_batch.uids or gen._parked:
+            return False
+        limit, size = self.memory_limit, max(paused.size, paused.disk_bytes)
+        if gen._generation_batch.uids:
+            among = gen.beside(_merge_caches([paused.shapes]), 1, RESERVE_TOKENS)
+            return limit.has_room(max(among, size), 1)
+        for limit.is_last in (False, True):
+            if limit.admits(size):
+                return True
+        return not (
+            self._evict_one(entries_only=True) or self._waits_for_others(gen, size)
+        )
+
+    def _goes_on(self, gen: BatchGenerator, uid: int) -> None:
+        """A row was handed over to decode. An answer that had paused goes on: its
+        caches took in the token drawn before, which goes out now."""
+        paused = self._returned.pop(uid, None)
+        if paused is None:
+            return
+        gen.returning.discard(uid)
+        batch = gen._generation_batch
+        batch._matchers[batch.uids.index(uid)] = paused.matcher
+        self.memory_limit.resumed += 1
+        self.memory_limit.read_again += paused.path is None
+        paused.forget_file()
+        self._live[uid].back_at = len(paused.tokens)
+        logger.info("a paused answer goes on at %d tokens", len(paused.tokens))
+        self._deliver_drawn(gen, self._live[uid], replace(paused.drawn, uid=uid))
+
+    def _forget_paused(self, gen: BatchGenerator, uid: int) -> None:
+        """Nothing is left of an answer that paused, whether it came back or not."""
+        paused = self._returned.pop(uid, None)
+        gen.returning.discard(uid)
+        for p in [p for p in self._paused if p.uid == uid]:
+            self._paused.remove(p)
+            paused = p
+        if paused is not None:
+            paused.forget_file()
+
+    def _let_prompts_in(self, gen: BatchGenerator) -> None:
+        """Prompts that were held back come in again once one of the answers they
+        gave way to has gone, and after all that paused."""
+        limit, here = self.memory_limit, set(gen._generation_batch.uids)
+        if len(here) + len(gen._prompt_batch) + len(gen._parked) != 1:
+            limit.is_last = False
+        if not here:
+            limit.nobody_decodes()
+        if not here or not self._held_for <= here:
+            self._held_for = set()
+        gen.holds_prompts = bool(
+            self._held_for or self._paused or self._returned or limit.is_last
+        )
 
     def _read_again_next(self, gen: BatchGenerator, uid: int) -> None:
         """`_read_again`, and it is the next to come in, where nothing went wrong
@@ -1703,7 +2184,16 @@ class Engine:
 
     def _read_again(self, gen: BatchGenerator, uid: int) -> None:
         """A prompt goes back to the queue, without the cache it was read into.
-        All the while it counts as waiting: nobody is admitted in its place."""
+        All the while it counts as waiting: nobody is admitted in its place. An
+        answer that had just come back waits on, still the first, and not only until
+        the next round: one of the others has to end."""
+        if (paused := self._returned.pop(uid, None)) is not None:
+            self._take_out(gen, uid)
+            gen.returning.discard(uid)
+            paused.uid = uid
+            self._paused.appendleft(paused)
+            self._held_for = set(gen._generation_batch.uids)
+            return
         with self._lock:
             stream = self._admitting = self._live.pop(uid, None)
         self._take_out(gen, uid)
@@ -1726,7 +2216,10 @@ class Engine:
             kw["covered"] = covered
         idle = self._never_drafts(uid)
         # A history for a row that never drafts is memory and head calls spent.
-        spec.proposer.begin(uid, len(tokens), None if idle else snapshot, **kw)
+        # Of an answer that paused the prompt alone: its history goes on as it was.
+        stream = self._live.get(uid)
+        prompt = tokens if stream is None else stream.request.tokens
+        spec.proposer.begin(uid, len(prompt), None if idle else snapshot, **kw)
         sit_out = getattr(spec.proposer, "sit_out", None)
         if idle and sit_out is not None:
             sit_out(uid)
@@ -1753,13 +2246,23 @@ class Engine:
         # Nobody makes room for a call of the warm-up that the valve would hold back, and
         # it is cold: its time is no pace.
         gen.prefill_valve = gen.prefill_pace = None
-        self.prefill_valve.begin_warm_up()
-        (uid,) = gen.insert([list(self.warmup_tokens)], max_tokens=[1], caches=[cache])
+        valve, limit = self.prefill_valve, self.memory_limit
+        tokens = list(self.warmup_tokens)
+        if limit is not None:
+            tokens += tokens[:1] * (valve.narrowest + 1 - len(tokens))
+        valve.begin_warm_up()
+        (uid,) = gen.insert([tokens], max_tokens=[1], caches=[cache])
         while True:
             _, generated = gen.next()
             if any(r.uid == uid and r.finish_reason for r in generated):
                 break
-        self.prefill_valve.end_warm_up(len(self.warmup_tokens))
+            if limit is not None and not gen.row_bytes:
+                made, longer = gen.note_row()
+                call = valve.end_warm_up(len(tokens) - 1, made)
+                # A longer cache is held, and lies there once more while it is copied.
+                limit.note_short_request(call + 2 * longer)
+        if limit is None:
+            valve.end_warm_up(len(tokens))
         self._forget_row(uid)
         self._applied_caches = describe_caches(cache)
         self._kv_notice = kept_notice(self.model, self.kv_policy)
@@ -1950,12 +2453,17 @@ class Engine:
                 **self._gen_args,
             )
             self._gen = gen
+            if self.memory_limit is not None:
+                self.memory_limit.model_is_loaded(warms_up=True)
+                gen.decode_gate = self.memory_limit
             try:
                 self._warmup(gen)
             finally:
                 # Its checks compare what forwards compute. When one had no rows, that
                 # is the reason, not what the check says.
                 self._check_rows()
+            if self.memory_limit is not None:
+                self.memory_limit.model_is_loaded()
             if self._stop.is_set():
                 return  # the caller stopped waiting for the start
             if self._persist is not None:
@@ -1979,9 +2487,19 @@ class Engine:
                     stream = self._next_request(0)
 
                 self._drop_cancelled(gen)
+                if self.memory_limit is not None:
+                    held = gen.prompt_cache_nbytes + self.prefix_store.nbytes
+                    self.memory_limit.note_requests(held)
                 if not self._live:
+                    if self.memory_limit is not None:
+                        self._let_prompts_in(gen)
+                        self._settle_stage(is_idle=True)
                     continue
 
+                if self.memory_limit is not None:
+                    self.memory_limit.hold()
+                    self._let_prompts_in(gen)
+                    self._bring_back(gen)
                 prompt_responses, gen_responses = gen.next()
                 self._last_step = time.monotonic()
                 if gen.stall_streak:
@@ -2002,7 +2520,13 @@ class Engine:
                         self._checkpoint(gen, r.uid, covered + r.progress[0])
                     elif not r.end_of_prompt:
                         self._stride_checkpoint(gen, r.uid, covered + r.progress[0])
+                    else:
+                        self._goes_on(gen, r.uid)
 
+                ended = [r.prompt_cache for r in gen_responses if r.finish_reason]
+                if ended:
+                    gen.settle(ended)
+                    ended = None
                 for r in gen_responses:
                     s = self._live.get(r.uid)
                     if s is None:
@@ -2026,30 +2550,7 @@ class Engine:
                                 "the entry is not kept",
                                 s.request.request_id,
                             )
-                    # The budget saw this token in _on_step, before the step
-                    # after it ran; what it said then is this token's.
-                    seen = self._observed.get(r.uid)
-                    forced, truncated, in_reasoning, suppressed, counted = (
-                        seen.popleft() if seen else (False, False, False, False, 0)
-                    )
-                    cut = r.finish_reason == "length"
-                    s.put(
-                        TokenEvent(
-                            token=r.token,
-                            logprob=float(r.logprobs[r.token].item()),
-                            finish_reason=r.finish_reason,
-                            top_logprobs=(
-                                top_logprobs(r.logprobs, s.request.top_logprobs)
-                                if s.request.top_logprobs
-                                else None
-                            ),
-                            thinking_truncated=truncated,
-                            response_truncated=cut and not in_reasoning,
-                            forced=forced,
-                            suppressed=suppressed,
-                            reasoning_counted=counted,
-                        )
-                    )
+                    self._deliver(s, r)
                     if r.finish_reason is not None:
                         with self._lock:
                             del self._live[r.uid]
@@ -2059,8 +2560,13 @@ class Engine:
                 # The cache of a finished row would outlive its store entry, and
                 # stay where the store keeps none.
                 gen_responses = r = checkpoints = None
+                if self.memory_limit is not None:
+                    self._keep_the_limit(gen)
             clean = True
         finally:
+            # While the folder is ours, and before what is saved needs their room.
+            for paused in (*self._paused, *self._returned.values()):
+                paused.forget_file()
             try:
                 # A worker that died writes nothing; a stop before the
                 # folder was read would publish an empty store over it.
@@ -2070,6 +2576,8 @@ class Engine:
                 if gen is not None:
                     self._counted = self._count(gen)
                     gen.close()
+                if self.memory_limit is not None:
+                    self.memory_limit.release()
                 self._gen = None
                 if lock_fd is not None:
                     # The lock is the worker's: freed after the save, so the

@@ -6,7 +6,9 @@ tokens of the call and with those in the cache at its end, at the most in propor
 to each, and with fewer rows for as many of both: a token attends to its own row. So
 each measured call bounds every other, and the lowest of these bounds is the
 estimate. Where only a loose bound is known and does not fit, a call of 64 tokens
-runs if its share of the measured call does, and is measured itself. A call
+runs if its share of the measured call does, and is measured itself. Under a limit
+of the process a call is also no wider than those that were no wider show to have
+room (`_cut_to_shown`): a wider one can take less. A call
 that also copies caches says nothing about a token; where there is no room for
 that, they are copied before it, some layers at a time (`make_room`). The
 ceiling is the smaller of the device's recommended working set and what the
@@ -20,13 +22,14 @@ decides against one reading of what is held (`round`).
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 import threading
 import time
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from itertools import accumulate
 from typing import NamedTuple
@@ -42,6 +45,10 @@ LAST_CALLS = 4
 # what it takes is no price of a token (placeholder).
 GRID = 64
 MIN_WIDTH = 64
+# So many times what wider calls show a narrower one is taken to need where none was
+# measured and it cannot be cut: Gemma 4 took 3.7 times that (2027-01-02, M5 Ultra),
+# behind longer contexts it can be more (placeholder).
+WIDER = 8
 # How long a reading of the system's free memory is trusted.
 FREE_MEMORY_TTL_S = 1.0
 
@@ -99,19 +106,37 @@ class PeakMemory:
         self._highest = 0
         # Nobody reset the peak since the call began.
         self._is_whole = True
+        # How many other threads take memory of MLX now, and whether one did since then.
+        self._others, self._is_shared = 0, False
         # /health reads and resets from another thread than the worker.
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def begin(self) -> None:
         with self._lock:
             self._highest = max(self._highest, int(mx.get_peak_memory()))
             mx.reset_peak_memory()
-            self._is_whole = True
+            self._is_whole, self._is_shared = True, self._others > 0
 
     def of_call(self) -> int | None:
         """The peak since `begin`; None when `reset` came in between."""
         with self._lock:
             return int(mx.get_peak_memory()) if self._is_whole else None
+
+    def of_call_alone(self) -> int | None:
+        """The same, None also when another thread took memory meanwhile."""
+        with self._lock:
+            return None if self._is_shared else self.of_call()
+
+    @contextmanager
+    def shared(self) -> Iterator[None]:
+        """Around work of another thread, such as an image that is encoded."""
+        with self._lock:
+            self._others, self._is_shared = self._others + 1, True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._others -= 1
 
     def highest(self) -> int:
         with self._lock:
@@ -134,6 +159,16 @@ class _Call(NamedTuple):
     cached: int
     rows: int
     took: int = 0
+
+    @property
+    def size(self) -> tuple[int, int, int]:
+        """The same for calls that are alike."""
+        return (self.tokens - 1).bit_length(), (self.cached - 1).bit_length(), self.rows
+
+    def is_wider(self, other: _Call) -> bool:
+        """In all its rows or in each."""
+        in_each = self.tokens * other.rows > other.tokens * self.rows
+        return self.tokens > other.tokens or in_each
 
     def most(self, other: _Call) -> float:
         """What the call `other` takes at the most."""
@@ -168,6 +203,11 @@ class PrefillValve:
         clock: Callable[[], float] = time.monotonic,
         narrowest: int = MIN_WIDTH,
         outside: Callable[[], int] = lambda: 0,
+        limit: Callable[[], int] | None = None,
+        make_way: Callable[[float], bool] = lambda takes: True,
+        relieve: Callable[[], bool] = lambda: False,
+        is_last: Callable[[], bool] = lambda: False,
+        small: int = 0,
     ):
         # What MLX holds, and what is held beside it and MLX does not count.
         self._active = active
@@ -178,6 +218,18 @@ class PrefillValve:
         self._give_back = give_back
         self._free = free
         self._clock = clock
+        # What MLX may hold for a prompt under a limit of the process, None: no limit.
+        self._has_limit = limit is not None
+        self._limit = limit or (lambda: None)
+        # Called right before a call or a copy, with what it takes. False: there may be no
+        # room for it after all.
+        self._make_way = make_way
+        # Gives up something that only saves time, False: there is none. Asked before
+        # that limit cuts a call to less than `small` tokens a row, and before a copy
+        # that has no room goes all the same.
+        self._relieve, self._small = relieve, small
+        # Whether the request is the last one, which is refused where it has no room.
+        self._is_last = is_last
         # What a call below it takes is no price of a token: it is the warm-up's
         # or what is left of a prompt.
         self.narrowest = narrowest
@@ -276,13 +328,15 @@ class PrefillValve:
         return self._in_use() if self._round_held is None else self._round_held
 
     def ceiling(self, anew: bool = False) -> int | None:
-        """min(recommended working set, held + pool + free); None when neither
+        """min(recommended working set, held + pool + free, limit); None when none
         is known - then the valve lets every call through."""
         self.last_ceiling = self._ceiling(anew)
         return self.last_ceiling
 
     def _ceiling(self, anew: bool = False) -> int | None:
-        candidates = [c for c in (self.recommended, self._total(anew)) if c]
+        candidates = [
+            c for c in (self.recommended, self._total(anew), self._limit()) if c
+        ]
         return min(candidates) if candidates else None
 
     # -- the decision -----------------------------------------------------------
@@ -300,9 +354,9 @@ class PrefillValve:
         room = ceiling - held - beside
         if self._knows_nothing(wanted):
             return None if beside and room < 0 else wanted
-        if self.takes(wanted) <= room:
+        if self._by_all(wanted) <= room:
             return wanted
-        width = GRID * bisect_right(range(GRID, wanted, GRID), room, key=self.takes)
+        width = GRID * bisect_right(range(GRID, wanted, GRID), room, key=self._by_all)
         if width >= MIN_WIDTH:
             return width
         narrowest = min(wanted, MIN_WIDTH)
@@ -322,21 +376,66 @@ class PrefillValve:
             self.last_width = wanted
             return wanted
         width = self._allowed(wanted, 0, self.ceiling(), self._held())
+        while self._is_cut_small(width, wanted) and self.relieve():
+            if self._round_held is not None:
+                self._round_held = self._in_use()
+            width = self._allowed(wanted, 0, self.ceiling(), self._held())
         if width is None and (self._empty_pool() or self._may_read_anew()):
             width = self._allowed(wanted, 0, self.ceiling(anew=True), self._held())
+        uncut, width = width, self._cut_to_shown(width)
         if width is None:
             self.stalled_calls += 1
         elif width < wanted:
             self.shrunk_calls += 1
         self.last_width = width
-        if width is not None and not self._surely_fits(wanted):
+        if width is not None and (width != uncut or not self._surely_fits(wanted)):
             self._let_through = width
         return width
+
+    def _shown(self, call: _Call) -> list[list[_Call]]:
+        """The measured calls that were no wider than `call`. A wider one can take less:
+        from 2,017 tokens on MLX keeps no scores for the heads of Gemma 4 12B, and behind
+        45,000 tokens a narrower call took 5.6 GiB, not 1.5 (2027-01-02, M5 Ultra)."""
+        alike = (
+            [c for c in calls if not c.is_wider(call)]
+            for calls in self._measured.values()
+        )
+        return [calls for calls in alike if calls]
+
+    def _most_shown(self, tokens: int) -> float:
+        """`takes` by these calls; without one nothing is shown."""
+        call = self._call(tokens)
+        calls = self._shown(call)
+        if not calls:
+            return math.inf
+        return self._nearest(call, calls).most(call) + self.grows(tokens)
+
+    def _cut_to_shown(self, width: int | None, beside: int = 0) -> int | None:
+        """What is left of `width` under a limit of the process: as much as these calls
+        show to have room beside `beside` bytes, and the narrowest at the least. That is
+        measured then, and shows more."""
+        if width is None or not self._has_limit or not self._measured:
+            return width
+        room = self._ceiling() - self._held() - beside
+        widths = (width, *range((width - 1) // GRID * GRID, 0, -GRID))
+        has_room = (n for n in widths if self._most_shown(n) <= room)
+        return next(has_room, min(width, MIN_WIDTH))
+
+    def _is_cut_small(self, width: int | None, wanted: int) -> bool:
+        return width != wanted and (width or 0) < self._small * self.batch_rows
+
+    def relieve(self) -> bool:
+        """Something that only saves time goes, where it is the limit of the process
+        that leaves no room, and not the device; whether something went."""
+        limit, others = self._limit(), (self.recommended, self._total())
+        if limit is None or any(other < limit for other in others if other):
+            return False
+        return self._relieve()
 
     def _surely_fits(self, tokens: int) -> bool:
         """Whether a call of `tokens` fits by its estimate, not on a guess only."""
         ceiling = self._ceiling()
-        return ceiling is None or self.takes(tokens) <= ceiling - self._held()
+        return ceiling is None or self._by_all(tokens) <= ceiling - self._held()
 
     def peek(self, wanted: int, beside: int = 0) -> int | None:
         """What `width` would answer now, with `beside` more bytes held, nothing
@@ -348,21 +447,30 @@ class PrefillValve:
         if width != wanted and self._may_read_anew():
             ceiling = self._ceiling(anew=True)
             width = self._allowed(wanted, beside, ceiling, self._held())
-        return width
+        return self._cut_to_shown(width, beside)
 
     def fits(self, tokens: int) -> bool:
         """Whether a call of `tokens` that cannot be cut may run, nothing counted.
-        No smaller call can be measured first, so its share is enough. The pool goes
-        back before the answer is no: an entry of the prompt cache may go for it."""
+        No smaller call can be measured first, so its share is enough. Under a limit of
+        the process there has to be room for all that the calls show that it can take.
+        That can be far too much, so the last request is tried where there is room for the
+        least; what one like it took counts from then on. The pool goes back before the
+        answer is no: an entry of the prompt cache may go for it."""
         for anew in (False, True):
             if anew and not (self._empty_pool() or self._may_read_anew()):
                 break
             ceiling = self._ceiling(anew)
-            width = self._allowed(tokens, 0, ceiling, self._held())
-            least = self._share(tokens, is_tried=False) + self.grows(tokens)
-            if width is not None and (
-                width >= tokens or least <= ceiling - self._held()
-            ):
+            if self._has_limit and self._measured:
+                most = min(self._most_shown(tokens), WIDER * self._by_all(tokens))
+                needs = self.needs_whole(tokens) if self._is_last() else most
+                may_run = needs <= ceiling - self._held()
+            else:
+                width = self._allowed(tokens, 0, ceiling, self._held())
+                least = self._share(tokens, is_tried=False) + self.grows(tokens)
+                may_run = width is not None and (
+                    width >= tokens or least <= ceiling - self._held()
+                )
+            if may_run:
                 self._let_through = 0 if self._surely_fits(tokens) else tokens
                 return True
         return False
@@ -383,16 +491,28 @@ class PrefillValve:
                 n = bisect_right(ends, ceiling - self._in_use())
             if n:
                 self._free_pool(ends[n - 1])
+                if not self._make_way(ends[n - 1]):
+                    n = bisect_right(ends, self._ceiling() - self._in_use())
                 return n
         return 0
 
     def takes(self, tokens: int) -> int:
         """The most a call of `tokens` takes by the measured calls and what the caches
-        grow by, 0 for one that reads nothing."""
+        grow by, 0 for one that reads nothing. Under a limit of the process it is what
+        the calls that were no wider show, where there is room for that."""
+        most = self._by_all(tokens)
+        if self._has_limit and self._measured and tokens:
+            shown = self._most_shown(tokens)
+            if shown <= self._ceiling() - self._held():
+                return max(most, int(shown))
+        return most
+
+    def _by_all(self, tokens: int) -> int:
+        """The same by all calls, also by those that were wider."""
         most = tokens * (self.bytes_per_token or 0)
         if self._measured and tokens:
             call = self._call(tokens)
-            most = self._nearest(call).most(call)
+            most = self._nearest(call, self._measured.values()).most(call)
         return int(most) + self.grows(tokens)
 
     def _share(self, tokens: int, is_tried: bool = True) -> float:
@@ -402,30 +522,47 @@ class PrefillValve:
         if not self._measured:
             return 0.0 if self._is_guess else tokens * (self.bytes_per_token or 0)
         call = self._call(tokens)
-        share = self._nearest(call).share(call, is_tried=is_tried)
+        nearest = self._nearest(call, self._measured.values())
+        share = nearest.share(call, is_tried=is_tried)
         if self._tried is None:
             return share
         return max(share, self._tried.least(call, is_tried=is_tried))
+
+    def needs(self, tokens: int) -> float:
+        """The room without which a call of `tokens` does not run: less than `takes`
+        where that is a guess or a loose bound."""
+        return self._share(tokens) + self.grows(tokens)
+
+    def needs_whole(self, tokens: int) -> float:
+        """The same for a call that cannot be cut and that is the last one."""
+        if not self._has_limit or not self._measured:
+            return self.needs(tokens)
+        call = self._call(tokens)
+        shown = self._shown(call)
+        shown = [calls for calls in shown if calls[0].size == call.size] or shown
+        least = self._nearest(call, shown).least(call, is_tried=True) if shown else 0
+        return least + self.grows(tokens)
 
     def _at_least(self, tokens: int) -> float:
         """What a call of `tokens` takes at the least by the one that `takes` goes by."""
         if not self._measured:
             return 0.0
         call = self._call(tokens)
-        return self._nearest(call).least(call, is_tried=True)
+        nearest = self._nearest(call, self._measured.values())
+        return nearest.least(call, is_tried=True)
 
     def _call(self, tokens: int) -> _Call:
         """The call of `tokens` that is asked for."""
         return _Call(tokens, self.context + tokens, self.batch_rows)
 
-    def _nearest(self, asked: _Call) -> _Call:
-        """The measured call with the lowest bound for the one `asked` for; of calls
-        alike the dearest counts."""
+    def _nearest(self, asked: _Call, measured: Iterable[Iterable[_Call]]) -> _Call:
+        """The call of those `measured` with the lowest bound for the one `asked` for;
+        of calls alike the dearest counts."""
 
         def most(call: _Call) -> float:
             return call.most(asked)
 
-        return min((max(c, key=most) for c in self._measured.values()), key=most)
+        return min((max(c, key=most) for c in measured), key=most)
 
     def _free_pool(self, size: float) -> None:
         pool, ceiling = self._pool(), self._ceiling()
@@ -447,6 +584,17 @@ class PrefillValve:
             return False
         self._read_anew = self._round_held is not None
         return True
+
+    def has_way(self, tokens: int) -> bool:
+        """Under a limit of the process, right before a call of `tokens` that may run:
+        whether what it takes is free by now, or it has room all the same."""
+        takes = self.takes(tokens)
+        self._free_pool(takes)
+        if self._make_way(takes):
+            return True
+        if self._round_held is not None:
+            self._round_held = self._in_use()
+        return self.peek(tokens) == tokens or self.fits(tokens)
 
     def begin(self, tokens: int) -> None:
         """A call of `tokens` runs now, whoever decided on its width: the pool
@@ -484,8 +632,7 @@ class PrefillValve:
         self._bytes_per_token, self._is_guess = rest / tokens, False
         self.last_call = {"tokens": tokens, "estimated": self._estimate, "took": took}
         call = self._call(tokens)._replace(took=rest)
-        size = (tokens - 1).bit_length(), (call.cached - 1).bit_length(), call.rows
-        alike = self._measured.setdefault(size, deque(maxlen=LAST_CALLS))
+        alike = self._measured.setdefault(call.size, deque(maxlen=LAST_CALLS))
         alike.append(call)
         if self._is_tried:
             self._tried = call
@@ -494,13 +641,20 @@ class PrefillValve:
     def begin_warm_up(self) -> None:
         self.begin(0)
 
-    def end_warm_up(self, tokens: int) -> None:
-        """What the warm-up took for its `tokens` is a guess, however it read them."""
+    def end_warm_up(self, tokens: int, cache: int = 0) -> int:
+        """What the warm-up took for its `tokens` is a guess, however it read them. Under
+        a limit of the process it was one narrowest call, which made a cache of `cache`
+        bytes: no prompt has to try whether that has room. Returns what it took."""
         before, self._before = self._before, None
         peak = None if before is None else self._peak()
-        if peak is not None and peak > before:
-            self.bytes_per_token = (peak - before) / tokens
-            self._is_guess = True
+        if peak is None or peak <= before:
+            return 0
+        took = peak - before
+        self.bytes_per_token, self._is_guess = took / tokens, True
+        if self._has_limit and tokens >= self.narrowest and took > cache:
+            call = _Call(self.narrowest, self.narrowest, 1, took - cache)
+            self._measured[call.size] = deque([call], maxlen=LAST_CALLS)
+        return took
 
     def reading(self) -> str:
         """What a decision rests on now, for the log."""
@@ -511,6 +665,9 @@ class PrefillValve:
             parts.append(f"{free} with the buffers MLX keeps")
         if limit:
             parts.append(f"limit of the device {limit / 2**30:.2f} GiB")
+        if (allowed := self._limit()) is not None:
+            left = f"{(allowed - held) / 2**30:.2f} GiB"
+            parts.append(f"{left} left under the memory limit of the process")
         takes = self.takes(MIN_WIDTH) / 2**20
         return ", ".join([*parts, f"{takes:.0f} MiB estimated for {MIN_WIDTH} tokens"])
 

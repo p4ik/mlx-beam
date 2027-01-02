@@ -496,6 +496,12 @@ class Attention(nn.Module):
     # The part of the layer's cache that can be packed (VENDORED.md, keys of an indexer).
     kv_part = 0
 
+    @property
+    def unpacks(self) -> int:
+        """Of a packed cache, the most tokens that a query of one row unpacks; a block of
+        several rows unpacks it all (VENDORED.md, decode gate)."""
+        return self.indexer.token_budget
+
     def __init__(self, args: TextArgs):
         super().__init__()
         self.n_heads = args.num_attention_heads

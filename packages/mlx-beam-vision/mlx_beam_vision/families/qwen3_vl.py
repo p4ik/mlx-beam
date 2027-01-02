@@ -96,7 +96,6 @@ class Tower:
         self.model = loaded.fit(
             self.model, self.model.sanitize(loaded.part(*PARTS)), self.dtype
         )
-        mx.eval(self.model.parameters())
         self.loaded_from = loaded.shards
         self.quantized = loaded.quantized
         self.index = loaded.index

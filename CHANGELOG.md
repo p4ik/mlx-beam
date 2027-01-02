@@ -27,6 +27,10 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - `--kv-bits` takes Qwen4 MoE and MiniMax M3: the keys and values of their attention are
   quantized, those of the indexer are not
   ([#220](https://github.com/p4ik/mlx-beam/pull/220))
+- `--max-memory-bytes` limits the memory of the process, but for images and large waiting
+  requests: near it stored prefixes go, then new prompts wait, then the youngest
+  answers pause
+  ([#224](https://github.com/p4ik/mlx-beam/pull/224))
 
 ### Changed
 - An answer has at most 32,768 tokens, or what the context leaves, where neither the

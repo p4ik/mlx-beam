@@ -25,6 +25,7 @@ Everything the engine does, with where each piece stands.
 | **Continuous batching** | Short requests are answered beside a long prefill, capped by a valve. | built |
 | **Prefix cache** | The KV of a shared prefix is reused, for recurrent and window layers too. | built |
 | **Prefix cache SSD tier** | With `--prompt-cache-dir`, the prompt cache is saved at a clean stop, within its time and disk budgets, and restored at the next start; a tier for entries that RAM evicts is planned. | partially built |
+| **Memory limit** | `--max-memory-bytes` holds the whole process under a limit, but for images that are read and large requests that wait: near it stored prefixes go first, then new prompts wait, then the youngest answers pause until there is room. | built |
 | **Mixed-precision KV cache** | Bits per layer come from the conversion; quantized after or during prefill. | built |
 | **Multi-token prediction** | An own draft head predicts ahead, verified exactly, per row of the batch. | built |
 | **Batched MTP** | Several requests speculate at once. | built |

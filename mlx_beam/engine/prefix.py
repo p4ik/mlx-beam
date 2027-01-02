@@ -346,6 +346,8 @@ class PrefixStore:
         # The prompts that wait, in the order they come in: a number of its own, the
         # model and the key of each. What they start from is evicted last.
         self.queue: Callable[[], Iterable[tuple[int, Any, list[int]]]] = lambda: ()
+        # Asked before a part of an entry is copied into one of its own.
+        self.has_room_for: Callable[[int], bool] = lambda size: True
         # By that number. A prompt is looked up again only after a change that can
         # give it another entry: with 100 in the queue that share a start of 128,000
         # tokens an insert that evicts takes 5 ms, and 110 with a search for all
@@ -574,7 +576,7 @@ class PrefixStore:
         """Store the first ``upto`` tokens of a finished cache as an entry of
         its own; a recurrent layer needs a checkpoint at exactly ``upto``.
         Returns False when the prefix is already stored, cannot be cut or is
-        larger than the budget, or the store has no place for a system entry."""
+        larger than the budget, or there is no place for a system entry or a copy."""
         if upto <= 0 or upto > len(tokens) or self.has(model, tokens[:upto]):
             return False
         if cache_type == "system" and not self.system_cap:
@@ -583,6 +585,8 @@ class PrefixStore:
         if cut_back(copy_, len(tokens), upto, checkpoints) != upto:
             return False
         compact_kv(copy_)
+        if not self.has_room_for(sum(c.nbytes for c in copy_)):
+            return False
         # The conversation holds the state there as well: one array, counted once.
         stateful = checkpoint_layers(copy_)
         for i, state in checkpoints.get(upto, {}).items():

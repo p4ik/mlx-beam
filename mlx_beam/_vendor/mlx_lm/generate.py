@@ -33,6 +33,7 @@ from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
 from .models.cache import (
     BatchKVCache,
     BatchRotatingKVCache,
+    CacheList,
     QuantizedKVCache,
     TokenBuffer,
     can_trim_prompt_cache,
@@ -889,31 +890,34 @@ def _keep_windows(caches):
         mx.clear_cache()
 
 
-def _growth(caches, rows):
+def _growth(caches, rows, has_windows=False):
     """What the buffers of `caches` take new in a call of so many tokens over all
     `rows`, as a function of them. A buffer without room for the call is copied into a
     longer one and goes when that is done. That of one layer counts here: what more of
-    them take at a time, the valve learns from the calls."""
-    alike = {}
+    them take at a time, the valve learns from the calls. `has_windows`: sliding
+    windows count too."""
+    alike, kinds = {}, (BatchKVCache, BatchRotatingKVCache)[: 1 + has_windows]
     for cache in caches:
         for leaf in getattr(cache, "caches", None) or (cache,):
             # The others do not grow in steps: each of their calls takes alike.
-            if isinstance(leaf, BatchKVCache) and leaf.keys is not None:
+            if isinstance(leaf, kinds) and leaf.keys is not None:
                 arrays = [a for _, a in tree_flatten((leaf.keys, leaf.values))]
                 size = sum(a.nbytes for a in arrays)
                 length = arrays[0].shape[2]
-                buffer = leaf._idx, length, leaf.step
+                buffer = leaf._idx, length, leaf.step, float("inf")
+                if isinstance(leaf, BatchRotatingKVCache):
+                    buffer = leaf._offset, length, leaf.step, leaf.max_size
                 total, largest = alike.get(buffer, (0, 0))
                 alike[buffer] = total + size, max(largest, size)
 
     def grows(tokens):
         width, longer, old = -(-tokens // rows), 0, 0
-        for (end, length, step), (total, largest) in alike.items():
-            if end + width > length:
+        for (end, length, step, most), (total, largest) in alike.items():
+            if end + width > length and length < most:
                 # As `update_and_fetch` does it: whole steps behind the last token, or
                 # behind the buffer where that token ends a step.
                 kept = end if end % step else length
-                new = kept + -(-width // step) * step
+                new = min(kept + -(-width // step) * step, most)
                 longer += total * (new - length) // length
                 old = max(old, largest)
         return longer + old
@@ -1389,6 +1393,16 @@ class PromptProcessingBatch:
             mx.eval([c.state for c in self.prompt_cache])
             mx.clear_cache()
 
+    def quantize(self) -> bool:
+        """A cache may change form between prefill and decoding (a prefill kept
+        exact, quantized from here on); it says so with `quantized()`. Whether any
+        did."""
+        before = self.prompt_cache
+        self.prompt_cache = [
+            c.quantized() if hasattr(c, "quantized") else c for c in before
+        ]
+        return any(a is not b for a, b in zip(before, self.prompt_cache))
+
     def generate(self, tokens: List[List[int]]):
         """
         Transition from prompt processing to generation.
@@ -1403,11 +1417,7 @@ class PromptProcessingBatch:
             self.prompt([t[:-1] for t in tokens])
         last_token = mx.array([t[-1] for t in tokens])
 
-        # A cache may change form between prefill and decoding (a prefill
-        # kept exact, quantized from here on); it says so with `quantized()`.
-        self.prompt_cache = [
-            c.quantized() if hasattr(c, "quantized") else c for c in self.prompt_cache
-        ]
+        self.quantize()
 
         generation = self.generation_batch(
             self.model,
@@ -1466,12 +1476,27 @@ POOL_FLOOR_PER_ROW = 1 << 29
 REBUILD_BUFFERS = 6
 
 
-# A layer that is padded, joined and then cut to the rows that stay takes up to so
-# many times its joined size at once (2 to 3; 2026-12-24, M5 Ultra).
-JOINED_AND_CUT = 3
+# A layer that is padded, joined and, where a row left, cut takes up to so many times
+# its joined size at once, and one that is only cut and trimmed up to 1.7 times
+# (2026-12-24, computed on the CPU).
+LAYER_TAKES, CUT_TAKES = 3, 2
+# All layers in one go take up to so many times their size, and no more than so many
+# of the largest: the first are done before the last are sent off. At most 1.6 times and
+# 19.2 layers, with 8 to 48 layers of 0.5 to 850 MiB (2027-01-01, M5 Ultra).
+LAYERS_TAKE, MOST_AT_ONCE = 2, 24
+# The same for layers that are unpacked in a step: 5.2 to 7.7 of the ten of Qwen4 35B,
+# with two to four rows of 3,000 to 24,000 tokens (2027-01-02, M5 Ultra).
+MOST_UNPACKED = 8
 # The room in new buffers for the next call where not even a narrow one fits now: the
 # valve lets through 64 tokens at the least once there is room (placeholder).
 SHORT_CALL = 64
+# Why a prefill call reads no more, where the valve cut it.
+NO_ROOM = "memory has no room for more"
+
+
+def _takes_in_one_go(sizes):
+    """What the copies of layers of `sizes` bytes take at the most, all in one go."""
+    return min(LAYERS_TAKE * sum(sizes), MOST_AT_ONCE * max(sizes, default=0))
 
 
 def _cache_arrays(caches) -> List[mx.array]:
@@ -1687,6 +1712,36 @@ class GenerationBatch:
         """The size of the caches that every step builds anew."""
         return 0
 
+    def window_bytes(self) -> int:
+        """The size of the sliding windows, which a step with drafts builds anew."""
+        windows = [c for c in self.prompt_cache if isinstance(c, BatchRotatingKVCache)]
+        return sum(c.nbytes for c in windows)
+
+    def unpacked_bytes(self, width: int, picks: int) -> int:
+        """What a step of `width` tokens a row unpacks of the quantized caches beside an
+        indexer: of each layer all of it, for one row no more than the `picks` tokens that
+        each of its own reads."""
+
+        def unpacked(c):
+            length = c.keys[0].shape[2]
+            read = length if len(self.uids) > 1 else min(length, width * picks)
+            codes = (c.keys[0].nbytes + c.values[0].nbytes) * read // length
+            return codes * 8 // c.bits * c.keys[1].dtype.size
+
+        lists = [c.caches for c in self.prompt_cache if isinstance(c, CacheList)]
+        parts = [c for c in itertools.chain(*lists) if hasattr(c, "bits")]
+        layers = [unpacked(c) for c in parts if c.keys is not None]
+        if not picks or not layers:
+            return 0
+        return min(LAYERS_TAKE * sum(layers), MOST_UNPACKED * max(layers))
+
+    # Whether the next step writes one token a row, also where it could draft.
+    is_plain = False
+    # The most tokens a step writes into the caches of a row, and how many steps
+    # drafted.
+    widest_step = 1
+    cycles = 0
+
     def paused(self, is_idle: bool = True):
         """Other work came after the last step. `is_idle`: it waited for what
         the step sent off, and sent nothing off itself."""
@@ -1844,6 +1899,7 @@ class BatchGenerator:
         prefill_scope=None,
         start_of=None,
         prefill_pace=None,
+        decode_gate=None,
     ):
         self.model = model
         self.max_tokens = max_tokens
@@ -1863,6 +1919,18 @@ class BatchGenerator:
         # empty cache list, each time it could come in: one that waits holds no
         # cache. None: the prompt goes (VENDORED.md, late start).
         self.start_of = start_of
+        # Asked before every decode step whether it has room, and told when it
+        # begins and ends; VENDORED.md, decode gate.
+        self.decode_gate = decode_gate
+        # For the gate alone: what the cache of a row takes in its first call, and how
+        # many tokens of a quantized one a token reads at the most.
+        self.row_bytes = self.picks = 0
+        # The gate held the last round back: the caller makes room.
+        self.decode_held = False
+        # Prompts that are read had no room among the rows that decode in the last
+        # round: they wait as they are, and nobody else comes in.
+        self.join_held = False
+        self._gated_rows = []
         self.sampler = sampler or greedy_sampler
         self.logits_processors = logits_processors or []
         self.uid_count = 0
@@ -1921,6 +1989,10 @@ class BatchGenerator:
         # The last prefill call for /health: tokens of each row, rows, and what kept it
         # from reading more.
         self.last_prefill = None
+        # No prompt comes in at all, for as long as the caller says so, but those at
+        # the head of the queue that are `returning`.
+        self.holds_prompts = False
+        self.returning = set()
         # The guarded calls that ran, for /health.
         self.starved_calls = 0
         # Rounds the prefill valve held back for memory.
@@ -2140,7 +2212,11 @@ class BatchGenerator:
             ]
         prefilled = [uid for uid, (stage, _) in found.items() if stage in (1, 3)]
         if prefilled:
+            self.join_held = False
             self._part([caches[uid][0] for uid in prefilled if uid in caches])
+        decoded = [uid for uid, (stage, _) in found.items() if stage == 2]
+        if decoded:
+            self.settle([caches[uid][0] for uid in decoded if uid in caches])
         if self.block_stall is not None and self.block_stall.uid in set(uids):
             # The stall row is gone; a stall that no longer stands would
             # hold the admission for ever.
@@ -2211,9 +2287,63 @@ class BatchGenerator:
         with mx.config.scoped_update(**self.decode_config(size)):
             return batch.next()
 
+    def _gated_step(self):
+        """A decode step, or None where the gate finds no room for it."""
+        gate, batch = self.decode_gate, self._generation_batch
+        if gate is None:
+            return self._decode_step()
+        rows, cycles = len(batch), batch.cycles
+        grows = _growth(batch.prompt_cache, rows, has_windows=True)
+        rebuilt = batch.window_bytes()
+        # Without room for drafts it does without them, before anybody gives way.
+        for width in (1,) if gate.is_last else dict.fromkeys((batch.widest_step, 1)):
+            batch.is_plain = width == 1
+            drafts = width > 1
+            gate.unpacks = drafts and batch.unpacked_bytes(width, self.picks)
+            if gate.opens(grows(rows * width), rows, drafts, rebuilt):
+                break
+        else:
+            self.decode_held = True
+            return None
+        # Rows that came to others or left them are copied in the next step, and in the
+        # one in which a row ends beside others its cache is cut out.
+        before, self._gated_rows = self._gated_rows, [*batch.uids]
+        is_price = before == batch.uids or set(before).isdisjoint(batch.uids)
+        gate.begin_step()
+        step = self._decode_step()
+        is_price = is_price and batch.uids in (self._gated_rows, [])
+        gate.end_step(is_price, batch.cycles > cycles)
+        return step
+
+    def beside(self, come, rows, tokens=1, gone=0):
+        """What `rows` rows with the caches `come` take more among those that decode,
+        each with room for `tokens` more: all lie in one buffer a layer then, each as
+        long as the longest. `gone` bytes go while that is copied, a layer at a time.
+        Shapes only, nothing is computed."""
+        batch = self._generation_batch
+        rows += len(batch)
+        together = _extend_cache(copy.deepcopy(batch.prompt_cache), come)
+        sizes = [c.nbytes for c in together]
+        more = sum(sizes) - sum(c.nbytes for c in batch.prompt_cache) - gone
+        grows = _growth(together, rows, has_windows=True)(rows * tokens)
+        return max(more, 0) + LAYER_TAKES * max(sizes, default=0) + grows
+
+    def _may_decode(self, rows):
+        """Whether the prompts `rows`, which are read, have room among the rows that
+        decode, also for the step that writes their first token."""
+        if self.decode_gate is None:
+            return True
+        here = copy.deepcopy(self._prompt_batch.prompt_cache)
+        for cache in here:
+            cache.filter(rows)
+        come = [c.quantized() if hasattr(c, "quantized") else c for c in here]
+        gone = sum(c.nbytes for c in here)
+        return self.decode_gate.joins(self.beside(come, len(rows), gone=gone), len(rows))
+
     def _next(self):
         generation_responses = []
         prompt_responses = []
+        self.decode_held = False
         last_prefill_s = self._last_prefill_s
         sharing = bool(self._currently_processing or self._unprocessed_sequences)
 
@@ -2225,7 +2355,9 @@ class BatchGenerator:
             budget = self.decode_share * last_prefill_s
             tic = time.perf_counter()
             while True:
-                step = self._decode_step()
+                step = self._gated_step()
+                if step is None:
+                    break
                 if self.on_step is not None and step:
                     self.on_step(step)
                 generation_responses += step
@@ -2245,6 +2377,10 @@ class BatchGenerator:
                 ):
                     break
             self._counters.decode_time += time.perf_counter() - tic
+            if self.decode_held:
+                # Nobody is read either: that would take what is short here.
+                self._last_prefill_s = 0.0
+                return prompt_responses, generation_responses
             if sharing and generation_responses:
                 # A full batch takes no prompt in: the turn would come to nothing.
                 # A held one is judged when the step began: two steps at the least
@@ -2292,8 +2428,11 @@ class BatchGenerator:
             n = 0
         waiting = len(self._currently_processing)
         self.is_closed = self.is_closed and (waiting > 0 or bool(self._parked))
-        if self.is_closed:
-            n = 0
+        if self.is_closed or self.holds_prompts or self.join_held:
+            first = itertools.takewhile(
+                lambda seq: seq[0] in self.returning, self._unprocessed_sequences
+            )
+            n = min(n, sum(1 for _ in first))
         if not self._put_together():
             return self._stalled(prompt_responses, generation_responses)
         n = self._come_in(n)
@@ -2319,12 +2458,30 @@ class BatchGenerator:
             else:
                 keep.append(i)
 
+        was_held = self.join_held
+        self.join_held = bool(split) and not self._may_decode(split)
+        if self.join_held:
+            if not self._generation_batch.uids:
+                # No answer ends whose memory they could get.
+                return self._stalled(prompt_responses, generation_responses)
+            self._generation_batch.paused(is_idle=False)
+            self._last_prefill_s = 0.0
+            return prompt_responses, generation_responses
+        if was_held:
+            self.stall_streak = 0
+
         # Actually split off part of the prompt batch and start generation
         if split:
             last_inputs = [self._currently_processing[i][0][0] for i in split]
             progress = [(self._currently_processing[i][2],) * 2 for i in split]
             self._currently_processing = [self._currently_processing[i] for i in keep]
-            gen_batch = self._prompt_batch.split(split).generate(last_inputs)
+            moved = self._prompt_batch.split(split)
+            is_copied = self._is_tight(self._prompt_batch.prompt_cache, moved.prompt_cache)
+            if is_copied:
+                self._part([moved.prompt_cache])
+                if moved.quantize():
+                    self._copy_layers(moved.prompt_cache, (), lambda c: c.nbytes)
+            gen_batch = moved.generate(last_inputs)
             for i, p in enumerate(progress):
                 prompt_responses.append(
                     PromptProcessingBatch.Response(
@@ -2335,10 +2492,14 @@ class BatchGenerator:
                     )
                 )
             self._generation_batch.extend(gen_batch)
+            if self.decode_gate is not None:
+                gen_batch.prompt_cache = []  # else the buffers of before stay
+                self.settle()
             self._generation_batch.paused(is_idle=False)
             if not self._apart:
                 self._newcomers = set()
-            self._apart = self._not_copied()
+            if not is_copied:
+                self._apart = self._not_copied()
             if self._currently_processing or self._parked:
                 # Hand the finished prompt over now; its first token comes
                 # at the top of the next call, not behind another prefill
@@ -2410,7 +2571,7 @@ class BatchGenerator:
                         )
                 return self._stalled(prompt_responses, generation_responses)
             if allowed < asked * rows:
-                width, reason = max(1, allowed // rows), "memory has no room for more"
+                width, reason = max(1, allowed // rows), NO_ROOM
                 if not self.prefill_valve.samples:
                     # It is too high; the first call that is measured corrects it.
                     reason += ", by the guess of the warm-up"
@@ -2449,6 +2610,16 @@ class BatchGenerator:
             elif grown > cut:
                 width = grown
 
+        # The padded width is what the call costs.
+        tokens = width * len(self._currently_processing)
+        if self.prefill_valve is not None:
+            # Rows that wait at an image block are not in the call.
+            context = max(map(len, self._prompt_batch.tokens))
+            rows = len(self._currently_processing)
+            self._tell_valve(rows, context, self._prompt_batch.prompt_cache)
+            if self.decode_gate is not None and not self.prefill_valve.has_way(tokens):
+                return self._stalled(prompt_responses, generation_responses)
+
         prompts = []
         for i, seq in enumerate(self._currently_processing):
             response = PromptProcessingBatch.Response(
@@ -2466,23 +2637,19 @@ class BatchGenerator:
             response.progress = (seq[1], seq[2])
             prompt_responses.append(response)
 
-        # The padded width is what the call costs.
-        tokens = width * len(prompts)
         if width > widest:
             reason = "an image block is read whole"
         elif width < widest and reason == limit:
             reason = "the prompt has no more up to its next boundary"
         self.last_prefill = {"tokens": width, "rows": len(prompts), "reason": reason}
         if self.prefill_valve is not None:
-            # Rows that wait at an image block are not in the call.
-            context = max(map(len, self._prompt_batch.tokens))
-            self._tell_valve(len(prompts), context, self._prompt_batch.prompt_cache)
             self.prefill_valve.begin(tokens)
 
         # Process the prompts
         self._counters.prompt_tokens += sum(len(p) for p in prompts)
         tic = time.perf_counter()
-        with self._scope_of(prompts, widest):
+        # Rows are read ahead for a call as wide, under a limit no wider than had room.
+        with self._scope_of(prompts, widest if self.decode_gate is None else width):
             self._prompt_batch.prompt(prompts)
             _keep_windows(self._prompt_batch.prompt_cache)
         self._generation_batch.paused()
@@ -2530,6 +2697,10 @@ class BatchGenerator:
         self._last_prefill_s = 0.0
         return prompt_responses, generation_responses
 
+    @property
+    def is_prefill_held(self):
+        return bool(self._held_until) and bool(self._currently_processing)
+
     def hold_prefill(self, seconds):
         """The round stalled: rows that decode go on for `seconds` before the next
         one asks for room, or until a row leaves, whose memory may be that room."""
@@ -2565,6 +2736,9 @@ class BatchGenerator:
             self.prefill_valve.context = context * rows
             self.prefill_valve.batch_rows = rows
             self.prefill_valve.grows = _growth(caches, rows)
+            if self.row_bytes and not any(c.nbytes for c in caches) and caches:
+                # Rows that begin: their caches are made in the call.
+                self.prefill_valve.grows = lambda tokens: self.row_bytes * rows
 
     @property
     def rows_waiting(self):
@@ -2629,6 +2803,14 @@ class BatchGenerator:
         self._unprocessed_sequences = deque([*come, *back, *behind])
         return len(come)
 
+    def note_row(self):
+        """After the first call of a prompt that is alone, for the gate: what its cache
+        takes, and what it takes more for so many tokens that its buffers grow."""
+        caches = self._prompt_batch.prompt_cache
+        self.row_bytes = sum(c.nbytes for c in caches)
+        self.picks = max(getattr(m, "unpacks", 0) for m in self.model.modules())
+        return self.row_bytes, _growth(caches, 1, True)(BatchKVCache.step)
+
     def _room_to_join(self, coming):
         """How many of the prompts `coming` may come in: all rows then lie in one
         buffer a layer, each as long as the longest. The others wait, and the
@@ -2649,7 +2831,11 @@ class BatchGenerator:
                 for cache in together:
                     _own_buffers(cache, width or SHORT_CALL)
                 size = sum(c.nbytes for c in together)
-                beside = max(size - old, 0) + layer
+                if rows and self.decode_gate is not None:
+                    layer = LAYER_TAKES * max((c.nbytes for c in together), default=0)
+                # A row that begins has no cache yet.
+                begins = sum(not seq[4] for seq in coming[:n])
+                beside = max(size - old, begins * self.row_bytes, 0) + layer
                 if width and self.prefill_valve.peek(reads * width, beside) is not None:
                     break
                 n -= 1
@@ -2667,13 +2853,17 @@ class BatchGenerator:
             return True
         reads, width = self._next_call(caches=self._prompt_batch.prompt_cache)
         call = valve.takes(reads * width)
+        # A hard limit counts also what lies there only while they are copied.
+        is_hard = self.decode_gate is not None
+        one = LAYER_TAKES if is_hard else 1
         sizes = [size for _, size in self._apart]
+        copies = [_takes_in_one_go(sizes)] if is_hard else sizes
         # Where no call fits, none takes the copy along.
-        if width and valve.make_room([*sizes, call]) > len(sizes):
+        if width and valve.make_room([*copies, call]) > len(copies):
             return True
         with valve.round():
             while self._apart:
-                n = valve.make_room([size for _, size in self._apart])
+                n = valve.make_room([one * size for _, size in self._apart])
                 n = n or int(not self.rows_waiting)
                 if not n:
                     return False
@@ -2695,8 +2885,32 @@ class BatchGenerator:
             self._apart = [(c, waited.get(id(c), n)) for c, n in self._not_copied()]
             stay = []
         else:
-            together = {c: JOINED_AND_CUT * size for c, size in waited.items()}
+            together = {c: LAYER_TAKES * size for c, size in waited.items()}
             self._apart = []
+        cut = 1 if self.decode_gate is None else CUT_TAKES
+        self._copy_layers(stay, left, lambda c: together.get(id(c), cut * c.nbytes))
+
+    def settle(self, left=()):
+        """Rows came into the decode batch or left it, `left` are the caches of
+        those that left. The next step and whoever keeps `left` copy them, all
+        layers beside the buffers of before; where the decode gate leaves no room
+        for that, some layers at a time now."""
+        stay = self._generation_batch.prompt_cache
+        if self._is_tight(stay, *left):
+            one = CUT_TAKES if left else LAYER_TAKES
+            self._copy_layers(stay, left, lambda c: one * c.nbytes)
+
+    def _is_tight(self, *copies):
+        """Whether the decode gate leaves no room to copy all layers of the caches in
+        `copies` at once, beside what there is."""
+        if self.decode_gate is None or self.prefill_valve is None:
+            return False
+        sizes = [c.nbytes for caches in copies for c in caches]
+        return self.prefill_valve.make_room([_takes_in_one_go(sizes)]) == 0
+
+    def _copy_layers(self, stay, left, takes):
+        """The rows of `stay` and of each of `left` in buffers of their own;
+        `takes(cache)`: the bytes that lie there while a layer is copied."""
         layers = [
             [c for c in layer if c is not None]
             for layer in itertools.zip_longest(stay, *left)
@@ -2706,15 +2920,23 @@ class BatchGenerator:
             while layers:
                 n = len(layers)
                 if valve is not None:
-                    sizes = [
-                        sum(together.get(id(c), c.nbytes) for c in layer)
-                        for layer in layers
-                    ]
-                    n = max(valve.make_room(sizes), 1)
+                    sizes = [sum(map(takes, layer)) for layer in layers]
+                    n = valve.make_room(sizes)
+                arrays = _cache_arrays(itertools.chain(*layers[: n or 1]))
+                parts, is_forced = [arrays], not n and self.decode_gate is not None
+                if is_forced:
+                    if valve.relieve():
+                        continue
+                    # One goes at any rate, buffer by buffer: each leaves before the
+                    # next, and one is less than what stays free under the limit.
+                    parts = [[a] for a in arrays]
                 with mx.stream(self._stream):
-                    mx.eval(_cache_arrays(itertools.chain(*layers[:n])))
-                    mx.synchronize()
-                del layers[:n]
+                    for together in parts:
+                        if is_forced:
+                            self.decode_gate.make_way(together[0].nbytes)
+                        mx.eval(together)
+                        mx.synchronize()
+                del layers[: n or 1]
 
     def _room_for(self, width, rows=1):
         """Whether the valve would let a call of `width` through whole; asked

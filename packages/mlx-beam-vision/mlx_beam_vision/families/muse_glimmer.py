@@ -83,11 +83,6 @@ class Tower:
         self.vision_projection = loaded.fit(
             self.vision_projection, loaded.part("vision_projection"), self.dtype
         )
-        mx.eval(
-            self.model.parameters(),
-            self.vision_adapter.parameters(),
-            self.vision_projection.parameters(),
-        )
         self.loaded_from = loaded.shards
         self.quantized = loaded.quantized
         self.index = loaded.index

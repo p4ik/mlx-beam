@@ -30,6 +30,7 @@ from typing import Any, Protocol
 
 from mlx_beam import __version__
 from mlx_beam.engine.arrays import materialize
+from mlx_beam.engine.memory import LimitTooLow
 from mlx_beam.engine.request import ImageSpan
 from mlx_beam.families import edit_template
 from mlx_beam.foreign_text import one_line
@@ -256,13 +257,20 @@ def _check_contract(frontend: Any) -> None:
 
 
 def load_frontend(
-    model, model_path, config: dict, tokenizer, *, trust_remote_code: bool = False
+    model,
+    model_path,
+    config: dict,
+    tokenizer,
+    *,
+    trust_remote_code: bool = False,
+    read: Callable[[list], None] | None = None,
 ) -> tuple[Frontend | None, str | None]:
     """(frontend, reason): the first provider that supports this checkpoint
     and whose needs the model's trunk meets, loaded; else None and why: a
     provider was refused or is broken, none supports the checkpoint, or none is
     installed. The health carries it, the core stays text-only. A provider that
-    states its needs up front is refused before its tower is read."""
+    states its needs up front is refused before its tower is read. `read` evaluates
+    the tower's weights; where they have no room, `LimitTooLow` leaves here."""
     from mlx_beam.engine.priming import mrope_layout
 
     found, reason = providers()
@@ -284,7 +292,7 @@ def load_frontend(
                 _check_contract(frontend)
                 # The tower computes in request threads; what the load left
                 # lazy carries this thread's stream.
-                n = materialize(frontend)
+                n = materialize(frontend, read=read)
                 logger.info("modality %s: %d arrays evaluated", name, n)
                 missing = unmet_needs(
                     model, getattr(frontend, "needs", ("input_embeddings",))
@@ -295,6 +303,8 @@ def load_frontend(
                     # A turn is shaped for the template of the text path.
                     frontend.chat_template = template
                     _compare_templates(frontend, tokenizer)
+        except LimitTooLow:
+            raise
         except Exception as e:  # noqa: BLE001 - one provider's failure is its own
             reason = one_line(f"{name}: {e}")  # It may quote the checkpoint.
             logger.warning("modality provider %s", reason)

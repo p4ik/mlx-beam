@@ -59,8 +59,8 @@ def render(health: dict, model: str) -> str:
         "mlx_beam_requests_queued",
         "gauge",
         "Requests whose prompt waits for its turn to be read, those parked at an image "
-        "block too, none of them in flight; can exceed --max-queued, which limits "
-        "those without a slot.",
+        "block and answers that paused for want of memory too, none of them in flight; "
+        "can exceed --max-queued, which limits those without a slot.",
         health.get("queued"),
     )
     metric(
@@ -115,6 +115,14 @@ def render(health: dict, model: str) -> str:
             f"Metal allocator {key} memory in bytes.",
             memory.get(key),
         )
+    limit = health.get("memory_limit") or {}
+    for name, kind, key, help_text in (
+        ("bytes", "gauge", "bytes", "--max-memory-bytes, 0 without it."),
+        ("used_bytes", "gauge", "used", "What the system charges the process with."),
+        ("pauses_total", "counter", "pauses", "Answers that paused for it."),
+        ("ended_total", "counter", "ended", "Answers that ended for it."),
+    ):
+        metric(f"mlx_beam_memory_limit_{name}", kind, help_text, limit.get(key))
     store = health.get("prompt_cache") or {}
     metric(
         "mlx_beam_prompt_cache_entries",

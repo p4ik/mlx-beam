@@ -107,6 +107,12 @@ Off unless asked; a checkpoint that bundles a draft head says so at start.
 | `--prompt-cache-save-seconds` | `SECONDS` | `8.0` | <span class="hint" tabindex="0" data-tip="time budget for writing the store on a stop; system entries go first, then conversations newest first, the rest is dropped">time budget for writing the store on a stop</span> |
 | `--prompt-cache-disk-bytes` | integer ≥ 1 | `107374182400` | <span class="hint" tabindex="0" data-tip="cap on the prompt cache&#x27;s folders in --prompt-cache-dir across model revisions and layouts: at the start and at each save, other folders go while they exceed it, the least recently saved first, never one another process holds">cap on the prompt cache's folders in --prompt-cache-dir across model revisions and layouts</span> |
 
+### Memory
+
+| Flag | Value | Default | What it does |
+|---|---|---|---|
+| `--max-memory-bytes` | `BYTES` | — | <span class="hint" tabindex="0" data-tip="limit for the memory of the whole process as the system counts it, with the weights and what is held beside MLX, but for images that are read and large requests that wait; near it stored prefixes go first, then new prompts wait, then the youngest answers pause until there is room (default: none, only the limit of the device). A tenth of the room beside the model stays free, at least 96 MiB, and more where the work of the model takes more for a moment. A paused answer waits in --prompt-cache-dir and goes on as it was; without that folder, or where its file cannot be written or read, its text is read again, which can round in another way. /health.memory_limit says what is used">limit for the memory of the whole process as the system counts it, with the weights and what is held beside MLX, but for images that are read and large requests that wait</span> |
+
 ### Weights on disk
 
 Every weight is held in memory unless a flag here, or the package, leaves a part in the checkpoint's files.
