@@ -8,7 +8,6 @@ from mlx_beam._vendor.mlx_lm.generate import BatchGenerator, _merge_caches
 from mlx_beam._vendor.mlx_lm.models import minimax_m3_vl
 from mlx_beam._vendor.mlx_lm.models.cache import make_prompt_cache
 from mlx_beam.engine import GenerationRequest, KVPolicy
-from mlx_beam.engine.kv import kv_exceptions
 from mlx_beam.engine.speculative import arm, take_back
 from tests.test_engine import persistent_engine, wait_loaded
 from tests.test_model_classes_text import TEXT
@@ -157,8 +156,6 @@ def test_requests_together_answer_as_alone_and_from_the_prompt_cache(
 ):
     """Three requests of unequal length, then the next turn of each."""
     model = tiny(head_dim=32)
-    if bits and (excepted := kv_exceptions(model)):
-        pytest.skip(f"the model takes no bits: {excepted[0]['reason']}")
     policy = KVPolicy(bits=bits, group_size=32, prefill=prefill)
     prompts = [TOKENS[:33], TOKENS[5:27], TOKENS[2:31]]
     ends = [TOKENS[40:46], TOKENS[30:37], TOKENS[50:53]]

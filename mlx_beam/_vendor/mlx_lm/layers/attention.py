@@ -24,6 +24,7 @@ __all__ = [
     "quantized_scaled_dot_product_attention",
     "scaled_dot_product_attention",
     "sparse_attention",
+    "unpacked",
 ]
 
 
@@ -57,7 +58,8 @@ def quantized_scaled_dot_product_attention(
             k_indices = mx.arange(kL)
             mask = q_indices[:, None] >= k_indices[None]
         if n_repeats > 1 and mask.ndim > 3:
-            mask = mx.expand_dims(mask, -3)
+            # One mask for all heads, or one for each query head.
+            mask = mx.unflatten(mask, -3, (min(mask.shape[-3], n_kv_heads), -1))
         if mask.dtype == mx.bool_:
             scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
         else:
@@ -80,6 +82,17 @@ def _packed_layout(queries, keys):
     head_dim = queries.shape[-1]
     packed, scales = keys[0], keys[1]
     return packed.shape[-1] * 32 // head_dim, head_dim // scales.shape[-1]
+
+
+def unpacked(packed, head_dim):
+    """Keys or values of a quantized cache, codes with scales and biases, as the
+    values they stand for."""
+    codes, scales, _ = packed
+    return mx.dequantize(
+        *map(mx.contiguous, packed),
+        group_size=head_dim // scales.shape[-1],
+        bits=codes.shape[-1] * 32 // head_dim,
+    )
 
 
 def scaled_dot_product_attention(

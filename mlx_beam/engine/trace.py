@@ -11,7 +11,7 @@ from typing import Any
 import mlx.core as mx
 
 from mlx_beam._vendor.mlx_lm.generate import _merge_caches
-from mlx_beam.engine.kv import GroupSizeError, KVPolicy, make_request_cache
+from mlx_beam.engine.kv import GroupSizeError, KVPolicy, leaves, make_request_cache
 from mlx_beam.engine.proposer import trunk
 from mlx_beam.engine.speculative import arm, take_back
 
@@ -87,7 +87,8 @@ def _check(
     first = plain if policy.quantizes else prompt
     done = attempt(first, "the forward of this model fails")
     # Also of a trace that ended early: the first layers have run by then.
-    pending = [c for c in caches if hasattr(c, "pending_bits") and c.keys is not None]
+    exact = (c for c in leaves(caches) if hasattr(c, "pending_bits"))
+    pending = [c for c in exact if c.keys is not None]
     _check_groups(pending, policy)
     if done and pending:
         done = attempt(decode, "this model cannot read a quantized KV cache")

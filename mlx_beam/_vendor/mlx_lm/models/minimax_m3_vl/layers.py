@@ -36,6 +36,9 @@ class DenseMLP(nn.Module):
 
 
 class Attention(nn.Module):
+    # The part of the layer's cache that can be packed (VENDORED.md, keys of an indexer).
+    kv_part = 0
+
     def __init__(self, args: TextArgs, layer_idx: int):
         super().__init__()
         self.hidden_dim = args.hidden_size

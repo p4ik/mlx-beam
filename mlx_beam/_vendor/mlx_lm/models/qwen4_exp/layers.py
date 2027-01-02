@@ -10,7 +10,10 @@ import mlx.nn as nn
 from mlx.utils import tree_map
 
 from mlx_beam._vendor.mlx_lm.kernels import sparse_attention
-from mlx_beam._vendor.mlx_lm.layers.attention import scaled_dot_product_attention
+from mlx_beam._vendor.mlx_lm.layers.attention import (
+    scaled_dot_product_attention,
+    unpacked,
+)
 from mlx_beam._vendor.mlx_lm.layers.moe import SwitchGLU
 from mlx_beam._vendor.mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
 from mlx_beam._vendor.mlx_lm.models.mrope import (
@@ -490,6 +493,9 @@ def _queries_as_steps(
 
 
 class Attention(nn.Module):
+    # The part of the layer's cache that can be packed (VENDORED.md, keys of an indexer).
+    kv_part = 0
+
     def __init__(self, args: TextArgs):
         super().__init__()
         self.n_heads = args.num_attention_heads
@@ -577,25 +583,29 @@ class Attention(nn.Module):
             (cache[0], cache[1]) if cache is not None else (None, None)
         )
         selection = self.indexer.pick(rows, idx_cache, positions)
-        # A hand-built quantized cache gives (packed keys, scales, biases) and uses
-        # the masked path (quantized SDPA).
-        quantized = hasattr(kv_cache, "bits")
-        kv_len = (k[0] if quantized else k).shape[2]
+        # A quantized cache gives codes, scales and biases; the scales have the dtype.
+        is_packed = not isinstance(k, mx.array)
+        of_dtype = (k[1], v[1]) if is_packed else (k, v)
+        kv_len = rows.keys.shape[1]
         # Decode always reads only the picked keys. Sparse prefill supports one sequence;
         # below its minimum context the masked path is faster.
         sparse = (
             selection is not None
             and self.sparse_attention
             and not self.training
-            and not quantized
-            and (S == 1 or (B == 1 and kv_len >= self._min_context(q, k, v)))
+            and (S == 1 or (B == 1 and kv_len >= self._min_context(q, *of_dtype)))
         )
+        # Where the queries pick fewer rows than there are, only those are unpacked, else
+        # the whole cache: for one request at most 0.4 ms a step behind the faster way,
+        # and 6 ahead at 128,000 tokens (2027-01-02, M5 Ultra, 35B at 4 bit).
+        from_buffers = kv_cache is not None
+        if is_packed and not (sparse and S * selection[0].shape[-1] < kv_len):
+            k, v = unpacked(k, self.head_dim), unpacked(v, self.head_dim)
+            from_buffers = False
 
         if sparse:
             # A slice of the cache buffers is not contiguous: gather from them.
-            keys, values = (
-                (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
-            )
+            keys, values = (kv_cache.keys, kv_cache.values) if from_buffers else (k, v)
             return self._sparse_attention(q, keys, values, *selection)
         if selection is not None:
             # The selection is causal and has no padding: it replaces `mask`.
@@ -606,7 +616,7 @@ class Attention(nn.Module):
                 kv_cache.keys, (idx_cache.keys, idx_cache.values)
             )
         return scaled_dot_product_attention(
-            q, k, v, cache=kv_cache, scale=self.scale, mask=mask
+            q, k, v, cache=None, scale=self.scale, mask=mask
         )
 
     def _sparse_attention(
@@ -619,25 +629,33 @@ class Attention(nn.Module):
     ) -> mx.array:
         """Attention of each query over its selected key positions only: one Metal
         kernel at prefill if it supports the inputs, else gather + SDPA."""
-        if q.shape[2] > 1 and self.sparse_prefill_fused and not self.training:
+        B, H, S, _ = q.shape
+        is_packed = not isinstance(keys, mx.array)
+        if S == 1 or is_packed:
+            # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
+            # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
+            T = (keys[0] if is_packed else keys).shape[2]
+            first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1)
+            rows = first + tok.reshape(B, 1, -1)
+            keys, values = tree_map(
+                lambda x: mx.take(x.reshape(-1, x.shape[-1]), rows, axis=0),
+                (keys, values),
+            )
+            if is_packed:
+                keys, values = (unpacked(x, self.head_dim) for x in (keys, values))
+            if S == 1:
+                return mx.fast.scaled_dot_product_attention(
+                    q, keys, values, scale=self.scale, mask=valid[:, None]
+                )
+            # The picks of the queries lie one behind the other now.
+            tok = mx.arange(tok.size).reshape(tok.shape)
+        if self.sparse_prefill_fused and not self.training:
             idx = mx.where(valid, tok, -1).squeeze(0)  # the kernel skips -1
             out = sparse_attention.indexed_attention(
                 q.squeeze(0), keys.squeeze(0), values.squeeze(0), idx, self.scale
             )
             if out is not None:
                 return out[None]
-        B, H, S, _ = q.shape
-        if S == 1:
-            # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
-            # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
-            T = keys.shape[2]
-            first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1)
-            rows = first + tok[:, :1]
-            k = mx.take(keys.reshape(-1, keys.shape[-1]), rows, axis=0)
-            v = mx.take(values.reshape(-1, values.shape[-1]), rows, axis=0)
-            return mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.scale, mask=valid[:, None]
-            )
         # B is 1. One SDPA call per kv head: each query is a batch entry, with the G
         # heads as its rows. Query blocks run one after the other to keep the gathered
         # keys small.

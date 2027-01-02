@@ -24,6 +24,7 @@ from mlx_beam.engine import Engine, EngineDead, GenerationRequest, KVPolicy, exa
 from mlx_beam.engine.core import ONE_AT_A_TIME
 from mlx_beam.engine.proposer import bundled_head_files, load_bundled_head
 from mlx_beam.engine.speculative import width_check
+from tests import test_latent_attention as latent
 from tests import test_model_classes_text as classes
 from tests.test_engine import IDENTITY, assert_same_entry, persistent, run, wait_loaded
 from tests.test_layout import QWEN4_EXP
@@ -700,22 +701,25 @@ def exact_model(dtype, **text):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=str)
 @pytest.mark.parametrize("width", [2, 4, 9, 17])
 @pytest.mark.parametrize("context", [3, 7, 30])
-def test_an_exact_verify_gives_the_bytes_of_single_steps(context, width, dtype):
+@pytest.mark.parametrize("bits", [None, 8])
+def test_an_exact_verify_gives_the_bytes_of_single_steps(bits, context, width, dtype):
     """From contexts where all keys fit the indexer's budget of 8, where it runs out
     inside the block, and where every query picks its keys."""
     prompt = [3 + (i * 7) % 50 for i in range(context)]
-    found = width_check(exact_model(dtype), KVPolicy(), prompt, width, exact=True)
+    model, policy = exact_model(dtype), KVPolicy(bits=bits)
+    found = width_check(model, policy, prompt, width, exact=True)
     assert found["block_equals_positions"], found
 
 
 @METAL
 @pytest.mark.exactness
-def test_an_exact_verify_reads_as_many_keys_as_each_step_did():
+@pytest.mark.parametrize("bits", [None, 8])
+def test_an_exact_verify_reads_as_many_keys_as_each_step_did(bits):
     """From 1,024 keys on MLX takes another attention kernel on a Max or an Ultra; the
     steps of this block reach them at its third token."""
     model = exact_model(mx.float32, indexer_budget=4096)
     prompt = [3 + (i * 7) % 50 for i in range(1021)]
-    found = width_check(model, KVPolicy(), prompt, 4, exact=True)
+    found = width_check(model, KVPolicy(bits=bits), prompt, 4, exact=True)
     assert found["block_equals_positions"], found
 
 
@@ -797,9 +801,9 @@ def refusal(model, policy):
     return None
 
 
-@pytest.mark.parametrize("name", ["qwen4_exp", "minimax_m3_vl"])
+@pytest.mark.parametrize("name", ["deepseek_v32", "glm_moe_dsa"])
 def test_kv_bits_no_layer_can_take_are_refused_at_start(name):
-    model = classes.tiny(name)
+    model = latent.tiny(name)
     with Engine(model) as engine:
         kv = engine.health()["kv"]
     by_reason = collections.Counter(e["reason"] for e in kv["exceptions"])
@@ -810,21 +814,21 @@ def test_kv_bits_no_layer_can_take_are_refused_at_start(name):
     bits, count, reasons, _ = said
     # The refusal names what /health names, for as many layers.
     assert bits == 8 and count == layers == sum(by_reason[r] for r in reasons)
-    assert reasons == sorted(by_reason)
+    assert reasons == sorted(by_reason) == ["MLA latent cache"]
 
 
 def test_kv_bits_for_one_layer_that_cannot_take_them_are_refused_at_start():
-    said = refusal(tiny(), KVPolicy(layers={3: 4}, group_size=32))
-    assert said == (4, 1, ["CacheList cache"], "[3]")
+    said = refusal(tiny(), KVPolicy(layers={1: 4}, group_size=32))
+    assert said == (4, 1, ["recurrent state"], "[1]")
 
 
 def test_health_shows_the_caches_of_the_class():
     with Engine(tiny()) as engine:
         kv = engine.health()["kv"]
     recurrent = [{"layer": i, "reason": "recurrent state"} for i in range(3)]
-    assert kv["exceptions"] == recurrent + [{"layer": 3, "reason": "CacheList cache"}]
-    assert [a["type"] for a in kv["applied"]] == ["ArraysCache"] * 3 + ["CacheList"]
-    assert kv["quantizable_layers"] == 0
+    assert kv["exceptions"] == recurrent
+    assert kv["applied"] == [{"type": "ArraysCache"}] * 3 + [{"type": "CacheList"}]
+    assert kv["quantizable_layers"] == 1
 
 
 def test_the_store_on_disk_carries_the_class_across_a_restart(tmp_path):
