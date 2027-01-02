@@ -419,8 +419,15 @@ class OnceThroughTheBits(KVCache):
 
 
 def tiny_m3():
+    """The layer with the indexer alone: behind another one its keys and values are
+    rounded otherwise in each way to compute them, and a code can be the next one."""
+    one = {
+        "num_hidden_layers": 1,
+        "mlp_layer_types": ["sparse"],
+        "layer_types": ["minimax_m3_sparse"],
+    }
     config = text_classes.TEXT["minimax_m3_vl"][1]
-    config = dict(config, text_config=dict(config["text_config"], head_dim=32))
+    config = dict(config, text_config=dict(config["text_config"], head_dim=32, **one))
     mx.random.seed(0)
     model = minimax_m3_vl.Model(minimax_m3_vl.ModelArgs.from_dict(config))
     mx.eval(model.parameters())
