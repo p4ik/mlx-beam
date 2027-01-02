@@ -13,6 +13,7 @@ import time
 from bisect import bisect_right
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
@@ -1979,6 +1980,68 @@ def test_nothing_is_held_and_nothing_asked_without_a_limit():
         assert engine.prefill_valve._limit() is None
 
 
+@pytest.mark.parametrize("platform, is_told", [("linux", True), ("darwin", False)])
+def test_glibc_is_told_under_a_limit_to_keep_no_large_blocks(
+    platform, is_told, monkeypatch
+):
+    told = []
+    libc = SimpleNamespace(mallopt=lambda *args: told.append(args))
+    monkeypatch.setattr(memory, "_LIBC", libc)
+    monkeypatch.setattr(memory.sys, "platform", platform)
+    MemoryLimit(GIB, process=lambda: ProcessMemory(0, 0, None))
+    # M_MMAP_THRESHOLD of <malloc.h>
+    assert told == ([(-3, MIB)] if is_told else [])
+
+
+FREED = """
+import ctypes, threading
+from mlx_beam.engine.memory import MemoryLimit, process_memory
+
+libc, kept = ctypes.CDLL(None), 0
+libc.malloc.restype, libc.malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+libc.free.argtypes = [ctypes.c_void_p]
+
+
+def take(mib):
+    block = libc.malloc(mib << 20)
+    ctypes.memset(block, 1, mib << 20)
+    return block
+
+
+def answers():
+    # Buffers that grow by 4 MiB, each into a longer one, as the caches of answers do.
+    global kept
+    for rows in (1, 3, 2, 3, 1, 2):
+        blocks = [take(4) for _ in range(4 * rows)]
+        for step in range(2, 7):
+            for i, block in enumerate(blocks):
+                blocks[i] = take(4 * step)
+                libc.free(block)
+            held = 4 * rows * 4 * step << 20
+            kept = max(kept, process_memory().used - start - held)
+        for block in blocks:
+            libc.free(block)
+
+
+MemoryLimit(1 << 50)
+start = process_memory().used
+worker = threading.Thread(target=answers)
+worker.start()
+worker.join()
+print(kept >> 20)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS has no glibc")
+def test_linux_does_not_charge_for_what_was_freed():
+    """Else the answers after the first few would have no room that is there."""
+    done = subprocess.run(
+        [sys.executable, "-c", FREED], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
+    assert int(done.stdout) < 32
+
+
 OVERLOAD = """
 import json, sys, threading
 import mlx.core as mx
@@ -1991,6 +2054,9 @@ from tests.test_valve import long_prompt, wide_llama
 
 mx.random.seed(3)
 model, room = wide_llama(), int(sys.argv[1])
+# Linux charges for the code of MLX that is loaded with the first call: no load of ours.
+with Engine(model, prefill_slice=256) as engine:
+    list(engine.submit(GenerationRequest(long_prompt(300), max_tokens=3)))
 start = process_memory().used
 limit = MemoryLimit(start + room) if room else None
 lengths = [50, 900, 300, 1500, 200, 900, 50, 1200, 600, 100]
@@ -2036,7 +2102,9 @@ def test_a_process_with_more_load_than_fits_stays_under_its_limit():
     assert held["took"] <= 248 * MIB
     assert held["limit"]["evicted"] > 0
     # Each of them fits alone: none ends without its text.
-    assert held["ends"] == free["ends"] and held["limit"]["ended"] == 0
+    refused = [end for end in held["ends"] if isinstance(end, str)]
+    assert not refused and not held["limit"]["ended"], held["limit"]
+    assert held["ends"] == free["ends"]
 
 
 @pytest.fixture

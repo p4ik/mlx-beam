@@ -79,7 +79,13 @@ LEAST = 2**20
 # took 4 GiB beside them (2027-01-01, M5 Ultra, Qwen4 35B); the share: placeholder.
 READ_SHARE = 1 / 4
 
+# glibc keeps freed blocks below a threshold, which it raises up to 32 MiB by itself, and
+# Linux goes on charging for them: 121 MiB for buffers that grow as those of ten answers
+# do, and none with a threshold that stays (2027-01-02, glibc 2.41). The size: placeholder.
+KEPT_BLOCK = 2**20
+
 _LIBC = ctypes.CDLL(None)
+_M_MMAP_THRESHOLD = -3
 _TASK_VM_INFO = 22
 # `struct rusage_info_v4` of <sys/resource.h> in numbers of 8 bytes, and where in it
 # `ri_interval_max_phys_footprint` is.
@@ -147,6 +153,13 @@ def process_memory() -> ProcessMemory | None:
     if sys.platform.startswith("linux"):
         return _process_memory_linux()
     return None
+
+
+def give_freed_blocks_back() -> None:
+    """Has glibc hand back from now on what is freed in large blocks. Else it counts as
+    used, though the next call would take it again: one that has room finds none."""
+    if sys.platform.startswith("linux") and hasattr(_LIBC, "mallopt"):
+        _LIBC.mallopt(_M_MMAP_THRESHOLD, KEPT_BLOCK)
 
 
 def highest_since_last() -> int | None:
@@ -226,6 +239,7 @@ class MemoryLimit:
             raise ValueError(
                 "a memory limit needs a system that says what a process uses"
             )
+        give_freed_blocks_back()
         self.limit = limit
         self._process = process
         self._active = active
