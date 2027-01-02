@@ -1692,48 +1692,76 @@ def test_an_image_that_begins_while_the_peak_is_read_is_not_in_it():
     assert not has_begun and took is not None
 
 
-@pytest.mark.parametrize("is_known", [True, False])
+def answers_beside(has_lookup, begin=lambda steps: None, end=lambda steps, limit: None):
+    """How many tokens an answer and three later ones get with room for them on each
+    machine, and whether one of the later ones had drafts. `begin` and `end` run with
+    each step, and get what the steps before had of drafts."""
+    options = dict(prefill_slice=256)
+    if has_lookup:
+        options |= dict(proposer=LookupProposer(2, 4), max_draft_tokens=3)
+    limit, steps, written = Beside(280 * MIB), [], []
+    begin_step, end_step = limit.begin_step, limit.end_step
+
+    def begins():
+        begin_step()
+        begin(steps)
+
+    def ends(is_price, has_drafted=False):
+        end_step(is_price, has_drafted)
+        steps.append(has_drafted)
+        end(steps, limit)
+
+    def answer(*prompt, tokens):
+        request = GenerationRequest(long_prompt(*prompt), max_tokens=tokens)
+        written.append(0)
+        with contextlib.suppress(ContextTooLong):
+            for _ in engine.submit(request):
+                written[-1] += 1
+
+    with Engine(wide_llama(), memory_limit=limit, **options) as engine:
+        limit.begin_step, limit.end_step = begins, ends
+        answer(1700, tokens=60)
+        before = len(steps)
+        assert before > 8
+        for length in (20, 200, 1700):
+            answer(length, 3, tokens=40)
+        return written, any(steps[before:])
+
+
 @pytest.mark.parametrize("has_lookup", [True, False])
-def test_what_others_take_inside_a_step_keeps_nobody_out(has_lookup, is_known):
-    """An image is encoded while a step runs alone. That is no price of the step, and
-    the answer goes on. Where nobody says who it was the answer may end for it: the next
-    request starts from what the warm-up measured, with its drafts."""
-    lookup = dict(proposer=LookupProposer(2, 4), max_draft_tokens=3)
-    limit, steps = Beside(198 * MIB), []
-    begin, end = limit.begin_step, limit.end_step
+def test_what_an_image_takes_inside_a_step_is_no_price_of_the_step(has_lookup):
+    """It is encoded while a step runs, and takes more than there is room for."""
+    prices = []
 
     def encode():
-        with PEAK.shared() if is_known else contextlib.nullcontext():
+        with PEAK.shared():
             mx.eval(mx.ones((300, MIB), mx.uint8))
 
-    def begin_step():
-        begin()
+    def begin(steps):
         if len(steps) in (5, 6, 7):
             thread = threading.Thread(target=encode)
             thread.start()
             thread.join()
 
-    def end_step(is_price, has_drafted=False):
-        end(is_price, has_drafted)
-        steps.append(has_drafted)
+    def end(steps, limit):
+        prices.append(max(limit._takes.values()))
 
-    options = lookup if has_lookup else {}
-    with Engine(
-        wide_llama(), memory_limit=limit, prefill_slice=256, **options
-    ) as engine:
-        limit.begin_step, limit.end_step = begin_step, end_step
-        first = engine.submit(GenerationRequest(long_prompt(1700), max_tokens=60))
-        written = 0
-        with contextlib.suppress(ContextTooLong):
-            for _ in first:
-                written += 1
-        assert written == 60 or not is_known
-        assert len(steps) > 8 or not is_known
-        steps[:] = [None] * 10
-        for tokens in (20, 200, 1700):
-            request = GenerationRequest(long_prompt(tokens, 3), max_tokens=40)
-            assert len(list(engine.submit(request))) == 40
-        assert any(steps) == has_lookup
+    assert answers_beside(has_lookup, begin, end) == ([60, 40, 40, 40], has_lookup)
+    assert max(prices) < 200 * MIB
+
+
+@pytest.mark.parametrize("has_lookup", [True, False])
+def test_a_wrong_price_of_a_step_keeps_no_later_request_out(has_lookup):
+    """Where nobody says that it took the memory the answer may end for it. The next
+    request starts from what the warm-up measured, with its drafts."""
+
+    def end(steps, limit):
+        if len(steps) == 9:
+            limit._takes["plain"] = float(GIB)
+
+    written, has_drafted = answers_beside(has_lookup, end=end)
+    assert written[0] < 60  # the price was believed
+    assert (written[1:], has_drafted) == ([40, 40, 40], has_lookup)
 
 
 @pytest.mark.parametrize("rows", [1, 3])
@@ -2094,9 +2122,10 @@ def overload(room):
 
 def test_a_process_with_more_load_than_fits_stays_under_its_limit():
     """As the system counts it, at its highest moment, also inside a call. Without
-    the limit the same load takes several times as much."""
+    the limit the same load takes far more."""
     free, held = overload(0), overload(248 * MIB)
-    assert free["took"] > 500 * MIB
+    # 895 MiB on an M5 Ultra, 447 and more on Linux in the CI (2027-01-02).
+    assert free["took"] > 1.5 * 248 * MIB
     # Of the room 96 MiB stay free, and at most 25 of them were taken for a moment
     # (2026-12-24, M5 Ultra).
     assert held["took"] <= 248 * MIB
