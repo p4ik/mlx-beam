@@ -124,6 +124,9 @@ PEP 440 with SemVer meaning (`0.y` may break, `0.y.z` fixes).
 - A KV profile with bits that a layer cannot take was silently followed in part: now the
   start stops, or the log says so for a sliding window
   ([#223](https://github.com/p4ik/mlx-beam/pull/223))
+- With Pillow 13.1, ordinary WebP files and some 16-bit PNG files could not be read, and
+  the transparent colors of some PNG palettes did not stand on white
+  ([#226](https://github.com/p4ik/mlx-beam/pull/226))
 
 ## [0.1.0a14] - 2026-12-26
 

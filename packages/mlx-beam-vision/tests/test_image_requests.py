@@ -1301,7 +1301,8 @@ def test_the_size_in_the_header_is_the_decoded_image_s(orientation, where, monke
     assert decoded == []
     reference = ImageOps.exif_transpose(PILImage.open(io.BytesIO(image.data)))
     assert size == (reference.height, reference.width)
-    assert frontend.decode_image(image).size == reference.size
+    shown = frontend.decode_image(image)
+    assert shown.size == ImageOps.exif_transpose(shown).size == reference.size
 
 
 def test_an_image_that_decodes_to_another_size_than_the_prompt_has_is_refused(
@@ -1700,10 +1701,11 @@ def _behind(image, body, kind=b"tEXt") -> Image:
 
 @pytest.mark.parametrize(("depth", "color"), [(0, 0), (4, 0), (8, 0), (16, 2)])
 def test_a_png_with_two_headers_is_refused(depth, color):
-    """Pillow read the pixels by the second."""
+    """Pillow 13.0 read the pixels by the second, 13.1 reads all by the first: a key
+    of one value is then too short for the three of a color."""
     image = _coded(np.arange(4)[None] + 1, 8, [1])
     header = struct.pack(">IIBBBBB", 4, 1, depth, color, 0, 0, 0)
-    with pytest.raises(frontend.Unreadable, match="2 headers"):
+    with pytest.raises(frontend.Unreadable, match="2 headers|Truncated tRNS"):
         frontend.decode_image(_behind(image, header, b"IHDR"))
 
 
@@ -1744,9 +1746,13 @@ def test_an_image_with_a_row_too_long_for_pillow_is_refused_by_its_header():
 
 
 GREYS_AND_ALPHAS = {
-    "for each color": (bytes([0, 128, 255]), [255, 128, 2, 3]),
-    "for more colors than a palette has": (bytes([0, 128] * 200), [0, 1, 2, 3]),
-    "one color, behind the last": (b"\xff" * 256 + b"\0", [0, 1, 2, 3]),
+    "for each color": (bytes([0, 128, 255]), [[255, 128, 2, 3]]),
+    # Pillow 13.1 takes those of the colors that there are.
+    "for more colors than a palette has": (
+        bytes([0, 128] * 200),
+        [[0, 1, 2, 3], [255, 128, 255, 129]],
+    ),
+    "one color, behind the last": (b"\xff" * 256 + b"\0", [[0, 1, 2, 3]]),
 }
 
 
@@ -1765,7 +1771,61 @@ def test_the_transparency_of_a_palette(kind):
             (b"IEND", b""),
         )
     )
-    assert np.array(frontend.decode_image(image))[0, :, 0].tolist() == shown
+    assert np.array(frontend.decode_image(image))[0, :, 0].tolist() in shown
+
+
+@pytest.mark.parametrize("transparency", [[], [(b"tRNS", b"\0\x80")]])
+def test_a_png_without_its_palette_ends_no_conversation(transparency):
+    image = Image(
+        b"\x89PNG\r\n\x1a\n"
+        + written(
+            (b"IHDR", struct.pack(">IIBBBBB", 4, 1, 8, 3, 0, 0, 0)),
+            *transparency,
+            (b"IDAT", zlib.compress(bytes([0, 0, 1, 2, 3]))),
+            (b"IEND", b""),
+        )
+    )
+    assert frontend.decode_image(image).size == (4, 1)
+
+
+def test_an_interlaced_png_in_16_bit_has_its_key_color():
+    """A row of eight pixels; the file has them in the order of the passes."""
+    values = np.full((8, 3), 0x0102)
+    values[3] = values[6] = 0x0101
+    passes = [[0], [4], [2, 6], [1, 3, 5, 7]]
+    rows = b"".join(b"\0" + values[at].astype(">u2").tobytes() for at in passes)
+    image = Image(
+        b"\x89PNG\r\n\x1a\n"
+        + written(
+            (b"IHDR", struct.pack(">IIBBBBB", 8, 1, 16, 2, 0, 0, 1)),
+            (b"tRNS", struct.pack(">3H", *[0x0101] * 3)),
+            (b"IDAT", zlib.compress(rows)),
+            (b"IEND", b""),
+        )
+    )
+    shown = np.array(frontend.decode_image(image))[0, :, 0].tolist()
+    assert shown == [1, 1, 1, 255, 1, 1, 255, 1]
+
+
+WEBPS = {
+    "lossy": {},
+    "lossless": {"lossless": True},
+    "animated": {"save_all": True, "append_images": [picture(60, 40).rotate(180)]},
+    "with a profile": {"icc_profile": b"a profile"},
+}
+
+
+@pytest.mark.parametrize("kind", list(WEBPS))
+@pytest.mark.parametrize("front", FRONTS, indirect=True)
+def test_a_webp_is_read_as_its_pixels_in_a_png(front, kind):
+    """A processor reads a picture again, which Pillow does for a WebP with what it
+    keeps in `info`."""
+    webp = saved(picture(60, 40), "WEBP", **WEBPS[kind])
+    tokens, pixels = _seen(front, webp)
+    page = PILImage.open(io.BytesIO(webp.data)).convert("RGB")
+    page.info.clear()
+    want_tokens, want = _reference(front, page)
+    assert tokens == want_tokens and np.array_equal(pixels, want)
 
 
 STORED = {
