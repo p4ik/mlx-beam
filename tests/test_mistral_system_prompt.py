@@ -75,40 +75,46 @@ def test_mistral_common_writes_the_prompt_that_the_template_writes(
     assert prompt_of(started, *messages) == by_template(default, *messages)
 
 
-TOMORROW = date.today() + timedelta(days=1)
+# Not the real one: a run can go past midnight.
+DAY, NEXT_DAY = date(2027, 1, 1), date(2027, 1, 2)
 
 
-class Tomorrow(datetime):
-    """The clock of the day after."""
+def set_the_day(monkeypatch, day):
+    """For a template and for the maker's file."""
 
-    @classmethod
-    def now(cls, tz=None):
-        return datetime(TOMORROW.year, TOMORROW.month, TOMORROW.day, 12)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(day.year, day.month, day.day, 12)
+
+    monkeypatch.setattr(chat_template_utils, "datetime", Clock)
+    monkeypatch.setattr(mistral_system, "date", SimpleNamespace(today=lambda: day))
 
 
 def test_the_date_of_the_template_is_that_of_the_request(tmp_path, monkeypatch):
     template = template_with("'Today is ' ~ strftime_now('%Y-%m-%d')")
+    set_the_day(monkeypatch, DAY)
     started = served(tmp_path, monkeypatch, template=template)
-    assert f"Today is {date.today()}[/SYSTEM_PROMPT]" in prompt_of(started, HI)
-    monkeypatch.setattr(chat_template_utils, "datetime", Tomorrow)
-    assert f"Today is {TOMORROW}[/SYSTEM_PROMPT]" in prompt_of(started, HI)
+    assert f"Today is {DAY}[/SYSTEM_PROMPT]" in prompt_of(started, HI)
+    set_the_day(monkeypatch, NEXT_DAY)
+    assert f"Today is {NEXT_DAY}[/SYSTEM_PROMPT]" in prompt_of(started, HI)
 
 
 def test_the_maker_s_file_speaks_where_no_template_is(tmp_path, monkeypatch):
     folder = tmp_path / "models--maker--Small-3.2" / "snapshots" / ("a" * 40)
     folder.mkdir(parents=True)
     file = 'You are {name}. Today is {today}, {yesterday} is over. Write {"a": 1}.'
+    set_the_day(monkeypatch, DAY)
     started = served(folder, monkeypatch, file=file)
 
     def said(today):
         over = f"Today is {today}, {today - timedelta(days=1)} is over"
         return f'[SYSTEM_PROMPT]You are Small-3.2. {over}. Write {{"a": 1}}.[/SYSTEM'
 
-    assert said(date.today()) in prompt_of(started, HI)
+    assert said(DAY) in prompt_of(started, HI)
     assert started.health()["template"]["default_system_prompt"] == "SYSTEM_PROMPT.txt"
-    clock = SimpleNamespace(today=lambda: TOMORROW)
-    monkeypatch.setattr(mistral_system, "date", clock)
-    assert said(TOMORROW) in prompt_of(started, HI)
+    set_the_day(monkeypatch, NEXT_DAY)
+    assert said(NEXT_DAY) in prompt_of(started, HI)
 
 
 def test_the_folder_gives_the_model_its_name_also_from_inside(tmp_path, monkeypatch):
@@ -339,10 +345,11 @@ def test_instructions_that_the_template_gives_no_more_leave_a_prompt_whole(
     tmp_path, monkeypatch
 ):
     """A template may write another text on another day."""
-    default = f"{THINK!r} if strftime_now('%Y-%m-%d') == '{date.today()}' else ''"
+    default = f"{THINK!r} if strftime_now('%Y-%m-%d') == '{DAY}' else ''"
+    set_the_day(monkeypatch, DAY)
     started = served(tmp_path, monkeypatch, template=template_with(f"({default})"))
     assert THINK in prompt_of(started, OWN, HI, **ASKS)
-    monkeypatch.setattr(chat_template_utils, "datetime", Tomorrow)
+    set_the_day(monkeypatch, NEXT_DAY)
     alone = "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]hi[/INST]"
     assert prompt_of(started, OWN, HI, **ASKS) == alone
 

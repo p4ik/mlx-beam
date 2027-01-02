@@ -396,7 +396,8 @@ def decode_image(image: Image) -> Picture:
     if turn is not None:
         picture = picture.transpose(PILImage.Transpose[turn])
     # A processor that turns an image itself finds nothing left to turn it by.
-    picture.info.clear()
+    # The time stamp stays: Pillow 13.1 reads a WebP again only with it there.
+    picture.info = {k: v for k, v in picture.info.items() if k == "timestamp"}
     if (picture.height, picture.width) != image_size(image):
         # The prompt has the tokens and the positions of the other size.
         raise Unreadable("the image decodes to another size than its header has")
@@ -436,7 +437,8 @@ def _png_in_8_bit(pil: ImageFile, data: bytes) -> Picture:
     if pil.mode == "P" and key is not None:
         last = key if isinstance(key, int) else len(key) - 1
         if last > 255:
-            # No palette has so many colors: Pillow stops, libpng takes it as opaque.
+            # No palette has so many colors: Pillow stops, 13.1 only at a single
+            # color, and libpng takes it as opaque.
             del pil.info["transparency"]
     elif pil.mode == "L" and key is not None:
         most = 2**depth - 1
@@ -468,8 +470,10 @@ def _lower_bytes(data: bytes) -> Picture:
     from PIL import Image as PILImage
 
     pil = PILImage.open(io.BytesIO(data), formats=("PNG",))
-    ((decoder, box, offset, _),) = pil.tile
-    pil.tile = [(decoder, box, offset, "RGB;16L")]
+    (tile,) = pil.tile
+    # Pillow 13.1 gives the decoder more than the format when the file is interlaced.
+    more = tile.args[1:] if isinstance(tile.args, tuple) else ()
+    pil.tile = [tile._replace(args=("RGB;16L", *more))]
     pil.load()
     return pil
 
@@ -478,7 +482,9 @@ def _on_white(pil: Picture) -> Picture:
     """`pil` in RGB, what is transparent on white."""
     from PIL import Image as PILImage
 
-    if "transparency" not in pil.info and "A" not in pil.getbands():
+    # Pillow 13.1 has the alphas of a palette in it. A broken file has no palette.
+    bands = (*pil.getbands(), *(pil.palette.mode if pil.palette else ""))
+    if "transparency" not in pil.info and "A" not in bands:
         return pil if pil.mode == "RGB" else pil.convert("RGB")
     if pil.mode != "RGBA":
         pil = pil.convert("RGBA")
