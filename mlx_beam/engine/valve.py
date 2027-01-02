@@ -53,6 +53,12 @@ WIDER = 8
 FREE_MEMORY_TTL_S = 1.0
 
 
+# What macOS can take back without compressing: unused pages, and at the most those of
+# files. Inactive pages are mostly of programs: with 24.5 GiB of them and 3.0 of these
+# the Mac hung (2026-12-31, M5 Ultra 96 GiB).
+NOT_COMPRESSED = ("Pages free:", "File-backed pages:")
+
+
 def _free_memory_darwin() -> int | None:
     # Not `host_statistics64`: macOS answers that from a cache up to a second old.
     # With its path and `close_fds=False` Python spawns `vm_stat` and does not fork:
@@ -68,14 +74,14 @@ def _free_memory_darwin() -> int | None:
     except (OSError, subprocess.SubprocessError):
         return None
     page = 4096
-    free = 0
+    free = None
     for line in text.splitlines():
         if line.startswith("Mach Virtual Memory Statistics"):
             if "page size of" in line:
                 page = int(line.split("page size of")[1].split()[0])
-        elif line.startswith(("Pages free", "Pages speculative", "Pages inactive")):
-            free += int(line.split(":")[1].strip().rstrip("."))
-    return free * page if free else None
+        elif line.startswith(NOT_COMPRESSED):
+            free = (free or 0) + int(line.split(":")[1].strip().rstrip("."))
+    return None if free is None else free * page
 
 
 def _free_memory_linux() -> int | None:
@@ -296,8 +302,6 @@ class PrefillValve:
         stamp, value = self._total_cached
         now = self._clock()
         if anew or now - stamp > FREE_MEMORY_TTL_S:
-            # What macOS calls inactive of the pool counts twice: none of 16 GiB,
-            # idle for 20 s once 3.1 of 8 (2026-12-24, M5 Ultra 96 GiB).
             free = self._free()
             value = None if free is None else self._in_use() + self._pool() + free
             self._total_cached = (now, value)

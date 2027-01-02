@@ -132,23 +132,46 @@ def test_the_last_call_in_health_and_unknown_readers():
     assert MIN_WIDTH == GRID
 
 
-def test_the_free_memory_of_macos_is_what_vm_stat_can_give(monkeypatch):
-    """Free, speculative and inactive pages, in pages of the size it states."""
+def vm_stat(monkeypatch, **pages) -> None:
+    """macOS counts these pages, in the form of /usr/bin/vm_stat."""
     from mlx_beam.engine import valve
 
-    report = (
-        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
-        "Pages free:                                 10.\n"
-        "Pages active:                              500.\n"
-        "Pages inactive:                             20.\n"
-        "Pages speculative:                           3.\n"
-        "Pages throttled:                             7.\n"
-        "Pages wired down:                          400.\n"
-    )
-    answer = valve.subprocess.CompletedProcess("vm_stat", 0, stdout=report)
+    lines = ["Mach Virtual Memory Statistics: (page size of 16384 bytes)"]
+    names = {"backed": "File-backed pages", "wired": "Pages wired down"}
+    for name, count in pages.items():
+        lines.append(f"{names.get(name, f'Pages {name}')}:".ljust(40) + f"{count}.")
+    answer = valve.subprocess.CompletedProcess("vm_stat", 0, stdout="\n".join(lines))
     monkeypatch.setattr(valve.sys, "platform", "darwin")
     monkeypatch.setattr(valve.subprocess, "run", lambda *args, **kw: answer)
-    assert valve.free_memory() == (10 + 20 + 3) * 16384
+
+
+def test_the_free_memory_of_macos_is_what_it_can_give_at_once(monkeypatch):
+    """Unused pages and those of files, in pages of the size it states. The file pages
+    have the speculative ones in them."""
+    from mlx_beam.engine import valve
+
+    pages = {"active": 500, "inactive": 20, "speculative": 3, "wired": 400}
+    vm_stat(monkeypatch, free=10, **pages, backed=30)
+    assert valve.free_memory() == (10 + 30) * 16384
+
+
+def test_a_mac_without_free_pages_has_no_room_for_a_call(monkeypatch):
+    """The counts of a Mac right before it hung: 24.5 GiB were inactive."""
+    from mlx_beam.engine import valve
+
+    gib = 2**30
+    vm_stat(monkeypatch, free=825, active=1602894, inactive=1602894, backed=193485)
+    assert 2.9 * gib < valve.free_memory() < 3.0 * gib
+    limits = {"active": lambda: 40 * gib, "pool": lambda: 0, "give_back": lambda: None}
+    v = PrefillValve(recommended=90 * gib, **limits)
+    v.bytes_per_token = 2 * 2**20
+    # 8 GiB: they fitted beside what was taken for free.
+    assert v.width(4096) < 4096 * 3 / 8
+    vm_stat(monkeypatch, free=0, inactive=1602894, backed=0)
+    assert valve.free_memory() == 0
+    v = PrefillValve(recommended=90 * gib, **limits)
+    v.bytes_per_token = 2 * 2**20
+    assert v.width(4096) is None
 
 
 GIB, MIB = 2**30, 2**20
